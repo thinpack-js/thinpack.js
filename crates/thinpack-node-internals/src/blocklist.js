@@ -3,10 +3,19 @@
 (() => {
   const { codes } = require("node:thinpack/internal/errors");
   const {
+    op_net_blocklist_add_address,
+    op_net_blocklist_add_range,
+    op_net_blocklist_add_subnet,
     op_net_blocklist_check,
+    op_net_blocklist_clear,
+    op_net_blocklist_close,
+    op_net_blocklist_create,
+    op_net_blocklist_remove_address,
+    op_net_blocklist_remove_range,
+    op_net_blocklist_remove_subnet,
+    op_net_blocklist_rules,
     op_net_canonical_ip,
     op_net_compare_ip,
-    op_net_normalize_subnet,
   } = globalThis.__thinpack.core.ops;
   const {
     validateArray,
@@ -35,8 +44,6 @@
   };
   const formatIPv4 = (value) =>
     `${(value >>> 24) & 0xff}.${(value >>> 16) & 0xff}.${(value >>> 8) & 0xff}.${value & 0xff}`;
-  const addressKey = (address, family) =>
-    family === "ipv6" ? address : op_net_canonical_ip(`::ffff:${address}`, true);
 
   // WHATWG URL's IPv4 host parser accepts decimal, octal and hexadecimal
   // numbers and treats the final part as filling the remaining octets.
@@ -240,8 +247,13 @@
   };
 
   const blockLists = new WeakSet();
+  const blockListRegistry = typeof FinalizationRegistry === "function"
+    ? new FinalizationRegistry((handle) => op_net_blocklist_close(handle))
+    : null;
+
   class BlockList {
-    #rules = [];
+    #handle = null;
+    #size = 0;
 
     constructor() {
       blockLists.add(this);
@@ -251,25 +263,31 @@
       return blockLists.has(value);
     }
 
+    #ensureHandle() {
+      if (this.#handle === null) {
+        const handle = op_net_blocklist_create();
+        this.#handle = handle;
+        blockListRegistry?.register(this, handle);
+      }
+      return this.#handle;
+    }
+
     get rules() {
-      return this.#rules.slice().reverse().map((rule) => rule.text);
+      if (this.#size === 0 || this.#handle === null) return [];
+      return op_net_blocklist_rules(this.#handle);
     }
 
     get size() {
-      return this.#rules.length;
+      return this.#size;
     }
 
     #addResolvedAddress(resolved) {
-      const resolvedFamily = resolved.family;
-      const key = addressKey(resolved.address, resolvedFamily);
-      this.#rules = this.#rules.filter(
-        (rule) => !(rule.kind === "Address" && rule.key === key),
+      const handle = this.#ensureHandle();
+      this.#size = op_net_blocklist_add_address(
+        handle,
+        resolved.address,
+        resolved.family === "ipv6",
       );
-      this.#rules.push({
-        kind: "Address",
-        key,
-        text: `Address: ${resolvedFamily === "ipv4" ? "IPv4" : "IPv6"} ${resolved.address}`,
-      });
     }
 
     addAddress(address, family = "ipv4") {
@@ -280,20 +298,17 @@
       const startAddress = coerceSocketAddress(start, family, "start");
       const endAddress = coerceSocketAddress(end, family, "end");
       if (startAddress.family !== endAddress.family) throw invalidAddress();
-      const resolvedFamily = startAddress.family;
-      if (
-        op_net_compare_ip(
-          startAddress.address,
-          endAddress.address,
-          resolvedFamily === "ipv6",
-        ) > 0
-      ) {
+      const ipv6 = startAddress.family === "ipv6";
+      if (op_net_compare_ip(startAddress.address, endAddress.address, ipv6) > 0) {
         throw new codes.ERR_INVALID_ARG_VALUE("start", start, "must come before end");
       }
-      this.#rules.push({
-        kind: "Range",
-        text: `Range: ${resolvedFamily === "ipv4" ? "IPv4" : "IPv6"} ${startAddress.address}-${endAddress.address}`,
-      });
+      const handle = this.#ensureHandle();
+      this.#size = op_net_blocklist_add_range(
+        handle,
+        startAddress.address,
+        endAddress.address,
+        ipv6,
+      );
     }
 
     addSubnet(network, prefix, family = "ipv4") {
@@ -301,12 +316,15 @@
       const ipv6 = resolved.family === "ipv6";
       validateInt32(prefix, "prefix", 0, ipv6 ? 128 : 32);
       prefix += 0;
-      const cidr = op_net_normalize_subnet(resolved.address, prefix, ipv6);
-      if (cidr === null) throw invalidAddress();
-      this.#rules.push({
-        kind: "Subnet",
-        text: `Subnet: ${ipv6 ? "IPv6" : "IPv4"} ${cidr}`,
-      });
+      const handle = this.#ensureHandle();
+      const nextSize = op_net_blocklist_add_subnet(
+        handle,
+        resolved.address,
+        prefix,
+        ipv6,
+      );
+      if (nextSize === null) throw invalidAddress();
+      this.#size = nextSize;
     }
 
     addCIDR(cidr, type) {
@@ -346,9 +364,11 @@
 
     removeAddress(address, family = "ipv4") {
       const resolved = coerceSocketAddress(address, family, "address");
-      const key = addressKey(resolved.address, resolved.family);
-      this.#rules = this.#rules.filter(
-        (rule) => !(rule.kind === "Address" && rule.key === key),
+      if (this.#size === 0 || this.#handle === null) return;
+      this.#size = op_net_blocklist_remove_address(
+        this.#handle,
+        resolved.address,
+        resolved.family === "ipv6",
       );
     }
 
@@ -356,10 +376,12 @@
       const startAddress = coerceSocketAddress(start, family, "start");
       const endAddress = coerceSocketAddress(end, family, "end");
       if (startAddress.family !== endAddress.family) throw invalidAddress();
-      const label = startAddress.family === "ipv4" ? "IPv4" : "IPv6";
-      const text = `Range: ${label} ${startAddress.address}-${endAddress.address}`;
-      this.#rules = this.#rules.filter(
-        (rule) => !(rule.kind === "Range" && rule.text === text),
+      if (this.#size === 0 || this.#handle === null) return;
+      this.#size = op_net_blocklist_remove_range(
+        this.#handle,
+        startAddress.address,
+        endAddress.address,
+        startAddress.family === "ipv6",
       );
     }
 
@@ -368,12 +390,15 @@
       const ipv6 = resolved.family === "ipv6";
       validateInt32(prefix, "prefix", 0, ipv6 ? 128 : 32);
       prefix += 0;
-      const cidr = op_net_normalize_subnet(resolved.address, prefix, ipv6);
-      if (cidr === null) throw invalidAddress();
-      const text = `Subnet: ${ipv6 ? "IPv6" : "IPv4"} ${cidr}`;
-      this.#rules = this.#rules.filter(
-        (rule) => !(rule.kind === "Subnet" && rule.text === text),
+      if (this.#size === 0 || this.#handle === null) return;
+      const nextSize = op_net_blocklist_remove_subnet(
+        this.#handle,
+        resolved.address,
+        prefix,
+        ipv6,
       );
+      if (nextSize === null) throw invalidAddress();
+      this.#size = nextSize;
     }
 
     removeCIDR(cidr, type) {
@@ -388,7 +413,10 @@
     }
 
     clear() {
-      this.#rules.length = 0;
+      if (this.#handle !== null && this.#size !== 0) {
+        op_net_blocklist_clear(this.#handle);
+      }
+      this.#size = 0;
     }
 
     toJSON() {
@@ -435,28 +463,26 @@
     }
 
     check(address, family = "ipv4") {
-      let resolvedFamily;
+      let ipv6;
       let resolvedAddress;
       if (SocketAddress.isSocketAddress(address)) {
-        resolvedFamily = address.family;
+        ipv6 = address.family === "ipv6";
         resolvedAddress = address.address;
       } else {
         validateString(address, "address");
         validateString(family, "family");
-        try {
-          const socketAddress = new SocketAddress({ address, family });
-          resolvedFamily = socketAddress.family;
-          resolvedAddress = socketAddress.address;
-        } catch {
+        const normalized = family.toLowerCase();
+        if (normalized === "ipv4") {
+          ipv6 = false;
+        } else if (normalized === "ipv6") {
+          ipv6 = true;
+        } else {
           return false;
         }
+        resolvedAddress = address;
       }
-      if (this.#rules.length === 0) return false;
-      return op_net_blocklist_check(
-        resolvedAddress,
-        resolvedFamily === "ipv6",
-        this.#rules.map((rule) => rule.text),
-      );
+      if (this.#size === 0 || this.#handle === null) return false;
+      return op_net_blocklist_check(this.#handle, resolvedAddress, ipv6);
     }
 
     [kInspect](depth, options) {

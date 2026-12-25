@@ -18,7 +18,7 @@ use thinpack_ops::{JsErrorBox, OpState, op2};
 
 use crate::virtual_mount::VirtualMount;
 
-use super::fd::borrowed;
+use super::fd::{async_file, borrowed_checked};
 use super::{errno_error, fs_error, mount, payload_mount};
 
 const STAT_FIELD_COUNT: usize = 18;
@@ -241,7 +241,7 @@ pub(super) fn op_fs_fstat(
     let fields = if VirtualMount::is_virtual_fd(fd) {
         stat_virtual_fd(state, fd)?
     } else {
-        let file = borrowed(fd)?;
+        let file = borrowed_checked(state, fd)?;
         file_stats(&file)?
     };
     fields.write_into(out, bigint)
@@ -257,7 +257,7 @@ pub(super) async fn op_fs_fstat_async(
     if VirtualMount::is_virtual_fd(fd) {
         return Ok(stat_virtual_fd(&state.borrow(), fd)?.to_bytes(bigint));
     }
-    let file = borrowed(fd)?.try_clone().map_err(fs_error)?;
+    let file = async_file(&state.borrow(), fd)?;
     spawn_blocking(move || file_stats(&file).map(|fields| fields.to_bytes(bigint))).await?
 }
 
@@ -325,13 +325,7 @@ fn virtual_statfs() -> String {
 }
 
 #[cfg(unix)]
-#[op2]
-#[string]
-pub(super) fn op_fs_statfs(state: &OpState, #[string] path: &str) -> Result<String, JsErrorBox> {
-    if let Some(mount) = payload_mount(state, path) {
-        mount.stat(path).ok_or_else(|| errno_error(UV_ENOENT))?;
-        return Ok(virtual_statfs());
-    }
+fn statfs_host(path: &str) -> Result<String, JsErrorBox> {
     let path = CString::new(path).map_err(|_| errno_error(UV_EINVAL))?;
     // SAFETY: libc::statvfs is a plain C struct of integers, so all-zero is a valid value.
     let mut filesystem: libc::statvfs = unsafe { std::mem::zeroed() };
@@ -371,16 +365,9 @@ pub(super) fn op_fs_statfs(state: &OpState, #[string] path: &str) -> Result<Stri
 }
 
 #[cfg(windows)]
-#[op2]
-#[string]
-pub(super) fn op_fs_statfs(state: &OpState, #[string] path: &str) -> Result<String, JsErrorBox> {
+fn statfs_host(path: &str) -> Result<String, JsErrorBox> {
     use std::os::windows::ffi::OsStrExt as _;
     use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceW;
-
-    if let Some(mount) = payload_mount(state, path) {
-        mount.stat(path).ok_or_else(|| errno_error(UV_ENOENT))?;
-        return Ok(virtual_statfs());
-    }
 
     // Query the filesystem root with GetDiskFreeSpaceW and retry once because
     // filters can transiently fail (libuv does the same).
@@ -424,6 +411,37 @@ pub(super) fn op_fs_statfs(state: &OpState, #[string] path: &str) -> Result<Stri
     )
     .expect("writing into a String");
     Ok(encoded)
+}
+
+#[op2]
+#[string]
+pub(super) fn op_fs_statfs(state: &OpState, #[string] path: &str) -> Result<String, JsErrorBox> {
+    if let Some(mount) = payload_mount(state, path) {
+        mount.stat(path).ok_or_else(|| errno_error(UV_ENOENT))?;
+        return Ok(virtual_statfs());
+    }
+    statfs_host(path)
+}
+
+#[op2(async(lazy))]
+#[string]
+pub(super) async fn op_fs_statfs_async(
+    state: Rc<RefCell<OpState>>,
+    #[string] path: String,
+) -> Result<String, JsErrorBox> {
+    let virtual_result = {
+        let state = state.borrow();
+        payload_mount(&state, &path).map(|mount| {
+            mount
+                .stat(&path)
+                .map(|_| virtual_statfs())
+                .ok_or_else(|| errno_error(UV_ENOENT))
+        })
+    };
+    if let Some(result) = virtual_result {
+        return result;
+    }
+    spawn_blocking(move || statfs_host(&path)).await?
 }
 
 #[cfg(test)]

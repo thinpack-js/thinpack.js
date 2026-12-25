@@ -61,10 +61,6 @@ pub fn init(isolate: &IsolateInputs) -> Vec<Extension> {
             thinpack_js::js!("fs_watchers.js"),
         ),
         ExtensionFileSource::new_compressed(
-            "node:thinpack/internal/fs/recursive_watch",
-            thinpack_js::js!("fs_recursive_watch.js"),
-        ),
-        ExtensionFileSource::new_compressed(
             "node:thinpack/internal/fs/rimraf",
             thinpack_js::js!("fs_rimraf.js"),
         ),
@@ -103,6 +99,7 @@ pub fn init(isolate: &IsolateInputs) -> Vec<Extension> {
         ops: Cow::Borrowed(OPS),
         lazy_loaded_js_files: Cow::Borrowed(BUILTINS),
         op_state_fn: Some(Box::new(move |state| {
+            state.put(ops::FdTable::default());
             state.put(ops::WatchRegistry::default());
             if let Some(files) = files {
                 state.put(VirtualMount::new(files));

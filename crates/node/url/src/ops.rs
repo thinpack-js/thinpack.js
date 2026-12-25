@@ -35,7 +35,7 @@ pub(crate) const OPS: &[OpDecl] = &[
 #[op2]
 #[string]
 fn op_url_parse(#[string] input: &str, #[string] base: &str, #[buffer] out: &mut [u8]) -> String {
-    parse(input, base).map_or_default(|url| encode(&url, out))
+    parse(input, base).map_or_default(|url| encode(url, out))
 }
 
 #[op2]
@@ -105,7 +105,7 @@ fn op_url_apply(
         _ => {}
     }
 
-    encode(&url, out)
+    encode(url, out)
 }
 
 #[op2]
@@ -122,13 +122,6 @@ const fn port_digits(port: u16) -> usize {
         1000..=9999 => 4,
         10000..=u16::MAX => 5,
     }
-}
-
-fn matches_scheme_host(origin: &str, scheme: &str, host: &str) -> bool {
-    origin
-        .strip_prefix(scheme)
-        .and_then(|rest| rest.strip_prefix("://"))
-        == Some(host)
 }
 
 fn authority_offsets(
@@ -167,52 +160,83 @@ fn authority_offsets(
 fn encode_origin(
     url: &Url,
     href: &str,
-    scheme: &str,
-    authority_host: Option<&str>,
-    to_utf16: impl Fn(usize) -> u32,
+    has_authority: bool,
+    has_userinfo: bool,
+    port_end_utf16: u32,
+    mut to_utf16: impl FnMut(usize) -> u32,
 ) -> (u32, u32, Option<String>) {
-    let origin = url.origin();
-    let Origin::Tuple(..) = origin else {
-        return (ORIGIN_OPAQUE, 0, None);
-    };
-    let serialized = origin.ascii_serialization();
-    if href.starts_with(&serialized) {
-        (ORIGIN_HREF_PREFIX, to_utf16(serialized.len()), None)
-    } else if authority_host.is_some_and(|host| matches_scheme_host(&serialized, scheme, host)) {
-        (ORIGIN_SCHEME_HOST, 0, None)
-    } else if href
-        .strip_prefix("blob:")
-        .is_some_and(|rest| rest.starts_with(&serialized))
-    {
-        (ORIGIN_BLOB_PREFIX, to_utf16(5 + serialized.len()), None)
-    } else {
-        (ORIGIN_SUFFIX, to_utf16(href.len()), Some(serialized))
+    // Compute origin without calling `url.origin()` or allocating
+    // `ascii_serialization()` on the common schemes (WHATWG URL §4.5).
+    match url.scheme() {
+        "http" | "https" | "ws" | "wss" | "ftp" if has_authority && url.host().is_some() => {
+            if has_userinfo {
+                (ORIGIN_SCHEME_HOST, 0, None)
+            } else {
+                (ORIGIN_HREF_PREFIX, port_end_utf16, None)
+            }
+        }
+        "blob" => {
+            let origin = url.origin();
+            if let Origin::Tuple(..) = origin {
+                let serialized = origin.ascii_serialization();
+                if href
+                    .strip_prefix("blob:")
+                    .is_some_and(|rest| rest.starts_with(&serialized))
+                {
+                    // `"blob:"` and `ascii_serialization()` are pure ASCII, so UTF-16 length == byte length.
+                    (
+                        ORIGIN_BLOB_PREFIX,
+                        u32::try_from(5 + serialized.len()).unwrap_or(u32::MAX),
+                        None,
+                    )
+                } else {
+                    (ORIGIN_SUFFIX, to_utf16(href.len()), Some(serialized))
+                }
+            } else {
+                (ORIGIN_OPAQUE, 0, None)
+            }
+        }
+        _ => (ORIGIN_OPAQUE, 0, None),
     }
 }
 
-fn encode(url: &Url, out: &mut [u8]) -> String {
+fn encode(url: Url, out: &mut [u8]) -> String {
     debug_assert!(out.len() >= OFFSET_COUNT * 4);
-    let href = url.as_str();
-    let is_ascii = href.is_ascii();
-    let to_utf16 = |offset: usize| {
-        let len = if is_ascii {
-            offset
-        } else {
-            href[..offset].encode_utf16().count()
+    let (offsets, suffix) = {
+        let href = url.as_str();
+        let is_ascii = href.is_ascii();
+        let mut cursor_byte = 0usize;
+        let mut cursor_utf16 = 0usize;
+        let mut to_utf16 = |offset: usize| -> u32 {
+            if is_ascii || offset == 0 {
+                return u32::try_from(offset).unwrap_or(u32::MAX);
+            }
+            debug_assert!(offset >= cursor_byte);
+            if offset > cursor_byte {
+                cursor_utf16 += href[cursor_byte..offset].encode_utf16().count();
+                cursor_byte = offset;
+            }
+            u32::try_from(cursor_utf16).unwrap_or(u32::MAX)
         };
-        u32::try_from(len).unwrap_or(u32::MAX)
-    };
 
-    let scheme = url.scheme();
-    let scheme_end = scheme.len();
-    let has_authority = href
-        .get(scheme_end + 1..)
-        .is_some_and(|rest| rest.starts_with("//"));
+        let scheme = url.scheme();
+        let scheme_end = scheme.len();
+        let has_authority = href
+            .get(scheme_end + 1..)
+            .is_some_and(|rest| rest.starts_with("//"));
 
-    let (user_start, user_end, pass_start, pass_end, host_start, host_end, port_end, path_start) =
-        if has_authority {
+        let (
+            user_start,
+            user_end,
+            pass_start,
+            pass_end,
+            host_start,
+            host_end,
+            port_end,
+            path_start,
+        ) = if has_authority {
             let (u_start, u_end, p_start, p_end, h_start, h_end, h_port_end) =
-                authority_offsets(href, url, scheme_end);
+                authority_offsets(href, &url, scheme_end);
             (
                 u_start, u_end, p_start, p_end, h_start, h_end, h_port_end, h_port_end,
             )
@@ -220,55 +244,59 @@ fn encode(url: &Url, out: &mut [u8]) -> String {
             (0, 0, 0, 0, 0, 0, 0, scheme_end + 1)
         };
 
-    let path_end = path_start + url.path().len();
-    let raw_query = url.query();
-    let (query_start, query_end) = raw_query
-        .filter(|query| !query.is_empty())
-        .map_or((0, 0), |query| (path_end, path_end + 1 + query.len()));
-    let after_query = raw_query.map_or(path_end, |query| path_end + 1 + query.len());
-    let (hash_start, hash_end) = url
-        .fragment()
-        .filter(|fragment| !fragment.is_empty())
-        .map_or((0, 0), |fragment| {
-            (after_query, after_query + 1 + fragment.len())
-        });
+        let path_end = path_start + url.path().len();
+        let raw_query = url.query();
+        let (query_start, query_end) = raw_query
+            .filter(|query| !query.is_empty())
+            .map_or((0, 0), |query| (path_end, path_end + 1 + query.len()));
+        let after_query = raw_query.map_or(path_end, |query| path_end + 1 + query.len());
+        let (hash_start, hash_end) = url
+            .fragment()
+            .filter(|fragment| !fragment.is_empty())
+            .map_or((0, 0), |fragment| {
+                (after_query, after_query + 1 + fragment.len())
+            });
 
-    let authority_host = has_authority.then(|| &href[host_start..port_end]);
-    let (origin_kind, origin_end, suffix) =
-        encode_origin(url, href, scheme, authority_host, to_utf16);
+        let mut offsets = [0u32; OFFSET_COUNT];
+        offsets[SCHEME_END] = to_utf16(scheme_end);
+        offsets[USER_START] = to_utf16(user_start);
+        offsets[USER_END] = to_utf16(user_end);
+        offsets[PASS_START] = to_utf16(pass_start);
+        offsets[PASS_END] = to_utf16(pass_end);
+        offsets[HOST_START] = to_utf16(host_start);
+        offsets[HOST_END] = to_utf16(host_end);
+        offsets[PORT_END] = to_utf16(port_end);
+        offsets[PATH_START] = to_utf16(path_start);
+        offsets[PATH_END] = to_utf16(path_end);
+        offsets[QUERY_START] = to_utf16(query_start);
+        offsets[QUERY_END] = to_utf16(query_end);
+        offsets[HASH_START] = to_utf16(hash_start);
+        offsets[HASH_END] = to_utf16(hash_end);
 
-    let mut offsets = [0u32; OFFSET_COUNT];
-    offsets[SCHEME_END] = to_utf16(scheme_end);
-    offsets[USER_START] = to_utf16(user_start);
-    offsets[USER_END] = to_utf16(user_end);
-    offsets[PASS_START] = to_utf16(pass_start);
-    offsets[PASS_END] = to_utf16(pass_end);
-    offsets[HOST_START] = to_utf16(host_start);
-    offsets[HOST_END] = to_utf16(host_end);
-    offsets[PORT_END] = to_utf16(port_end);
-    offsets[PATH_START] = to_utf16(path_start);
-    offsets[PATH_END] = to_utf16(path_end);
-    offsets[QUERY_START] = to_utf16(query_start);
-    offsets[QUERY_END] = to_utf16(query_end);
-    offsets[HASH_START] = to_utf16(hash_start);
-    offsets[HASH_END] = to_utf16(hash_end);
-    offsets[ORIGIN_KIND] = origin_kind;
-    offsets[ORIGIN_END] = origin_end;
+        let (origin_kind, origin_end, suffix) = encode_origin(
+            &url,
+            href,
+            has_authority,
+            host_start != scheme_end + 3,
+            offsets[PORT_END],
+            to_utf16,
+        );
+        offsets[ORIGIN_KIND] = origin_kind;
+        offsets[ORIGIN_END] = origin_end;
+        (offsets, suffix)
+    };
 
     for (slot, value) in out.as_chunks_mut::<4>().0.iter_mut().zip(offsets) {
         *slot = value.to_ne_bytes();
     }
 
-    suffix.map_or_else(
-        || href.to_owned(),
-        |origin| {
-            let mut combined = String::with_capacity(href.len() + 1 + origin.len());
-            combined.push_str(href);
-            combined.push('\0');
-            combined.push_str(&origin);
-            combined
-        },
-    )
+    let mut combined = String::from(url);
+    if let Some(origin) = suffix {
+        combined.reserve(1 + origin.len());
+        combined.push('\0');
+        combined.push_str(&origin);
+    }
+    combined
 }
 
 fn set_host(url: &mut Url, value: &str) {
@@ -316,7 +344,7 @@ mod tests {
     fn decode(input: &str) -> (String, [u32; OFFSET_COUNT]) {
         let url = Url::parse(input).expect("valid url");
         let mut bytes = [0u8; OFFSET_COUNT * 4];
-        let encoded = encode(&url, &mut bytes);
+        let encoded = encode(url, &mut bytes);
         let mut offsets = [0u32; OFFSET_COUNT];
         for (slot, &chunk) in offsets.iter_mut().zip(bytes.as_chunks::<4>().0) {
             *slot = u32::from_ne_bytes(chunk);
@@ -410,5 +438,34 @@ mod tests {
             slice_utf16(&data_href, data_o[HASH_START], data_o[HASH_END]),
             "#hi"
         );
+    }
+
+    #[test]
+    fn fast_origin_matches_url_crate_across_schemes_and_non_ascii() {
+        for input in [
+            "http://example.com/a",
+            "http://example.com:80/a",
+            "http://example.com:8080/a",
+            "https://user:pass@example.com:443/café?q=🎉#é",
+            "https://user:@example.com:8443/p",
+            "https://[::1]:8443/a",
+            "ws://example.com:80/chat",
+            "wss://example.com:9000/chat",
+            "ftp://user@ftp.example.com:21/file",
+            "ftp://ftp.example.com:2121/file",
+            "file:///tmp/test.txt",
+            "blob:https://example.com:8443/uuid",
+            "blob:https://user:pass@example.com/uuid",
+            "blob:file:///tmp/test.txt",
+            "data:text/plain;base64,SGVsbG8=",
+            "mailto:user@example.com",
+            "custom://example.com:1234/path?x=1#y",
+            "https://bücher.example/straße?k=🎉#💡",
+        ] {
+            let parsed = Url::parse(input).expect("valid url");
+            let expected = parsed.origin().ascii_serialization();
+            let (raw, o) = decode(input);
+            assert_eq!(origin_of(&raw, &o), expected, "origin mismatch for {input}");
+        }
     }
 }

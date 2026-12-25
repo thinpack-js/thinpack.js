@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::fmt;
 
@@ -19,7 +20,9 @@ impl fmt::Debug for VirtualMount {
 }
 
 struct Handle {
-    contents: Vec<u8>,
+    path: String,
+    len: u64,
+    cached: Option<Vec<u8>>,
     position: usize,
 }
 
@@ -36,6 +39,10 @@ impl VirtualMount {
         self.files.read(path)
     }
 
+    pub fn read_cow(&self, path: &str) -> Option<Cow<'_, [u8]>> {
+        self.files.read_cow(path)
+    }
+
     pub fn stat(&self, path: &str) -> Option<VirtualStat> {
         self.files.stat(path)
     }
@@ -49,13 +56,14 @@ impl VirtualMount {
         if !stat.is_file {
             return None;
         }
-        let contents = self.files.read(path)?;
         let fd = self.next.get();
         self.next.set(fd + 1);
         self.handles.borrow_mut().insert(
             fd,
             Handle {
-                contents,
+                path: path.to_owned(),
+                len: stat.len,
+                cached: None,
                 position: 0,
             },
         );
@@ -72,41 +80,146 @@ impl VirtualMount {
     }
 
     pub fn len(&self, fd: i32) -> Option<u64> {
-        self.handles
-            .borrow()
-            .get(&fd)
-            .map(|handle| handle.contents.len() as u64)
+        self.handles.borrow().get(&fd).map(|handle| handle.len)
+    }
+
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "the negative case takes the other branch, so this cast only sees a non-negative JS position"
+    )]
+    const fn start_offset(handle_pos: usize, position: f64) -> usize {
+        if position < 0.0 {
+            handle_pos
+        } else {
+            position as usize
+        }
     }
 
     pub fn read_at(&self, fd: i32, buffer: &mut [u8], position: f64) -> Option<usize> {
         let mut handles = self.handles.borrow_mut();
         let handle = handles.get_mut(&fd)?;
-        #[expect(
-            clippy::cast_possible_truncation,
-            clippy::cast_sign_loss,
-            reason = "the negative case takes the other branch, so this cast only sees a non-negative JS position"
-        )]
-        let start = if position < 0.0 {
-            handle.position
+        let start = Self::start_offset(handle.position, position);
+        let copied = if let Some(contents) = handle.cached.as_deref() {
+            let start = start.min(contents.len());
+            let available = &contents[start..];
+            let count = available.len().min(buffer.len());
+            buffer[..count].copy_from_slice(&available[..count]);
+            if position < 0.0 {
+                handle.position = start + count;
+            }
+            count
         } else {
-            position as usize
+            let cow = self.files.read_cow(&handle.path)?;
+            let contents: &[u8] = &cow;
+            let start = start.min(contents.len());
+            let available = &contents[start..];
+            let count = available.len().min(buffer.len());
+            buffer[..count].copy_from_slice(&available[..count]);
+            if position < 0.0 {
+                handle.position = start + count;
+            }
+            // Cache owned (chunked/decompressed) payloads so repeated chunked `read_at`
+            // calls on the same open fd avoid re-decompressing; solid VFS borrows zero-copy.
+            if let Cow::Owned(owned) = cow
+                && count < owned.len()
+            {
+                handle.cached = Some(owned);
+            }
+            count
         };
-        let start = start.min(handle.contents.len());
-        let available = &handle.contents[start..];
-        let copied = available.len().min(buffer.len());
-        buffer[..copied].copy_from_slice(&available[..copied]);
-        if position < 0.0 {
-            handle.position = start + copied;
-        }
         Some(copied)
+    }
+
+    pub fn read_slice_vec(&self, fd: i32, length: usize, position: f64) -> Option<Vec<u8>> {
+        let mut handles = self.handles.borrow_mut();
+        let handle = handles.get_mut(&fd)?;
+        let start = Self::start_offset(handle.position, position);
+        if let Some(contents) = handle.cached.as_deref() {
+            let start = start.min(contents.len());
+            let available = &contents[start..];
+            let count = available.len().min(length);
+            if position < 0.0 {
+                handle.position = start + count;
+            }
+            return Some(available[..count].to_vec());
+        }
+        let cow = self.files.read_cow(&handle.path)?;
+        let contents: &[u8] = &cow;
+        let start = start.min(contents.len());
+        let available = &contents[start..];
+        let count = available.len().min(length);
+        if position < 0.0 {
+            handle.position = start + count;
+        }
+        match cow {
+            Cow::Owned(owned) if start == 0 && count == owned.len() => Some(owned),
+            Cow::Owned(owned) => {
+                let slice = owned[start..start + count].to_vec();
+                if count < owned.len() {
+                    handle.cached = Some(owned);
+                }
+                Some(slice)
+            }
+            Cow::Borrowed(borrowed) => Some(borrowed[start..start + count].to_vec()),
+        }
     }
 
     pub fn read_to_end(&self, fd: i32) -> Option<Vec<u8>> {
         let mut handles = self.handles.borrow_mut();
         let handle = handles.get_mut(&fd)?;
-        let rest = handle.contents[handle.position.min(handle.contents.len())..].to_vec();
-        handle.position = handle.contents.len();
-        Some(rest)
+        if let Some(mut owned) = handle.cached.take() {
+            let pos = handle.position.min(owned.len());
+            handle.position = owned.len();
+            if pos == 0 {
+                return Some(owned);
+            }
+            owned.drain(..pos);
+            return Some(owned);
+        }
+        let cow = self.files.read_cow(&handle.path)?;
+        let len = cow.len();
+        let pos = handle.position.min(len);
+        handle.position = len;
+        Some(match cow {
+            Cow::Owned(mut owned) => {
+                if pos > 0 {
+                    owned.drain(..pos);
+                }
+                owned
+            }
+            Cow::Borrowed(borrowed) => borrowed[pos..].to_vec(),
+        })
+    }
+
+    pub fn read_to_end_utf8(&self, fd: i32) -> Option<String> {
+        let mut handles = self.handles.borrow_mut();
+        let handle = handles.get_mut(&fd)?;
+        if let Some(mut owned) = handle.cached.take() {
+            let pos = handle.position.min(owned.len());
+            handle.position = owned.len();
+            if pos > 0 {
+                owned.drain(..pos);
+            }
+            return Some(
+                String::from_utf8(owned)
+                    .unwrap_or_else(|err| String::from_utf8_lossy(err.as_bytes()).into_owned()),
+            );
+        }
+        let cow = self.files.read_cow(&handle.path)?;
+        let len = cow.len();
+        let pos = handle.position.min(len);
+        handle.position = len;
+        Some(match cow {
+            Cow::Owned(mut owned) => {
+                if pos > 0 {
+                    owned.drain(..pos);
+                }
+                String::from_utf8(owned)
+                    .unwrap_or_else(|err| String::from_utf8_lossy(err.as_bytes()).into_owned())
+            }
+            Cow::Borrowed(borrowed) => String::from_utf8_lossy(&borrowed[pos..]).into_owned(),
+        })
     }
 }
 
@@ -125,4 +238,88 @@ pub(crate) fn encode_entries(entries: &[VirtualEntry], with_types: bool) -> Stri
         }
     }
     encoded
+}
+
+#[cfg(test)]
+mod tests {
+    use std::borrow::Cow;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use thinpack_core::{VirtualEntry, VirtualFiles, VirtualStat};
+
+    use super::VirtualMount;
+
+    #[derive(Debug)]
+    struct MockFiles {
+        reads: AtomicUsize,
+        owned: bool,
+    }
+
+    impl VirtualFiles for MockFiles {
+        fn read(&self, path: &str) -> Option<Vec<u8>> {
+            self.read_cow(path).map(Cow::into_owned)
+        }
+
+        fn read_cow(&self, path: &str) -> Option<Cow<'_, [u8]>> {
+            if path != "/app/data.txt" {
+                return None;
+            }
+            self.reads.fetch_add(1, Ordering::Relaxed);
+            if self.owned {
+                Some(Cow::Owned(b"hello virtual".to_vec()))
+            } else {
+                Some(Cow::Borrowed(b"hello virtual"))
+            }
+        }
+
+        fn stat(&self, path: &str) -> Option<VirtualStat> {
+            (path == "/app/data.txt").then_some(VirtualStat {
+                len: 13,
+                is_file: true,
+                is_dir: false,
+            })
+        }
+
+        fn entries(&self, _path: &str) -> Option<Vec<VirtualEntry>> {
+            None
+        }
+    }
+
+    #[test]
+    fn open_does_not_eagerly_read_and_caches_only_owned_partial_reads() {
+        let borrowed_files = Arc::new(MockFiles {
+            reads: AtomicUsize::new(0),
+            owned: false,
+        });
+        let mount = VirtualMount::new(borrowed_files.clone());
+        let fd = mount.open("/app/data.txt").expect("open virtual file");
+        assert_eq!(borrowed_files.reads.load(Ordering::Relaxed), 0);
+        assert_eq!(mount.len(fd), Some(13));
+
+        let mut head = [0u8; 5];
+        assert_eq!(mount.read_at(fd, &mut head, -1.0), Some(5));
+        assert_eq!(&head, b"hello");
+        assert_eq!(mount.read_to_end_utf8(fd).as_deref(), Some(" virtual"));
+        assert!(mount.close(fd));
+
+        let owned_files = Arc::new(MockFiles {
+            reads: AtomicUsize::new(0),
+            owned: true,
+        });
+        let owned_mount = VirtualMount::new(owned_files.clone());
+        let fd2 = owned_mount.open("/app/data.txt").expect("open owned");
+        assert_eq!(owned_files.reads.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            owned_mount.read_slice_vec(fd2, 5, -1.0).as_deref(),
+            Some(b"hello".as_slice())
+        );
+        assert_eq!(owned_files.reads.load(Ordering::Relaxed), 1);
+        // Subsequent read reuses the cached owned buffer without re-reading.
+        assert_eq!(
+            owned_mount.read_to_end(fd2).as_deref(),
+            Some(b" virtual".as_slice())
+        );
+        assert_eq!(owned_files.reads.load(Ordering::Relaxed), 1);
+    }
 }

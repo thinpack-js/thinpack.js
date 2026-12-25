@@ -12,8 +12,6 @@ thinpack-engine.workspace = true
 thinpack-node-process.workspace = true
 thinpack-ops.workspace = true
 
-dirs = "7"
-
 [lints]
 workspace = true
 

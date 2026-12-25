@@ -288,7 +288,7 @@ pub(crate) fn op_os_network_interfaces() -> Result<String, JsErrorBox> {
 #[op2]
 #[string]
 pub(crate) fn op_os_homedir() -> String {
-    dirs::home_dir().map_or_else(String::new, |path| path.to_string_lossy().into_owned())
+    std::env::home_dir().map_or_else(String::new, |path| path.to_string_lossy().into_owned())
 }
 
 #[op2]

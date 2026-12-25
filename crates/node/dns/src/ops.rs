@@ -284,18 +284,10 @@ async fn op_dns_lookup(
 ) -> Result<String, JsErrorBox> {
     // getaddrinfo can block on network I/O for seconds, so it runs off the
     // event loop on both platforms, like libuv does for `uv_getaddrinfo`.
-    #[cfg(unix)]
-    let addresses: Vec<IpAddr> = {
-        tokio::task::spawn_blocking(move || getaddrinfo_addresses(&hostname, family, hints))
-            .await
-            .map_err(|error| task_panic(&error))?
-            .map_err(|errno| JsErrorBox::generic(errno.to_string()))?
-    };
-    #[cfg(windows)]
     let addresses: Vec<IpAddr> =
         tokio::task::spawn_blocking(move || getaddrinfo_addresses(&hostname, family, hints))
             .await
-            .map_err(|error| JsErrorBox::coded("ERR_DNS_INTERNAL", error))?
+            .map_err(|error| task_panic(&error))?
             .map_err(|errno| JsErrorBox::generic(errno.to_string()))?;
 
     format_lookup_addresses(&addresses, family)

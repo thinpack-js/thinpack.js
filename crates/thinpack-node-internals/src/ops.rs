@@ -24,9 +24,13 @@ use std::cmp::Ordering;
 use std::fmt::Write as _;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
+use base64ct::{Base64, Base64UrlUnpadded, Encoding as _};
 use ipnet::IpNet;
 use thinpack_engine::ResourceId;
-use thinpack_ops::{OpDecl, OpState, op2};
+use thinpack_ops::rquickjs::qjs;
+use thinpack_ops::{
+    FromQjs, IntoQjs, JsError, JsStrGuard, OpDecl, OpState, op2, qjs_arg, qjs_uint8_array_slice,
+};
 
 use crate::encoding_builtin::{BuiltinDecoder, BuiltinEncoding};
 
@@ -35,6 +39,7 @@ pub(crate) const OPS: &[OpDecl] = &[
     op_binding_base64_decode(),
     op_binding_base64_slice(),
     op_binding_base64_write(),
+    op_binding_class_id(),
     op_binding_compare(),
     op_binding_errnos(),
     op_binding_fs_flags(),
@@ -57,11 +62,20 @@ pub(crate) const OPS: &[OpDecl] = &[
     op_binding_utf8_write(),
     op_binding_utf8_write_into(),
     op_binding_signals(),
+    op_net_blocklist_add_address(),
+    op_net_blocklist_add_range(),
+    op_net_blocklist_add_subnet(),
     op_net_blocklist_check(),
+    op_net_blocklist_clear(),
+    op_net_blocklist_close(),
+    op_net_blocklist_create(),
+    op_net_blocklist_remove_address(),
+    op_net_blocklist_remove_range(),
+    op_net_blocklist_remove_subnet(),
+    op_net_blocklist_rules(),
     op_net_canonical_ip(),
     op_net_compare_ip(),
     op_net_is_ip(),
-    op_net_normalize_subnet(),
     op_text_decoder_close(),
     op_text_decoder_decode(),
     op_text_decoder_decode_once(),
@@ -69,8 +83,8 @@ pub(crate) const OPS: &[OpDecl] = &[
 ];
 
 const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
-const BASE64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-const BASE64_URL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+const INLINE_COPY_BYTES_LIMIT: usize = 256;
+const STACK_ENCODE_LIMIT: usize = 4096;
 
 fn clamp_range(len: usize, start: usize, end: usize) -> (usize, usize) {
     let start = start.min(len);
@@ -195,29 +209,42 @@ fn ascii_slice(bytes: &[u8]) -> String {
     String::from_utf8(out).expect("masked bytes are valid ASCII")
 }
 
+fn latin1_encode_into(bytes: &[u8], out: &mut [u8]) -> usize {
+    let mut len = 0;
+    for &byte in bytes {
+        if byte < 0x80 {
+            out[len] = byte;
+            len += 1;
+        } else {
+            out[len] = 0xc0 | (byte >> 6);
+            out[len + 1] = 0x80 | (byte & 0x3f);
+            len += 2;
+        }
+    }
+    len
+}
+
 fn latin1_slice(bytes: &[u8]) -> String {
     if bytes.is_ascii() {
         return String::from_utf8(bytes.to_vec()).expect("ASCII bytes are valid UTF-8");
     }
     let non_ascii = bytes.iter().filter(|&&byte| byte >= 0x80).count();
-    let mut out = Vec::with_capacity(bytes.len() + non_ascii);
-    for &byte in bytes {
-        if byte < 0x80 {
-            out.push(byte);
-        } else {
-            out.push(0xc0 | (byte >> 6));
-            out.push(0x80 | (byte & 0x3f));
-        }
-    }
+    let mut out = vec![0u8; bytes.len() + non_ascii];
+    let len = latin1_encode_into(bytes, &mut out);
+    out.truncate(len);
     String::from_utf8(out).expect("Latin-1 UTF-8 encoding is valid")
 }
 
-fn hex_slice(bytes: &[u8]) -> String {
-    let mut out = Vec::with_capacity(bytes.len() * 2);
-    for &byte in bytes {
-        out.push(HEX_DIGITS[usize::from(byte >> 4)]);
-        out.push(HEX_DIGITS[usize::from(byte & 0x0f)]);
+fn hex_encode_into(bytes: &[u8], out: &mut [u8]) {
+    for (index, &byte) in bytes.iter().enumerate() {
+        out[index * 2] = HEX_DIGITS[usize::from(byte >> 4)];
+        out[index * 2 + 1] = HEX_DIGITS[usize::from(byte & 0x0f)];
     }
+}
+
+fn hex_slice(bytes: &[u8]) -> String {
+    let mut out = vec![0u8; bytes.len() * 2];
+    hex_encode_into(bytes, &mut out);
     String::from_utf8(out).expect("hex digits are valid ASCII")
 }
 
@@ -266,48 +293,11 @@ fn string_length_utf8(bytes: &[u8]) -> usize {
 }
 
 fn base64_slice(bytes: &[u8], url: bool) -> String {
-    let digits = if url { BASE64_URL } else { BASE64 };
-    let capacity = if url {
-        (bytes.len() / 3) * 4
-            + match bytes.len() % 3 {
-                0 => 0,
-                1 => 2,
-                _ => 3,
-            }
+    if url {
+        Base64UrlUnpadded::encode_string(bytes)
     } else {
-        bytes.len().div_ceil(3) * 4
-    };
-    let mut out = Vec::with_capacity(capacity);
-    let (chunks, remainder) = bytes.as_chunks::<3>();
-    for &[first, second, third] in chunks {
-        let triple = (u32::from(first) << 16) | (u32::from(second) << 8) | u32::from(third);
-        out.push(digits[((triple >> 18) & 0x3f) as usize]);
-        out.push(digits[((triple >> 12) & 0x3f) as usize]);
-        out.push(digits[((triple >> 6) & 0x3f) as usize]);
-        out.push(digits[(triple & 0x3f) as usize]);
+        Base64::encode_string(bytes)
     }
-    match remainder {
-        [first] => {
-            let triple = u32::from(*first) << 16;
-            out.push(digits[((triple >> 18) & 0x3f) as usize]);
-            out.push(digits[((triple >> 12) & 0x3f) as usize]);
-            if !url {
-                out.push(b'=');
-                out.push(b'=');
-            }
-        }
-        [first, second] => {
-            let triple = (u32::from(*first) << 16) | (u32::from(*second) << 8);
-            out.push(digits[((triple >> 18) & 0x3f) as usize]);
-            out.push(digits[((triple >> 12) & 0x3f) as usize]);
-            out.push(digits[((triple >> 6) & 0x3f) as usize]);
-            if !url {
-                out.push(b'=');
-            }
-        }
-        _ => {}
-    }
-    String::from_utf8(out).expect("base64 digits are valid ASCII")
 }
 
 fn base64_decode_into(value: &str, limit: usize, mut emit: impl FnMut(u8)) {
@@ -362,11 +352,51 @@ pub(crate) fn op_binding_latin1_write(#[buffer] target: &mut [u8], #[string] val
     latin1_write(target, value)
 }
 
+/// Returns the `QuickJS` internal `JSClassID` for objects or `0` for non-objects.
+pub(crate) const fn op_binding_class_id() -> OpDecl {
+    OpDecl::direct_sync("op_binding_class_id", |_ctx, args| {
+        let raw = qjs_arg(args, 0);
+        // SAFETY: `JS_VALUE_GET_NORM_TAG` and `JS_GetClassID` only inspect value tags/headers.
+        let id = unsafe {
+            if qjs::JS_VALUE_GET_NORM_TAG(raw) == qjs::JS_TAG_OBJECT {
+                qjs::JS_GetClassID(raw)
+            } else {
+                0
+            }
+        };
+        Ok(qjs::JS_MKVAL(qjs::JS_TAG_INT, id.cast_signed()))
+    })
+}
+
 /// Encodes `value` directly to UTF-8 bytes, replacing unpaired surrogates with U+FFFD.
-#[op2]
-#[buffer]
-pub(crate) const fn op_binding_utf8_encode(#[string] value: String) -> Vec<u8> {
-    value.into_bytes()
+/// Borrows valid UTF-8 strings zero-copy and copies short payloads straight into `QuickJS`.
+pub(crate) const fn op_binding_utf8_encode() -> OpDecl {
+    OpDecl::direct_sync("op_binding_utf8_encode", |ctx, args| {
+        let value = JsStrGuard::from_qjs(ctx, qjs_arg(args, 0))?;
+        let bytes = value.as_str().as_bytes();
+        if bytes.len() <= INLINE_COPY_BYTES_LIMIT {
+            let ctx_ptr = ctx.as_raw().as_ptr();
+            let raw_len = qjs::size_t::try_from(bytes.len())
+                .map_err(|_| JsError::range_error("byte buffer length exceeds platform size_t"))?;
+            let ptr = if raw_len == 0 {
+                std::ptr::null()
+            } else {
+                bytes.as_ptr()
+            };
+            // SAFETY: `ctx_ptr` is live, and `ptr` is either null for `raw_len == 0`
+            // or points to `raw_len` initialized bytes for the duration of the copy.
+            let raw = unsafe { qjs::JS_NewUint8ArrayCopy(ctx_ptr, ptr, raw_len) };
+            // SAFETY: `JS_IsException` only inspects the value tag.
+            if unsafe { qjs::JS_IsException(raw) } {
+                if ctx.has_exception() {
+                    let _ = ctx.catch();
+                }
+                return Err(JsError::generic("failed to allocate Uint8Array"));
+            }
+            return Ok(raw);
+        }
+        bytes.to_vec().into_qjs(ctx)
+    })
 }
 
 /// Bytes `value` occupies once encoded, counting unpaired surrogates as U+FFFD.
@@ -401,29 +431,36 @@ pub(crate) fn op_binding_utf8_write_into(
     out[4..8].copy_from_slice(&written.to_ne_bytes());
 }
 
-/// Decodes `bytes` as UTF-8. When `fatal` is true, returns `None` on invalid UTF-8
-/// instead of substituting U+FFFD.
-#[op2]
-#[string]
-pub(crate) fn op_binding_utf8_decode(#[buffer] bytes: &[u8], fatal: bool) -> Option<String> {
-    if fatal {
-        std::str::from_utf8(bytes).ok().map(str::to_owned)
-    } else {
-        Some(String::from_utf8_lossy(bytes).into_owned())
-    }
+/// Decodes `bytes` as UTF-8 directly into a `QuickJS` string without an intermediate
+/// Rust `String` allocation on valid UTF-8. When `fatal` is true, returns `null` on invalid UTF-8.
+pub(crate) const fn op_binding_utf8_decode() -> OpDecl {
+    OpDecl::direct_sync("op_binding_utf8_decode", |ctx, args| {
+        let bytes = qjs_uint8_array_slice(ctx, qjs_arg(args, 0))?;
+        let fatal = bool::from_qjs(ctx, qjs_arg(args, 1))?;
+        let slice = bytes.as_slice();
+        match std::str::from_utf8(slice) {
+            Ok(text) => text.into_qjs(ctx),
+            Err(_) if fatal => Ok(qjs::JS_NULL),
+            Err(_) => String::from_utf8_lossy(slice).as_ref().into_qjs(ctx),
+        }
+    })
 }
 
-/// Decodes `bytes[start..end]` as UTF-8, replacing malformed sequences with
-/// U+FFFD the way `Buffer#toString` does.
-#[op2]
-#[string]
-pub(crate) fn op_binding_utf8_slice(
-    #[buffer] bytes: &[u8],
-    #[number] start: usize,
-    #[number] end: usize,
-) -> String {
-    let (start, end) = clamp_range(bytes.len(), start, end);
-    String::from_utf8_lossy(&bytes[start..end]).into_owned()
+/// Decodes `bytes[start..end]` as UTF-8 directly into a `QuickJS` string without an
+/// intermediate Rust `String` allocation on valid UTF-8.
+pub(crate) const fn op_binding_utf8_slice() -> OpDecl {
+    OpDecl::direct_sync("op_binding_utf8_slice", |ctx, args| {
+        let bytes = qjs_uint8_array_slice(ctx, qjs_arg(args, 0))?;
+        let start = usize::from_qjs(ctx, qjs_arg(args, 1))?;
+        let end = usize::from_qjs(ctx, qjs_arg(args, 2))?;
+        let slice = bytes.as_slice();
+        let (start, end) = clamp_range(slice.len(), start, end);
+        let window = &slice[start..end];
+        std::str::from_utf8(window).map_or_else(
+            |_| String::from_utf8_lossy(window).as_ref().into_qjs(ctx),
+            |text| text.into_qjs(ctx),
+        )
+    })
 }
 
 /// `Buffer.compare` ordering: the first differing byte decides, then the length.
@@ -487,25 +524,64 @@ pub(crate) const fn op_binding_is_utf8(#[buffer] bytes: &[u8]) -> bool {
     std::str::from_utf8(bytes).is_ok()
 }
 
-/// `Buffer#toString('ascii')`.
-#[op2]
-#[string]
-pub(crate) fn op_binding_ascii_slice(#[buffer] bytes: &[u8]) -> String {
-    ascii_slice(bytes)
+/// `Buffer#toString('ascii')` directly into `QuickJS` without heap allocation for ASCII/small slices.
+pub(crate) const fn op_binding_ascii_slice() -> OpDecl {
+    OpDecl::direct_sync("op_binding_ascii_slice", |ctx, args| {
+        let bytes = qjs_uint8_array_slice(ctx, qjs_arg(args, 0))?;
+        let slice = bytes.as_slice();
+        if slice.is_ascii() {
+            return std::str::from_utf8(slice)
+                .expect("ASCII bytes are valid UTF-8")
+                .into_qjs(ctx);
+        }
+        if slice.len() <= STACK_ENCODE_LIMIT {
+            let mut buf = [0u8; STACK_ENCODE_LIMIT];
+            for (dst, &byte) in buf.iter_mut().zip(slice) {
+                *dst = byte & 0x7f;
+            }
+            return std::str::from_utf8(&buf[..slice.len()])
+                .expect("masked bytes are valid ASCII")
+                .into_qjs(ctx);
+        }
+        ascii_slice(slice).into_qjs(ctx)
+    })
 }
 
-/// `Buffer#toString('latin1')`.
-#[op2]
-#[string]
-pub(crate) fn op_binding_latin1_slice(#[buffer] bytes: &[u8]) -> String {
-    latin1_slice(bytes)
+/// `Buffer#toString('latin1')` directly into `QuickJS` without heap allocation for ASCII/small slices.
+pub(crate) const fn op_binding_latin1_slice() -> OpDecl {
+    OpDecl::direct_sync("op_binding_latin1_slice", |ctx, args| {
+        let bytes = qjs_uint8_array_slice(ctx, qjs_arg(args, 0))?;
+        let slice = bytes.as_slice();
+        if slice.is_ascii() {
+            return std::str::from_utf8(slice)
+                .expect("ASCII bytes are valid UTF-8")
+                .into_qjs(ctx);
+        }
+        if slice.len() <= STACK_ENCODE_LIMIT / 2 {
+            let mut buf = [0u8; STACK_ENCODE_LIMIT];
+            let len = latin1_encode_into(slice, &mut buf);
+            return std::str::from_utf8(&buf[..len])
+                .expect("Latin-1 UTF-8 encoding is valid")
+                .into_qjs(ctx);
+        }
+        latin1_slice(slice).into_qjs(ctx)
+    })
 }
 
-/// `Buffer#toString('hex')`.
-#[op2]
-#[string]
-pub(crate) fn op_binding_hex_slice(#[buffer] bytes: &[u8]) -> String {
-    hex_slice(bytes)
+/// `Buffer#toString('hex')` directly into `QuickJS` without heap allocation for small slices.
+pub(crate) const fn op_binding_hex_slice() -> OpDecl {
+    OpDecl::direct_sync("op_binding_hex_slice", |ctx, args| {
+        let bytes = qjs_uint8_array_slice(ctx, qjs_arg(args, 0))?;
+        let slice = bytes.as_slice();
+        if slice.len() <= STACK_ENCODE_LIMIT / 2 {
+            let mut buf = [0u8; STACK_ENCODE_LIMIT];
+            hex_encode_into(slice, &mut buf);
+            return std::str::from_utf8(&buf[..slice.len() * 2])
+                .expect("hex digits are valid ASCII")
+                .into_qjs(ctx);
+        }
+        hex_slice(slice).into_qjs(ctx)
+    })
 }
 
 /// Decodes a hex string up to the first pair that is not two hex digits, the way
@@ -551,11 +627,29 @@ const fn hex_value(byte: u8) -> Option<u8> {
     }
 }
 
-/// `Buffer#toString('base64')` and `Buffer#toString('base64url')`.
-#[op2]
-#[string]
-pub(crate) fn op_binding_base64_slice(#[buffer] bytes: &[u8], url: bool) -> String {
-    base64_slice(bytes, url)
+/// `Buffer#toString('base64')` and `Buffer#toString('base64url')` via `base64ct`.
+pub(crate) const fn op_binding_base64_slice() -> OpDecl {
+    OpDecl::direct_sync("op_binding_base64_slice", |ctx, args| {
+        let bytes = qjs_uint8_array_slice(ctx, qjs_arg(args, 0))?;
+        let url = bool::from_qjs(ctx, qjs_arg(args, 1))?;
+        let slice = bytes.as_slice();
+        let encoded_len = if url {
+            Base64UrlUnpadded::encoded_len(slice)
+        } else {
+            Base64::encoded_len(slice)
+        };
+        if encoded_len <= STACK_ENCODE_LIMIT {
+            let mut buf = [0u8; STACK_ENCODE_LIMIT];
+            let text = if url {
+                Base64UrlUnpadded::encode(slice, &mut buf[..encoded_len])
+            } else {
+                Base64::encode(slice, &mut buf[..encoded_len])
+            }
+            .expect("stack buffer fits encoded base64");
+            return text.into_qjs(ctx);
+        }
+        base64_slice(slice, url).into_qjs(ctx)
+    })
 }
 
 /// Decodes base64 leniently: characters outside the alphabet are skipped, `=`
@@ -787,18 +881,42 @@ pub(crate) fn op_text_decoder_label(#[string] label: &str) -> Option<String> {
 }
 
 /// Fast non-streaming decode for a built-in encoding returning the decoded
-/// string directly without serde tuple allocation or `OpState` access.
-#[op2]
-#[string]
-pub(crate) fn op_text_decoder_decode_once(
-    #[string] encoding: &str,
-    #[buffer] bytes: &[u8],
-    fatal: bool,
-    ignore_bom: bool,
-) -> Option<String> {
-    let enc = BuiltinEncoding::from_label(encoding)?;
-    let mut decoder = BuiltinDecoder::new(enc, ignore_bom);
-    decoder.decode(bytes, fatal, true)
+/// string directly without serde tuple allocation, `OpState` access, or an
+/// intermediate Rust `String` on valid UTF-8 / ASCII Windows-1252.
+pub(crate) const fn op_text_decoder_decode_once() -> OpDecl {
+    OpDecl::direct_sync("op_text_decoder_decode_once", |ctx, args| {
+        let encoding = JsStrGuard::from_qjs(ctx, qjs_arg(args, 0))?;
+        let bytes = qjs_uint8_array_slice(ctx, qjs_arg(args, 1))?;
+        let fatal = bool::from_qjs(ctx, qjs_arg(args, 2))?;
+        let ignore_bom = bool::from_qjs(ctx, qjs_arg(args, 3))?;
+        let Some(enc) = BuiltinEncoding::from_label(encoding.as_str()) else {
+            return Ok(qjs::JS_NULL);
+        };
+        let slice = bytes.as_slice();
+        match enc {
+            BuiltinEncoding::Utf8 => {
+                let body = if ignore_bom {
+                    slice
+                } else {
+                    slice.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(slice)
+                };
+                match std::str::from_utf8(body) {
+                    Ok(text) => text.into_qjs(ctx),
+                    Err(_) if fatal => Ok(qjs::JS_NULL),
+                    Err(_) => String::from_utf8_lossy(body).as_ref().into_qjs(ctx),
+                }
+            }
+            BuiltinEncoding::Windows1252 if slice.is_ascii() => std::str::from_utf8(slice)
+                .expect("ASCII bytes are valid UTF-8")
+                .into_qjs(ctx),
+            BuiltinEncoding::Utf16Le | BuiltinEncoding::Utf16Be | BuiltinEncoding::Windows1252 => {
+                let mut decoder = BuiltinDecoder::new(enc, ignore_bom);
+                decoder
+                    .decode(slice, fatal, true)
+                    .map_or(Ok(qjs::JS_NULL), |text| text.into_qjs(ctx))
+            }
+        }
+    })
 }
 
 /// Decodes `bytes` for a built-in encoding without `encoding_rs`. Non-streaming
@@ -909,38 +1027,104 @@ fn matches_subnet(addr: IpAddr, net: IpNet) -> bool {
     }
 }
 
-fn matches_rule(addr: IpAddr, rule: &str) -> bool {
-    if let Some(rest) = rule.strip_prefix("Address: ") {
-        let Some((family, value)) = rest.split_once(' ') else {
-            return false;
-        };
-        let Some(target) = parse_ip(value, family == "IPv6") else {
-            return false;
-        };
-        return matches_range(addr, target, target);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BlockListRule {
+    Address(IpAddr),
+    Range(IpAddr, IpAddr),
+    Subnet(IpNet),
+}
+
+impl BlockListRule {
+    fn format_text(self) -> String {
+        match self {
+            Self::Address(IpAddr::V4(ip)) => format!("Address: IPv4 {ip}"),
+            Self::Address(IpAddr::V6(ip)) => format!("Address: IPv6 {ip}"),
+            Self::Range(IpAddr::V4(start), IpAddr::V4(end)) => {
+                format!("Range: IPv4 {start}-{end}")
+            }
+            Self::Range(IpAddr::V6(start), IpAddr::V6(end)) => {
+                format!("Range: IPv6 {start}-{end}")
+            }
+            Self::Range(start, end) => format!("Range: IPv6 {start}-{end}"),
+            Self::Subnet(IpNet::V4(net)) => format!("Subnet: IPv4 {net}"),
+            Self::Subnet(IpNet::V6(net)) => format!("Subnet: IPv6 {net}"),
+        }
     }
-    if let Some(rest) = rule.strip_prefix("Range: ") {
-        let Some((family, bounds)) = rest.split_once(' ') else {
-            return false;
-        };
-        let Some((start, end)) = bounds.split_once('-') else {
-            return false;
-        };
-        let ipv6 = family == "IPv6";
-        let (Some(start), Some(end)) = (parse_ip(start, ipv6), parse_ip(end, ipv6)) else {
-            return false;
-        };
-        return matches_range(addr, start, end);
+
+    fn matches(self, addr: IpAddr) -> bool {
+        match self {
+            Self::Address(target) => matches_range(addr, target, target),
+            Self::Range(start, end) => matches_range(addr, start, end),
+            Self::Subnet(subnet) => matches_subnet(addr, subnet),
+        }
     }
-    if let Some(rest) = rule.strip_prefix("Subnet: ") {
-        let Some((_, cidr)) = rest.split_once(' ') else {
-            return false;
-        };
-        return cidr
-            .parse::<IpNet>()
-            .is_ok_and(|subnet| matches_subnet(addr, subnet));
+}
+
+const fn canonical_v6(addr: IpAddr) -> Ipv6Addr {
+    match addr {
+        IpAddr::V4(ip) => ip.to_ipv6_mapped(),
+        IpAddr::V6(ip) => ip,
     }
-    false
+}
+
+#[derive(Debug, Default)]
+struct BlockListResource {
+    rules: Vec<BlockListRule>,
+}
+
+impl BlockListResource {
+    fn add_address(&mut self, addr: IpAddr) -> u32 {
+        let key = canonical_v6(addr);
+        self.rules
+            .retain(|rule| !matches!(*rule, BlockListRule::Address(ip) if canonical_v6(ip) == key));
+        self.rules.push(BlockListRule::Address(addr));
+        self.rules.len() as u32
+    }
+
+    fn add_range(&mut self, start: IpAddr, end: IpAddr) -> u32 {
+        self.rules.push(BlockListRule::Range(start, end));
+        self.rules.len() as u32
+    }
+
+    fn add_subnet(&mut self, net: IpNet) -> u32 {
+        self.rules.push(BlockListRule::Subnet(net));
+        self.rules.len() as u32
+    }
+
+    fn remove_address(&mut self, addr: IpAddr) -> u32 {
+        let key = canonical_v6(addr);
+        self.rules
+            .retain(|rule| !matches!(*rule, BlockListRule::Address(ip) if canonical_v6(ip) == key));
+        self.rules.len() as u32
+    }
+
+    fn remove_range(&mut self, start: IpAddr, end: IpAddr) -> u32 {
+        self.rules
+            .retain(|rule| *rule != BlockListRule::Range(start, end));
+        self.rules.len() as u32
+    }
+
+    fn remove_subnet(&mut self, net: IpNet) -> u32 {
+        self.rules
+            .retain(|rule| *rule != BlockListRule::Subnet(net));
+        self.rules.len() as u32
+    }
+
+    fn clear(&mut self) {
+        self.rules.clear();
+    }
+
+    fn matches(&self, addr: IpAddr) -> bool {
+        self.rules.iter().any(|rule| rule.matches(addr))
+    }
+
+    fn format_rules(&self) -> Vec<String> {
+        self.rules
+            .iter()
+            .rev()
+            .map(|rule| rule.format_text())
+            .collect()
+    }
 }
 
 /// Returns `4` for IPv4, `6` for IPv6 (with optional Node zone ID), or `0`.
@@ -957,20 +1141,6 @@ pub(crate) fn op_net_canonical_ip(#[string] value: &str, ipv6: bool) -> Option<S
     parse_ip(value, ipv6).map(|addr| addr.to_string())
 }
 
-/// Normalizes a subnet/CIDR network and prefix length into canonical `addr/prefix`.
-#[op2]
-#[string]
-pub(crate) fn op_net_normalize_subnet(
-    #[string] network: &str,
-    #[smi] prefix: u8,
-    ipv6: bool,
-) -> Option<String> {
-    let addr = parse_ip(network, ipv6)?;
-    IpNet::new(addr, prefix)
-        .ok()
-        .map(|net| net.trunc().to_string())
-}
-
 /// Compares two canonical IP addresses of the same family (`-1`, `0`, or `1`).
 #[op2]
 pub(crate) fn op_net_compare_ip(#[string] left: &str, #[string] right: &str, ipv6: bool) -> i32 {
@@ -984,17 +1154,137 @@ pub(crate) fn op_net_compare_ip(#[string] left: &str, #[string] right: &str, ipv
     }
 }
 
-/// Checks whether `address` matches any rule line in `BlockList#rules`.
 #[op2]
-pub(crate) fn op_net_blocklist_check(
+pub(crate) fn op_net_blocklist_create(state: &mut OpState) -> u32 {
+    state.insert_resource(BlockListResource::default()).0
+}
+
+#[op2]
+pub(crate) fn op_net_blocklist_close(state: &mut OpState, #[smi] handle: u32) {
+    let _ = state.remove_resource(ResourceId(handle));
+}
+
+#[op2]
+pub(crate) fn op_net_blocklist_add_address(
+    state: &mut OpState,
+    #[smi] handle: u32,
     #[string] address: &str,
     ipv6: bool,
-    #[serde] rules: Vec<String>,
+) -> u32 {
+    let Some(addr) = parse_ip(address, ipv6) else {
+        return 0;
+    };
+    state
+        .get_resource_mut::<BlockListResource>(ResourceId(handle))
+        .map_or(0, |list| list.add_address(addr))
+}
+
+#[op2]
+pub(crate) fn op_net_blocklist_add_range(
+    state: &mut OpState,
+    #[smi] handle: u32,
+    #[string] start: &str,
+    #[string] end: &str,
+    ipv6: bool,
+) -> u32 {
+    let (Some(start), Some(end)) = (parse_ip(start, ipv6), parse_ip(end, ipv6)) else {
+        return 0;
+    };
+    state
+        .get_resource_mut::<BlockListResource>(ResourceId(handle))
+        .map_or(0, |list| list.add_range(start, end))
+}
+
+#[op2]
+pub(crate) fn op_net_blocklist_add_subnet(
+    state: &mut OpState,
+    #[smi] handle: u32,
+    #[string] network: &str,
+    #[smi] prefix: u8,
+    ipv6: bool,
+) -> Option<u32> {
+    let addr = parse_ip(network, ipv6)?;
+    let net = IpNet::new(addr, prefix).ok()?.trunc();
+    state
+        .get_resource_mut::<BlockListResource>(ResourceId(handle))
+        .map(|list| list.add_subnet(net))
+}
+
+#[op2]
+pub(crate) fn op_net_blocklist_remove_address(
+    state: &mut OpState,
+    #[smi] handle: u32,
+    #[string] address: &str,
+    ipv6: bool,
+) -> u32 {
+    let Some(addr) = parse_ip(address, ipv6) else {
+        return 0;
+    };
+    state
+        .get_resource_mut::<BlockListResource>(ResourceId(handle))
+        .map_or(0, |list| list.remove_address(addr))
+}
+
+#[op2]
+pub(crate) fn op_net_blocklist_remove_range(
+    state: &mut OpState,
+    #[smi] handle: u32,
+    #[string] start: &str,
+    #[string] end: &str,
+    ipv6: bool,
+) -> u32 {
+    let (Some(start), Some(end)) = (parse_ip(start, ipv6), parse_ip(end, ipv6)) else {
+        return 0;
+    };
+    state
+        .get_resource_mut::<BlockListResource>(ResourceId(handle))
+        .map_or(0, |list| list.remove_range(start, end))
+}
+
+#[op2]
+pub(crate) fn op_net_blocklist_remove_subnet(
+    state: &mut OpState,
+    #[smi] handle: u32,
+    #[string] network: &str,
+    #[smi] prefix: u8,
+    ipv6: bool,
+) -> Option<u32> {
+    let addr = parse_ip(network, ipv6)?;
+    let net = IpNet::new(addr, prefix).ok()?.trunc();
+    state
+        .get_resource_mut::<BlockListResource>(ResourceId(handle))
+        .map(|list| list.remove_subnet(net))
+}
+
+#[op2]
+pub(crate) fn op_net_blocklist_clear(state: &mut OpState, #[smi] handle: u32) {
+    if let Some(list) = state.get_resource_mut::<BlockListResource>(ResourceId(handle)) {
+        list.clear();
+    }
+}
+
+#[op2]
+#[serde]
+pub(crate) fn op_net_blocklist_rules(state: &OpState, #[smi] handle: u32) -> Vec<String> {
+    state
+        .get_resource::<BlockListResource>(ResourceId(handle))
+        .map_or_else(Vec::new, BlockListResource::format_rules)
+}
+
+/// Checks whether `address` matches any parsed rule stored in the `BlockList` resource.
+#[op2]
+pub(crate) fn op_net_blocklist_check(
+    state: &OpState,
+    #[smi] handle: u32,
+    #[string] address: &str,
+    ipv6: bool,
 ) -> bool {
     let Some(addr) = parse_ip(address, ipv6) else {
         return false;
     };
-    rules.into_iter().any(|rule| matches_rule(addr, &rule))
+    state
+        .get_resource::<BlockListResource>(ResourceId(handle))
+        .is_some_and(|list| list.matches(addr))
 }
 
 #[cfg(test)]
@@ -1101,7 +1391,7 @@ mod tests {
 
     #[test]
     fn net_ip_and_blocklist_helpers_match_node() {
-        use super::{ip_version, matches_rule, parse_ip};
+        use super::{BlockListResource, ip_version, parse_ip};
         use ipnet::IpNet;
 
         assert_eq!(ip_version("127.0.0.1"), 4);
@@ -1128,25 +1418,46 @@ mod tests {
             "10.1.2.3/8".parse::<IpNet>().unwrap().trunc().to_string(),
             "10.0.0.0/8"
         );
-        assert!(matches_rule(
-            parse_ip("::ffff:10.1.2.3", true).unwrap(),
-            "Subnet: IPv4 10.0.0.0/8"
-        ));
-        assert!(!matches_rule(
-            parse_ip("10.1.2.3", false).unwrap(),
-            "Subnet: IPv6 fc00::/7"
-        ));
-        assert!(matches_rule(
-            parse_ip("1.2.3.4", false).unwrap(),
-            "Address: IPv6 ::ffff:1.2.3.4"
-        ));
-        assert!(matches_rule(
-            parse_ip("::ffff:1.2.3.4", true).unwrap(),
-            "Range: IPv4 1.2.3.0-1.2.3.9"
-        ));
-        assert!(matches_rule(
-            parse_ip("1.2.3.4", false).unwrap(),
-            "Range: IPv6 ::ffff:1.2.3.0-::ffff:1.2.3.9"
-        ));
+
+        let mut list = BlockListResource::default();
+        assert_eq!(list.add_subnet("10.0.0.0/8".parse().unwrap()), 1);
+        assert!(list.matches(parse_ip("::ffff:10.1.2.3", true).unwrap()));
+        assert_eq!(list.remove_subnet("10.0.0.0/8".parse().unwrap()), 0);
+
+        assert_eq!(list.add_subnet("fc00::/7".parse().unwrap()), 1);
+        assert!(!list.matches(parse_ip("10.1.2.3", false).unwrap()));
+        list.clear();
+
+        assert_eq!(
+            list.add_address(parse_ip("::ffff:1.2.3.4", true).unwrap()),
+            1
+        );
+        assert!(list.matches(parse_ip("1.2.3.4", false).unwrap()));
+        // IPv4-mapped deduplication preserves the newest rule's family label.
+        assert_eq!(list.add_address(parse_ip("1.2.3.4", false).unwrap()), 1);
+        assert_eq!(list.format_rules(), ["Address: IPv4 1.2.3.4"]);
+        assert_eq!(
+            list.remove_address(parse_ip("::ffff:1.2.3.4", true).unwrap()),
+            0
+        );
+
+        assert_eq!(
+            list.add_range(
+                parse_ip("1.2.3.0", false).unwrap(),
+                parse_ip("1.2.3.9", false).unwrap(),
+            ),
+            1
+        );
+        assert!(list.matches(parse_ip("::ffff:1.2.3.4", true).unwrap()));
+        list.clear();
+
+        assert_eq!(
+            list.add_range(
+                parse_ip("::ffff:1.2.3.0", true).unwrap(),
+                parse_ip("::ffff:1.2.3.9", true).unwrap(),
+            ),
+            1
+        );
+        assert!(list.matches(parse_ip("1.2.3.4", false).unwrap()));
     }
 }

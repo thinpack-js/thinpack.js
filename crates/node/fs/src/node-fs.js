@@ -3172,25 +3172,15 @@ function watch(filename, options, listener) {
   if (options.recursive === undefined) options.recursive = false;
   if (options.throwIfNoEntry === undefined) options.throwIfNoEntry = true;
 
-  let watcher;
   const watchers = require('node:thinpack/internal/fs/watchers');
   const path = getValidatedPath(filename);
-  // TODO(anonrig): Remove non-native watcher when/if libuv supports recursive.
-  // As of November 2022, libuv does not support recursive file watch on all platforms,
-  // e.g. Linux due to the limitations of inotify.
-  if (options.recursive && !isMacOS && !isWindows) {
-    const nonNativeWatcher = require('node:thinpack/internal/fs/recursive_watch');
-    watcher = new nonNativeWatcher.FSWatcher(options);
-    watcher[watchers.kFSWatchStart](path);
-  } else {
-    watcher = new watchers.FSWatcher();
-    watcher[watchers.kFSWatchStart](path,
-                                    options.persistent,
-                                    options.recursive,
-                                    options.encoding,
-                                    options.ignore,
-                                    options.throwIfNoEntry);
-  }
+  const watcher = new watchers.FSWatcher();
+  watcher[watchers.kFSWatchStart](path,
+                                  options.persistent,
+                                  options.recursive,
+                                  options.encoding,
+                                  options.ignore,
+                                  options.throwIfNoEntry);
 
   if (listener) {
     watcher.addListener('change', listener);

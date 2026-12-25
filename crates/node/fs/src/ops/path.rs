@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::cell::RefCell;
 #[cfg(unix)]
 use std::ffi::CString;
@@ -5,7 +6,9 @@ use std::fmt::Write as _;
 #[cfg(unix)]
 use std::fs::Permissions;
 use std::fs::{DirBuilder, File, FileTimes, OpenOptions};
-use std::io::{self, Read};
+use std::io::{self, Write as _};
+#[cfg(unix)]
+use std::os::fd::AsRawFd as _;
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -20,7 +23,7 @@ use thinpack_ops::{JsErrorBox, OpState, op2};
 
 use crate::virtual_mount::{self, VirtualMount};
 
-use super::fd::borrowed;
+use super::fd::{async_file, borrowed_checked, check_not_closing};
 use super::{errno_error, fs_error, is_virtual_path, payload_mount};
 
 const COPYFILE_EXCL: u32 = 1;
@@ -254,6 +257,17 @@ pub(super) fn op_fs_rmdir(state: &OpState, #[string] path: &str) -> Result<(), J
     std::fs::remove_dir(path).map_err(fs_error)
 }
 
+#[op2(async(lazy))]
+pub(super) async fn op_fs_rmdir_async(
+    state: Rc<RefCell<OpState>>,
+    #[string] path: String,
+) -> Result<(), JsErrorBox> {
+    if is_virtual_path(&state.borrow(), &path) {
+        return Err(errno_error(UV_EROFS));
+    }
+    spawn_blocking(move || std::fs::remove_dir(&path).map_err(fs_error)).await?
+}
+
 fn remove(path: &str, recursive: bool) -> Result<(), JsErrorBox> {
     let metadata = match std::fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
@@ -303,6 +317,17 @@ pub(super) fn op_fs_unlink(state: &OpState, #[string] path: &str) -> Result<(), 
     std::fs::remove_file(path).map_err(fs_error)
 }
 
+#[op2(async(lazy))]
+pub(super) async fn op_fs_unlink_async(
+    state: Rc<RefCell<OpState>>,
+    #[string] path: String,
+) -> Result<(), JsErrorBox> {
+    if is_virtual_path(&state.borrow(), &path) {
+        return Err(errno_error(UV_EROFS));
+    }
+    spawn_blocking(move || std::fs::remove_file(&path).map_err(fs_error)).await?
+}
+
 #[op2]
 pub(super) fn op_fs_rename(
     state: &OpState,
@@ -315,11 +340,23 @@ pub(super) fn op_fs_rename(
     std::fs::rename(old_path, new_path).map_err(fs_error)
 }
 
-fn resolve_virtual_copy(
-    state: &OpState,
+#[op2(async(lazy))]
+pub(super) async fn op_fs_rename_async(
+    state: Rc<RefCell<OpState>>,
+    #[string] old_path: String,
+    #[string] new_path: String,
+) -> Result<(), JsErrorBox> {
+    if is_virtual_path(&state.borrow(), &old_path) || is_virtual_path(&state.borrow(), &new_path) {
+        return Err(errno_error(UV_EROFS));
+    }
+    spawn_blocking(move || std::fs::rename(&old_path, &new_path).map_err(fs_error)).await?
+}
+
+fn resolve_virtual_copy_cow<'a>(
+    state: &'a OpState,
     source: &str,
     destination: &str,
-) -> Result<Option<Vec<u8>>, JsErrorBox> {
+) -> Result<Option<Cow<'a, [u8]>>, JsErrorBox> {
     if is_virtual_path(state, destination) {
         return Err(errno_error(UV_EROFS));
     }
@@ -327,28 +364,21 @@ fn resolve_virtual_copy(
         return Ok(None);
     };
     mount
-        .read(source)
+        .read_cow(source)
         .map(Some)
         .ok_or_else(|| errno_error(UV_ENOENT))
 }
 
-fn copy_file(
+#[cfg(test)]
+fn resolve_virtual_copy(
+    state: &OpState,
     source: &str,
     destination: &str,
-    mode: u32,
-    virtual_contents: Option<Vec<u8>>,
-) -> Result<(), JsErrorBox> {
-    if mode & COPYFILE_FICLONE_FORCE != 0 {
-        return Err(errno_error(UV_ENOTSUP));
-    }
-    if let Some(contents) = virtual_contents {
-        copy_to(contents.as_slice(), destination, mode)
-    } else {
-        copy_to(File::open(source).map_err(fs_error)?, destination, mode)
-    }
+) -> Result<Option<Vec<u8>>, JsErrorBox> {
+    resolve_virtual_copy_cow(state, source, destination).map(|opt| opt.map(Cow::into_owned))
 }
 
-fn copy_to(mut source: impl Read, destination: &str, mode: u32) -> Result<(), JsErrorBox> {
+fn open_copy_destination(destination: &str, mode: u32) -> Result<File, JsErrorBox> {
     let mut options = OpenOptions::new();
     options.write(true);
     if mode & COPYFILE_EXCL != 0 {
@@ -356,10 +386,31 @@ fn copy_to(mut source: impl Read, destination: &str, mode: u32) -> Result<(), Js
     } else {
         options.create(true).truncate(true);
     }
-    let mut destination = options.open(destination).map_err(fs_error)?;
-    io::copy(&mut source, &mut destination)
-        .map(|_| ())
-        .map_err(fs_error)
+    options.open(destination).map_err(fs_error)
+}
+
+fn copy_file_bytes(
+    source: &str,
+    destination: &str,
+    mode: u32,
+    virtual_contents: Option<&[u8]>,
+) -> Result<(), JsErrorBox> {
+    if mode & COPYFILE_FICLONE_FORCE != 0 {
+        return Err(errno_error(UV_ENOTSUP));
+    }
+    if let Some(contents) = virtual_contents {
+        let mut dest = open_copy_destination(destination, mode)?;
+        return dest.write_all(contents).map_err(fs_error);
+    }
+    // `std::fs::copy` leverages kernel fast paths (`copy_file_range`, `clonefile`, `CopyFileExW`).
+    if mode & COPYFILE_EXCL == 0 {
+        return std::fs::copy(source, destination)
+            .map(|_| ())
+            .map_err(fs_error);
+    }
+    let mut src = File::open(source).map_err(fs_error)?;
+    let mut dest = open_copy_destination(destination, mode)?;
+    io::copy(&mut src, &mut dest).map(|_| ()).map_err(fs_error)
 }
 
 #[op2]
@@ -369,8 +420,8 @@ pub(super) fn op_fs_copy_file(
     #[string] destination: &str,
     mode: u32,
 ) -> Result<(), JsErrorBox> {
-    let virtual_contents = resolve_virtual_copy(state, source, destination)?;
-    copy_file(source, destination, mode, virtual_contents)
+    let virtual_contents = resolve_virtual_copy_cow(state, source, destination)?;
+    copy_file_bytes(source, destination, mode, virtual_contents.as_deref())
 }
 
 #[op2(async(lazy))]
@@ -380,8 +431,12 @@ pub(super) async fn op_fs_copy_file_async(
     #[string] destination: String,
     mode: u32,
 ) -> Result<(), JsErrorBox> {
-    let virtual_contents = resolve_virtual_copy(&state.borrow(), &source, &destination)?;
-    spawn_blocking(move || copy_file(&source, &destination, mode, virtual_contents)).await?
+    let virtual_contents =
+        resolve_virtual_copy_cow(&state.borrow(), &source, &destination)?.map(Cow::into_owned);
+    spawn_blocking(move || {
+        copy_file_bytes(&source, &destination, mode, virtual_contents.as_deref())
+    })
+    .await?
 }
 
 #[cfg(unix)]
@@ -415,6 +470,18 @@ pub(super) fn op_fs_chmod(
     chmod(path, mode).map_err(fs_error)
 }
 
+#[op2(async(lazy))]
+pub(super) async fn op_fs_chmod_async(
+    state: Rc<RefCell<OpState>>,
+    #[string] path: String,
+    mode: u32,
+) -> Result<(), JsErrorBox> {
+    if is_virtual_path(&state.borrow(), &path) {
+        return Err(errno_error(UV_EROFS));
+    }
+    spawn_blocking(move || chmod(&path, mode).map_err(fs_error)).await?
+}
+
 #[cfg(unix)]
 #[cfg(target_vendor = "apple")]
 #[expect(
@@ -432,11 +499,7 @@ const fn fchmod_mode(mode: u32) -> libc::mode_t {
 }
 
 #[cfg(unix)]
-#[op2]
-pub(super) fn op_fs_fchmod(#[smi] fd: i32, #[smi] mode: u32) -> Result<(), JsErrorBox> {
-    if VirtualMount::is_virtual_fd(fd) {
-        return Err(errno_error(UV_EROFS));
-    }
+fn fchmod_fd(fd: i32, mode: u32) -> Result<(), JsErrorBox> {
     // SAFETY: fchmod(2) reads only the descriptor and the mode bits.
     if unsafe { libc::fchmod(fd, fchmod_mode(mode)) } == -1 {
         return Err(fs_error(io::Error::last_os_error()));
@@ -444,16 +507,67 @@ pub(super) fn op_fs_fchmod(#[smi] fd: i32, #[smi] mode: u32) -> Result<(), JsErr
     Ok(())
 }
 
-#[cfg(windows)]
+#[cfg(unix)]
 #[op2]
-pub(super) fn op_fs_fchmod(#[smi] fd: i32, #[smi] mode: u32) -> Result<(), JsErrorBox> {
+pub(super) fn op_fs_fchmod(
+    state: &OpState,
+    #[smi] fd: i32,
+    #[smi] mode: u32,
+) -> Result<(), JsErrorBox> {
     if VirtualMount::is_virtual_fd(fd) {
         return Err(errno_error(UV_EROFS));
     }
-    let file = borrowed(fd)?;
+    check_not_closing(state, fd)?;
+    fchmod_fd(fd, mode)
+}
+
+#[cfg(unix)]
+#[op2(async(lazy))]
+pub(super) async fn op_fs_fchmod_async(
+    state: Rc<RefCell<OpState>>,
+    #[smi] fd: i32,
+    #[smi] mode: u32,
+) -> Result<(), JsErrorBox> {
+    if VirtualMount::is_virtual_fd(fd) {
+        return Err(errno_error(UV_EROFS));
+    }
+    let file = async_file(&state.borrow(), fd)?;
+    spawn_blocking(move || fchmod_fd(file.as_raw_fd(), mode)).await?
+}
+
+#[cfg(windows)]
+fn fchmod_file(file: &File, mode: u32) -> Result<(), JsErrorBox> {
     let mut permissions = file.metadata().map_err(fs_error)?.permissions();
     permissions.set_readonly(mode & 0o200 == 0);
     file.set_permissions(permissions).map_err(fs_error)
+}
+
+#[cfg(windows)]
+#[op2]
+pub(super) fn op_fs_fchmod(
+    state: &OpState,
+    #[smi] fd: i32,
+    #[smi] mode: u32,
+) -> Result<(), JsErrorBox> {
+    if VirtualMount::is_virtual_fd(fd) {
+        return Err(errno_error(UV_EROFS));
+    }
+    let file = borrowed_checked(state, fd)?;
+    fchmod_file(&file, mode)
+}
+
+#[cfg(windows)]
+#[op2(async(lazy))]
+pub(super) async fn op_fs_fchmod_async(
+    state: Rc<RefCell<OpState>>,
+    #[smi] fd: i32,
+    #[smi] mode: u32,
+) -> Result<(), JsErrorBox> {
+    if VirtualMount::is_virtual_fd(fd) {
+        return Err(errno_error(UV_EROFS));
+    }
+    let file = async_file(&state.borrow(), fd)?;
+    spawn_blocking(move || fchmod_file(&file, mode)).await?
 }
 
 fn system_time(seconds: f64) -> Result<SystemTime, JsErrorBox> {
@@ -486,13 +600,47 @@ pub(super) fn op_fs_utimes(
     std::fs::set_times(path, file_times(atime, mtime)?).map_err(fs_error)
 }
 
+#[op2(async(lazy))]
+pub(super) async fn op_fs_utimes_async(
+    state: Rc<RefCell<OpState>>,
+    #[string] path: String,
+    atime: f64,
+    mtime: f64,
+) -> Result<(), JsErrorBox> {
+    if is_virtual_path(&state.borrow(), &path) {
+        return Err(errno_error(UV_EROFS));
+    }
+    let times = file_times(atime, mtime)?;
+    spawn_blocking(move || std::fs::set_times(&path, times).map_err(fs_error)).await?
+}
+
 #[op2]
-pub(super) fn op_fs_futimes(#[smi] fd: i32, atime: f64, mtime: f64) -> Result<(), JsErrorBox> {
+pub(super) fn op_fs_futimes(
+    state: &OpState,
+    #[smi] fd: i32,
+    atime: f64,
+    mtime: f64,
+) -> Result<(), JsErrorBox> {
     if VirtualMount::is_virtual_fd(fd) {
         return Err(errno_error(UV_EROFS));
     }
-    let file = borrowed(fd)?;
+    let file = borrowed_checked(state, fd)?;
     file.set_times(file_times(atime, mtime)?).map_err(fs_error)
+}
+
+#[op2(async(lazy))]
+pub(super) async fn op_fs_futimes_async(
+    state: Rc<RefCell<OpState>>,
+    #[smi] fd: i32,
+    atime: f64,
+    mtime: f64,
+) -> Result<(), JsErrorBox> {
+    if VirtualMount::is_virtual_fd(fd) {
+        return Err(errno_error(UV_EROFS));
+    }
+    let times = file_times(atime, mtime)?;
+    let file = async_file(&state.borrow(), fd)?;
+    spawn_blocking(move || file.set_times(times).map_err(fs_error)).await?
 }
 
 #[op2]
@@ -508,6 +656,20 @@ pub(super) fn op_fs_lutimes(
     std::fs::set_times_nofollow(path, file_times(atime, mtime)?).map_err(fs_error)
 }
 
+#[op2(async(lazy))]
+pub(super) async fn op_fs_lutimes_async(
+    state: Rc<RefCell<OpState>>,
+    #[string] path: String,
+    atime: f64,
+    mtime: f64,
+) -> Result<(), JsErrorBox> {
+    if is_virtual_path(&state.borrow(), &path) {
+        return Err(errno_error(UV_EROFS));
+    }
+    let times = file_times(atime, mtime)?;
+    spawn_blocking(move || std::fs::set_times_nofollow(&path, times).map_err(fs_error)).await?
+}
+
 #[op2]
 #[string]
 pub(super) fn op_fs_readlink(state: &OpState, #[string] path: &str) -> Result<String, JsErrorBox> {
@@ -521,6 +683,33 @@ pub(super) fn op_fs_readlink(state: &OpState, #[string] path: &str) -> Result<St
     std::fs::read_link(path)
         .map(|target: PathBuf| target.to_string_lossy().into_owned())
         .map_err(fs_error)
+}
+
+#[op2(async(lazy))]
+#[string]
+pub(super) async fn op_fs_readlink_async(
+    state: Rc<RefCell<OpState>>,
+    #[string] path: String,
+) -> Result<String, JsErrorBox> {
+    let virtual_result = {
+        let state = state.borrow();
+        payload_mount(&state, &path).map(|mount| {
+            if mount.stat(&path).is_some() {
+                Err(errno_error(UV_EINVAL))
+            } else {
+                Err(errno_error(UV_ENOENT))
+            }
+        })
+    };
+    if let Some(result) = virtual_result {
+        return result;
+    }
+    spawn_blocking(move || {
+        std::fs::read_link(&path)
+            .map(|target: PathBuf| target.to_string_lossy().into_owned())
+            .map_err(fs_error)
+    })
+    .await?
 }
 
 #[cfg(unix)]
@@ -558,6 +747,30 @@ pub(super) fn op_fs_symlink(
     symlink(target, path).map_err(fs_error)
 }
 
+#[op2(async(lazy))]
+pub(super) async fn op_fs_symlink_async(
+    state: Rc<RefCell<OpState>>,
+    #[string] target: String,
+    #[string] path: String,
+) -> Result<(), JsErrorBox> {
+    if is_virtual_path(&state.borrow(), &path) {
+        return Err(errno_error(UV_EROFS));
+    }
+    #[cfg(windows)]
+    let virtual_dir = payload_mount(&state.borrow(), &target)
+        .map(|mount| mount.stat(&target).is_some_and(|stat| stat.is_dir));
+    spawn_blocking(move || {
+        #[cfg(windows)]
+        {
+            let target_is_dir = virtual_dir.unwrap_or_else(|| Path::new(&target).is_dir());
+            symlink(&target, &path, target_is_dir).map_err(fs_error)
+        }
+        #[cfg(not(windows))]
+        symlink(&target, &path).map_err(fs_error)
+    })
+    .await?
+}
+
 fn random_suffix() -> Result<String, getrandom::Error> {
     const ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
 
@@ -569,12 +782,7 @@ fn random_suffix() -> Result<String, getrandom::Error> {
         .collect())
 }
 
-#[op2]
-#[string]
-pub(super) fn op_fs_mkdtemp(state: &OpState, #[string] prefix: &str) -> Result<String, JsErrorBox> {
-    if is_virtual_path(state, prefix) {
-        return Err(errno_error(UV_EROFS));
-    }
+fn mkdtemp(prefix: &str) -> Result<String, JsErrorBox> {
     for _ in 0..16 {
         let candidate = format!(
             "{prefix}{}",
@@ -587,6 +795,27 @@ pub(super) fn op_fs_mkdtemp(state: &OpState, #[string] prefix: &str) -> Result<S
         }
     }
     Err(errno_error(UV_EEXIST))
+}
+
+#[op2]
+#[string]
+pub(super) fn op_fs_mkdtemp(state: &OpState, #[string] prefix: &str) -> Result<String, JsErrorBox> {
+    if is_virtual_path(state, prefix) {
+        return Err(errno_error(UV_EROFS));
+    }
+    mkdtemp(prefix)
+}
+
+#[op2(async(lazy))]
+#[string]
+pub(super) async fn op_fs_mkdtemp_async(
+    state: Rc<RefCell<OpState>>,
+    #[string] prefix: String,
+) -> Result<String, JsErrorBox> {
+    if is_virtual_path(&state.borrow(), &prefix) {
+        return Err(errno_error(UV_EROFS));
+    }
+    spawn_blocking(move || mkdtemp(&prefix)).await?
 }
 
 #[cfg(not(windows))]
@@ -699,6 +928,19 @@ pub(super) fn op_fs_access(
     check_access(path, mode)
 }
 
+#[op2(async(lazy))]
+pub(super) async fn op_fs_access_async(
+    state: Rc<RefCell<OpState>>,
+    #[string] path: String,
+    mode: Option<u32>,
+) -> Result<(), JsErrorBox> {
+    let mode = mode.unwrap_or(0);
+    if let Some(result) = access_virtual(&state.borrow(), &path, mode) {
+        return result;
+    }
+    spawn_blocking(move || check_access(&path, mode)).await?
+}
+
 #[op2]
 pub(super) fn op_fs_exists(state: &OpState, #[string] path: &str) -> bool {
     if let Some(mount) = payload_mount(state, path) {
@@ -719,6 +961,18 @@ pub(super) fn op_fs_link(
     std::fs::hard_link(existing, new_path).map_err(fs_error)
 }
 
+#[op2(async(lazy))]
+pub(super) async fn op_fs_link_async(
+    state: Rc<RefCell<OpState>>,
+    #[string] existing: String,
+    #[string] new_path: String,
+) -> Result<(), JsErrorBox> {
+    if is_virtual_path(&state.borrow(), &existing) || is_virtual_path(&state.borrow(), &new_path) {
+        return Err(errno_error(UV_EROFS));
+    }
+    spawn_blocking(move || std::fs::hard_link(&existing, &new_path).map_err(fs_error)).await?
+}
+
 #[cfg(unix)]
 /// Node forwards -1 to mean "leave the owner unchanged", which chown(2) spells as `u32::MAX`.
 #[expect(
@@ -727,6 +981,16 @@ pub(super) fn op_fs_link(
 )]
 const fn ownership(uid: i32, gid: i32) -> (u32, u32) {
     (uid as u32, gid as u32)
+}
+
+#[cfg(unix)]
+fn fchown_fd(fd: i32, uid: i32, gid: i32) -> Result<(), JsErrorBox> {
+    let (uid, gid) = ownership(uid, gid);
+    // SAFETY: fchown(2) reads only the descriptor and the two id values.
+    if unsafe { libc::fchown(fd, uid, gid) } == -1 {
+        return Err(fs_error(io::Error::last_os_error()));
+    }
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -745,6 +1009,22 @@ pub(super) fn op_fs_chown(
 }
 
 #[cfg(unix)]
+#[op2(async(lazy))]
+pub(super) async fn op_fs_chown_async(
+    state: Rc<RefCell<OpState>>,
+    #[string] path: String,
+    #[smi] uid: i32,
+    #[smi] gid: i32,
+) -> Result<(), JsErrorBox> {
+    if is_virtual_path(&state.borrow(), &path) {
+        return Err(errno_error(UV_EROFS));
+    }
+    let (uid, gid) = ownership(uid, gid);
+    spawn_blocking(move || std::os::unix::fs::chown(&path, Some(uid), Some(gid)).map_err(fs_error))
+        .await?
+}
+
+#[cfg(unix)]
 #[op2]
 pub(super) fn op_fs_lchown(
     state: &OpState,
@@ -760,8 +1040,25 @@ pub(super) fn op_fs_lchown(
 }
 
 #[cfg(unix)]
+#[op2(async(lazy))]
+pub(super) async fn op_fs_lchown_async(
+    state: Rc<RefCell<OpState>>,
+    #[string] path: String,
+    #[smi] uid: i32,
+    #[smi] gid: i32,
+) -> Result<(), JsErrorBox> {
+    if is_virtual_path(&state.borrow(), &path) {
+        return Err(errno_error(UV_EROFS));
+    }
+    let (uid, gid) = ownership(uid, gid);
+    spawn_blocking(move || std::os::unix::fs::lchown(&path, Some(uid), Some(gid)).map_err(fs_error))
+        .await?
+}
+
+#[cfg(unix)]
 #[op2]
 pub(super) fn op_fs_fchown(
+    state: &OpState,
     #[smi] fd: i32,
     #[smi] uid: i32,
     #[smi] gid: i32,
@@ -769,13 +1066,23 @@ pub(super) fn op_fs_fchown(
     if VirtualMount::is_virtual_fd(fd) {
         return Err(errno_error(UV_EROFS));
     }
-    let (uid, gid) = ownership(uid, gid);
-    // SAFETY: fchown(2) reads only the descriptor and the two id values.
-    let result = unsafe { libc::fchown(fd, uid, gid) };
-    if result == -1 {
-        return Err(fs_error(io::Error::last_os_error()));
+    check_not_closing(state, fd)?;
+    fchown_fd(fd, uid, gid)
+}
+
+#[cfg(unix)]
+#[op2(async(lazy))]
+pub(super) async fn op_fs_fchown_async(
+    state: Rc<RefCell<OpState>>,
+    #[smi] fd: i32,
+    #[smi] uid: i32,
+    #[smi] gid: i32,
+) -> Result<(), JsErrorBox> {
+    if VirtualMount::is_virtual_fd(fd) {
+        return Err(errno_error(UV_EROFS));
     }
-    Ok(())
+    let file = async_file(&state.borrow(), fd)?;
+    spawn_blocking(move || fchown_fd(file.as_raw_fd(), uid, gid)).await?
 }
 
 #[cfg(windows)]
@@ -793,6 +1100,20 @@ pub(super) fn op_fs_chown(
 }
 
 #[cfg(windows)]
+#[op2(async(lazy))]
+pub(super) async fn op_fs_chown_async(
+    state: Rc<RefCell<OpState>>,
+    #[string] path: String,
+    #[smi] _uid: i32,
+    #[smi] _gid: i32,
+) -> Result<(), JsErrorBox> {
+    if is_virtual_path(&state.borrow(), &path) {
+        return Err(errno_error(UV_EROFS));
+    }
+    Err(errno_error(UV_ENOTSUP))
+}
+
+#[cfg(windows)]
 #[op2]
 pub(super) fn op_fs_lchown(
     state: &OpState,
@@ -807,8 +1128,36 @@ pub(super) fn op_fs_lchown(
 }
 
 #[cfg(windows)]
+#[op2(async(lazy))]
+pub(super) async fn op_fs_lchown_async(
+    state: Rc<RefCell<OpState>>,
+    #[string] path: String,
+    #[smi] _uid: i32,
+    #[smi] _gid: i32,
+) -> Result<(), JsErrorBox> {
+    if is_virtual_path(&state.borrow(), &path) {
+        return Err(errno_error(UV_EROFS));
+    }
+    Err(errno_error(UV_ENOTSUP))
+}
+
+#[cfg(windows)]
 #[op2]
 pub(super) fn op_fs_fchown(
+    #[smi] fd: i32,
+    #[smi] _uid: i32,
+    #[smi] _gid: i32,
+) -> Result<(), JsErrorBox> {
+    if VirtualMount::is_virtual_fd(fd) {
+        return Err(errno_error(UV_EROFS));
+    }
+    Err(errno_error(UV_ENOTSUP))
+}
+
+#[cfg(windows)]
+#[op2(async(lazy))]
+pub(super) async fn op_fs_fchown_async(
+    _state: Rc<RefCell<OpState>>,
     #[smi] fd: i32,
     #[smi] _uid: i32,
     #[smi] _gid: i32,
@@ -832,7 +1181,7 @@ mod tests {
 
     use super::super::payload_mount;
     use super::{
-        W_OK, access_virtual, copy_file, mkdir_virtual, random_suffix, read_directory,
+        W_OK, access_virtual, copy_file_bytes, mkdir_virtual, random_suffix, read_directory,
         read_virtual_directory, resolve_virtual_copy,
     };
 
@@ -930,7 +1279,8 @@ mod tests {
         let contents = resolve_virtual_copy(&state, "/app/hello.txt", &dest_str)
             .expect("virtual source resolves");
         assert_eq!(contents.as_deref(), Some(b"virtual payload".as_slice()));
-        copy_file("/app/hello.txt", &dest_str, 0, contents).expect("copy virtual file to host");
+        copy_file_bytes("/app/hello.txt", &dest_str, 0, contents.as_deref())
+            .expect("copy virtual file to host");
         assert_eq!(
             std::fs::read(&dest).expect("read copied file"),
             b"virtual payload"
