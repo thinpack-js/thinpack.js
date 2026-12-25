@@ -482,13 +482,27 @@ fn load_result_into_qjs(
     format: &str,
     source: &str,
 ) -> Result<rquickjs::qjs::JSValue, JsError> {
+    use rquickjs::object::Property;
+
     let object =
         rquickjs::Object::new(ctx.clone()).map_err(|error| JsError::generic(error.to_string()))?;
     object
-        .set("format", format)
+        .prop(
+            "format",
+            Property::from(format)
+                .configurable()
+                .enumerable()
+                .writable(),
+        )
         .map_err(|error| JsError::generic(error.to_string()))?;
     object
-        .set("source", source)
+        .prop(
+            "source",
+            Property::from(source)
+                .configurable()
+                .enumerable()
+                .writable(),
+        )
         .map_err(|error| JsError::generic(error.to_string()))?;
     Ok(value_into_raw(ctx, object.into_value()))
 }

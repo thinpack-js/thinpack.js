@@ -257,14 +257,38 @@ impl Vfs {
     /// resolved either; only the payload is walked.
     fn key<'a>(&self, path: &'a Path) -> Option<Cow<'a, str>> {
         let text = path.to_str()?;
-        // Only `..` can change which payload path a caller means; scan raw
-        // bytes first and fall through to `components()` only when `..` occurs.
-        if !text.contains("..")
-            || !path
-                .components()
-                .any(|segment| segment == Component::ParentDir)
-        {
+        // Fast path: already-canonical POSIX paths need no allocation.
+        let is_canonical = text == "/"
+            || (!text.contains("..")
+                && !text.contains("//")
+                && !text.contains("/./")
+                && !text.ends_with("/.")
+                && !text.ends_with('/')
+                && (!cfg!(windows) || !text.contains('\\')));
+        if is_canonical {
             return Some(Cow::Borrowed(text));
+        }
+
+        if !path
+            .components()
+            .any(|segment| segment == Component::ParentDir)
+        {
+            let mut canonical = String::with_capacity(text.len());
+            for component in path.components() {
+                match component {
+                    Component::RootDir => canonical.push('/'),
+                    Component::CurDir => {}
+                    Component::Normal(name) => {
+                        let name = name.to_str()?;
+                        if !canonical.is_empty() && !canonical.ends_with('/') {
+                            canonical.push('/');
+                        }
+                        canonical.push_str(name);
+                    }
+                    Component::Prefix(_) | Component::ParentDir => return None,
+                }
+            }
+            return (!canonical.is_empty()).then_some(Cow::Owned(canonical));
         }
 
         let mut resolved = String::from(ROOT);
@@ -503,6 +527,22 @@ mod tests {
         ));
         assert_eq!(
             vfs.entries_slice("/app/src")
+                .map(|entries| entries.iter().map(|e| e.name.as_str()).collect::<Vec<_>>()),
+            Some(vec!["a.js", "z.js"])
+        );
+        assert_eq!(vfs.entry_kind(Path::new("/app/")), EntryKind::Dir);
+        assert_eq!(vfs.entry_kind(Path::new("/app/src/")), EntryKind::Dir);
+        assert_eq!(vfs.entry_kind(Path::new("/app/.")), EntryKind::Dir);
+        assert_eq!(
+            VirtualFiles::read(&vfs, "/app//data.txt").as_deref(),
+            Some(&b"hello"[..])
+        );
+        assert_eq!(
+            VirtualFiles::read(&vfs, "/app/./data.txt").as_deref(),
+            Some(&b"hello"[..])
+        );
+        assert_eq!(
+            vfs.entries_slice("/app/src/")
                 .map(|entries| entries.iter().map(|e| e.name.as_str()).collect::<Vec<_>>()),
             Some(vec!["a.js", "z.js"])
         );

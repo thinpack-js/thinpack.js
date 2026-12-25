@@ -16,7 +16,8 @@ use std::thread::{self, JoinHandle};
 
 use thinpack_core::{Assets, BuiltinSources, IsMainIsolate, Runtime};
 use thinpack_engine::{
-    CoreError, Extension, JsError, OpDecl, OpId, OpValue, SharedOpState, Turn, exception_details,
+    CoreError, Extension, JsError, OpDecl, OpId, OpOutcome, OpValue, SharedOpState, Turn,
+    exception_details,
 };
 use thinpack_ops::{FromQjs, JsStrGuard, OpState, op2, qjs_arg, rquickjs};
 
@@ -370,6 +371,13 @@ fn op_esm_hook_call_impl(
     Ok(rquickjs::qjs::JS_UNDEFINED)
 }
 
+fn check_invoke_outcome(outcome: OpOutcome) -> Result<(), HookError> {
+    if let OpOutcome::Value(OpValue::Error(error)) = outcome {
+        return Err(HookError::from_js_error(&error));
+    }
+    Ok(())
+}
+
 struct HookRuntime {
     runtime: Runtime,
     tokio: tokio::runtime::Runtime,
@@ -406,7 +414,7 @@ impl HookRuntime {
                 .op(op_esm_hook_init())
                 .op(op_esm_hook_call()),
         );
-        let mut runtime = Runtime::with_state_init(
+        let runtime = Runtime::with_state_init(
             extensions,
             builtins,
             loader.clone(),
@@ -425,15 +433,18 @@ impl HookRuntime {
             .core()
             .op_id("op_esm_hook_call")
             .ok_or_else(|| HookError::new("Error", "missing ESM hook call op"))?;
-        runtime
-            .core_mut()
-            .invoke(init_op, Vec::new())
-            .map_err(|error| core_hook_error(&error))?;
-        Ok(Self {
+        let mut host = Self {
             runtime,
             tokio,
             call_op,
-        })
+        };
+        let outcome = host
+            .runtime
+            .core_mut()
+            .invoke(init_op, Vec::new())
+            .map_err(|error| core_hook_error(&error))?;
+        check_invoke_outcome(outcome)?;
+        Ok(host)
     }
 
     fn register(&mut self, url: &str, data: &[u8]) -> Result<(), HookError> {
@@ -494,10 +505,12 @@ impl HookRuntime {
 
     fn invoke_bridge(&mut self, args: Vec<OpValue>) -> Result<String, HookError> {
         let _ = self.runtime.core_mut().op_state_mut().take::<HookReply>();
-        self.runtime
+        let outcome = self
+            .runtime
             .core_mut()
             .invoke(self.call_op, args)
             .map_err(|error| core_hook_error(&error))?;
+        check_invoke_outcome(outcome)?;
         self.drive()?;
         self.read_reply()
     }

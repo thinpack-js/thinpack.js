@@ -300,7 +300,11 @@ mod unix {
                     return Err(io_error(io::ErrorKind::UnexpectedEof.into()));
                 }
                 Ok(_) => {}
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                    ) => {}
                 Err(error) => return Err(io_error(error)),
             }
         }
@@ -337,7 +341,11 @@ mod unix {
             match result {
                 Ok(0) => return Err(io_error(io::ErrorKind::BrokenPipe.into())),
                 Ok(count) => advance_parts(&mut head, &mut tail, count),
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                    ) => {}
                 Err(error) => return Err(io_error(error)),
             }
         }
@@ -388,7 +396,11 @@ mod unix {
                 };
                 // SAFETY: `poll` reads and writes only the single `pollfd` supplied here.
                 if unsafe { libc::poll(&raw mut descriptor, 1, -1) } == -1 {
-                    return Err(io_error(io::Error::last_os_error()));
+                    let poll_error = io::Error::last_os_error();
+                    if poll_error.kind() == io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    return Err(io_error(poll_error));
                 }
                 continue;
             }
