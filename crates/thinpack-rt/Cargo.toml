@@ -17,6 +17,10 @@ name = "node"
 path = "tests/node.rs"
 harness = false
 
+[[test]]
+name = "intl_compat"
+path = "tests/intl_compat.rs"
+
 [dependencies]
 thinpack-js.workspace = true
 thinpack-core.workspace = true
