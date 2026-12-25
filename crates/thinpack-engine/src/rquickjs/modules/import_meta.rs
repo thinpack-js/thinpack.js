@@ -79,7 +79,7 @@ fn resolve_import_meta_specifier(
     let _guard = registered
         .host_guard()
         .map_err(|error| throw_module_error(ctx, &error))?;
-    let host = JsModuleHost { ctx };
+    let host = JsModuleHost::new(ctx);
     let resolved = loader
         .resolve(specifier, base, &host)
         .map_err(|error| throw_module_error(ctx, &error))?;

@@ -60,7 +60,7 @@ fn resolve_dynamic_source(
         .into());
     };
     let _guard = registered.host_guard()?;
-    let host = JsModuleHost { ctx };
+    let host = JsModuleHost::new(ctx);
     let resolved = loader.resolve_with_attributes(filename, basename, attributes, &host)?;
     let canonical = resolved.specifier;
     let existed = registered.modules.borrow().sources.contains_key(&canonical);

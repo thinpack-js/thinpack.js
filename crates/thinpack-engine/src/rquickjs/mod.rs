@@ -211,6 +211,7 @@ use crate::value::{OpValue, PromiseId};
 mod convert;
 mod core;
 mod error;
+mod esm_detect;
 mod host;
 mod modules;
 mod ops;
@@ -229,6 +230,8 @@ pub use self::convert::{
 };
 pub use self::core::set_bytecode_cache_dir;
 pub use self::error::{RQuickJsError, exception_details};
+pub use self::esm_detect::is_esm_syntax;
+pub use self::modules::JsModuleHost;
 
 /// Registers embedded WAMR shared-library bytes for `WebAssembly`.
 pub fn install_wasm_library(bytes: Vec<u8>) {

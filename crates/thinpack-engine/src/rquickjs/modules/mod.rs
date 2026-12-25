@@ -6,6 +6,7 @@ mod source_scan;
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
 use std::ffi::{CString, c_char};
+use std::fmt;
 use std::ptr::NonNull;
 use std::rc::Rc;
 
@@ -488,7 +489,7 @@ impl Resolver for RegisteredModules {
             .host_guard()
             .map_err(|error| throw_module_error(ctx, &error))?;
         let attributes = import_attribute_pairs(attributes)?;
-        let host = JsModuleHost { ctx };
+        let host = JsModuleHost::new(ctx);
         let resolved = loader
             .resolve_with_attributes(name, base, &attributes, &host)
             .map_err(|error| throw_module_error(ctx, &error))?;
@@ -527,7 +528,7 @@ impl Loader for RegisteredModules {
             let _guard = self
                 .host_guard()
                 .map_err(|error| throw_module_error(ctx, &error))?;
-            let host = JsModuleHost { ctx };
+            let host = JsModuleHost::new(ctx);
             let module_source = Rc::new(
                 loader
                     .load(name, &host)
@@ -924,8 +925,26 @@ fn eval_module_ptr<'js>(
     evaluated.map(|value| (value, graph))
 }
 
-struct JsModuleHost<'a, 'js> {
+/// [`ModuleHost`] adapter backed by a borrowed `rquickjs` context.
+///
+/// Used by the engine's module resolver/loader and by direct-op glue that needs
+/// to invoke same-realm JavaScript module helpers through [`ModuleHost`].
+pub struct JsModuleHost<'a, 'js> {
     ctx: &'a Ctx<'js>,
+}
+
+impl fmt::Debug for JsModuleHost<'_, '_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("JsModuleHost").finish_non_exhaustive()
+    }
+}
+
+impl<'a, 'js> JsModuleHost<'a, 'js> {
+    /// Wraps a borrowed `rquickjs` context as a [`ModuleHost`].
+    #[must_use]
+    pub const fn new(ctx: &'a Ctx<'js>) -> Self {
+        Self { ctx }
+    }
 }
 
 impl ModuleHost for JsModuleHost<'_, '_> {
@@ -1042,7 +1061,7 @@ fn resolve_entry_source(
         return Err(JsError::generic(format!("module `{specifier}` is not registered")).into());
     };
     let _guard = registered.host_guard()?;
-    let host = JsModuleHost { ctx };
+    let host = JsModuleHost::new(ctx);
     let resolved = loader.resolve_with_attributes(specifier, "", &[], &host)?;
     let canonical = resolved.specifier;
     let existed = registered.modules.borrow().sources.contains_key(&canonical);

@@ -3043,3 +3043,50 @@ fn formats_non_error_throws_and_rich_errors_like_node() {
     assert!(agg_text.contains("Error: a"), "{agg_text}");
     assert!(agg_text.contains("TypeError: b"), "{agg_text}");
 }
+
+#[test]
+fn js_module_host_invokes_global_helpers_and_reports_errors() {
+    let runtime = rquickjs::Runtime::new().expect("runtime");
+    let context = rquickjs::Context::full(&runtime).expect("context");
+    context.with(|ctx| {
+        ctx.eval::<(), _>(
+            r#"
+            globalThis.__ok = (a, b) => `${a}:${b}`;
+            globalThis.__notFn = 42;
+            globalThis.__nonString = () => 123;
+            globalThis.__throws = () => {
+              const err = new RangeError("bad arg");
+              err.code = "ERR_BAD";
+              throw err;
+            };
+            "#,
+        )
+        .expect("setup globals");
+
+        let host = crate::JsModuleHost::new(&ctx);
+        assert_eq!(
+            host.call_global("__ok", &["hello", "world"]).expect("ok"),
+            "hello:world"
+        );
+
+        let missing = host.call_global("__missing", &[]).unwrap_err();
+        assert_eq!(missing.name, "TypeError");
+        assert!(missing.message.contains("not defined"), "{missing}");
+
+        let not_fn = host.call_global("__notFn", &[]).unwrap_err();
+        assert_eq!(not_fn.name, "TypeError");
+        assert!(not_fn.message.contains("not a function"), "{not_fn}");
+
+        let non_str = host.call_global("__nonString", &[]).unwrap_err();
+        assert_eq!(non_str.name, "TypeError");
+        assert!(
+            non_str.message.contains("must return a string"),
+            "{non_str}"
+        );
+
+        let thrown = host.call_global("__throws", &[]).unwrap_err();
+        assert_eq!(thrown.name, "RangeError");
+        assert_eq!(thrown.message, "bad arg");
+        assert_eq!(thrown.code.as_deref(), Some("ERR_BAD"));
+    });
+}
