@@ -20,12 +20,12 @@ use crate::wtf8_to_string;
 use super::convert::value_into_raw;
 use super::modules::{RegisteredModules, rewrite_link_error_value, with_nul_terminated_source};
 
-use self::bytecode_cache::read_cached_bytecode;
 pub use self::bytecode_cache::set_bytecode_cache_dir;
 pub(super) use self::bytecode_cache::{
     BytecodeKind, bytecode_cache_path, deserialize_bytecode_raw, open_cached_bytecode,
     write_cached_bytecode,
 };
+use self::bytecode_cache::{deserialize_bytecode_function, read_cached_bytecode};
 use self::promise_hooks::set_promise_hooks_function;
 pub(crate) use self::promise_hooks::{
     PromiseHookController, PromiseHooksState, WeakPromiseHookController,
@@ -509,6 +509,34 @@ fn compile_script_owned(
         write_cached_bytecode(ctx.as_raw().as_ptr(), path, compiled);
     }
     Ok(compiled)
+}
+
+/// Deserializes and evaluates precompiled classic script bytecode.
+///
+/// Returns `Ok(Some(value))` when `bytes` is valid script bytecode and evaluates
+/// without throwing, `Ok(None)` when `bytes` fails header/version/checksum/tag
+/// validation or deserialization (clearing any deserialization error so the
+/// caller can fall back to source), and `Err` when evaluating the deserialized
+/// script itself throws.
+///
+/// # Errors
+///
+/// Returns `Err(rquickjs::Error::Exception)` when evaluating the deserialized
+/// script throws a JavaScript exception.
+pub fn eval_bytecode_script(ctx: &Ctx<'_>, bytes: &[u8]) -> rquickjs::Result<Option<qjs::JSValue>> {
+    let Some(compiled) = deserialize_bytecode_function(ctx, bytes) else {
+        return Ok(None);
+    };
+    let ctx_ptr = ctx.as_raw().as_ptr();
+    // SAFETY: `compiled` is an owned compiled script function in `ctx`;
+    // `JS_EvalFunction` consumes that ownership and returns an owned result
+    // or `JS_EXCEPTION`.
+    let result = unsafe { qjs::JS_EvalFunction(ctx_ptr, compiled) };
+    // SAFETY: `JS_VALUE_GET_NORM_TAG` only reads the tag of `result`.
+    if unsafe { qjs::JS_VALUE_GET_NORM_TAG(result) } == qjs::JS_TAG_EXCEPTION {
+        return Err(rquickjs::Error::Exception);
+    }
+    Ok(Some(result))
 }
 
 pub(crate) fn eval_compiled_script<'js>(

@@ -1,6 +1,8 @@
 use std::borrow::Cow;
 use std::sync::Arc;
 
+use thinpack_pack::BytecodeKind;
+
 #[derive(Debug)]
 pub struct VirtualStat {
     pub len: u64,
@@ -22,6 +24,12 @@ pub trait VirtualFiles: Send + Sync {
 
     fn read_cow(&self, path: &str) -> Option<Cow<'_, [u8]>> {
         self.read(path).map(Cow::Owned)
+    }
+
+    /// Returns precompiled `QuickJS` bytecode embedded in the payload for `path`,
+    /// when present.
+    fn read_bytecode(&self, _path: &str, _kind: BytecodeKind) -> Option<Cow<'_, [u8]>> {
+        None
     }
 
     fn stat(&self, path: &str) -> Option<VirtualStat>;

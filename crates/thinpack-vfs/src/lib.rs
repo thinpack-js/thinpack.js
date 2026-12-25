@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
 use thinpack_core::{VirtualEntry, VirtualFiles, VirtualStat};
+pub use thinpack_pack::BytecodeKind;
 use thinpack_resolve::{EntryKind, FileSystem, Format};
 
 const MAX_SYMLINK_HOPS: usize = 40;
@@ -77,6 +78,76 @@ impl PathIndex {
     }
 }
 
+/// Open-addressed hash index mapping a `(&str, BytecodeKind)` pair to a record
+/// index inside `Pack.manifest.bytecode`.
+#[derive(Debug)]
+struct BytecodeIndex {
+    /// Stored as `index + 1`; `0` marks an empty slot.
+    slots: Box<[u32]>,
+    mask: usize,
+}
+
+impl BytecodeIndex {
+    fn build<'a>(
+        len: usize,
+        key_at: impl Fn(usize) -> (&'a str, BytecodeKind),
+    ) -> Result<Self, usize> {
+        if len == 0 {
+            return Ok(Self {
+                slots: Box::default(),
+                mask: 0,
+            });
+        }
+        let capacity = (len.saturating_mul(2)).next_power_of_two().max(4);
+        let mask = capacity - 1;
+        let mut slots = vec![0u32; capacity].into_boxed_slice();
+        for index in 0..len {
+            let key = key_at(index);
+            let encoded = u32::try_from(index + 1).expect("manifest index fits in u32");
+            let mut pos =
+                usize::try_from(FxBuildHasher.hash_one((key.0, key.1 as u8)) & (mask as u64))
+                    .expect("masked hash fits in usize");
+            loop {
+                let raw = slots[pos];
+                if raw == 0 {
+                    slots[pos] = encoded;
+                    break;
+                }
+                if key_at((raw - 1) as usize) == key {
+                    return Err(index);
+                }
+                pos = (pos + 1) & mask;
+            }
+        }
+        Ok(Self { slots, mask })
+    }
+
+    fn get<'a>(
+        &self,
+        path: &str,
+        kind: BytecodeKind,
+        key_at: impl Fn(usize) -> (&'a str, BytecodeKind),
+    ) -> Option<usize> {
+        if self.slots.is_empty() {
+            return None;
+        }
+        let mut pos =
+            usize::try_from(FxBuildHasher.hash_one((path, kind as u8)) & (self.mask as u64))
+                .expect("masked hash fits in usize");
+        loop {
+            let raw = self.slots[pos];
+            if raw == 0 {
+                return None;
+            }
+            let index = (raw - 1) as usize;
+            if key_at(index) == (path, kind) {
+                return Some(index);
+            }
+            pos = (pos + 1) & self.mask;
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct Vfs {
     payload: Arc<thinpack_pack::Pack>,
@@ -84,6 +155,7 @@ pub struct Vfs {
     symlinks: PathIndex,
     children: FxHashMap<Box<str>, Vec<VirtualEntry>>,
     formats: PathIndex,
+    bytecode: BytecodeIndex,
 }
 
 /// The virtual root a payload is mounted at.
@@ -164,8 +236,16 @@ const fn resolve_format(format: thinpack_pack::Format) -> Format {
 
 /// The blob range a file record names, when it fits the blob.
 fn file_range(record: &thinpack_pack::FileRecord, blob_len: usize) -> Option<Range<usize>> {
-    let start = usize::try_from(record.offset).ok()?;
-    let end = start.checked_add(record.length as usize)?;
+    blob_range(record.offset, record.length, blob_len)
+}
+
+fn bytecode_range(record: &thinpack_pack::BytecodeRecord, blob_len: usize) -> Option<Range<usize>> {
+    blob_range(record.offset, record.length, blob_len)
+}
+
+fn blob_range(offset: u64, length: u32, blob_len: usize) -> Option<Range<usize>> {
+    let start = usize::try_from(offset).ok()?;
+    let end = start.checked_add(length as usize)?;
     (end <= blob_len).then_some(start..end)
 }
 
@@ -339,6 +419,44 @@ fn validate_and_index_symlinks(
     Ok(symlinks)
 }
 
+fn validate_and_index_bytecode(
+    pack: &thinpack_pack::Pack,
+    files: &PathIndex,
+    root: &Path,
+    blob_len: usize,
+) -> Result<BytecodeIndex, thinpack_pack::Error> {
+    for record in &pack.manifest.bytecode {
+        if !Path::new(&record.path).starts_with(root)
+            || files
+                .get(&record.path, |index| {
+                    pack.manifest.files[index].path.as_str()
+                })
+                .is_none()
+        {
+            return Err(thinpack_pack::Error::Invalid(format!(
+                "{}: bytecode record does not name a packed file",
+                record.path
+            )));
+        }
+        if bytecode_range(record, blob_len).is_none() {
+            return Err(thinpack_pack::Error::Invalid(format!(
+                "{}: bytecode missing from the payload blob",
+                record.path
+            )));
+        }
+    }
+    BytecodeIndex::build(pack.manifest.bytecode.len(), |index| {
+        let record = &pack.manifest.bytecode[index];
+        (record.path.as_str(), record.kind)
+    })
+    .map_err(|duplicate| {
+        thinpack_pack::Error::Invalid(format!(
+            "{}: duplicate bytecode record",
+            pack.manifest.bytecode[duplicate].path
+        ))
+    })
+}
+
 impl Vfs {
     /// Builds a virtual file system that indexes the shared payload in place.
     ///
@@ -427,6 +545,7 @@ impl Vfs {
         let formats = PathIndex::build(pack.manifest.formats.len(), |index| {
             pack.manifest.formats[index].path.as_str()
         });
+        let bytecode = validate_and_index_bytecode(&pack, &files, root, blob_len)?;
 
         Ok(Self {
             payload: pack,
@@ -434,6 +553,7 @@ impl Vfs {
             symlinks,
             children,
             formats,
+            bytecode,
         })
     }
 
@@ -441,6 +561,20 @@ impl Vfs {
     #[must_use]
     pub fn bytecode_cache_enabled(&self) -> bool {
         self.payload.manifest.bytecode_cache
+    }
+
+    /// Returns precompiled `QuickJS` bytecode embedded in the payload for `path`,
+    /// matching canonical path and kind exactly so baked bytecode filenames never
+    /// alias across symbolic links.
+    #[must_use]
+    pub fn read_bytecode(&self, path: &str, kind: BytecodeKind) -> Option<Cow<'_, [u8]>> {
+        let index = self.bytecode.get(path, kind, |i| {
+            let record = &self.payload.manifest.bytecode[i];
+            (record.path.as_str(), record.kind)
+        })?;
+        let record = &self.payload.manifest.bytecode[index];
+        let range = bytecode_range(record, self.payload.blob_len())?;
+        self.payload.read_range(range)
     }
 
     /// Resolves symbolic links in `path` within the virtual file system.
@@ -634,6 +768,10 @@ impl VirtualFiles for Vfs {
         self.contents(Path::new(path))
     }
 
+    fn read_bytecode(&self, path: &str, kind: BytecodeKind) -> Option<Cow<'_, [u8]>> {
+        Self::read_bytecode(self, path, kind)
+    }
+
     fn stat(&self, path: &str) -> Option<VirtualStat> {
         let key = self.key(Path::new(path))?;
         if let Some((index, record)) = self.file_entry(&key) {
@@ -797,6 +935,15 @@ mod tests {
         formats: &[(&str, Format)],
         symlinks: &[(&str, &str)],
     ) -> Arc<thinpack_pack::Pack> {
+        build_pack_full(files, formats, symlinks, &[])
+    }
+
+    fn build_pack_full(
+        files: &[(&str, &[u8])],
+        formats: &[(&str, Format)],
+        symlinks: &[(&str, &str)],
+        bytecode: &[(&str, BytecodeKind, &[u8])],
+    ) -> Arc<thinpack_pack::Pack> {
         let mut blob = Vec::new();
         let mut manifest = Vec::new();
         manifest.extend_from_slice(&u32::try_from(files.len()).unwrap().to_le_bytes());
@@ -820,13 +967,31 @@ mod tests {
             push_str(&mut manifest, format.name());
         }
         manifest.extend_from_slice(&0u32.to_le_bytes()); // assets
-        let flags = if symlinks.is_empty() { 1u8 } else { 3u8 };
+        let mut flags = 1u8;
+        if !symlinks.is_empty() {
+            flags |= 1 << 1;
+        }
+        if !bytecode.is_empty() {
+            flags |= 1 << 2;
+        }
         manifest.push(flags);
         if !symlinks.is_empty() {
             manifest.extend_from_slice(&u32::try_from(symlinks.len()).unwrap().to_le_bytes());
             for (path, target) in symlinks {
                 push_str(&mut manifest, path);
                 push_str(&mut manifest, target);
+            }
+        }
+        if !bytecode.is_empty() {
+            manifest.extend_from_slice(&u32::try_from(bytecode.len()).unwrap().to_le_bytes());
+            for (path, kind, bytes) in bytecode {
+                let offset = blob.len() as u64;
+                let len = u32::try_from(bytes.len()).unwrap();
+                blob.extend_from_slice(bytes);
+                push_str(&mut manifest, path);
+                manifest.push(*kind as u8);
+                manifest.extend_from_slice(&offset.to_le_bytes());
+                manifest.extend_from_slice(&len.to_le_bytes());
             }
         }
 
@@ -1157,5 +1322,65 @@ mod tests {
                 "{label} must be rejected by Vfs::from_shared"
             );
         }
+    }
+
+    #[test]
+    fn indexes_and_validates_embedded_bytecode_records() {
+        let pack = build_pack_full(
+            &[
+                ("/__thinpack__/main.cjs", b"module.exports = 1;"),
+                ("/__thinpack__/mod.mjs", b"export const x = 2;"),
+            ],
+            &[],
+            &[("/__thinpack__/link.cjs", "/__thinpack__/main.cjs")],
+            &[
+                ("/__thinpack__/main.cjs", BytecodeKind::Script, b"cjs-qbc"),
+                ("/__thinpack__/mod.mjs", BytecodeKind::Module, b"esm-qbc"),
+            ],
+        );
+        let vfs = Vfs::from_shared(pack).unwrap();
+        assert_eq!(
+            vfs.read_bytecode("/__thinpack__/main.cjs", BytecodeKind::Script)
+                .as_deref(),
+            Some(&b"cjs-qbc"[..])
+        );
+        assert_eq!(
+            VirtualFiles::read_bytecode(&vfs, "/__thinpack__/mod.mjs", BytecodeKind::Module)
+                .as_deref(),
+            Some(&b"esm-qbc"[..])
+        );
+        // Kind mismatch, missing file, and symlink alias must all return None.
+        assert!(
+            vfs.read_bytecode("/__thinpack__/main.cjs", BytecodeKind::Module)
+                .is_none()
+        );
+        assert!(
+            vfs.read_bytecode("/__thinpack__/missing.cjs", BytecodeKind::Script)
+                .is_none()
+        );
+        assert!(
+            vfs.read_bytecode("/__thinpack__/link.cjs", BytecodeKind::Script)
+                .is_none()
+        );
+
+        // Non-existent file path and duplicate (path, kind) must be rejected.
+        let missing_file = build_pack_full(
+            &[("/__thinpack__/main.cjs", b"1")],
+            &[],
+            &[],
+            &[("/__thinpack__/ghost.cjs", BytecodeKind::Script, b"bc")],
+        );
+        assert!(Vfs::from_shared(missing_file).is_err());
+
+        let duplicate = build_pack_full(
+            &[("/__thinpack__/main.cjs", b"1")],
+            &[],
+            &[],
+            &[
+                ("/__thinpack__/main.cjs", BytecodeKind::Script, b"a"),
+                ("/__thinpack__/main.cjs", BytecodeKind::Script, b"b"),
+            ],
+        );
+        assert!(Vfs::from_shared(duplicate).is_err());
     }
 }

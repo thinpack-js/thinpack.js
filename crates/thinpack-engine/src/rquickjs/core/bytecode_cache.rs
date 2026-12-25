@@ -464,7 +464,7 @@ pub(in super::super) fn deserialize_bytecode_raw(
     bytes: &[u8],
     kind: BytecodeKind,
 ) -> Result<Option<qjs::JSValue>, ()> {
-    if !has_valid_quickjs_bytecode_header(bytes) {
+    if !has_valid_quickjs_bytecode_header(bytes) || bytes[0] != quickjs_bc_version(ctx) {
         return Ok(None);
     }
     let Ok(flags) = c_int::try_from(qjs::JS_READ_OBJ_BYTECODE) else {
@@ -1079,6 +1079,15 @@ mod tests {
             assert!(
                 deserialize_bytecode_raw(&ctx, &script_bytes, BytecodeKind::Module)
                     .expect("wrong tag returns Ok(None)")
+                    .is_none()
+            );
+
+            // Mismatched BC_VERSION must be rejected before JS_ReadObject.
+            let mut bad_version = script_bytes.clone();
+            bad_version[0] ^= 1;
+            assert!(
+                deserialize_bytecode_raw(&ctx, &bad_version, BytecodeKind::Script)
+                    .expect("version mismatch rejected before JS_ReadObject")
                     .is_none()
             );
 

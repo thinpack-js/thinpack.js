@@ -233,7 +233,7 @@ pub use self::convert::{
 };
 #[cfg(feature = "napi")]
 pub use self::core::napi_extension;
-pub use self::core::set_bytecode_cache_dir;
+pub use self::core::{eval_bytecode_script, set_bytecode_cache_dir};
 pub use self::error::{RQuickJsError, exception_details};
 pub use self::esm_detect::is_esm_syntax;
 pub use self::modules::JsModuleHost;

@@ -954,6 +954,35 @@ fn run_packed_with_cache(binary: &Path, cwd: &Path, cache: &Path) -> std::proces
 }
 
 #[cfg(target_os = "linux")]
+fn pack_all_caps(cli: &Path, root: &Path, entry: &Path, output: &Path, extra_args: &[&str]) {
+    let output_arg = output.to_str().expect("output path is UTF-8");
+    let mut args = vec!["--output", output_arg];
+    args.extend_from_slice(extra_args);
+    for module in all_capability_names() {
+        args.push("--with");
+        args.push(module);
+    }
+    let packed = run_pack_raw(cli, root, entry, &args);
+    assert!(
+        packed.status.success(),
+        "pack {extra_args:?} failed:\n{}",
+        String::from_utf8_lossy(&packed.stderr)
+    );
+}
+
+#[cfg(target_os = "linux")]
+fn assert_packed_run(binary: &Path, root: &Path, cache_dir: &Path, expected_stdout: &str) {
+    let run = run_packed_with_cache(binary, root, cache_dir);
+    assert!(
+        run.status.success(),
+        "{} failed:\n{}",
+        binary.display(),
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&run.stdout), expected_stdout);
+}
+
+#[cfg(target_os = "linux")]
 #[test]
 fn pack_no_bytecode_cache_disables_runtime_cache_creation() {
     let directory = TempDir::new("pack-no-bytecode-cache-e2e");
@@ -963,80 +992,379 @@ fn pack_no_bytecode_cache_disables_runtime_cache_creation() {
     let entry = root.join("main.cjs");
     fs::write(
         &entry,
-        "const value = require('./dep.cjs');\nconsole.log(`bc-cache-e2e:${value}`);\n",
+        "const { calc, boom } = require('./dep.cjs');\n\
+         let stackLine = '';\n\
+         try { boom(); } catch (e) { stackLine = String(e.stack); }\n\
+         console.log(JSON.stringify({\n\
+           val: calc(20, 22),\n\
+           src: calc.toString().includes('return a + b'),\n\
+           line: stackLine.includes('dep.cjs:5'),\n\
+         }));\n",
     )
     .expect("write entry");
-    fs::write(root.join("dep.cjs"), "module.exports = 42;\n").expect("write dependency");
+    fs::write(
+        root.join("dep.cjs"),
+        "function calc(a, b) {\n\
+           return a + b;\n\
+         }\n\
+         function boom() {\n\
+           throw new Error('trace-check');\n\
+         }\n\
+         module.exports = { calc, boom };\n",
+    )
+    .expect("write dependency");
 
     let cli = copy_cli(&directory);
     install_quickjs_link_kit(root);
+    let expected_stdout = "{\"val\":42,\"src\":true,\"line\":true}\n";
 
-    let pack_binary = |output: &Path, extra_args: &[&str]| {
-        let output_arg = output.to_str().expect("output path is UTF-8");
-        let mut args = vec!["--output", output_arg];
-        args.extend_from_slice(extra_args);
-        for module in all_capability_names() {
-            args.push("--with");
-            args.push(module);
-        }
-        let packed = run_pack_raw(&cli, root, &entry, &args);
-        assert!(
-            packed.status.success(),
-            "pack {extra_args:?} failed:\n{}",
-            String::from_utf8_lossy(&packed.stderr)
-        );
-    };
-
+    // 1. Default pack disables on-disk cache AND embeds precompiled bytecode.
     let default_output = root.join("app-default");
-    pack_binary(&default_output, &[]);
+    pack_all_caps(&cli, root, &entry, &default_output, &[]);
     let default_manifest = thinpack_pack::read_manifest_from_executable(&default_output)
         .expect("read default manifest")
         .expect("default packed payload");
-    assert!(
-        default_manifest.bytecode_cache,
-        "default pack must keep manifest.bytecode_cache enabled"
-    );
+    assert!(!default_manifest.bytecode_cache);
+    assert_eq!(default_manifest.bytecode.len(), 2);
 
+    let default_cache = root.join("runtime-cache-default");
+    assert_packed_run(&default_output, root, &default_cache, expected_stdout);
+    assert_eq!(count_qbc_files(&default_cache), 0);
+
+    // 2. `--no-bytecode-cache` remains accepted for backward compatibility.
     let no_cache_output = root.join("app-no-cache");
-    pack_binary(&no_cache_output, &["--no-bytecode-cache"]);
+    pack_all_caps(
+        &cli,
+        root,
+        &entry,
+        &no_cache_output,
+        &["--no-bytecode-cache"],
+    );
     let no_cache_manifest = thinpack_pack::read_manifest_from_executable(&no_cache_output)
         .expect("read no-cache manifest")
         .expect("no-cache packed payload");
-    assert!(
-        !no_cache_manifest.bytecode_cache,
-        "pack --no-bytecode-cache must set manifest.bytecode_cache = false"
-    );
-
-    let enabled_cache = root.join("runtime-cache-enabled");
-    let enabled_run = run_packed_with_cache(&default_output, root, &enabled_cache);
-    assert!(
-        enabled_run.status.success(),
-        "default packed binary failed:\n{}",
-        String::from_utf8_lossy(&enabled_run.stderr)
-    );
-    assert_eq!(
-        String::from_utf8_lossy(&enabled_run.stdout),
-        "bc-cache-e2e:42\n"
-    );
-    assert!(
-        count_qbc_files(&enabled_cache) > 0,
-        "default packed binary should create .qbc files under THINPACK_CACHE"
-    );
-
+    assert!(!no_cache_manifest.bytecode_cache);
     let disabled_cache = root.join("runtime-cache-disabled");
-    let disabled_run = run_packed_with_cache(&no_cache_output, root, &disabled_cache);
+    assert_packed_run(&no_cache_output, root, &disabled_cache, expected_stdout);
+    assert_eq!(count_qbc_files(&disabled_cache), 0);
+
+    // 3. `--bytecode-cache` explicitly opts into on-disk `.qbc` caching.
+    let opt_in_output = root.join("app-opt-in-cache");
+    pack_all_caps(&cli, root, &entry, &opt_in_output, &["--bytecode-cache"]);
+    let opt_in_manifest = thinpack_pack::read_manifest_from_executable(&opt_in_output)
+        .expect("read opt-in manifest")
+        .expect("opt-in packed payload");
+    assert!(opt_in_manifest.bytecode_cache);
+    let enabled_cache = root.join("runtime-cache-enabled");
+    assert_packed_run(&opt_in_output, root, &enabled_cache, expected_stdout);
+    assert!(count_qbc_files(&enabled_cache) > 0);
+
+    // 4. `--compression max` omits bytecode unless `--precompile` is set; `--no-precompile` skips it.
+    let max_output = root.join("app-max");
+    pack_all_caps(&cli, root, &entry, &max_output, &["--compression", "max"]);
+    let max_manifest = thinpack_pack::read_manifest_from_executable(&max_output)
+        .expect("read max manifest")
+        .expect("max packed payload");
+    assert_eq!(max_manifest.bytecode, []);
+
+    let max_precompiled = root.join("app-max-precompile");
+    pack_all_caps(
+        &cli,
+        root,
+        &entry,
+        &max_precompiled,
+        &["--compression", "max", "--precompile"],
+    );
+    let max_precompiled_manifest = thinpack_pack::read_manifest_from_executable(&max_precompiled)
+        .expect("read max+precompile manifest")
+        .expect("max+precompile packed payload");
+    assert_eq!(max_precompiled_manifest.bytecode.len(), 2);
+
+    let no_precompile = root.join("app-no-precompile");
+    pack_all_caps(&cli, root, &entry, &no_precompile, &["--no-precompile"]);
+    let no_precompile_manifest = thinpack_pack::read_manifest_from_executable(&no_precompile)
+        .expect("read no-precompile manifest")
+        .expect("no-precompile packed payload");
+    assert_eq!(no_precompile_manifest.bytecode, []);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn pack_precompiles_esm_with_cycles_import_attributes_and_zero_disk_writes() {
+    let directory = TempDir::new("pack-precompile-esm-e2e");
+    let root = directory.path();
+    let files = [
+        (
+            "package.json",
+            r#"{ "name": "esm-precompile-e2e", "type": "module" }"#,
+        ),
+        (
+            "main.mjs",
+            "import { readCycle } from './cycle_a.mjs';\n\
+             import { attrVal } from './with_attr.mjs';\n\
+             import cjs from './helper.cjs';\n\
+             console.log(JSON.stringify({\n\
+               cycle: readCycle(),\n\
+               attr: attrVal,\n\
+               cjs: cjs.double(21),\n\
+               cjsSrc: cjs.double.toString().includes('x * 2'),\n\
+               metaMain: import.meta.main,\n\
+             }));\n",
+        ),
+        (
+            "cycle_a.mjs",
+            "import { labelB } from './cycle_b.mjs';\n\
+             export const labelA = 'A';\n\
+             export function readCycle() { return `${labelA}->${labelB()}`; }\n",
+        ),
+        (
+            "cycle_b.mjs",
+            "import { labelA } from './cycle_a.mjs';\n\
+             export function labelB() { return `B(${labelA})`; }\n",
+        ),
+        (
+            "with_attr.mjs",
+            "import cfg from './cfg.json' with { type: 'json' };\n\
+             export const attrVal = `${cfg.name}:${cfg.n}`;\n",
+        ),
+        ("cfg.json", r#"{"name":"ok","n":9}"#),
+        (
+            "helper.cjs",
+            "exports.double = function double(x) { return x * 2; };\n",
+        ),
+    ];
+    for (name, body) in files {
+        fs::write(root.join(name), body).expect("write fixture file");
+    }
+
+    let cli = copy_cli(&directory);
+    install_quickjs_link_kit(root);
+    let output = root.join("esm-app");
+    pack_all_caps(&cli, root, &root.join("main.mjs"), &output, &[]);
+
+    let manifest = thinpack_pack::read_manifest_from_executable(&output)
+        .expect("read ESM manifest")
+        .expect("packed ESM manifest");
+    assert!(!manifest.bytecode_cache);
+    let bc_paths: Vec<(&str, thinpack_pack::BytecodeKind)> = manifest
+        .bytecode
+        .iter()
+        .map(|r| (r.path.as_str(), r.kind))
+        .collect();
+    for expected in [
+        (
+            "/__thinpack__/main.mjs",
+            thinpack_pack::BytecodeKind::Module,
+        ),
+        (
+            "/__thinpack__/cycle_a.mjs",
+            thinpack_pack::BytecodeKind::Module,
+        ),
+        (
+            "/__thinpack__/cycle_b.mjs",
+            thinpack_pack::BytecodeKind::Module,
+        ),
+        (
+            "/__thinpack__/helper.cjs",
+            thinpack_pack::BytecodeKind::Script,
+        ),
+    ] {
+        assert!(bc_paths.contains(&expected), "{bc_paths:?}");
+    }
     assert!(
-        disabled_run.status.success(),
-        "--no-bytecode-cache packed binary failed:\n{}",
-        String::from_utf8_lossy(&disabled_run.stderr)
+        !bc_paths
+            .iter()
+            .any(|(path, _)| *path == "/__thinpack__/with_attr.mjs"
+                || *path == "/__thinpack__/cfg.json"),
+        "{bc_paths:?}"
     );
-    assert_eq!(
-        String::from_utf8_lossy(&disabled_run.stdout),
-        "bc-cache-e2e:42\n"
+
+    let cache_dir = root.join("fresh-cache");
+    assert_packed_run(
+        &output,
+        root,
+        &cache_dir,
+        "{\"cycle\":\"A->B(A)\",\"attr\":\"ok:9\",\"cjs\":42,\"cjsSrc\":true,\"metaMain\":true}\n",
     );
-    assert_eq!(
-        count_qbc_files(&disabled_cache),
-        0,
-        "pack --no-bytecode-cache binary must create zero .qbc files under THINPACK_CACHE"
+    assert_eq!(count_qbc_files(&cache_dir), 0);
+}
+
+#[cfg(target_os = "linux")]
+fn write_bytecode_proof_variant(
+    template: &Path,
+    donor: &thinpack_pack::Manifest,
+    output: &Path,
+    esm_bytes: &[u8],
+    cjs_bytes: &[u8],
+) {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let mut blob = Vec::new();
+    let mut files = Vec::new();
+    for (path, data) in [
+        (
+            "/__thinpack__/package.json",
+            &br#"{ "name": "proof", "type": "module" }"#[..],
+        ),
+        (
+            "/__thinpack__/main.mjs",
+            &b"import { esmOrigin } from './esm_mod.mjs';\n\
+               import cjs from './cjs_mod.cjs';\n\
+               console.log(JSON.stringify({ esm: esmOrigin, cjs }));\n"[..],
+        ),
+        (
+            "/__thinpack__/esm_mod.mjs",
+            &b"export const esmOrigin = 'from-source';\n"[..],
+        ),
+        (
+            "/__thinpack__/cjs_mod.cjs",
+            &b"module.exports = 'from-source';\n"[..],
+        ),
+    ] {
+        let offset = u64::try_from(blob.len()).unwrap();
+        let length = u32::try_from(data.len()).unwrap();
+        blob.extend_from_slice(data);
+        files.push(thinpack_pack::FileRecord {
+            path: path.to_owned(),
+            offset,
+            length,
+        });
+    }
+
+    let mut bytecode = Vec::new();
+    for (path, kind, data) in [
+        (
+            "/__thinpack__/esm_mod.mjs",
+            thinpack_pack::BytecodeKind::Module,
+            esm_bytes,
+        ),
+        (
+            "/__thinpack__/cjs_mod.cjs",
+            thinpack_pack::BytecodeKind::Script,
+            cjs_bytes,
+        ),
+    ] {
+        let offset = u64::try_from(blob.len()).unwrap();
+        let length = u32::try_from(data.len()).unwrap();
+        blob.extend_from_slice(data);
+        bytecode.push(thinpack_pack::BytecodeRecord {
+            path: path.to_owned(),
+            kind,
+            offset,
+            length,
+        });
+    }
+
+    let manifest = thinpack_pack::Manifest {
+        entry: "/__thinpack__/main.mjs".to_owned(),
+        capabilities: donor.capabilities.clone(),
+        conditions: Vec::new(),
+        template: donor.template.clone(),
+        files,
+        formats: Vec::new(),
+        assets: Vec::new(),
+        symlinks: Vec::new(),
+        bytecode,
+        bytecode_cache: false,
+    };
+    thinpack_pack::write_artifact(
+        template,
+        &manifest,
+        &blob,
+        thinpack_pack::Compression::None,
+        output,
+    )
+    .expect("write variant artifact");
+    fs::set_permissions(output, fs::Permissions::from_mode(0o755)).expect("chmod");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn packed_runtime_executes_embedded_cjs_and_esm_bytecode_and_recovers_on_corruption() {
+    let directory = TempDir::new("pack-bytecode-execution-proof");
+    let root = directory.path();
+    let cli = copy_cli(&directory);
+    install_quickjs_link_kit(root);
+
+    let donor_dir = root.join("donor");
+    fs::create_dir_all(&donor_dir).expect("create donor dir");
+    for (name, body) in [
+        ("package.json", r#"{ "name": "donor", "type": "module" }"#),
+        (
+            "main.mjs",
+            "import { esmOrigin } from './esm_mod.mjs';\n\
+             import cjs from './cjs_mod.cjs';\n\
+             console.log(JSON.stringify({ esm: esmOrigin, cjs }));\n",
+        ),
+        ("esm_mod.mjs", "export const esmOrigin = 'from-bytecode';\n"),
+        ("cjs_mod.cjs", "module.exports = 'from-bytecode';\n"),
+    ] {
+        fs::write(donor_dir.join(name), body).expect("write donor file");
+    }
+
+    let donor_bin = root.join("donor-bin");
+    pack_all_caps(
+        &cli,
+        &donor_dir,
+        &donor_dir.join("main.mjs"),
+        &donor_bin,
+        &[],
     );
+
+    let donor_pack = thinpack_pack::read_from_executable(&donor_bin)
+        .expect("read donor pack")
+        .expect("donor payload");
+    let esm_bc = donor_pack
+        .manifest
+        .bytecode
+        .iter()
+        .find(|r| r.path == "/__thinpack__/esm_mod.mjs")
+        .and_then(|r| donor_pack.bytecode_slice(r))
+        .expect("donor ESM bytecode")
+        .into_owned();
+    let cjs_bc = donor_pack
+        .manifest
+        .bytecode
+        .iter()
+        .find(|r| r.path == "/__thinpack__/cjs_mod.cjs")
+        .and_then(|r| donor_pack.bytecode_slice(r))
+        .expect("donor CJS bytecode")
+        .into_owned();
+
+    let template = root.join("link-kit/runtime-template");
+    let valid_bin = root.join("proof-valid");
+    write_bytecode_proof_variant(
+        &template,
+        &donor_pack.manifest,
+        &valid_bin,
+        &esm_bc,
+        &cjs_bc,
+    );
+    let valid_cache = root.join("proof-valid-cache");
+    assert_packed_run(
+        &valid_bin,
+        root,
+        &valid_cache,
+        "{\"esm\":\"from-bytecode\",\"cjs\":\"from-bytecode\"}\n",
+    );
+    assert_eq!(count_qbc_files(&valid_cache), 0);
+
+    let mut bad_cjs = cjs_bc;
+    bad_cjs[1..5].copy_from_slice(&[0xff, 0xff, 0xff, 0xff]);
+    let corrupt_bin = root.join("proof-corrupt");
+    write_bytecode_proof_variant(
+        &template,
+        &donor_pack.manifest,
+        &corrupt_bin,
+        b"corrupt-esm-bytes",
+        &bad_cjs,
+    );
+    let corrupt_cache = root.join("proof-corrupt-cache");
+    assert_packed_run(
+        &corrupt_bin,
+        root,
+        &corrupt_cache,
+        "{\"esm\":\"from-source\",\"cjs\":\"from-source\"}\n",
+    );
+    assert_eq!(count_qbc_files(&corrupt_cache), 0);
 }

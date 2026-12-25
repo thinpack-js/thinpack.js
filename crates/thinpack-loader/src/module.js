@@ -81,6 +81,21 @@
     });
   };
 
+  const invokeFactory = (module, id, factory, stack) => {
+    bindModuleRequire(module, id, stack);
+    // Node runs the wrapper with the initial `module.exports` as `this`, even when
+    // the module later replaces `exports`.
+    const exports = module.exports;
+    return factory.call(
+      exports,
+      exports,
+      makeRequire(id, { id, prev: stack }),
+      module,
+      id,
+      dirname(id),
+    );
+  };
+
   // Compiles and runs one CommonJS source in an existing module record. Loading a
   // file and compiling caller-owned source share this half; callers own caching
   // and formats. Source arrives unwrapped; this adds the one wrapper. Node
@@ -100,18 +115,7 @@
       throw error.isCompileError ? compileFailure(error.thrown, id) : error.thrown;
     }
 
-    bindModuleRequire(module, id, stack);
-    // Node runs the wrapper with the initial `module.exports` as `this`, even when
-    // the module later replaces `exports`.
-    const exports = module.exports;
-    return factory.call(
-      exports,
-      exports,
-      makeRequire(id, { id, prev: stack }),
-      module,
-      id,
-      dirname(id),
-    );
+    return invokeFactory(module, id, factory, stack);
   };
 
   // What `evaluate` already read for a record whose extension handler is a
@@ -223,12 +227,52 @@
     return module.exports;
   };
 
+  const evaluateFactory = (id, factory, stack, parent = null, isMain = false) => {
+    const module = {
+      __proto__: modulePrototype,
+      id,
+      filename: id,
+      exports: {},
+      loaded: false,
+      parent: parent === null ? null : cache[parent] ?? null,
+    };
+    bindModuleRequire(module, id, stack);
+    if (isMain) {
+      mainModule = module;
+      if (globalThis.process !== undefined) globalThis.process.mainModule = module;
+    }
+    cache[id] = module;
+    try {
+      invokeFactory(module, id, factory, stack);
+    } catch (failure) {
+      delete cache[id];
+      throw failure;
+    }
+    module.loaded = true;
+    return module.exports;
+  };
+
   const loadTarget = ({ kind, id, url }, parent, stack, isMain) => {
     const cached = (kind === "b" ? builtinRecords : cache)[id];
     if (cached !== undefined) return cached.exports;
     switch (kind) {
-      case "b":
       case "f":
+        if (isPacked && id.startsWith(virtualRootPrefix) && extensionHandler(id) === defaultJs) {
+          const factory = ops.op_require_bytecode(url);
+          if (typeof factory === "function") {
+            return evaluateFactory(id, factory, stack, parent, isMain);
+          }
+        }
+        return evaluate(
+          kind,
+          id,
+          url,
+          ops.op_require_source(url, false),
+          stack,
+          parent,
+          isMain,
+        );
+      case "b":
       case "j":
         return evaluate(
           kind,

@@ -33,6 +33,7 @@ pub(crate) const OPS: &[OpDecl] = &[
     op_loader_is_packed(),
     op_loader_virtual_root(),
     op_require_target(),
+    op_require_bytecode(),
     op_require_source(),
     op_require_source_bytes(),
     op_rewrite_source(),
@@ -739,6 +740,58 @@ fn require_target(resolved: &Resolved, fs: &ModuleFs) -> String {
         }
     };
     format!("{kind}\0{path}\0{url}\0")
+}
+
+/// Loads and evaluates precompiled `CommonJS` factory bytecode embedded in the
+/// packed payload, returning `undefined` when unavailable or invalid so the
+/// loader falls back cleanly to source.
+const fn op_require_bytecode() -> OpDecl {
+    OpDecl::direct_sync_with_shared_state_ref("op_require_bytecode", op_require_bytecode_impl)
+}
+
+fn op_require_bytecode_impl(
+    ctx: &rquickjs::Ctx<'_>,
+    state: &SharedOpState,
+    args: &[rquickjs::qjs::JSValue],
+) -> Result<rquickjs::qjs::JSValue, JsError> {
+    let url = JsStrGuard::from_qjs(ctx, qjs_arg(args, 0))?;
+    let url = url.as_str();
+    let Some(path) = Url::parse(url)
+        .ok()
+        .and_then(|parsed| path_from_url(&parsed))
+    else {
+        return Ok(rquickjs::qjs::JS_UNDEFINED);
+    };
+    let vfs = {
+        let state = state.borrow();
+        let ModuleFs::Packed(vfs) = state.borrow::<ModuleFs>() else {
+            return Ok(rquickjs::qjs::JS_UNDEFINED);
+        };
+        if !path.starts_with(thinpack_vfs::ROOT) {
+            return Ok(rquickjs::qjs::JS_UNDEFINED);
+        }
+        std::sync::Arc::clone(vfs)
+    };
+    let Some(bytes) = crate::read_vfs_bytecode(&vfs, &path, thinpack_vfs::BytecodeKind::Script)
+    else {
+        return Ok(rquickjs::qjs::JS_UNDEFINED);
+    };
+    let factory = thinpack_engine::eval_bytecode_script(ctx, &bytes).map_err(|error| {
+        if matches!(error, rquickjs::Error::Exception) {
+            thinpack_engine::exception_details(&ctx.catch())
+        } else {
+            JsError::generic(error.to_string())
+        }
+    })?;
+    let Some(factory) = factory else {
+        return Ok(rquickjs::qjs::JS_UNDEFINED);
+    };
+    // Drop any one-shot ESM->CJS facade source stashed for this URL since
+    // precompiled bytecode satisfied the load without calling `op_require_source`.
+    if let Some(loader) = state.borrow().try_borrow::<Rc<EsmLoader>>() {
+        let _ = loader.take_cjs_source(url);
+    }
+    Ok(factory)
 }
 
 /// Reads a cache miss using its resolved URL, which also serves as the script origin.

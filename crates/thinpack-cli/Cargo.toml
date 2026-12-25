@@ -29,6 +29,12 @@ walkdir.workspace = true
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
+[target.'cfg(all(windows, target_env = "gnu", target_abi = "llvm"))'.dependencies]
+rquickjs = { workspace = true, features = ["bindgen"] }
+
+[target.'cfg(not(all(windows, target_env = "gnu", target_abi = "llvm")))'.dependencies]
+rquickjs = { workspace = true }
+
 [dev-dependencies]
 flate2.workspace = true
 object = { workspace = true, features = ["elf", "macho", "write_std"] }

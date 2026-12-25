@@ -734,10 +734,10 @@ fn declare_module_source(
     registered: &RegisteredModules,
 ) -> rquickjs::Result<NonNull<qjs::JSModuleDef>> {
     match source.format {
-        ModuleFormat::JavaScript => declare_module_ptr(ctx, name, &source.code, registered),
+        ModuleFormat::JavaScript => declare_module_ptr(ctx, name, &source.code, registered, true),
         ModuleFormat::Json => {
             let declaration = json_module_source(&source.code);
-            declare_module_ptr(ctx, name, &declaration, registered)
+            declare_module_ptr(ctx, name, &declaration, registered, false)
         }
     }
 }
@@ -811,11 +811,73 @@ fn finish_declared_module(
     Ok(ptr)
 }
 
+fn try_declare_module_bytecode(
+    ctx: &Ctx<'_>,
+    name: &str,
+    bytes: &[u8],
+    registered: &RegisteredModules,
+    on_hit: impl FnOnce(),
+) -> rquickjs::Result<(Option<NonNull<qjs::JSModuleDef>>, bool)> {
+    let read_result = {
+        let _guard = ActiveReadModuleGuard::enter(&registered.modules, name);
+        deserialize_bytecode_raw(ctx, bytes, BytecodeKind::Module)
+    };
+    match read_result {
+        Ok(Some(value)) => {
+            {
+                let mut store = registered.modules.borrow_mut();
+                if store.active_read_modules.is_empty() {
+                    store.read_module_cycle_fallback = false;
+                    store.read_module_dep_error = false;
+                }
+            }
+            on_hit();
+            finish_declared_module(ctx, name, value, registered).map(|ptr| (Some(ptr), false))
+        }
+        Ok(None) => {
+            let mut store = registered.modules.borrow_mut();
+            if store.active_read_modules.is_empty() {
+                store.read_module_cycle_fallback = false;
+                store.read_module_dep_error = false;
+            }
+            Ok((None, false))
+        }
+        Err(()) => {
+            let (cycle_fallback, dep_error, nested) = {
+                let mut store = registered.modules.borrow_mut();
+                let nested = !store.active_read_modules.is_empty();
+                let cycle = store.read_module_cycle_fallback;
+                let dep = store.read_module_dep_error;
+                if !nested {
+                    store.read_module_cycle_fallback = false;
+                    store.read_module_dep_error = false;
+                }
+                (cycle, dep, nested)
+            };
+            if cycle_fallback {
+                if nested {
+                    return Err(rquickjs::Error::Exception);
+                }
+                let _ = ctx.catch();
+                Ok((None, true))
+            } else if dep_error {
+                Err(rquickjs::Error::Exception)
+            } else {
+                // Corrupt or incompatible bytecode failed before resolving
+                // dependencies; discard the exception and recompile from source.
+                let _ = ctx.catch();
+                Ok((None, false))
+            }
+        }
+    }
+}
+
 fn declare_module_ptr(
     ctx: &Ctx<'_>,
     name: &str,
     source: &str,
     registered: &RegisteredModules,
+    allow_embedded_bytecode: bool,
 ) -> rquickjs::Result<NonNull<qjs::JSModuleDef>> {
     if let Some(line) = invalid_import_specifier_line(source) {
         let error = JsError::new(
@@ -827,63 +889,39 @@ fn declare_module_ptr(
         return Err(throw_module_error(ctx, &error));
     }
 
-    let cache_path = (!has_static_import_attributes(source))
+    let can_use_bytecode = !has_static_import_attributes(source);
+    // Prefer in-memory precompiled bytecode from the host loader (e.g., packed
+    // VFS payload) before ever touching the on-disk `.qbc` cache.
+    let mut skip_cache_write = if can_use_bytecode
+        && allow_embedded_bytecode
+        && let Some(loader) = registered.host_loader()
+        && let Some(bytes) = loader.load_bytecode(name)
+    {
+        let (declared, cycle_fallback) =
+            try_declare_module_bytecode(ctx, name, &bytes, registered, || {})?;
+        if let Some(ptr) = declared {
+            return Ok(ptr);
+        }
+        cycle_fallback
+    } else {
+        false
+    };
+
+    let cache_path = can_use_bytecode
         .then(|| bytecode_cache_path(ctx, BytecodeKind::Module, name, source))
         .flatten();
-    let mut skip_cache_write = false;
-    if let Some(path) = cache_path.as_deref()
+    if !skip_cache_write
+        && let Some(path) = cache_path.as_deref()
         && let Some(cached) = open_cached_bytecode(path)
     {
-        let read_result = {
-            let _guard = ActiveReadModuleGuard::enter(&registered.modules, name);
-            deserialize_bytecode_raw(ctx, cached.bytes(), BytecodeKind::Module)
-        };
-        match read_result {
-            Ok(Some(value)) => {
-                {
-                    let mut store = registered.modules.borrow_mut();
-                    if store.active_read_modules.is_empty() {
-                        store.read_module_cycle_fallback = false;
-                        store.read_module_dep_error = false;
-                    }
-                }
+        let (declared, cycle_fallback) =
+            try_declare_module_bytecode(ctx, name, cached.bytes(), registered, || {
                 cached.refresh_mtime(path);
-                return finish_declared_module(ctx, name, value, registered);
-            }
-            Ok(None) => {
-                let mut store = registered.modules.borrow_mut();
-                if store.active_read_modules.is_empty() {
-                    store.read_module_cycle_fallback = false;
-                    store.read_module_dep_error = false;
-                }
-            }
-            Err(()) => {
-                let (cycle_fallback, dep_error, nested) = {
-                    let mut store = registered.modules.borrow_mut();
-                    let nested = !store.active_read_modules.is_empty();
-                    let cycle = store.read_module_cycle_fallback;
-                    let dep = store.read_module_dep_error;
-                    if !nested {
-                        store.read_module_cycle_fallback = false;
-                        store.read_module_dep_error = false;
-                    }
-                    (cycle, dep, nested)
-                };
-                if cycle_fallback {
-                    if nested {
-                        return Err(rquickjs::Error::Exception);
-                    }
-                    let _ = ctx.catch();
-                    skip_cache_write = true;
-                } else if dep_error {
-                    return Err(rquickjs::Error::Exception);
-                } else {
-                    // Corrupt or incompatible `.qbc` entry failed before resolving
-                    // dependencies; discard the exception and recompile from source.
-                    let _ = ctx.catch();
-                }
-            }
+            })?;
+        if let Some(ptr) = declared {
+            return Ok(ptr);
         }
+        skip_cache_write |= cycle_fallback;
     }
 
     let filename = CString::new(name)?;
@@ -1945,5 +1983,208 @@ mod tests {
         );
         // 1 resolve call for entry `file:///miss/a.mjs` + 1 for `./dep.mjs` = 2 total.
         assert_eq!(resolve_calls.get(), 2);
+    }
+
+    struct InMemoryBytecodeLoader {
+        modules: HashMap<String, ModuleSource>,
+        bytecode: HashMap<String, Vec<u8>>,
+        bc_lookups: Rc<Cell<usize>>,
+    }
+
+    impl ModuleLoader for InMemoryBytecodeLoader {
+        fn resolve(
+            &self,
+            specifier: &str,
+            referrer: &str,
+            _host: &dyn ModuleHost,
+        ) -> Result<ResolvedModule, JsError> {
+            let resolved = super::import_meta::resolve_specifier(referrer, specifier)
+                .ok_or_else(|| JsError::generic("invalid specifier"))?;
+            if !self.modules.contains_key(&resolved) {
+                return Err(JsError::new(
+                    "Error",
+                    format!("ERR_MODULE_NOT_FOUND: {resolved}"),
+                ));
+            }
+            Ok(ResolvedModule::new(resolved))
+        }
+
+        fn load(&self, specifier: &str, _host: &dyn ModuleHost) -> Result<ModuleSource, JsError> {
+            self.modules
+                .get(specifier)
+                .cloned()
+                .ok_or_else(|| JsError::new("Error", format!("missing {specifier}")))
+        }
+
+        fn load_bytecode(&self, specifier: &str) -> Option<std::borrow::Cow<'_, [u8]>> {
+            self.bc_lookups.set(self.bc_lookups.get() + 1);
+            self.bytecode
+                .get(specifier)
+                .map(|bytes| std::borrow::Cow::Borrowed(bytes.as_slice()))
+        }
+    }
+
+    const unsafe extern "C" fn test_stub_init(
+        _ctx: *mut rquickjs::qjs::JSContext,
+        _m: *mut rquickjs::qjs::JSModuleDef,
+    ) -> std::ffi::c_int {
+        0
+    }
+
+    unsafe extern "C" fn test_stub_normalize(
+        ctx: *mut rquickjs::qjs::JSContext,
+        _base: *const std::ffi::c_char,
+        _name: *const std::ffi::c_char,
+        _opaque: *mut std::ffi::c_void,
+    ) -> *mut std::ffi::c_char {
+        // SAFETY: live QuickJS context; QuickJS frees the returned string.
+        unsafe { rquickjs::qjs::js_strdup(ctx, c"__test_stub__".as_ptr()) }
+    }
+
+    unsafe extern "C" fn test_stub_loader(
+        ctx: *mut rquickjs::qjs::JSContext,
+        name: *const std::ffi::c_char,
+        _opaque: *mut std::ffi::c_void,
+    ) -> *mut rquickjs::qjs::JSModuleDef {
+        // SAFETY: live QuickJS context and NUL-terminated module name.
+        unsafe { rquickjs::qjs::JS_NewCModule(ctx, name, Some(test_stub_init)) }
+    }
+
+    fn compile_test_module_bytecode(name: &str, src: &str) -> Vec<u8> {
+        let rt = rquickjs::Runtime::new().expect("rt");
+        let ctx = rquickjs::Context::full(&rt).expect("ctx");
+        ctx.with(|ctx| {
+            // SAFETY: live context; install stateless stub loader for compile-only imports.
+            unsafe {
+                let rt = rquickjs::qjs::JS_GetRuntime(ctx.as_raw().as_ptr());
+                rquickjs::qjs::JS_SetModuleLoaderFunc(
+                    rt,
+                    Some(test_stub_normalize),
+                    Some(test_stub_loader),
+                    std::ptr::null_mut(),
+                );
+            }
+            let c_name = std::ffi::CString::new(name).expect("cstr");
+            let flags = i32::try_from(
+                rquickjs::qjs::JS_EVAL_TYPE_MODULE
+                    | rquickjs::qjs::JS_EVAL_FLAG_STRICT
+                    | rquickjs::qjs::JS_EVAL_FLAG_COMPILE_ONLY,
+            )
+            .unwrap();
+            let mut nul = src.as_bytes().to_vec();
+            nul.push(0);
+            // SAFETY: live QuickJS context and NUL-terminated buffers.
+            let val = unsafe {
+                rquickjs::qjs::JS_Eval(
+                    ctx.as_raw().as_ptr(),
+                    nul.as_ptr().cast(),
+                    src.len() as _,
+                    c_name.as_ptr(),
+                    flags,
+                )
+            };
+            let mut size = 0_u64;
+            // SAFETY: live context and compiled module value.
+            let ptr = unsafe {
+                rquickjs::qjs::JS_WriteObject(
+                    ctx.as_raw().as_ptr(),
+                    &raw mut size,
+                    val,
+                    i32::try_from(rquickjs::qjs::JS_WRITE_OBJ_BYTECODE).unwrap(),
+                )
+            };
+            assert!(!ptr.is_null());
+            // SAFETY: `ptr` holds `size` bytes until freed below.
+            let bytes =
+                unsafe { std::slice::from_raw_parts(ptr, usize::try_from(size).unwrap()) }.to_vec();
+            // SAFETY: release owned QuickJS allocations once.
+            unsafe {
+                rquickjs::qjs::js_free(ctx.as_raw().as_ptr(), ptr.cast());
+                rquickjs::qjs::JS_FreeValue(ctx.as_raw().as_ptr(), val);
+            }
+            bytes
+        })
+    }
+
+    #[test]
+    fn in_memory_precompiled_esm_bytecode_loads_without_disk_cache_and_recovers_on_corruption() {
+        let src_a = "import { b } from './b.mjs'; globalThis.__memRes = `a:${b}`;\n";
+        let src_b = "export const b = 42;\n";
+        let bc_a = compile_test_module_bytecode("file:///mem/a.mjs", src_a);
+        let bc_b = compile_test_module_bytecode("file:///mem/b.mjs", src_b);
+
+        // Even with a disk cache directory configured, in-memory precompiled
+        // bytecode must satisfy both modules without writing any `.qbc` files.
+        {
+            let cache = ScopedBytecodeCache::new("in-memory-hit");
+            let lookups = Rc::new(Cell::new(0));
+            let loader = InMemoryBytecodeLoader {
+                modules: HashMap::from([
+                    (
+                        "file:///mem/a.mjs".to_owned(),
+                        ModuleSource::javascript(src_a),
+                    ),
+                    (
+                        "file:///mem/b.mjs".to_owned(),
+                        ModuleSource::javascript(src_b),
+                    ),
+                ]),
+                bytecode: HashMap::from([
+                    ("file:///mem/a.mjs".to_owned(), bc_a),
+                    ("file:///mem/b.mjs".to_owned(), bc_b),
+                ]),
+                bc_lookups: Rc::clone(&lookups),
+            };
+            let mut core = RuntimeCore::new().expect("runtime");
+            core.set_module_loader(Rc::new(loader)).expect("loader");
+            let before_eval = cache.qbc_files();
+            let id = core
+                .evaluate_host_module("file:///mem/a.mjs")
+                .expect("eval entry");
+            assert_eq!(core.module_status(id).unwrap(), ModuleStatus::Evaluated);
+            assert_eq!(cache.qbc_files(), before_eval);
+            assert_eq!(
+                core.evaluate("globalThis.__memRes").unwrap(),
+                OpValue::Text("a:42".to_owned())
+            );
+            assert_eq!(lookups.get(), 2);
+        }
+
+        let _lock = BC_CACHE_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        set_bytecode_cache_dir(None);
+        let loader_corrupt = InMemoryBytecodeLoader {
+            modules: HashMap::from([
+                (
+                    "file:///mem/a.mjs".to_owned(),
+                    ModuleSource::javascript(src_a),
+                ),
+                (
+                    "file:///mem/b.mjs".to_owned(),
+                    ModuleSource::javascript(src_b),
+                ),
+            ]),
+            bytecode: HashMap::from([
+                ("file:///mem/a.mjs".to_owned(), b"corrupt-bc".to_vec()),
+                (
+                    "file:///mem/b.mjs".to_owned(),
+                    vec![29, 0xff, 0xff, 0xff, 0xff, 0x00, 0x01],
+                ),
+            ]),
+            bc_lookups: Rc::new(Cell::new(0)),
+        };
+        let mut core2 = RuntimeCore::new().expect("runtime");
+        core2
+            .set_module_loader(Rc::new(loader_corrupt))
+            .expect("loader");
+        let id2 = core2
+            .evaluate_host_module("file:///mem/a.mjs")
+            .expect("eval corrupt fallback");
+        assert_eq!(core2.module_status(id2).unwrap(), ModuleStatus::Evaluated);
+        assert_eq!(
+            core2.evaluate("globalThis.__memRes").unwrap(),
+            OpValue::Text("a:42".to_owned())
+        );
     }
 }

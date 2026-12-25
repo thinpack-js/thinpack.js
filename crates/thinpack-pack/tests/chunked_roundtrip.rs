@@ -344,6 +344,7 @@ fn fixture_manifest() -> Manifest {
             length: u32::try_from(SECOND_CHUNK_LENGTH).expect("fixture length fits in u32"),
         }],
         symlinks: Vec::new(),
+        bytecode: Vec::new(),
         bytecode_cache: true,
     }
 }

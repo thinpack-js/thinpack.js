@@ -60,6 +60,7 @@ pub(crate) fn pack_command(mut options: PackOptions) -> Result<()> {
         }
     }
     let compression = options.compression();
+    let precompile = options.should_precompile();
     // Consume `analyzed.analysis` by value so its `contents` and `stripped`
     // buffers drop before Brotli compression runs in `bundle::write`.
     let bundle = bundle::build(
@@ -73,6 +74,7 @@ pub(crate) fn pack_command(mut options: PackOptions) -> Result<()> {
         options.common.strict,
         compression,
         options.bytecode_cache,
+        precompile,
     )
     .map_err(with_analysis_error_hint)?;
     let (payload_len, total) = bundle::write(

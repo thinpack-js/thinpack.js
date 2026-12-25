@@ -29,6 +29,7 @@ struct RawConfig {
     include: Option<Vec<PathBuf>>,
     assets: Option<BTreeMap<String, String>>,
     bytecode_cache: Option<bool>,
+    precompile: Option<bool>,
 }
 
 #[derive(Debug)]
@@ -238,9 +239,12 @@ pub(crate) fn apply_pack_config(options: &mut PackOptions, config: &LoadedConfig
     }
     options.compression = options.compression.or(raw.compression);
     if let Some(bc) = raw.bytecode_cache
-        && !options.no_bytecode_cache
+        && !options.bytecode_cache_explicit
     {
         options.bytecode_cache = bc;
+    }
+    if options.precompile.is_none() {
+        options.precompile = raw.precompile;
     }
     if let Some(includes) = &raw.include {
         options
@@ -466,7 +470,7 @@ mod tests {
         let valid = r#"{"entry":"src/cli.js","output":"dist/cfg","root":".","compression":"max",
             "strict":true,"conditions":["workerd"],"with":["fs","os"],"without":["http2"],
             "allowMissing":["optional-pkg"],"include":["assets/*.json"],
-            "assets":{"a":"a.txt","b":"b.txt"},"bytecodeCache":false}"#;
+            "assets":{"a":"a.txt","b":"b.txt"},"bytecodeCache":false,"precompile":true}"#;
         put(&cfg, valid);
         let dirs = discovery_directories(Some(&r.join("src/cli.js")), None, &r).unwrap();
         let pos = |p: &Path| dirs.iter().position(|d| *d == normalize(p));
@@ -504,7 +508,22 @@ mod tests {
         assert_eq!(pack.common.entry.as_deref(), Some(Path::new("from-cli.js")));
         assert_eq!(pack.output.as_deref(), Some(Path::new("cli-out")));
         assert_eq!(pack.compression, Some(CompressionLevel::Fast));
-        assert!(pack.common.strict && !pack.bytecode_cache && pack.include.len() == 2);
+        assert!(
+            pack.common.strict
+                && !pack.bytecode_cache
+                && pack.precompile == Some(true)
+                && pack.include.len() == 2
+        );
+
+        // Explicit CLI `--bytecode-cache` overrides `"bytecodeCache": false` in config.
+        let mut cli_override = PackOptions {
+            bytecode_cache: true,
+            bytecode_cache_explicit: true,
+            precompile: Some(false),
+            ..Default::default()
+        };
+        apply_pack_config(&mut cli_override, &loaded);
+        assert!(cli_override.bytecode_cache && cli_override.precompile == Some(false));
         assert!(
             pack.common.conditions == ["custom", "workerd"] && pack.common.with == ["fs", "http2"]
         );

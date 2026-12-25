@@ -443,6 +443,37 @@ fn verify_esm_cache_disabled(
             "manifest bytecode_cache=false created bytecode cache during ESM run".to_owned(),
         );
     }
+
+    // 6. Explicit `THINPACK_BC_CACHE_DIR` still warms a `manifest.bytecode_cache = false`
+    //    binary cleanly without touching `THINPACK_CACHE/bytecode`.
+    let explicit_bc = root.join("esm-disabled-explicit-bc-dir");
+    fs::create_dir_all(&explicit_bc)
+        .map_err(|error| format!("cannot create {}: {error}", explicit_bc.display()))?;
+    let mut explicit_warm = Command::new(env!("CARGO_BIN_EXE_thinpack-rt"));
+    explicit_warm
+        .arg("--warm-cache")
+        .arg(disabled_binary)
+        .current_dir(root)
+        .env("THINPACK_CACHE", &disabled_cache)
+        .env("THINPACK_BC_CACHE_DIR", &explicit_bc)
+        .env_remove("THINPACK_NO_BC_CACHE")
+        .stdin(Stdio::null());
+    if let Outcome::Failed(report) =
+        run_command(explicit_warm, None, Some("warmed 9 modules"), None)
+    {
+        return Err(format!(
+            "explicit THINPACK_BC_CACHE_DIR warm failed:\n{report}"
+        ));
+    }
+    if qbc_stamps(&explicit_bc)?.len() < 8 {
+        return Err("explicit THINPACK_BC_CACHE_DIR warm did not populate .qbc files".to_owned());
+    }
+    if disabled_cache.join("bytecode").exists() {
+        return Err(
+            "explicit THINPACK_BC_CACHE_DIR warm unexpectedly created THINPACK_CACHE/bytecode"
+                .to_owned(),
+        );
+    }
     Ok(())
 }
 

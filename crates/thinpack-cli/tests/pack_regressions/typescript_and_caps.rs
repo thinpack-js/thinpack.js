@@ -889,7 +889,7 @@ fn pack_accepts_no_bytecode_cache_flag() {
     let default_manifest = thinpack_pack::read_manifest_from_executable(&default_output)
         .expect("read default manifest")
         .expect("default packed payload");
-    assert!(default_manifest.bytecode_cache);
+    assert!(!default_manifest.bytecode_cache);
 
     let output = directory.path().join("packed-app");
     let output_arg = output.to_str().expect("output path is UTF-8");
@@ -908,6 +908,24 @@ fn pack_accepts_no_bytecode_cache_flag() {
         .expect("read no-bytecode-cache manifest")
         .expect("no-bytecode-cache packed payload");
     assert!(!manifest.bytecode_cache);
+
+    let enabled_output = directory.path().join("packed-enabled");
+    let enabled_output_arg = enabled_output.to_str().expect("output path is UTF-8");
+    let packed_enabled = run_pack(
+        cli,
+        directory.path(),
+        &entry,
+        &["--bytecode-cache", "--output", enabled_output_arg],
+    );
+    assert!(
+        packed_enabled.status.success(),
+        "pack --bytecode-cache failed:\n{}",
+        String::from_utf8_lossy(&packed_enabled.stderr)
+    );
+    let enabled_manifest = thinpack_pack::read_manifest_from_executable(&enabled_output)
+        .expect("read bytecode-cache manifest")
+        .expect("bytecode-cache packed payload");
+    assert!(enabled_manifest.bytecode_cache);
 }
 
 fn executable_compression(path: &Path) -> u8 {

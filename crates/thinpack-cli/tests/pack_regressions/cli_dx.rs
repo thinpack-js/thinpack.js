@@ -275,7 +275,9 @@ fn pack_and_run_honor_thinpack_json_package_json_and_cli_overrides() {
     h.ok(&proj, "pack");
     let pack = read_pack(&proj.join("dist/from-pkg"));
     assert!(
-        !pack.manifest.bytecode_cache && pack.asset("msg").as_deref() == Some(&b"from-config"[..])
+        !pack.manifest.bytecode_cache
+            && pack.manifest.bytecode.is_empty()
+            && pack.asset("msg").as_deref() == Some(&b"from-config"[..])
     );
     assert!(
         pack.manifest
@@ -287,9 +289,16 @@ fn pack_and_run_honor_thinpack_json_package_json_and_cli_overrides() {
     // 2. `thinpack.json` beats `package.json#thinpack`, and CLI overrides config.
     let tp = r#"{"entry":"src/cli.js","output":"dist/from-tp","allowMissing":["missing-optional-pkg"],"assets":{"msg":"data/sea.txt"}}"#;
     put(&proj.join("thinpack.json"), tp);
-    h.ok(&proj, "pack -o dist/from-cli --asset msg=data/override.txt");
+    h.ok(
+        &proj,
+        "pack -o dist/from-cli --bytecode-cache --asset msg=data/override.txt",
+    );
     let pack = read_pack(&proj.join("dist/from-cli"));
-    assert!(pack.manifest.bytecode_cache && pack.asset("msg").as_deref() == Some(&b"from-cli"[..]));
+    assert!(
+        pack.manifest.bytecode_cache
+            && !pack.manifest.bytecode.is_empty()
+            && pack.asset("msg").as_deref() == Some(&b"from-cli"[..])
+    );
 
     // 3. `--no-config` ignores config; `--config <path>` validates unknown fields strictly.
     let no_cfg = "pack src/cli.js --no-config --list-capabilities";

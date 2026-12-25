@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, VecDeque};
 use std::fmt::{self, Write as _};
@@ -5,6 +6,8 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use rustc_hash::FxHashMap;
+#[cfg(feature = "esm-hooks")]
+use rustc_hash::FxHashSet;
 use thinpack_core::{BuiltinSources, file_url, js_string_literal, path_from_url};
 use thinpack_engine::{JsError, ModuleHost, ModuleLoader, ModuleSource, ResolvedModule};
 use thinpack_resolve::{FileSystem, Format};
@@ -178,6 +181,8 @@ pub struct EsmLoader {
     #[cfg(feature = "esm-hooks")]
     hook_loads: RefCell<FxHashMap<String, HookLoad>>,
     #[cfg(feature = "esm-hooks")]
+    hook_loaded: RefCell<FxHashSet<String>>,
+    #[cfg(feature = "esm-hooks")]
     hook_attributes: RefCell<FxHashMap<String, String>>,
     #[cfg(feature = "esm-hooks")]
     hook_factory: RefCell<Option<HookRuntimeFactory>>,
@@ -216,6 +221,8 @@ impl EsmLoader {
             cjs_sources: RefCell::new(CjsSourceCache::default()),
             #[cfg(feature = "esm-hooks")]
             hook_loads: RefCell::new(FxHashMap::default()),
+            #[cfg(feature = "esm-hooks")]
+            hook_loaded: RefCell::new(FxHashSet::default()),
             #[cfg(feature = "esm-hooks")]
             hook_attributes: RefCell::new(FxHashMap::default()),
             #[cfg(feature = "esm-hooks")]
@@ -432,6 +439,9 @@ impl EsmLoader {
             .unwrap_or_default();
         #[cfg(feature = "esm-hooks")]
         if let Some(hook_load) = self.hook_loads.borrow_mut().remove(url.as_str()) {
+            self.hook_loaded
+                .borrow_mut()
+                .insert(url.as_str().to_owned());
             return self.load_from_hook(url, hook_load, names);
         }
 
@@ -441,6 +451,9 @@ impl EsmLoader {
             let resolved_format = self.resolved_format(url);
             let format =
                 default_format(&self.fs, &self.builtins, url, resolved_format).unwrap_or("");
+            self.hook_loaded
+                .borrow_mut()
+                .insert(url.as_str().to_owned());
             return self
                 .async_load(url.as_str(), format, &attributes, &conditions)
                 .map_err(JsError::from)
@@ -614,6 +627,26 @@ impl ModuleLoader for EsmLoader {
     fn load(&self, specifier: &str, host: &dyn ModuleHost) -> Result<ModuleSource, JsError> {
         let url = Url::parse(specifier).map_err(|error| JsError::generic(error.to_string()))?;
         self.load_resolved(&url, host)
+    }
+
+    fn load_bytecode(&self, specifier: &str) -> Option<Cow<'_, [u8]>> {
+        #[cfg(feature = "esm-hooks")]
+        if self.async_active() || self.hook_loaded.borrow().contains(specifier) {
+            return None;
+        }
+        if !specifier.starts_with("file:") {
+            return None;
+        }
+        let url = Url::parse(specifier).ok()?;
+        // Precompiled ESM bytecode bakes the canonical `file:///__thinpack__/...`
+        // module name; query/fragment variants must compile from source so each
+        // URL keeps its distinct module identity and stack frame name.
+        if url.query().is_some() || url.fragment().is_some() || url.host().is_some() {
+            return None;
+        }
+        let path = path_from_url(&url)?;
+        self.fs
+            .read_bytecode(&path, thinpack_vfs::BytecodeKind::Module)
     }
 
     fn begin_sync_require(&self) {

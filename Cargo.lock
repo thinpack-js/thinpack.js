@@ -3281,6 +3281,7 @@ dependencies = [
  "libc",
  "object",
  "rayon",
+ "rquickjs",
  "same-file",
  "serde",
  "serde_json",

@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use crate::error::JsError;
 
 /// Format of a module source returned by a [`ModuleLoader`].
@@ -135,6 +137,14 @@ pub trait ModuleLoader {
     /// Returns a [`JsError`] when loading fails; it is thrown as a
     /// JavaScript exception during loading.
     fn load(&self, specifier: &str, host: &dyn ModuleHost) -> Result<ModuleSource, JsError>;
+
+    /// Returns precompiled `QuickJS` ES module bytecode for an already resolved
+    /// `specifier`, when available (for example from an in-memory packed payload).
+    ///
+    /// Loaders that do not supply precompiled bytecode keep the default `None`.
+    fn load_bytecode(&self, _specifier: &str) -> Option<Cow<'_, [u8]>> {
+        None
+    }
 
     /// Notifies the loader that synchronous `require(esm)` evaluation is starting.
     ///

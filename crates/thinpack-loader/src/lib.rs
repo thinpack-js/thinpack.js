@@ -146,6 +146,20 @@ impl ModuleFs {
         }
     }
 
+    /// Returns precompiled `QuickJS` bytecode embedded in the packed payload for
+    /// `path`, when available.
+    #[must_use]
+    pub fn read_bytecode(
+        &self,
+        path: &Path,
+        kind: thinpack_vfs::BytecodeKind,
+    ) -> Option<Cow<'_, [u8]>> {
+        let Self::Packed(vfs) = self else {
+            return None;
+        };
+        read_vfs_bytecode(vfs, path, kind)
+    }
+
     /// Renders a resolved module path the way JS names it.
     ///
     /// Payload paths are POSIX paths rooted at `/__thinpack__` on every platform,
@@ -173,6 +187,23 @@ fn posix_separators(path: String) -> String {
 #[cfg(not(windows))]
 const fn posix_separators(path: String) -> String {
     path
+}
+
+pub(crate) fn read_vfs_bytecode<'a>(
+    vfs: &'a Vfs,
+    path: &Path,
+    kind: thinpack_vfs::BytecodeKind,
+) -> Option<Cow<'a, [u8]>> {
+    if !path.starts_with(thinpack_vfs::ROOT) {
+        return None;
+    }
+    let text = path.to_str()?;
+    #[cfg(windows)]
+    if text.contains('\\') {
+        let normalized = text.replace('\\', "/");
+        return vfs.read_bytecode(&normalized, kind);
+    }
+    vfs.read_bytecode(text, kind)
 }
 
 /// The engine name and wrapped source the warm-cache command precompiles for a

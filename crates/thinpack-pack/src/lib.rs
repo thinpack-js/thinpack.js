@@ -79,7 +79,8 @@ fn check_chunked_blob_len_u64(length: u64) -> Result<(), Error> {
 ///
 /// Level 2 added support for chunked Brotli payloads; level 3 requires payload
 /// format version 8 (`/__thinpack__` VFS root and manifest flags); level 4 adds
-/// optional VFS symlink records (`MANIFEST_FLAG_SYMLINKS`).
+/// optional VFS symlink records (`MANIFEST_FLAG_SYMLINKS`) and precompiled
+/// `QuickJS` bytecode records (`MANIFEST_FLAG_BYTECODE`).
 pub const TEMPLATE_API: &str = "4";
 
 pub const TRAILER_LEN: usize = 24;
@@ -188,6 +189,35 @@ pub struct SymlinkRecord {
     pub target: String,
 }
 
+/// Kind of precompiled `QuickJS` bytecode recorded in a payload [`BytecodeRecord`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum BytecodeKind {
+    /// Classic wrapped `CommonJS` factory script (`JS_TAG_FUNCTION_BYTECODE`).
+    Script = 0,
+    /// ECMAScript module (`JS_TAG_MODULE`).
+    Module = 1,
+}
+
+impl BytecodeKind {
+    fn from_byte(byte: u8) -> Result<Self, Error> {
+        match byte {
+            0 => Ok(Self::Script),
+            1 => Ok(Self::Module),
+            other => Err(Error::Invalid(format!("unknown bytecode kind {other}"))),
+        }
+    }
+}
+
+/// Precompiled `QuickJS` bytecode stored in the payload blob for a packed file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BytecodeRecord {
+    pub path: String,
+    pub kind: BytecodeKind,
+    pub offset: u64,
+    pub length: u32,
+}
+
 /// The template's JavaScript engine. One definition for the payload header, the
 /// CLI, xtask and the generated build wiring.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -251,7 +281,10 @@ pub struct Template {
 const MANIFEST_FLAG_BYTECODE_CACHE: u8 = 1 << 0;
 /// Manifest flag bit indicating that a symlink table follows the flags byte.
 const MANIFEST_FLAG_SYMLINKS: u8 = 1 << 1;
-const MANIFEST_KNOWN_FLAGS: u8 = MANIFEST_FLAG_BYTECODE_CACHE | MANIFEST_FLAG_SYMLINKS;
+/// Manifest flag bit indicating that a precompiled bytecode table follows.
+const MANIFEST_FLAG_BYTECODE: u8 = 1 << 2;
+const MANIFEST_KNOWN_FLAGS: u8 =
+    MANIFEST_FLAG_BYTECODE_CACHE | MANIFEST_FLAG_SYMLINKS | MANIFEST_FLAG_BYTECODE;
 
 #[derive(Clone, Debug)]
 pub struct Manifest {
@@ -265,6 +298,8 @@ pub struct Manifest {
     pub assets: Vec<AssetRecord>,
     /// Virtual symbolic links resolved by the VFS at run time.
     pub symlinks: Vec<SymlinkRecord>,
+    /// Precompiled `QuickJS` bytecode records embedded in the payload blob.
+    pub bytecode: Vec<BytecodeRecord>,
     /// Whether packed executables enable on-disk `.qbc` bytecode caching by default.
     pub bytecode_cache: bool,
 }
@@ -276,6 +311,7 @@ const MIN_FILE_RECORD_BYTES: usize = MIN_STRING_BYTES + 8 + 4;
 const MIN_FORMAT_RECORD_BYTES: usize = MIN_STRING_BYTES * 2;
 const MIN_ASSET_RECORD_BYTES: usize = MIN_STRING_BYTES + 8 + 4;
 const MIN_SYMLINK_RECORD_BYTES: usize = MIN_STRING_BYTES * 2;
+const MIN_BYTECODE_RECORD_BYTES: usize = MIN_STRING_BYTES + 1 + 8 + 4;
 
 impl Manifest {
     #[cfg(feature = "encode")]
@@ -313,6 +349,12 @@ impl Manifest {
             total += 4;
             for symlink in &self.symlinks {
                 total += 2 + symlink.path.len() + 2 + symlink.target.len();
+            }
+        }
+        if !self.bytecode.is_empty() {
+            total += 4;
+            for record in &self.bytecode {
+                total += 2 + record.path.len() + 1 + 8 + 4;
             }
         }
         total
@@ -361,12 +403,24 @@ impl Manifest {
         if !self.symlinks.is_empty() {
             flags |= MANIFEST_FLAG_SYMLINKS;
         }
+        if !self.bytecode.is_empty() {
+            flags |= MANIFEST_FLAG_BYTECODE;
+        }
         bytes.push(flags);
         if !self.symlinks.is_empty() {
             push_count(&mut bytes, self.symlinks.len(), "symlinks")?;
             for symlink in &self.symlinks {
                 push_string(&mut bytes, &symlink.path)?;
                 push_string(&mut bytes, &symlink.target)?;
+            }
+        }
+        if !self.bytecode.is_empty() {
+            push_count(&mut bytes, self.bytecode.len(), "bytecode")?;
+            for record in &self.bytecode {
+                push_string(&mut bytes, &record.path)?;
+                bytes.push(record.kind as u8);
+                bytes.extend_from_slice(&record.offset.to_le_bytes());
+                bytes.extend_from_slice(&record.length.to_le_bytes());
             }
         }
         Ok(bytes)
@@ -444,17 +498,12 @@ impl Manifest {
         }
         let bytecode_cache = (flags & MANIFEST_FLAG_BYTECODE_CACHE) != 0;
         let symlinks = if (flags & MANIFEST_FLAG_SYMLINKS) != 0 {
-            let symlink_count = reader.u32()? as usize;
-            let mut symlinks = Vec::with_capacity(
-                symlink_count.min(reader.remaining() / MIN_SYMLINK_RECORD_BYTES),
-            );
-            for _ in 0..symlink_count {
-                symlinks.push(SymlinkRecord {
-                    path: reader.string()?,
-                    target: reader.string()?,
-                });
-            }
-            symlinks
+            decode_symlinks(&mut reader)?
+        } else {
+            Vec::new()
+        };
+        let bytecode = if (flags & MANIFEST_FLAG_BYTECODE) != 0 {
+            decode_bytecode(&mut reader)?
         } else {
             Vec::new()
         };
@@ -471,9 +520,38 @@ impl Manifest {
             formats,
             assets,
             symlinks,
+            bytecode,
             bytecode_cache,
         })
     }
+}
+
+fn decode_symlinks(reader: &mut Reader<'_>) -> Result<Vec<SymlinkRecord>, Error> {
+    let symlink_count = reader.u32()? as usize;
+    let mut symlinks =
+        Vec::with_capacity(symlink_count.min(reader.remaining() / MIN_SYMLINK_RECORD_BYTES));
+    for _ in 0..symlink_count {
+        symlinks.push(SymlinkRecord {
+            path: reader.string()?,
+            target: reader.string()?,
+        });
+    }
+    Ok(symlinks)
+}
+
+fn decode_bytecode(reader: &mut Reader<'_>) -> Result<Vec<BytecodeRecord>, Error> {
+    let bytecode_count = reader.u32()? as usize;
+    let mut bytecode =
+        Vec::with_capacity(bytecode_count.min(reader.remaining() / MIN_BYTECODE_RECORD_BYTES));
+    for _ in 0..bytecode_count {
+        bytecode.push(BytecodeRecord {
+            path: reader.string()?,
+            kind: BytecodeKind::from_byte(reader.byte()?)?,
+            offset: reader.u64()?,
+            length: reader.u32()?,
+        });
+    }
+    Ok(bytecode)
 }
 
 #[derive(Debug)]
@@ -524,6 +602,11 @@ impl Pack {
     #[must_use]
     pub fn slice_of(&self, file: &FileRecord) -> Option<Cow<'_, [u8]>> {
         self.slice(file.offset, file.length)
+    }
+
+    #[must_use]
+    pub fn bytecode_slice(&self, record: &BytecodeRecord) -> Option<Cow<'_, [u8]>> {
+        self.slice(record.offset, record.length)
     }
 
     #[must_use]
@@ -1325,6 +1408,7 @@ mod tests {
                 length: 5,
             }],
             symlinks: Vec::new(),
+            bytecode: Vec::new(),
             bytecode_cache: true,
         }
     }
@@ -1375,10 +1459,61 @@ mod tests {
         assert!(decoded.bytecode_cache);
 
         // Corrupted symlink count must be rejected without OOM.
-        let mut truncated = without_symlinks;
+        let mut truncated = without_symlinks.clone();
         *truncated.last_mut().unwrap() = MANIFEST_FLAG_BYTECODE_CACHE | MANIFEST_FLAG_SYMLINKS;
         truncated.extend_from_slice(&u32::MAX.to_le_bytes());
         assert!(Manifest::decode(&truncated).is_err());
+
+        // Bytecode table roundtrips both alone and alongside symlinks, and stays OOM-safe.
+        let mut with_bytecode = with_symlinks;
+        with_bytecode.bytecode = vec![
+            BytecodeRecord {
+                path: "/__thinpack__/main.js".to_owned(),
+                kind: BytecodeKind::Script,
+                offset: 0,
+                length: 4,
+            },
+            BytecodeRecord {
+                path: "/__thinpack__/esm.mjs".to_owned(),
+                kind: BytecodeKind::Module,
+                offset: 4,
+                length: 2,
+            },
+        ];
+        let encoded = with_bytecode.encode().unwrap();
+        let decoded = Manifest::decode(&encoded).unwrap();
+        assert_eq!(decoded.bytecode, with_bytecode.bytecode);
+        assert_eq!(decoded.symlinks, with_bytecode.symlinks);
+
+        let mut bc_only = self::manifest();
+        bc_only.bytecode = vec![BytecodeRecord {
+            path: "/__thinpack__/main.js".to_owned(),
+            kind: BytecodeKind::Script,
+            offset: 0,
+            length: 4,
+        }];
+        let payload = assemble(&bc_only, b"main{}hello", Compression::None).unwrap();
+        let pack = Pack::read(&payload).unwrap();
+        assert_eq!(pack.manifest.bytecode, bc_only.bytecode);
+        assert_eq!(
+            pack.bytecode_slice(&pack.manifest.bytecode[0]),
+            Some(Cow::Borrowed(&b"main"[..]))
+        );
+
+        let mut truncated_bc = without_symlinks;
+        *truncated_bc.last_mut().unwrap() = MANIFEST_FLAG_BYTECODE_CACHE | MANIFEST_FLAG_BYTECODE;
+        truncated_bc.extend_from_slice(&u32::MAX.to_le_bytes());
+        assert!(Manifest::decode(&truncated_bc).is_err());
+
+        let mut bad_kind = bc_only.encode().unwrap();
+        // Flip the single BytecodeKind byte inside the first bytecode record.
+        let kind_index = bad_kind.len() - 13;
+        assert_eq!(bad_kind[kind_index], BytecodeKind::Script as u8);
+        bad_kind[kind_index] = 99;
+        let err = Manifest::decode(&bad_kind)
+            .expect_err("unknown bytecode kind must fail")
+            .to_string();
+        assert!(err.contains("unknown bytecode kind 99"), "{err}");
     }
 
     #[cfg(feature = "encode")]
