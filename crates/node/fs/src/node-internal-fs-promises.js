@@ -1638,11 +1638,25 @@ async function* _watch(filename, options = kEmptyObject) {
   }
   validateObject(options, 'options');
 
+  const path = getValidatedPath(filename);
+
   if (options.recursive != null) {
     validateBoolean(options.recursive, 'options.recursive');
   }
+  if (options.persistent != null) {
+    validateBoolean(options.persistent, 'options.persistent');
+  }
+  if (options.signal != null) {
+    validateAbortSignal(options.signal, 'options.signal');
+  }
+  if (options.throwIfNoEntry != null) {
+    validateBoolean(options.throwIfNoEntry, 'options.throwIfNoEntry');
+  }
+  if (options.encoding != null && typeof options.encoding !== 'string') {
+    throw new ERR_INVALID_ARG_VALUE('options.encoding', options.encoding);
+  }
 
-  yield* lazyLoadWatchers().watch(filename, options);
+  yield* lazyLoadWatchers().watch(path, options);
 }
 
 const lazyGlob = getLazy(() => require('node:thinpack/internal/fs/glob').Glob);

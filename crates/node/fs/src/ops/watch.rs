@@ -1,5 +1,5 @@
 use std::cell::RefCell;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
 
 use rustc_hash::FxHashMap;
@@ -52,11 +52,38 @@ pub(super) fn op_fs_watch_start(
     Ok(id)
 }
 
+fn normalize_watch_root(path: &str) -> (PathBuf, Option<PathBuf>) {
+    let raw = Path::new(path);
+    let absolute = if raw.is_absolute() {
+        raw.to_path_buf()
+    } else {
+        std::env::current_dir().map_or_else(|_| raw.to_path_buf(), |cwd| cwd.join(raw))
+    };
+    // Strip `.` segments without lexically collapsing `..` across potential symlinks.
+    let mut watch_root = PathBuf::new();
+    for component in absolute.components() {
+        if !matches!(component, Component::CurDir) {
+            watch_root.push(component.as_os_str());
+        }
+    }
+    if watch_root.as_os_str().is_empty() {
+        watch_root = absolute;
+    }
+    let canonical_root = std::fs::canonicalize(raw)
+        .ok()
+        .filter(|canonical| canonical != &watch_root);
+    (watch_root, canonical_root)
+}
+
 fn start_watch(path: &str, recursive: bool) -> Result<Watch, JsErrorBox> {
     use notify::Watcher as _;
 
+    if path.is_empty() {
+        return Err(errno_error(UV_ENOENT));
+    }
+
     let (tx, rx) = mpsc::unbounded_channel();
-    let watch_root = Path::new(path).to_path_buf();
+    let (watch_root, canonical_root) = normalize_watch_root(path);
     let callback_root = watch_root.clone();
     let watched_name = watch_root
         .file_name()
@@ -69,8 +96,14 @@ fn start_watch(path: &str, recursive: bool) -> Result<Watch, JsErrorBox> {
         let Some(kind) = event_kind(event.kind) else {
             return;
         };
-        let payload =
-            encode_event_batch(kind, &event.paths, &callback_root, recursive, &watched_name);
+        let payload = encode_event_batch(
+            kind,
+            &event.paths,
+            &callback_root,
+            canonical_root.as_deref(),
+            recursive,
+            &watched_name,
+        );
         if !payload.is_empty() {
             let _ = tx.send(payload);
         }
@@ -90,12 +123,24 @@ fn start_watch(path: &str, recursive: bool) -> Result<Watch, JsErrorBox> {
     })
 }
 
-fn event_name<'a>(changed: &'a Path, watch_root: &Path, recursive: bool) -> Option<&'a Path> {
-    if recursive
-        && let Ok(relative) = changed.strip_prefix(watch_root)
-        && !relative.as_os_str().is_empty()
-    {
-        return Some(relative);
+fn event_name<'a>(
+    changed: &'a Path,
+    watch_root: &Path,
+    canonical_root: Option<&Path>,
+    recursive: bool,
+) -> Option<&'a Path> {
+    if recursive {
+        if let Ok(relative) = changed.strip_prefix(watch_root)
+            && !relative.as_os_str().is_empty()
+        {
+            return Some(relative);
+        }
+        if let Some(canonical) = canonical_root
+            && let Ok(relative) = changed.strip_prefix(canonical)
+            && !relative.as_os_str().is_empty()
+        {
+            return Some(relative);
+        }
     }
     changed.file_name().map(Path::new)
 }
@@ -104,12 +149,13 @@ fn encode_event_batch(
     kind: &str,
     paths: &[PathBuf],
     watch_root: &Path,
+    canonical_root: Option<&Path>,
     recursive: bool,
     watched_name: &str,
 ) -> String {
     let mut payload = String::new();
     for changed in paths {
-        let Some(name) = event_name(changed, watch_root, recursive) else {
+        let Some(name) = event_name(changed, watch_root, canonical_root, recursive) else {
             continue;
         };
         if !payload.is_empty() {
@@ -223,21 +269,26 @@ mod tests {
                     PathBuf::from("/tmp/root/b.txt")
                 ],
                 &root,
+                None,
                 false,
                 "root"
             ),
             "rename\0a.txt\0rename\0b.txt"
         );
         assert_eq!(
-            encode_event_batch("change", &[], &root, false, "watched"),
+            encode_event_batch("change", &[], &root, None, false, "watched"),
             "change\0watched"
         );
-        assert_eq!(encode_event_batch("change", &[], &root, false, ""), "");
+        assert_eq!(
+            encode_event_batch("change", &[], &root, None, false, ""),
+            ""
+        );
     }
 
     #[test]
     fn encode_event_batch_keeps_relative_paths_for_recursive_watches() {
         let root = PathBuf::from("/tmp/root");
+        let canonical = PathBuf::from("/private/tmp/root");
         assert_eq!(
             encode_event_batch(
                 "rename",
@@ -246,15 +297,56 @@ mod tests {
                     PathBuf::from("/tmp/root/renamed/file.txt")
                 ],
                 &root,
+                Some(&canonical),
                 true,
                 "root"
             ),
             "rename\0sub/file.txt\0rename\0renamed/file.txt"
         );
         assert_eq!(
-            encode_event_batch("rename", &[PathBuf::from("/tmp/root")], &root, true, "root"),
+            encode_event_batch(
+                "change",
+                &[PathBuf::from("/private/tmp/root/a/b.txt")],
+                &root,
+                Some(&canonical),
+                true,
+                "root"
+            ),
+            "change\0a/b.txt"
+        );
+        assert_eq!(
+            encode_event_batch(
+                "rename",
+                &[PathBuf::from("/tmp/root")],
+                &root,
+                None,
+                true,
+                "root"
+            ),
             "rename\0root"
         );
+
+        let (resolved, _) = super::normalize_watch_root(".");
+        assert!(resolved.is_absolute());
+        assert_eq!(
+            encode_event_batch(
+                "change",
+                &[resolved.join("nested").join("leaf.txt")],
+                &resolved,
+                None,
+                true,
+                "root"
+            ),
+            "change\0nested/leaf.txt"
+        );
+    }
+
+    #[test]
+    fn start_watch_rejects_empty_path() {
+        let err = start_watch("", false)
+            .err()
+            .expect("empty path must fail with ENOENT");
+        assert_eq!(err.get_message(), UV_ENOENT.to_string());
     }
 
     #[test]

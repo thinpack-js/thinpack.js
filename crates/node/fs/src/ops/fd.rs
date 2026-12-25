@@ -2,6 +2,7 @@ use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
+use std::marker::PhantomData;
 use std::mem::ManuallyDrop;
 use std::ops::Deref;
 #[cfg(unix)]
@@ -124,11 +125,27 @@ impl Deref for HostFile {
     }
 }
 
+enum CloseWatch {
+    /// Another async op still holds an `Arc<HostFile>`; closing happens on its drop.
+    File(Weak<HostFile>),
+    /// `op_fs_close_async` is closing the `HostFile` on the blocking pool.
+    Pending(Weak<()>),
+}
+
+impl CloseWatch {
+    fn is_alive(&self) -> bool {
+        match self {
+            Self::File(weak) => weak.strong_count() > 0,
+            Self::Pending(weak) => weak.strong_count() > 0,
+        }
+    }
+}
+
 enum FdEntry {
     Open(Arc<HostFile>),
-    /// Descriptor closed by JS while a worker thread still holds an `Arc<HostFile>`.
+    /// Descriptor closed by JS while a worker thread still owns or is closing the `HostFile`.
     /// Prevents double-close or reuse of the underlying OS fd until the worker finishes.
-    Closing(Weak<HostFile>),
+    Closing(CloseWatch),
 }
 
 /// Per-isolate table of `Arc<HostFile>` descriptors opened through `node:fs`.
@@ -144,6 +161,13 @@ pub(crate) struct FdTable {
 
 enum RemoveResult {
     CloseNow(HostFile),
+    Deferred,
+    AlreadyClosing,
+    Untracked,
+}
+
+enum AsyncCloseResult {
+    CloseOnPool(HostFile, Arc<()>),
     Deferred,
     AlreadyClosing,
     Untracked,
@@ -167,7 +191,7 @@ impl FdTable {
         }
         let mut entries = self.entries.borrow_mut();
         match entries.get(&fd) {
-            Some(FdEntry::Closing(weak)) if weak.strong_count() > 0 => true,
+            Some(FdEntry::Closing(watch)) if watch.is_alive() => true,
             Some(FdEntry::Closing(_)) => {
                 entries.remove(&fd);
                 self.closing_entries
@@ -182,7 +206,7 @@ impl FdTable {
         let mut entries = self.entries.borrow_mut();
         match entries.get(&fd) {
             Some(FdEntry::Open(file)) => Ok(Some(Arc::clone(file))),
-            Some(FdEntry::Closing(weak)) if weak.strong_count() > 0 => Err(errno_error(UV_EBADF)),
+            Some(FdEntry::Closing(watch)) if watch.is_alive() => Err(errno_error(UV_EBADF)),
             Some(FdEntry::Closing(_)) => {
                 entries.remove(&fd);
                 self.closing_entries
@@ -199,21 +223,71 @@ impl FdTable {
             Some(FdEntry::Open(arc)) => match Arc::try_unwrap(arc) {
                 Ok(host_file) => RemoveResult::CloseNow(host_file),
                 Err(in_flight) => {
-                    entries.insert(fd, FdEntry::Closing(Arc::downgrade(&in_flight)));
+                    entries.insert(
+                        fd,
+                        FdEntry::Closing(CloseWatch::File(Arc::downgrade(&in_flight))),
+                    );
                     self.closing_entries.set(self.closing_entries.get() + 1);
                     RemoveResult::Deferred
                 }
             },
-            Some(FdEntry::Closing(weak)) if weak.strong_count() > 0 => {
-                entries.insert(fd, FdEntry::Closing(weak));
+            Some(FdEntry::Closing(watch)) if watch.is_alive() => {
+                entries.insert(fd, FdEntry::Closing(watch));
                 RemoveResult::AlreadyClosing
             }
             Some(FdEntry::Closing(_)) => {
                 self.closing_entries
                     .set(self.closing_entries.get().saturating_sub(1));
-                RemoveResult::AlreadyClosing
+                RemoveResult::Untracked
             }
             None => RemoveResult::Untracked,
+        }
+    }
+
+    fn begin_close_async(&self, fd: i32) -> AsyncCloseResult {
+        let mut entries = self.entries.borrow_mut();
+        match entries.remove(&fd) {
+            Some(FdEntry::Open(arc)) => match Arc::try_unwrap(arc) {
+                Ok(host_file) => {
+                    let token = Arc::new(());
+                    entries.insert(
+                        fd,
+                        FdEntry::Closing(CloseWatch::Pending(Arc::downgrade(&token))),
+                    );
+                    self.closing_entries.set(self.closing_entries.get() + 1);
+                    AsyncCloseResult::CloseOnPool(host_file, token)
+                }
+                Err(in_flight) => {
+                    entries.insert(
+                        fd,
+                        FdEntry::Closing(CloseWatch::File(Arc::downgrade(&in_flight))),
+                    );
+                    self.closing_entries.set(self.closing_entries.get() + 1);
+                    AsyncCloseResult::Deferred
+                }
+            },
+            Some(FdEntry::Closing(watch)) if watch.is_alive() => {
+                entries.insert(fd, FdEntry::Closing(watch));
+                AsyncCloseResult::AlreadyClosing
+            }
+            Some(FdEntry::Closing(_)) => {
+                self.closing_entries
+                    .set(self.closing_entries.get().saturating_sub(1));
+                AsyncCloseResult::Untracked
+            }
+            None => AsyncCloseResult::Untracked,
+        }
+    }
+
+    fn cleanup_if_finished(&self, fd: i32) {
+        if self.closing_entries.get() == 0 {
+            return;
+        }
+        let mut entries = self.entries.borrow_mut();
+        if matches!(entries.get(&fd), Some(FdEntry::Closing(watch)) if !watch.is_alive()) {
+            entries.remove(&fd);
+            self.closing_entries
+                .set(self.closing_entries.get().saturating_sub(1));
         }
     }
 }
@@ -546,11 +620,36 @@ fn extract_js_view(
     Err(JsError::type_error("ArrayBufferView"))
 }
 
-fn read_js_array_views(
-    ctx: &Ctx<'_>,
+/// RAII guard keeping every fetched JS view element rooted while its backing
+/// pointer is in use. All `JS_GetPropertyUint32` calls finish before any raw
+/// slice pointer is extracted so getters/accessors cannot invalidate earlier views.
+struct JsViews<'ctx> {
+    ctx: *mut qjs::JSContext,
+    owned: Vec<qjs::JSValue>,
+    views: Vec<NonNull<[u8]>>,
+    _marker: PhantomData<&'ctx ()>,
+}
+
+impl JsViews<'_> {
+    fn as_slice(&self) -> &[NonNull<[u8]>] {
+        &self.views
+    }
+}
+
+impl Drop for JsViews<'_> {
+    fn drop(&mut self) {
+        for raw in self.owned.drain(..) {
+            // SAFETY: each `raw` is an owned JSValue returned by `JS_GetPropertyUint32` for `self.ctx`.
+            unsafe { qjs::JS_FreeValue(self.ctx, raw) };
+        }
+    }
+}
+
+fn read_js_array_views<'ctx>(
+    ctx: &'ctx Ctx<'_>,
     array: qjs::JSValue,
     mutable: bool,
-) -> Result<Vec<NonNull<[u8]>>, JsError> {
+) -> Result<JsViews<'ctx>, JsError> {
     // SAFETY: `JS_IsArray` inspects the object's class.
     if !unsafe { qjs::JS_IsArray(array) } {
         return Err(JsError::type_error("Array of ArrayBufferView"));
@@ -565,7 +664,14 @@ fn read_js_array_views(
         return Err(JsError::type_error("failed to read buffers length"));
     }
     let count = usize::try_from(len).map_err(|_| JsError::range_error("invalid buffers length"))?;
-    let mut views = Vec::with_capacity(count);
+    let mut guard = JsViews {
+        ctx: ctx_ptr,
+        owned: Vec::with_capacity(count),
+        views: Vec::with_capacity(count),
+        _marker: PhantomData,
+    };
+    // Pass 1: fetch and root every element before extracting any backing pointer,
+    // so getter side effects cannot detach/free an earlier view.
     for index in 0..count {
         let idx = u32::try_from(index)
             .map_err(|_| JsError::range_error("buffers length exceeds u32::MAX"))?;
@@ -578,12 +684,13 @@ fn read_js_array_views(
             }
             return Err(JsError::generic("failed to read buffer element"));
         }
-        let extracted = extract_js_view(ctx, elem, mutable);
-        // SAFETY: `elem` is owned by this loop iteration; the array continues to root it.
-        unsafe { qjs::JS_FreeValue(ctx_ptr, elem) };
-        views.push(extracted?);
+        guard.owned.push(elem);
     }
-    Ok(views)
+    // Pass 2: no JS executes here; extract raw pointers while every element stays rooted.
+    for &elem in &guard.owned {
+        guard.views.push(extract_js_view(ctx, elem, mutable)?);
+    }
+    Ok(guard)
 }
 
 #[cfg(unix)]
@@ -779,22 +886,16 @@ fn readv_windows(fd: i32, views: &[NonNull<[u8]>], position: f64) -> Result<u32,
 #[cfg(windows)]
 fn writev_windows(fd: i32, views: &[NonNull<[u8]>], position: f64) -> Result<u32, JsErrorBox> {
     let file = borrowed(fd)?;
-    if position < 0.0 {
-        let slices: Vec<io::IoSlice<'_>> = views
-            .iter()
-            // SAFETY: each `view` points to a rooted JS buffer for this synchronous op.
-            .map(|view| io::IoSlice::new(unsafe { view.as_ref() }))
-            .collect();
-        return (&*file)
-            .write_vectored(&slices)
-            .map(byte_count)
-            .map_err(fs_error);
-    }
     let mut total = 0usize;
     for &view in views {
         // SAFETY: each `view` points to a rooted JS buffer for this synchronous op.
         let slice = unsafe { view.as_ref() };
-        let written = write_fd(&file, slice, position + total as f64)? as usize;
+        let offset = if position < 0.0 {
+            -1.0
+        } else {
+            position + total as f64
+        };
+        let written = write_fd(&file, slice, offset)? as usize;
         total = total.saturating_add(written);
         if written < slice.len() {
             break;
@@ -842,19 +943,20 @@ pub(super) const fn op_fs_readv() -> OpDecl {
         let position = f64::from_qjs(ctx, qjs_arg(args, 2))?;
         let state = state.borrow();
         let result = if VirtualMount::is_virtual_fd(fd) {
-            readv_virtual(&state, fd, &views, position)
+            readv_virtual(&state, fd, views.as_slice(), position)
         } else {
             check_not_closing(&state, fd).and_then(|()| {
                 #[cfg(unix)]
                 {
-                    readv_unix(fd, &views, position)
+                    readv_unix(fd, views.as_slice(), position)
                 }
                 #[cfg(windows)]
                 {
-                    readv_windows(fd, &views, position)
+                    readv_windows(fd, views.as_slice(), position)
                 }
             })
         };
+        drop(views);
         result.map_err(IntoOpError::into_op_error)?.into_qjs(ctx)
     })
 }
@@ -871,13 +973,14 @@ pub(super) const fn op_fs_writev() -> OpDecl {
         let result = check_not_closing(&state, fd).and_then(|()| {
             #[cfg(unix)]
             {
-                writev_unix(fd, &views, position)
+                writev_unix(fd, views.as_slice(), position)
             }
             #[cfg(windows)]
             {
-                writev_windows(fd, &views, position)
+                writev_windows(fd, views.as_slice(), position)
             }
         });
+        drop(views);
         result.map_err(IntoOpError::into_op_error)?.into_qjs(ctx)
     })
 }
@@ -894,12 +997,14 @@ pub(super) const fn op_fs_writev_async() -> OpDecl {
                     Err(errno_error(UV_EROFS).into_op_error())
                 }));
             }
-            let total: usize = views.iter().map(|view| view.len()).sum();
+            let slices = views.as_slice();
+            let total: usize = slices.iter().map(|view| view.len()).sum();
             let mut data = Vec::with_capacity(total);
-            for view in views {
-                // SAFETY: each `view` points to a rooted JS buffer during this synchronous setup.
+            for view in slices {
+                // SAFETY: each `view` is rooted in `views` for the duration of this copy.
                 data.extend_from_slice(unsafe { view.as_ref() });
             }
+            drop(views);
             Ok(Box::pin(async move {
                 let file = async_file(&state.borrow(), fd).map_err(IntoOpError::into_op_error)?;
                 let written = spawn_blocking(move || write_fd(&file, &data, position))
@@ -964,12 +1069,25 @@ pub(super) async fn op_fs_close_async(
     let outcome = state
         .borrow()
         .try_borrow::<FdTable>()
-        .map_or(RemoveResult::Untracked, |table| table.begin_close(fd));
+        .map_or(AsyncCloseResult::Untracked, |table| {
+            table.begin_close_async(fd)
+        });
     match outcome {
-        RemoveResult::CloseNow(host_file) => spawn_blocking(move || host_file.close()).await?,
-        RemoveResult::Deferred => Ok(()),
-        RemoveResult::AlreadyClosing => Err(errno_error(UV_EBADF)),
-        RemoveResult::Untracked => spawn_blocking(move || close_raw_fd(fd)).await?,
+        AsyncCloseResult::CloseOnPool(host_file, token) => {
+            let result = spawn_blocking(move || {
+                let res = host_file.close();
+                drop(token);
+                res
+            })
+            .await?;
+            if let Some(table) = state.borrow().try_borrow::<FdTable>() {
+                table.cleanup_if_finished(fd);
+            }
+            result
+        }
+        AsyncCloseResult::Deferred => Ok(()),
+        AsyncCloseResult::AlreadyClosing => Err(errno_error(UV_EBADF)),
+        AsyncCloseResult::Untracked => spawn_blocking(move || close_raw_fd(fd)).await?,
     }
 }
 
@@ -1327,6 +1445,37 @@ mod tests {
             UV_EBADF.to_string()
         );
         drop(handle);
+        // Once the in-flight worker drops its `Arc<HostFile>`, the stale `Closing` entry
+        // clears cleanly and reports `Untracked` rather than `AlreadyClosing`.
+        assert!(matches!(
+            state.borrow::<FdTable>().begin_close(fd),
+            super::RemoveResult::Untracked
+        ));
+
+        // Async close keeps `fd` marked `Closing` while the blocking-pool close is pending.
+        let file2 = open(path.to_str().expect("utf8 path"), 0, 0o666).expect("reopen temp file");
+        let fd2 = into_fd(&state, file2).expect("register fd2");
+        let super::AsyncCloseResult::CloseOnPool(host_file, token) =
+            state.borrow::<FdTable>().begin_close_async(fd2)
+        else {
+            panic!("expected CloseOnPool for uncontended fd");
+        };
+        assert_eq!(
+            close_fd(&state, fd2)
+                .expect_err("concurrent sync close during async close must fail with EBADF")
+                .get_message(),
+            UV_EBADF.to_string()
+        );
+        assert_eq!(
+            super::borrowed_checked(&state, fd2)
+                .expect_err("sync op during async close must fail with EBADF")
+                .get_message(),
+            UV_EBADF.to_string()
+        );
+        host_file.close().expect("close on pool");
+        drop(token);
+        state.borrow::<FdTable>().cleanup_if_finished(fd2);
+        assert!(!state.borrow::<FdTable>().is_closing(fd2));
 
         std::fs::remove_file(&path).expect("cleanup temp file");
     }

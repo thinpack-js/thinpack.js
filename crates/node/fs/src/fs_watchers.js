@@ -5,7 +5,10 @@
   const { Buffer } = require("node:buffer");
   const { UVException } = require("node:thinpack/internal/errors");
   const { setInterval } = require("node:timers");
-  const { validateIgnoreOption } = require("node:thinpack/internal/validators");
+  const {
+    validateAbortSignal,
+    validateIgnoreOption,
+  } = require("node:thinpack/internal/validators");
 
   const kFSWatchStart = Symbol("kFSWatchStart");
   const kFSStatWatcherStart = Symbol("kFSStatWatcherStart");
@@ -37,7 +40,9 @@
       validateIgnoreOption(ignore, "options.ignore");
       this.#ignoreMatcher = createIgnoreMatcher(ignore);
       this.#encoding = encoding;
-      const pathString = String(path);
+      const pathString = path instanceof Uint8Array
+        ? Buffer.from(path.buffer, path.byteOffset, path.byteLength).toString("utf8")
+        : String(path);
       try {
         this.#id = ops.op_fs_watch_start(pathString, Boolean(recursive));
       } catch (error) {
@@ -72,7 +77,9 @@
         const eventType = parts[index];
         const filename = this.#encoding === "buffer"
           ? Buffer.from(parts[index + 1])
-          : parts[index + 1];
+          : this.#encoding && this.#encoding !== "utf8" && this.#encoding !== "utf-8"
+            ? Buffer.from(parts[index + 1]).toString(this.#encoding)
+            : parts[index + 1];
         if (this.#ignoreMatcher?.(filename)) continue;
         this.emit("change", eventType, filename);
         if (this.#iterating || this.#waiterHead < this.#waiters.length) {
@@ -272,29 +279,37 @@
   };
 
   const { AbortError } = require("node:thinpack/internal/errors");
+  const { getValidatedPath } = require("node:thinpack/internal/fs/utils");
   async function* watch(filename, options = {}) {
+    const path = getValidatedPath(filename);
+    const signal = options.signal;
+    if (signal != null) {
+      validateAbortSignal(signal, "options.signal");
+    }
+    if (signal?.aborted) {
+      throw new AbortError(undefined, { cause: signal.reason });
+    }
     const watcher = new FSWatcher();
     watcher[kFSWatchStart](
-      filename,
+      path,
       options.persistent ?? true,
       options.recursive ?? false,
       options.encoding ?? "utf8",
       options.ignore,
       options.throwIfNoEntry ?? true,
     );
-    const signal = options.signal;
-    if (signal?.aborted) {
-      watcher.close();
-      throw new AbortError();
-    }
     const onAbort = () => watcher.close();
     signal?.addEventListener("abort", onAbort, { once: true });
     try {
       for await (const event of watcher) {
-        if (signal?.aborted) throw new AbortError();
+        if (signal?.aborted) {
+          throw new AbortError(undefined, { cause: signal.reason });
+        }
         yield event;
       }
-      if (signal?.aborted) throw new AbortError();
+      if (signal?.aborted) {
+        throw new AbortError(undefined, { cause: signal.reason });
+      }
     } finally {
       signal?.removeEventListener("abort", onAbort);
       watcher.close();
