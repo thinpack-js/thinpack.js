@@ -202,6 +202,20 @@ for (const [mode, expected] of Object.entries(roundExpected)) {
 assert.equal(new Intl.NumberFormat('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 }).format(1.005), '1.01');
 assert.equal(new Intl.NumberFormat('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2, roundingMode: 'halfEven' }).format(1.005), '1.00');
 assert.equal(new Intl.NumberFormat('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2, roundingIncrement: 5 }).format(1.23), '1.25');
+// Odd roundingIncrement halfway & sub-unit remainders.
+assert.equal(new Intl.NumberFormat('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2, roundingIncrement: 5 }).format(1.025), '1.05');
+assert.equal(new Intl.NumberFormat('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2, roundingIncrement: 5 }).format(1.026), '1.05');
+assert.equal(new Intl.NumberFormat('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2, roundingIncrement: 5 }).format(1.024), '1.00');
+assert.equal(new Intl.NumberFormat('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2, roundingIncrement: 5 }).format(-1.025), '-1.05');
+assert.equal(new Intl.NumberFormat('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2, roundingIncrement: 5, roundingMode: 'halfEven' }).format(1.025), '1.00');
+assert.equal(new Intl.NumberFormat('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2, roundingIncrement: 5, roundingMode: 'halfEven' }).format(1.075), '1.10');
+assert.equal(new Intl.NumberFormat('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2, roundingIncrement: 25 }).format(1.125), '1.25');
+// roundingPriority with only fraction OR only significant digits.
+assert.equal(new Intl.NumberFormat('en-US', { minimumFractionDigits: 2, roundingPriority: 'morePrecision' }).format(1.23456), '1.23456');
+assert.equal(new Intl.NumberFormat('en-US', { minimumFractionDigits: 2, roundingPriority: 'morePrecision' }).resolvedOptions().maximumSignificantDigits, 21);
+assert.equal(new Intl.NumberFormat('en-US', { maximumSignificantDigits: 2, roundingPriority: 'morePrecision' }).format(1.23456), '1.235');
+assert.equal(new Intl.NumberFormat('en-US', { maximumSignificantDigits: 2, roundingPriority: 'morePrecision' }).resolvedOptions().maximumFractionDigits, 3);
+assert.equal(new Intl.NumberFormat('en-US', { notation: 'compact', roundingPriority: 'lessPrecision' }).resolvedOptions().maximumSignificantDigits, 21);
 assert.equal(new Intl.NumberFormat('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2, maximumSignificantDigits: 2, roundingPriority: 'morePrecision' }).format(1.234), '1.23');
 assert.equal(new Intl.NumberFormat('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2, maximumSignificantDigits: 2, roundingPriority: 'lessPrecision' }).format(1.234), '1.2');
 assert.equal(new Intl.NumberFormat('en-US', { minimumFractionDigits: 2, trailingZeroDisplay: 'stripIfInteger' }).format(1.0), '1');
@@ -226,6 +240,12 @@ assert.equal(new Intl.NumberFormat('en-US').format(12345678901234567890123456789
 assert.equal(new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' }).format(12345678901234567890n), '$12,345,678,901,234,567,890.00');
 assert.equal(new Intl.NumberFormat('en-US', { notation: 'compact' }).format(1500000000000n), '1.5T');
 assert.equal(new Intl.NumberFormat('en-US').format('1234.56'), '1,234.56');
+assert.equal(new Intl.NumberFormat('en-US').format('1e100000000'), '∞');
+assert.equal(new Intl.NumberFormat('en-US').format('-1e100000000'), '-∞');
+assert.equal(new Intl.NumberFormat('en-US').format('1e309'), '∞');
+assert.equal(new Intl.NumberFormat('en-US').format('1e-100000000'), '0');
+assert.equal(new Intl.NumberFormat('en-US', { notation: 'scientific' }).format('1e-500'), '1E-500');
+assert.equal(new Intl.NumberFormat('en-US', { notation: 'scientific' }).format(10n ** 400n), '1E400');
 
 // formatToParts, formatRange, formatRangeToParts across locales.
 assert.deepEqual(
@@ -292,6 +312,10 @@ assert.throws(() => new Intl.NumberFormat('en-US', { style: 'unit', unit: 'bogus
 assert.throws(() => new Intl.NumberFormat('en-US', { style: 'bogus' }), RangeError);
 assert.throws(() => new Intl.NumberFormat('en-US', { useGrouping: 'bogus' }), RangeError);
 assert.throws(() => new Intl.NumberFormat('en-US', { minimumFractionDigits: 4, maximumFractionDigits: 2 }), RangeError);
+assert.throws(() => new Intl.NumberFormat('en-US', { maximumSignificantDigits: 3, roundingIncrement: 5 }), TypeError);
+assert.throws(() => new Intl.NumberFormat('en-US', { notation: 'compact', roundingIncrement: 5 }), TypeError);
+assert.throws(() => new Intl.NumberFormat('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2, roundingIncrement: 5, roundingPriority: 'morePrecision' }), TypeError);
+assert.throws(() => new Intl.NumberFormat('en-US', { minimumFractionDigits: 1, maximumFractionDigits: 2, roundingIncrement: 5 }), RangeError);
 assert.throws(() => new Intl.NumberFormat('en-US', { roundingMode: 'bogus' }), RangeError);
 assert.throws(() => new Intl.NumberFormat('en-US').formatRange(NaN, 5), RangeError);
 assert.throws(() => new Intl.NumberFormat('en-US').formatRange(undefined, 5), TypeError);
@@ -373,6 +397,9 @@ assert.throws(() => enCard.selectRange(NaN, 1), RangeError);
 assert.throws(() => enCard.selectRange(undefined, 1), TypeError);
 assert.throws(() => enCard.select(1n), TypeError);
 assert.throws(() => new Intl.PluralRules('en', { type: 'bogus' }), RangeError);
+assert.throws(() => new Intl.PluralRules('en-US', { compactDisplay: 'bogus' }), RangeError);
+assert.equal(new Intl.PluralRules('fr', { notation: 'compact' }).select(1000000), 'many');
+assert.equal(new Intl.PluralRules('en', { notation: 'compact' }).select(1000), 'other');
 ";
 
 const RELATIVE_TIME_SCRIPT: &str = r"
@@ -503,6 +530,9 @@ assert.deepEqual(segs.containing(NaN), { segment: 'a', index: 0, input: 'a🇺�
 assert.deepEqual(segs.containing(undefined), { segment: 'a', index: 0, input: 'a🇺🇸b' });
 assert.equal(segG.segment('').containing(0), undefined);
 assert.throws(() => segs.containing(1n), TypeError);
+const segProto = Object.getPrototypeOf(segs);
+assert.throws(() => segProto.containing.call({}, Infinity), TypeError);
+assert.throws(() => segProto[Symbol.iterator].call({}), TypeError);
 // Re-iterating the same Segments object works cleanly.
 assert.equal([...segs].length, 3);
 assert.equal([...segs].length, 3);
@@ -520,6 +550,10 @@ assert.deepEqual(
 assert.deepEqual(
   [...segW.segment('こんにちは世界')].map((s) => [s.segment, s.isWordLike]),
   [['こんにちは', true], ['世界', true]],
+);
+assert.deepEqual(
+  [...segW.segment('hi 🇺🇸🇯🇵 there 👨‍💻!')].map((s) => [s.segment, s.isWordLike]),
+  [['hi', true], [' ', false], ['🇺🇸', false], ['🇯🇵', false], [' ', false], ['there', true], [' ', false], ['👨‍💻', false], ['!', false]],
 );
 
 // Sentence granularity (Latin punctuation, quotes/parens, abbreviations, decimals, CJK).
