@@ -2,12 +2,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-#[cfg(not(target_os = "macos"))]
-use super::support::write_executable_fixture;
 use super::support::{
     TempDir, all_capability_names, ambient_capabilities, copy_cli, fake_link_kit,
     fake_link_kit_with, fake_runtime, listed_capabilities, run_pack, run_pack_raw, run_warm,
-    run_with_timeout, write_fake_link_kit,
+    run_with_timeout, write_executable_fixture, write_fake_link_kit,
 };
 
 #[test]
@@ -77,14 +75,7 @@ fn pack_output_stays_quiet_with_the_adjacent_link_kit() {
     assert!(stdout.starts_with("packed 1 files, "), "{stdout}");
     assert_eq!(stdout.lines().count(), 1, "{stdout}");
     let stderr = String::from_utf8_lossy(&result.stderr);
-    if cfg!(target_os = "macos") {
-        assert!(
-            stderr.starts_with("thinpack: linking executable for"),
-            "{stderr}"
-        );
-    } else {
-        assert!(stderr.is_empty(), "{result:?}");
-    }
+    assert!(stderr.is_empty(), "{result:?}");
 }
 
 #[test]
@@ -109,21 +100,11 @@ fn pack_reports_large_payload_progress_on_stderr_only() {
     assert!(stderr.starts_with("thinpack: compressing "), "{stderr}");
     assert!(stderr.contains("thinpack: compressed "), "{stderr}");
     assert!(stderr.contains(" bytes in "), "{stderr}");
-    if cfg!(target_os = "macos") {
-        assert!(
-            stderr.contains("thinpack: linking executable for"),
-            "{stderr}"
-        );
-    } else {
-        assert!(!stderr.contains("linking"), "{stderr}");
-    }
+    assert!(!stderr.contains("linking"), "{stderr}");
 }
 
 #[test]
 fn pack_explains_a_runtime_cache_miss_and_reports_link_time() {
-    if cfg!(target_os = "macos") {
-        return;
-    }
     let directory = TempDir::new("runtime-cache-miss");
     let root = directory.path();
     let cli = copy_cli(&directory);
@@ -159,7 +140,7 @@ fn pack_explains_a_runtime_cache_miss_and_reports_link_time() {
     assert!(stderr.contains(" in "), "{stderr}");
 }
 
-#[cfg(all(unix, not(target_os = "macos")))]
+#[cfg(unix)]
 #[test]
 fn pack_reuses_cached_runtime_when_linker_outputs_writable_mode() {
     use std::os::unix::fs::PermissionsExt as _;
@@ -242,7 +223,7 @@ printf 'bare\n' >> "$kit/link.log"
     );
 }
 
-#[cfg(all(unix, not(target_os = "macos")))]
+#[cfg(unix)]
 #[test]
 fn pack_writes_umask_respecting_output_mode_while_keeping_cache_private() {
     use std::os::unix::fs::PermissionsExt as _;

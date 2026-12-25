@@ -59,7 +59,10 @@ def platform_checks(runtimes, target):
         for runtime in runtimes:
             sp.run(["/usr/bin/codesign", "--verify", "--strict", runtime.resolve()], check=True)
         headers = run("/usr/bin/otool", "-l", runtimes[-1])
-        section = re.search(r"sectname __thinpack\s+segname __DATA_CONST\s+addr \S+\s+size (\S+)\s+offset (\d+)", headers)
+        section = re.search(
+            r"sectname __thinpack\s+segname (?:__THINPACK|__DATA_CONST)\s+addr \S+\s+size (\S+)\s+offset (\d+)",
+            headers,
+        )
         signature = re.search(r"cmd LC_CODE_SIGNATURE\s+cmdsize \d+\s+dataoff (\d+)\s+datasize (\d+)", headers)
         if section is None or signature is None:
             raise ValueError("missing Mach-O payload section or embedded signature")
@@ -157,7 +160,6 @@ def detached(distribution, workspace, target, backend):
     kit = installed_cli.with_name("link-kit")
     host = installed_cli.with_name("host")
     runtime_files = [installed_cli]
-    lazy_quickjs_darwin = target.endswith("-darwin") and backend == "quickjs"
     expected_app = {"answer": 42, "greeting": "from fs", "hash": hashlib.sha256(b"from SEA").hexdigest()}
     version = json.loads((kit / "kit.json").read_text())["version"]
 
@@ -201,15 +203,10 @@ def detached(distribution, workspace, target, backend):
     output = workspace / "app"
     print(run(cli, "pack", "app.cjs", "--asset", "seed=asset.bin",
               "-o", output, env=pack_env, cwd=workspace), end="", flush=True)
-    pack_runtimes = cached_runtimes(pack_cache)
-    if lazy_quickjs_darwin:
-        if pack_runtimes:
-            raise ValueError(f"Darwin QuickJS pack eagerly linked a runtime: {pack_runtimes}")
-    else:
-        packed_runtime = verify_cached_runtime(pack_cache, backend, version, app_expected,
-                                               pack_env, "pack")
-        check_linked_napi_exports(packed_runtime, target)
-        runtime_files.append(packed_runtime)
+    packed_runtime = verify_cached_runtime(pack_cache, backend, version, app_expected,
+                                           pack_env, "pack")
+    check_linked_napi_exports(packed_runtime, target)
+    runtime_files.append(packed_runtime)
 
     marker = workspace / "app executed.marker"
     (workspace / "message.txt").unlink()

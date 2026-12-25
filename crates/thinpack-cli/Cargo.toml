@@ -30,7 +30,7 @@ walkdir.workspace = true
 libc = "0.2"
 
 [dev-dependencies]
-object = { workspace = true, features = ["elf", "write_std"] }
+object = { workspace = true, features = ["elf", "macho", "write_std"] }
 
 [lints]
 workspace = true

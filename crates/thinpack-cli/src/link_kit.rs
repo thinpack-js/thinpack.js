@@ -172,7 +172,7 @@ impl Kit {
 }
 
 impl Selection {
-    fn link(&self, payload: Option<&Path>, output: &Path, cache_miss: bool) -> Result<()> {
+    fn link(&self, output: &Path) -> Result<()> {
         let scratch = tempfile::tempdir()?;
         let selection = scratch.path().canonicalize()?.join("selection.o");
         fs::write(
@@ -188,29 +188,16 @@ impl Selection {
                 target: self.target,
                 scratch: scratch.path(),
                 selection: &selection,
-                payload,
+                payload: None,
                 output,
             })
             .map_err(anyhow::Error::msg)?;
-        let artifact = if payload.is_some() {
-            "executable"
-        } else {
-            "runtime"
-        };
-        if cache_miss {
-            let _ = writeln!(
-                io::stderr(),
-                "thinpack: runtime cache miss for {}-capability closure; linking {artifact} for {}...",
-                self.modules.len(),
-                self.target.triple
-            );
-        } else {
-            let _ = writeln!(
-                io::stderr(),
-                "thinpack: linking {artifact} for {}...",
-                self.target.triple
-            );
-        }
+        let _ = writeln!(
+            io::stderr(),
+            "thinpack: runtime cache miss for {}-capability closure; linking runtime for {}...",
+            self.modules.len(),
+            self.target.triple
+        );
         let started = Instant::now();
         let result = command.output().with_context(|| {
             format!(
@@ -229,7 +216,7 @@ impl Selection {
         }
         let _ = writeln!(
             io::stderr(),
-            "thinpack: linked {artifact} for {} in {:.1}s",
+            "thinpack: linked runtime for {} in {:.1}s",
             self.target.triple,
             started.elapsed().as_secs_f64()
         );
@@ -251,11 +238,6 @@ impl Selection {
         required: &[&'static Module],
     ) -> Result<Self> {
         Self::open(host_target()?, backend, None, required)
-    }
-
-    #[must_use]
-    pub(crate) const fn packs_macho(&self) -> bool {
-        matches!(self.target.platform, Platform::Darwin)
     }
 
     /// The WAMR shared library bundled with this target kit, or an explicit override.
@@ -331,7 +313,7 @@ impl Selection {
 
         let staging = tempfile::tempdir_in(cache.canonicalize()?)?;
         let output = staging.path().join(runtime_binary(self.target));
-        self.link(None, &output, true)?;
+        self.link(&output)?;
         // Linkers inherit the process umask, so permissive umasks (e.g. 0002 or 0000)
         // produce group/world-writable binaries that `is_private_cache_file` rejects.
         #[cfg(unix)]
@@ -374,16 +356,6 @@ impl Selection {
             path: runtime,
             info,
         })
-    }
-
-    pub(crate) fn link_macho(&self, payload: &Path, output: &Path) -> Result<()> {
-        self.link(Some(payload), output, false)
-    }
-
-    pub(crate) fn validate_binary(&self, path: &Path) -> Result<()> {
-        self.target
-            .validate_binary(path)
-            .map_err(anyhow::Error::msg)
     }
 
     fn cache_dir(&self, root: &Path) -> PathBuf {

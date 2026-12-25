@@ -286,9 +286,16 @@ fn verify(config: &Config, stage: &Path) -> Result<()> {
         &cli.display().to_string(),
     )?;
 
-    let caches_runtime_on_pack = !config.target.ends_with("-apple-darwin");
-    if cache.join("link-kits").is_dir() != caches_runtime_on_pack {
-        bail!("the staged CLI did not follow the expected runtime cache policy");
+    if !cache.join("link-kits").is_dir() {
+        bail!("the staged CLI did not cache the linked runtime on pack");
+    }
+    if config.target.ends_with("-apple-darwin") {
+        build::run_output(
+            Command::new("/usr/bin/codesign")
+                .args(["--verify", "--strict"])
+                .arg(&artifact),
+            "/usr/bin/codesign",
+        )?;
     }
     if !config.target.contains("-musl") {
         crate::kit::validate_napi_exports(&artifact)?;

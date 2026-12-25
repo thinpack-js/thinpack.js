@@ -109,8 +109,8 @@ pub(super) fn write_fake_kit_manifest_with_linker(
         "{{\n  \"format\": 3,\n  \"target\": \"{target}\",\n  \"abi\": \"{abi}\",\n  \"backend\": \"{backend}\",\n  \"version\": \"{version}\",\n  \"template_api\": \"{api}\",\n  \"id\": \"{id}\",\n  \"modules\": [{manifest_modules}],\n  \"linker\": \"{linker}\"\n}}\n"
     );
     fs::write(path.join("kit.json"), manifest).expect("write fake kit manifest");
-    if let Some(header) = macho_header(target) {
-        fs::write(path.join("macho-header"), header).expect("write fake Mach-O header");
+    if let Some(macho) = synthetic_macho_runtime(target) {
+        fs::write(path.join("runtime-template"), macho).expect("write synthetic Mach-O runtime");
     }
 }
 
@@ -217,22 +217,140 @@ fi
     )
 }
 
-fn macho_header(target: &str) -> Option<Vec<u8>> {
-    let cputype: u32 = match target {
-        "x86_64-apple-darwin" => 0x0100_0007,
-        "aarch64-apple-darwin" => 0x0100_000C,
+fn push_macho_name(out: &mut Vec<u8>, name: &str) {
+    let mut buf = [0u8; 16];
+    buf[..name.len()].copy_from_slice(name.as_bytes());
+    out.extend_from_slice(&buf);
+}
+
+fn macho_section_bytes(
+    sectname: &str,
+    segname: &str,
+    addr: u64,
+    size: u64,
+    offset: u32,
+) -> Vec<u8> {
+    let mut sect = Vec::with_capacity(80);
+    push_macho_name(&mut sect, sectname);
+    push_macho_name(&mut sect, segname);
+    sect.extend_from_slice(&addr.to_le_bytes());
+    sect.extend_from_slice(&size.to_le_bytes());
+    sect.extend_from_slice(&offset.to_le_bytes());
+    sect.extend_from_slice(&2u32.to_le_bytes()); // align
+    sect.extend_from_slice(&[0u8; 24]); // reloff, nreloc, flags, reserved1..3
+    sect
+}
+
+fn macho_segment_cmd(
+    segname: &str,
+    vmaddr: u64,
+    vmsize: u64,
+    fileoff: u64,
+    filesize: u64,
+    prot: u32,
+    sections: &[Vec<u8>],
+) -> Vec<u8> {
+    let cmdsize = 72 + sections.len() * 80;
+    let mut cmd = Vec::with_capacity(cmdsize);
+    cmd.extend_from_slice(&object::macho::LC_SEGMENT_64.0.to_le_bytes());
+    cmd.extend_from_slice(&u32::try_from(cmdsize).unwrap().to_le_bytes());
+    push_macho_name(&mut cmd, segname);
+    cmd.extend_from_slice(&vmaddr.to_le_bytes());
+    cmd.extend_from_slice(&vmsize.to_le_bytes());
+    cmd.extend_from_slice(&fileoff.to_le_bytes());
+    cmd.extend_from_slice(&filesize.to_le_bytes());
+    cmd.extend_from_slice(&prot.to_le_bytes()); // maxprot
+    cmd.extend_from_slice(&prot.to_le_bytes()); // initprot
+    cmd.extend_from_slice(&u32::try_from(sections.len()).unwrap().to_le_bytes());
+    cmd.extend_from_slice(&0u32.to_le_bytes()); // flags
+    for sect in sections {
+        cmd.extend_from_slice(sect);
+    }
+    cmd
+}
+
+fn synthetic_macho_runtime(target: &str) -> Option<Vec<u8>> {
+    use object::macho;
+
+    let (cputype, cpusubtype, page_size): (u32, u32, u64) = match target {
+        "x86_64-apple-darwin" => (
+            macho::CPU_TYPE_X86_64.0,
+            macho::CPU_SUBTYPE_X86_64_ALL.0,
+            0x1000,
+        ),
+        "aarch64-apple-darwin" => (
+            macho::CPU_TYPE_ARM64.0,
+            macho::CPU_SUBTYPE_ARM64_ALL.0,
+            0x4000,
+        ),
         _ => return None,
     };
-    let mut header = Vec::with_capacity(32);
-    header.extend_from_slice(&0xfeed_facfu32.to_le_bytes());
-    header.extend_from_slice(&cputype.to_le_bytes());
-    header.extend_from_slice(&0u32.to_le_bytes());
-    header.extend_from_slice(&2u32.to_le_bytes());
-    header.extend_from_slice(&0u32.to_le_bytes());
-    header.extend_from_slice(&0u32.to_le_bytes());
-    header.extend_from_slice(&0u32.to_le_bytes());
-    header.extend_from_slice(&0u32.to_le_bytes());
-    Some(header)
+
+    let text_vmaddr: u64 = 0x0001_0000_0000;
+    let text_sect_off = u32::try_from(page_size / 2).unwrap();
+    let text_sect = macho_section_bytes(
+        "__text",
+        "__TEXT",
+        text_vmaddr + u64::from(text_sect_off),
+        16,
+        text_sect_off,
+    );
+    let data_const_vmaddr = text_vmaddr + page_size;
+    let data_const_sect = macho_section_bytes(
+        "__const",
+        "__DATA_CONST",
+        data_const_vmaddr,
+        16,
+        u32::try_from(page_size).unwrap(),
+    );
+    let linkedit_vmaddr = data_const_vmaddr + page_size;
+    let linkedit_fileoff = 2 * page_size;
+    let linkedit_filesize: u64 = 32;
+
+    let cmds = [
+        macho_segment_cmd(
+            "__TEXT",
+            text_vmaddr,
+            page_size,
+            0,
+            page_size,
+            5,
+            &[text_sect],
+        ),
+        macho_segment_cmd(
+            "__DATA_CONST",
+            data_const_vmaddr,
+            page_size,
+            page_size,
+            page_size,
+            3,
+            &[data_const_sect],
+        ),
+        macho_segment_cmd(
+            "__LINKEDIT",
+            linkedit_vmaddr,
+            page_size,
+            linkedit_fileoff,
+            linkedit_filesize,
+            1,
+            &[],
+        ),
+    ];
+    let sizeofcmds: usize = cmds.iter().map(Vec::len).sum();
+    let total_len = usize::try_from(linkedit_fileoff + linkedit_filesize).unwrap();
+    let mut image = vec![0u8; total_len];
+    image[0..4].copy_from_slice(&macho::MH_MAGIC_64.to_le_bytes());
+    image[4..8].copy_from_slice(&cputype.to_le_bytes());
+    image[8..12].copy_from_slice(&cpusubtype.to_le_bytes());
+    image[12..16].copy_from_slice(&macho::MH_EXECUTE.0.to_le_bytes());
+    image[16..20].copy_from_slice(&u32::try_from(cmds.len()).unwrap().to_le_bytes());
+    image[20..24].copy_from_slice(&u32::try_from(sizeofcmds).unwrap().to_le_bytes());
+    let mut cursor = 32usize;
+    for cmd in &cmds {
+        image[cursor..cursor + cmd.len()].copy_from_slice(cmd);
+        cursor += cmd.len();
+    }
+    Some(image)
 }
 
 fn current_target() -> &'static str {

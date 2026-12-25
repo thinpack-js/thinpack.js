@@ -3714,6 +3714,7 @@ dependencies = [
  "object",
  "rayon",
  "same-file",
+ "sha2",
 ]
 
 [[package]]
