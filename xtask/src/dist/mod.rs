@@ -84,10 +84,12 @@ impl Config {
                 .clone()
                 .unwrap_or_else(|| crate::repo_root().join("dist")),
         )?;
-        let target = match &args.target {
+        let raw_target = match &args.target {
             Some(target) => target.clone(),
             None => build::host_triple()?,
         };
+        let target = thinpack_link::Target::parse(&raw_target)
+            .map_or(raw_target, |parsed| parsed.triple.to_owned());
         Ok(Self {
             backend: args.backend,
             target,
@@ -107,6 +109,16 @@ impl Config {
         format!(
             "thinpack-{}{suffix}-{asset_target}",
             env!("CARGO_PKG_VERSION")
+        )
+    }
+
+    /// Archive stem for the standalone link-kit tarball (`thinpack-link-kit-<version>-<triple>`).
+    fn kit_stem(&self) -> String {
+        let suffix = self.backend.archive_suffix();
+        format!(
+            "thinpack-link-kit-{}{suffix}-{}",
+            env!("CARGO_PKG_VERSION"),
+            self.target
         )
     }
 
@@ -178,7 +190,8 @@ fn dist(config: &Config) -> Result<()> {
         None
     };
     let archive = archive(config, &stage, &files)?;
-    let release = release_metadata(config, &archive.path, glibc)?;
+    let kit_archive = kit_archive(config, &stage, &files)?;
+    let release = release_metadata(config, &archive.path, &kit_archive.path, glibc)?;
 
     println!(
         "\n{}  {} bytes ({} MiB), sha256 {}",
@@ -186,6 +199,13 @@ fn dist(config: &Config) -> Result<()> {
         archive.bytes,
         archive.bytes / 1_048_576,
         archive.sha256
+    );
+    println!(
+        "{}  {} bytes ({} MiB), sha256 {}",
+        kit_archive.path.display(),
+        kit_archive.bytes,
+        kit_archive.bytes / 1_048_576,
+        kit_archive.sha256
     );
     println!("metadata {}", release.display());
     if let Some(seed_size) = windows_seed_size {
@@ -359,11 +379,52 @@ fn archive(config: &Config, stage: &Path, files: &[PathBuf]) -> Result<Archive> 
 
     for (name, binary) in STAGED {
         let file = PathBuf::from(config.file_name(name, binary));
-        append_file(&mut tar, stage, &stem, &file, binary)?;
+        append_file(
+            &mut tar,
+            stage,
+            &Path::new(&stem).join(&file),
+            &file,
+            binary,
+        )?;
     }
     for file in files {
         let executable = file.starts_with(Path::new(HOST_DIR).join("bin"));
-        append_file(&mut tar, stage, &stem, file, executable)?;
+        append_file(
+            &mut tar,
+            stage,
+            &Path::new(&stem).join(file),
+            file,
+            executable,
+        )?;
+    }
+    let hashing = tar
+        .into_inner()
+        .and_then(GzEncoder::finish)
+        .with_context(|| path.display().to_string())?;
+    let (bytes, sha256) = hashing.finish();
+
+    let sums = config.out.join(format!("{stem}.tar.gz.sha256"));
+    fs::write(&sums, format!("{sha256}  {stem}.tar.gz\n"))
+        .with_context(|| sums.display().to_string())?;
+    Ok(Archive {
+        path,
+        bytes,
+        sha256,
+    })
+}
+
+/// Package the standalone lightweight `link-kit/` archive (excluding the CLI binary and `host/`).
+fn kit_archive(config: &Config, stage: &Path, files: &[PathBuf]) -> Result<Archive> {
+    let stem = config.kit_stem();
+    let path = config.out.join(format!("{stem}.tar.gz"));
+    fs::create_dir_all(&config.out).with_context(|| config.out.display().to_string())?;
+
+    let file = File::create(&path).with_context(|| path.display().to_string())?;
+    let encoder = GzEncoder::new(HashingWriter::new(file), Compression::best());
+    let mut tar = tar::Builder::new(encoder);
+
+    for file in files.iter().filter(|file| file.starts_with(KIT_DIR)) {
+        append_file(&mut tar, stage, file, file, false)?;
     }
     let hashing = tar
         .into_inner()
@@ -413,7 +474,7 @@ fn distribution_files(stage: &Path) -> Result<Vec<PathBuf>> {
 fn append_file<W: io::Write>(
     tar: &mut tar::Builder<W>,
     stage: &Path,
-    stem: &str,
+    archive_path: &Path,
     file: &Path,
     executable: bool,
 ) -> Result<()> {
@@ -431,7 +492,7 @@ fn append_file<W: io::Write>(
     header.set_uid(0);
     header.set_gid(0);
     header.set_cksum();
-    tar.append_data(&mut header, Path::new(stem).join(file), input)
+    tar.append_data(&mut header, archive_path, input)
         .with_context(|| path.display().to_string())
 }
 
@@ -441,26 +502,44 @@ struct Release {
     asset: [Asset; 1],
 }
 
-/// What the installer would otherwise have to re-derive: the archive's name and backend, the
-/// target it was built for, and the glibc floor only the builder can measure.
+/// What the installer would otherwise have to re-derive: the archive's name, standalone link-kit
+/// archive name, backend, the target it was built for, and the glibc floor only the builder can
+/// measure.
 #[derive(Serialize)]
 struct Asset {
     archive: String,
+    link_kit: String,
     backend: &'static str,
     target: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     min_glibc: Option<String>,
 }
 
-fn release_metadata(config: &Config, archive: &Path, min_glibc: Option<String>) -> Result<PathBuf> {
+fn release_metadata(
+    config: &Config,
+    archive: &Path,
+    link_kit: &Path,
+    min_glibc: Option<String>,
+) -> Result<PathBuf> {
     let name = archive
         .file_name()
         .and_then(|name| name.to_str())
         .ok_or_else(|| anyhow!("{}: the archive name is not UTF-8", archive.display()))?
         .to_owned();
+    let kit_name = link_kit
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| {
+            anyhow!(
+                "{}: the link-kit archive name is not UTF-8",
+                link_kit.display()
+            )
+        })?
+        .to_owned();
     let body = toml::to_string(&Release {
         asset: [Asset {
             archive: name,
+            link_kit: kit_name,
             backend: config.backend.name(),
             target: config.target.clone(),
             min_glibc,

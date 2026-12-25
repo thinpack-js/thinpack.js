@@ -7,12 +7,17 @@ license.workspace = true
 publish = false
 
 [dependencies]
+flate2.workspace = true
 object = { workspace = true, features = ["read_core", "elf", "macho", "pe", "coff", "write_std"] }
 serde.workspace = true
 serde_json.workspace = true
-thiserror.workspace = true
+sha2 = "0.11"
+tar = "0.4"
+tempfile.workspace = true
 thinpack-caps.workspace = true
 thinpack-pack.workspace = true
+thinpack-secure-fs.workspace = true
+thiserror.workspace = true
 
 [lints]
 workspace = true

@@ -1,5 +1,5 @@
 name: Pack with Thinpack
-description: Build a standalone Node.js executable for the current runner
+description: Build a standalone Node.js executable, optionally cross-packed for another target
 inputs:
   version:
     description: Published Thinpack release tag, such as v0.8.11
@@ -10,6 +10,10 @@ inputs:
   name:
     description: Output executable name without a platform suffix
     required: true
+  target:
+    description: Optional target triple or alias for cross-packing (e.g. linux-x64, darwin-arm64, windows-x64); defaults to the current runner
+    required: false
+    default: ''
   args:
     description: Extra thinpack pack arguments supported by the selected release, one argument per line
     required: false
@@ -19,17 +23,18 @@ outputs:
     description: Absolute path to the standalone executable
     value: ${{ steps.pack.outputs.binary }}
   target:
-    description: Platform label used by the published archive
+    description: Platform label for the packed executable
     value: ${{ steps.pack.outputs.target }}
 runs:
   using: composite
   steps:
-    - name: Pack on this runner
+    - name: Pack with Thinpack
       id: pack
       shell: bash
       env:
         THINPACK_VERSION: ${{ inputs.version }}
         THINPACK_ENTRY: ${{ inputs.entry }}
         THINPACK_NAME: ${{ inputs.name }}
+        THINPACK_TARGET: ${{ inputs.target }}
         THINPACK_ARGS: ${{ inputs.args }}
       run: bash "$GITHUB_ACTION_PATH/.github/actions/pack.sh"

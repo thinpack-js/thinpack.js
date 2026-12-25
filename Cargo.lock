@@ -3344,11 +3344,16 @@ dependencies = [
 name = "thinpack-link"
 version = "0.8.11"
 dependencies = [
+ "flate2",
  "object",
  "serde",
  "serde_json",
+ "sha2",
+ "tar",
+ "tempfile",
  "thinpack-caps",
  "thinpack-pack",
+ "thinpack-secure-fs",
  "thiserror",
 ]
 
