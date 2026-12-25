@@ -211,19 +211,23 @@ pub(super) async fn op_http2_next_event(
         return Ok(Some(StreamEvent::DataReady));
     }
     let mut incoming = stream.incoming.lock().await;
-    match stream.recv_or_close(&mut incoming).await {
-        Some(Some(InternalStreamEvent::Control(event))) => Ok(Some(event)),
-        Some(Some(InternalStreamEvent::Data { bytes, mut flow })) => {
-            let _ = flow.release_capacity(bytes.len());
-            *stream.stashed_data.lock().expect("http2 stashed data") = Some(Vec::from(bytes));
-            Ok(Some(StreamEvent::DataReady))
-        }
-        Some(None) => Ok(None),
-        None => {
-            if stream.close_emitted.swap(true, Ordering::AcqRel) {
-                Ok(None)
-            } else {
-                Ok(Some(StreamEvent::Close { reason: 0 }))
+    loop {
+        match stream.recv_or_close(&mut incoming).await {
+            Some(Some(InternalStreamEvent::Control(event))) => return Ok(Some(event)),
+            Some(Some(InternalStreamEvent::Data { bytes, mut flow })) => {
+                if bytes.is_empty() {
+                    continue;
+                }
+                let _ = flow.release_capacity(bytes.len());
+                *stream.stashed_data.lock().expect("http2 stashed data") = Some(Vec::from(bytes));
+                return Ok(Some(StreamEvent::DataReady));
+            }
+            Some(None) => return Ok(None),
+            None => {
+                if stream.close_emitted.swap(true, Ordering::AcqRel) {
+                    return Ok(None);
+                }
+                return Ok(Some(StreamEvent::Close { reason: 0 }));
             }
         }
     }
@@ -234,7 +238,7 @@ pub(super) async fn op_http2_next_event(
 pub(super) async fn op_http2_read_data(
     state: Rc<RefCell<OpState>>,
     stream_id: u32,
-) -> Result<Vec<u8>, JsErrorBox> {
+) -> Result<Option<Vec<u8>>, JsErrorBox> {
     let state = Arc::clone(state.borrow().borrow::<Arc<Http2State>>());
     let stream = stream_of(&state, stream_id)?;
     let stashed = stream
@@ -243,7 +247,7 @@ pub(super) async fn op_http2_read_data(
         .expect("http2 stashed data")
         .take();
     if let Some(data) = stashed {
-        return Ok(data);
+        return Ok(Some(data));
     }
     if stream
         .stashed_control
@@ -251,22 +255,31 @@ pub(super) async fn op_http2_read_data(
         .expect("http2 stashed control")
         .is_some()
     {
-        return Ok(Vec::new());
+        return Ok(Some(Vec::new()));
     }
     let mut incoming = stream.incoming.lock().await;
-    match stream.recv_or_close(&mut incoming).await {
-        Some(Some(InternalStreamEvent::Data { bytes, mut flow })) => {
-            let _ = flow.release_capacity(bytes.len());
-            Ok(Vec::from(bytes))
+    loop {
+        match stream.recv_or_close(&mut incoming).await {
+            Some(Some(InternalStreamEvent::Data { bytes, mut flow })) => {
+                if bytes.is_empty() {
+                    continue;
+                }
+                let _ = flow.release_capacity(bytes.len());
+                return Ok(Some(Vec::from(bytes)));
+            }
+            Some(Some(InternalStreamEvent::Control(event))) => {
+                *stream
+                    .stashed_control
+                    .lock()
+                    .expect("http2 stashed control") = Some(event);
+                return Ok(Some(Vec::new()));
+            }
+            Some(None) => return Ok(None),
+            None => {
+                stream.close_emitted.store(true, Ordering::Release);
+                return Ok(None);
+            }
         }
-        Some(Some(InternalStreamEvent::Control(event))) => {
-            *stream
-                .stashed_control
-                .lock()
-                .expect("http2 stashed control") = Some(event);
-            Ok(Vec::new())
-        }
-        Some(None) | None => Ok(Vec::new()),
     }
 }
 

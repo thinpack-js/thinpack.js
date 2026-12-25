@@ -134,27 +134,30 @@
   const opWebSocketMask = httpOps?.op_http_websocket_mask;
   const opWebSocketUnmask = httpOps?.op_http_websocket_unmask;
 
+  const isSharedBuffer = (buffer) =>
+    typeof SharedArrayBuffer === "function" && buffer instanceof SharedArrayBuffer;
+
+  const asUint8Array = (view) =>
+    view instanceof Uint8Array
+      ? view
+      : new Uint8Array(view.buffer, view.byteOffset, view.byteLength);
+
   const maskBytes = (source, output, offset, length, maskValue) => {
     if (length === 0) return;
-    if (source.buffer === output.buffer) {
-      if (source.byteOffset === output.byteOffset + offset && opWebSocketUnmask !== undefined) {
-        const view = new Uint8Array(output.buffer, output.byteOffset + offset, length);
-        opWebSocketUnmask(view, maskValue);
+    if (!isSharedBuffer(source.buffer) && !isSharedBuffer(output.buffer)) {
+      if (source.buffer === output.buffer) {
+        if (source.byteOffset === output.byteOffset + offset && opWebSocketUnmask !== undefined) {
+          const view = new Uint8Array(output.buffer, output.byteOffset + offset, length);
+          opWebSocketUnmask(view, maskValue);
+          return;
+        }
+      } else if (opWebSocketMask !== undefined) {
+        opWebSocketMask(asUint8Array(source), asUint8Array(output), offset, length, maskValue);
         return;
       }
-      const sourceBytes = new Uint8Array(source.buffer, source.byteOffset, source.byteLength);
-      const outputBytes = new Uint8Array(output.buffer, output.byteOffset, output.byteLength);
-      for (let index = 0; index < length; index += 1) {
-        outputBytes[offset + index] = sourceBytes[index] ^ ((maskValue >>> ((index & 3) << 3)) & 0xff);
-      }
-      return;
     }
-    if (opWebSocketMask !== undefined) {
-      opWebSocketMask(source, output, offset, length, maskValue);
-      return;
-    }
-    const sourceBytes = new Uint8Array(source.buffer, source.byteOffset, source.byteLength);
-    const outputBytes = new Uint8Array(output.buffer, output.byteOffset, output.byteLength);
+    const sourceBytes = asUint8Array(source);
+    const outputBytes = asUint8Array(output);
     for (let index = 0; index < length; index += 1) {
       outputBytes[offset + index] = sourceBytes[index] ^ ((maskValue >>> ((index & 3) << 3)) & 0xff);
     }
@@ -672,9 +675,12 @@
     const headBuffer = cachedHeaderBytes(head) ?? encodeHead(head);
     if (chunk.byteLength > VECTORED_THRESHOLD && typeof socket._writev === "function") {
       socket.cork();
-      socket.write(headBuffer);
-      socket.write(chunk);
-      socket.uncork();
+      try {
+        socket.write(headBuffer);
+        socket.write(chunk);
+      } finally {
+        socket.uncork();
+      }
       return;
     }
     const payload = Buffer.allocUnsafe(headBuffer.length + chunk.length);
@@ -688,13 +694,16 @@
     if (chunk.byteLength > VECTORED_THRESHOLD && typeof socket._writev === "function") {
       const prefixBuf = encodeAscii(prefix) ?? Buffer.from(prefix);
       socket.cork();
-      if (head.length > 0) {
-        socket.write(cachedHeaderBytes(head) ?? encodeHead(head));
+      try {
+        if (head.length > 0) {
+          socket.write(cachedHeaderBytes(head) ?? encodeHead(head));
+        }
+        socket.write(prefixBuf);
+        socket.write(chunk);
+        socket.write(CRLF_BUFFER);
+      } finally {
+        socket.uncork();
       }
-      socket.write(prefixBuf);
-      socket.write(chunk);
-      socket.write(CRLF_BUFFER);
-      socket.uncork();
       return;
     }
     const headBuffer = head.length === 0

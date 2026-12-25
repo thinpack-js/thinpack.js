@@ -50,6 +50,7 @@ const latin1Slice = Buffer.prototype.latin1Slice;
 const opParseHead = globalThis.__thinpack?.core?.ops?.op_http_parse_head;
 const HEAD_META_SLOTS = 9;
 const HEAD_OFFSETS = new Uint32Array(HEAD_META_SLOTS + 64 * 4);
+let headOffsetsInUse = false;
 const FLAG_HAS_CONNECTION = 1 << 0;
 const FLAG_CONN_CLOSE = 1 << 1;
 const FLAG_CONN_KEEP_ALIVE = 1 << 2;
@@ -648,83 +649,97 @@ class HttpParser {
   }
 
   tryFastHead(chunk, pos) {
-    if (opParseHead === undefined || this.line.length !== 0) return -1;
+    if (
+      opParseHead === undefined ||
+      this.line.length !== 0 ||
+      headOffsetsInUse ||
+      !(chunk instanceof Uint8Array) ||
+      (typeof SharedArrayBuffer === 'function' && chunk.buffer instanceof SharedArrayBuffer)
+    ) {
+      return -1;
+    }
     const isResponse = this.type === RESPONSE;
-    if (opParseHead(chunk, pos, isResponse, HEAD_OFFSETS) !== 1) return -1;
-    const consumed = HEAD_OFFSETS[0];
-    if (this.maxHeaderSize !== undefined && consumed > this.maxHeaderSize) return -1;
-    const nextPos = pos + consumed;
-    const minor = HEAD_OFFSETS[1];
-    this.httpMajor = 1;
-    this.httpMinor = minor;
-    if (isResponse) {
-      const statusCode = HEAD_OFFSETS[2];
-      const reasonStart = HEAD_OFFSETS[3];
-      const reasonEnd = HEAD_OFFSETS[4];
-      this.statusCode = statusCode;
-      if (reasonEnd > reasonStart) {
-        this.statusText = decodeLatin1(chunk, reasonStart, reasonEnd);
-        const onStatus = this.onStatus;
-        if (onStatus !== undefined) {
-          const result = onStatus(TypedArraySubarray.call(chunk, reasonStart, reasonEnd));
-          if (typeof result === 'number' && result < 0) {
-            return this.fail(ERROR_USER, 'status callback failed', nextPos);
+    headOffsetsInUse = true;
+    let nextPos;
+    let minor;
+    let flags;
+    let contentLength;
+    try {
+      if (opParseHead(chunk, pos, isResponse, HEAD_OFFSETS) !== 1) return -1;
+      const consumed = HEAD_OFFSETS[0];
+      if (this.maxHeaderSize !== undefined && consumed > this.maxHeaderSize) return -1;
+      nextPos = pos + consumed;
+      minor = HEAD_OFFSETS[1];
+      const slot2 = HEAD_OFFSETS[2];
+      const slot3 = HEAD_OFFSETS[3];
+      const slot4 = HEAD_OFFSETS[4];
+      const headerCount = HEAD_OFFSETS[5];
+      flags = HEAD_OFFSETS[6];
+      contentLength = HEAD_OFFSETS[7] + HEAD_OFFSETS[8] * 4294967296;
+      this.httpMajor = 1;
+      this.httpMinor = minor;
+      if (isResponse) {
+        this.statusCode = slot2;
+        if (slot4 > slot3) {
+          this.statusText = decodeLatin1(chunk, slot3, slot4);
+          const onStatus = this.onStatus;
+          if (onStatus !== undefined) {
+            const result = onStatus(TypedArraySubarray.call(chunk, slot3, slot4));
+            if (typeof result === 'number' && result < 0) {
+              return this.fail(ERROR_USER, 'status callback failed', nextPos);
+            }
           }
+        } else {
+          this.statusText = '';
         }
       } else {
-        this.statusText = '';
-      }
-    } else {
-      const methodLen = HEAD_OFFSETS[2];
-      const urlStart = HEAD_OFFSETS[3];
-      const urlEnd = HEAD_OFFSETS[4];
-      this.method = decodeLatin1(chunk, pos, pos + methodLen);
-      this.url = decodeLatin1(chunk, urlStart, urlEnd);
-      const onUrl = this.onUrl;
-      if (onUrl !== undefined) {
-        const result = onUrl(TypedArraySubarray.call(chunk, urlStart, urlEnd));
-        if (typeof result === 'number' && result < 0) {
-          return this.fail(ERROR_USER, 'url callback failed', nextPos);
-        }
-      }
-    }
-    const headerCount = HEAD_OFFSETS[5];
-    const flags = HEAD_OFFSETS[6];
-    const contentLength = HEAD_OFFSETS[7] + HEAD_OFFSETS[8] * 4294967296;
-    const onHeaderPair = this.onHeaderPair;
-    if (onHeaderPair !== undefined) {
-      for (let i = 0; i < headerCount; i += 1) {
-        const slot = HEAD_META_SLOTS + i * 4;
-        onHeaderPair(
-          chunk,
-          HEAD_OFFSETS[slot],
-          HEAD_OFFSETS[slot + 1],
-          HEAD_OFFSETS[slot + 2],
-          HEAD_OFFSETS[slot + 3],
-        );
-      }
-    } else {
-      const onHeaderField = this.onHeaderField;
-      const onHeaderValue = this.onHeaderValue;
-      for (let i = 0; i < headerCount; i += 1) {
-        const slot = HEAD_META_SLOTS + i * 4;
-        if (onHeaderField !== undefined) {
-          const result = onHeaderField(
-            TypedArraySubarray.call(chunk, HEAD_OFFSETS[slot], HEAD_OFFSETS[slot + 1]),
-          );
+        this.method = decodeLatin1(chunk, pos, pos + slot2);
+        this.url = decodeLatin1(chunk, slot3, slot4);
+        const onUrl = this.onUrl;
+        if (onUrl !== undefined) {
+          const result = onUrl(TypedArraySubarray.call(chunk, slot3, slot4));
           if (typeof result === 'number' && result < 0) {
-            return this.fail(ERROR_USER, 'header field callback failed', nextPos);
-          }
-        }
-        if (onHeaderValue !== undefined) {
-          const result = onHeaderValue(
-            TypedArraySubarray.call(chunk, HEAD_OFFSETS[slot + 2], HEAD_OFFSETS[slot + 3]),
-          );
-          if (typeof result === 'number' && result < 0) {
-            return this.fail(ERROR_USER, 'header value callback failed', nextPos);
+            return this.fail(ERROR_USER, 'url callback failed', nextPos);
           }
         }
       }
+      const onHeaderPair = this.onHeaderPair;
+      if (onHeaderPair !== undefined) {
+        for (let i = 0; i < headerCount; i += 1) {
+          const slot = HEAD_META_SLOTS + i * 4;
+          onHeaderPair(
+            chunk,
+            HEAD_OFFSETS[slot],
+            HEAD_OFFSETS[slot + 1],
+            HEAD_OFFSETS[slot + 2],
+            HEAD_OFFSETS[slot + 3],
+          );
+        }
+      } else {
+        const onHeaderField = this.onHeaderField;
+        const onHeaderValue = this.onHeaderValue;
+        for (let i = 0; i < headerCount; i += 1) {
+          const slot = HEAD_META_SLOTS + i * 4;
+          if (onHeaderField !== undefined) {
+            const result = onHeaderField(
+              TypedArraySubarray.call(chunk, HEAD_OFFSETS[slot], HEAD_OFFSETS[slot + 1]),
+            );
+            if (typeof result === 'number' && result < 0) {
+              return this.fail(ERROR_USER, 'header field callback failed', nextPos);
+            }
+          }
+          if (onHeaderValue !== undefined) {
+            const result = onHeaderValue(
+              TypedArraySubarray.call(chunk, HEAD_OFFSETS[slot + 2], HEAD_OFFSETS[slot + 3]),
+            );
+            if (typeof result === 'number' && result < 0) {
+              return this.fail(ERROR_USER, 'header value callback failed', nextPos);
+            }
+          }
+        }
+      }
+    } finally {
+      headOffsetsInUse = false;
     }
     const hasConnection = (flags & FLAG_HAS_CONNECTION) !== 0;
     const upgraded = (flags & FLAG_HAS_UPGRADE) !== 0 && (flags & FLAG_CONN_UPGRADE) !== 0;

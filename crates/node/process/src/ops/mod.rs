@@ -84,15 +84,9 @@ pub(crate) fn op_process_env() -> OpValue {
 #[op2]
 #[string]
 pub(crate) fn op_process_env_get(state: &OpState, #[string] key: &str) -> Option<String> {
-    if let Some(context) = state.try_borrow::<WorkerContext>()
-        && !context.env.is_empty()
-    {
-        // Peek non-destructively so `process.env`'s lazy one-shot `op_worker_env()`
-        // keeps the worker's env snapshot intact.
-        let needle = format!("\"{key}\"");
-        if !context.env.contains(&needle) {
-            return None;
-        }
+    if state.try_borrow::<WorkerContext>().is_some() {
+        // Defer to `process.env` inside workers so isolated snapshots (including
+        // Windows case-insensitivity and post-take reads) stay authoritative.
         return Some("\0worker".to_owned());
     }
     std::env::var_os(key).map(|value| value.to_string_lossy().into_owned())

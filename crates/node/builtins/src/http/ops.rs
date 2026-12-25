@@ -148,6 +148,28 @@ fn encode_headers(
     Some((u32::try_from(headers.len()).ok()?, flags, content_length))
 }
 
+fn response_reason_bounds(
+    base: usize,
+    slice: &[u8],
+    consumed: usize,
+    reason: Option<&str>,
+) -> Option<(u32, u32)> {
+    let reason_bytes = reason.map_or(&[][..], str::as_bytes);
+    if !reason_bytes.is_empty() {
+        return slice_bounds(base, reason_bytes);
+    }
+    // httparse 1.10 replaces non-ASCII reason phrases with Some("").
+    // Fall back to llhttp.js whenever the status line carries any reason bytes.
+    let line_end = slice[..consumed]
+        .iter()
+        .position(|&byte| byte == b'\r' || byte == b'\n')
+        .unwrap_or(consumed);
+    if line_end > 13 || (line_end == 13 && slice.get(12) != Some(&b' ')) {
+        return None;
+    }
+    Some((0, 0))
+}
+
 /// Fast-path HTTP/1.x head parser backed by `httparse`.
 ///
 /// Writes parsed metadata and `[nameStart, nameEnd, valStart, valEnd]` header byte offsets
@@ -181,8 +203,8 @@ fn op_http_parse_head(
             let Ok(consumed_u32) = u32::try_from(consumed) else {
                 return 0;
             };
-            let reason_bytes = response.reason.map_or(&[][..], str::as_bytes);
-            let Some((rs, re)) = slice_bounds(base, reason_bytes) else {
+            let Some((rs, re)) = response_reason_bounds(base, slice, consumed, response.reason)
+            else {
                 return 0;
             };
             let Some((header_count, flags, content_length)) =
@@ -269,7 +291,10 @@ fn op_http_websocket_mask(
     let Some(src) = source.get(..length) else {
         return;
     };
-    let Some(dst) = output.get_mut(offset..offset + length) else {
+    let Some(end) = offset.checked_add(length) else {
+        return;
+    };
+    let Some(dst) = output.get_mut(offset..end) else {
         return;
     };
     let mask_bytes = mask.to_le_bytes();

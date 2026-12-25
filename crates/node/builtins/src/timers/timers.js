@@ -64,9 +64,13 @@
       if (scope !== undefined) {
         const timer = core.createTimer(
           function (...timerArgs) {
+            globalThis.__thinpack_async_hooks_active =
+              (globalThis.__thinpack_async_hooks_active | 0) + 1;
             try {
               ah.runInScope(scope, callback, this, timerArgs);
             } finally {
+              globalThis.__thinpack_async_hooks_active =
+                (globalThis.__thinpack_async_hooks_active | 0) - 1;
               if (!repeat) ah.destroyScope(scope);
             }
           },
@@ -111,9 +115,13 @@
         this.triggerAsyncId = scope.triggerAsyncId;
         this._onImmediate = function (...callbackArgs) {
           const ah = hooks();
+          globalThis.__thinpack_async_hooks_active =
+            (globalThis.__thinpack_async_hooks_active | 0) + 1;
           try {
             ah.runInScope(scope, callback, this, callbackArgs);
           } finally {
+            globalThis.__thinpack_async_hooks_active =
+              (globalThis.__thinpack_async_hooks_active | 0) - 1;
             ah.destroyScope(scope);
           }
         };

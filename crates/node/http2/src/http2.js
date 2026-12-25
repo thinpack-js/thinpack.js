@@ -441,7 +441,7 @@
     }
 
     async #run() {
-      while (this.#id !== 0) {
+      while (this.#id !== 0 && !this.session.closed) {
         if (this.#inBody) {
           let chunk;
           try {
@@ -449,6 +449,10 @@
           } catch (error) {
             this.#pumping = false;
             this.destroy(opError(error));
+            return;
+          }
+          if (chunk === null || this.#id === 0 || this.session.closed) {
+            this.#pumping = false;
             return;
           }
           if (chunk.length > 0) {
@@ -956,7 +960,7 @@
     }
 
     async #run() {
-      while (!this.#localClosed) {
+      while (!this.#localClosed && !this.session.closed) {
         if (this.#inBody) {
           let chunk;
           try {
@@ -966,6 +970,7 @@
             this.destroy(opError(error));
             return;
           }
+          if (chunk === null || this.#localClosed || this.session.closed) break;
           if (chunk.length > 0) {
             if (!this.push(Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength))) {
               break;
