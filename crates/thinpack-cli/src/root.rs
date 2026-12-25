@@ -548,7 +548,6 @@ struct LiteralRule {
 struct GlobRule {
     order: usize,
     negated: bool,
-    allows_leading_dot: bool,
 }
 
 struct CompiledGlobs {
@@ -575,19 +574,22 @@ impl WorkspaceMatchers {
             if raw_member.trim().is_empty() {
                 continue;
             }
-            let separator = if raw_member.ends_with('/') { "" } else { "/" };
-            let member_manifest = format!("{raw_member}{separator}package.json");
-            let (negated, pattern) = member_manifest
+            let (negated, raw_pattern) = raw_member
                 .strip_prefix('!')
-                .map_or((false, member_manifest.as_str()), |rest| (true, rest));
-            if is_glob_pattern(pattern) {
-                let pattern = pattern.strip_prefix("./").unwrap_or(pattern);
-                let pattern = pattern.strip_suffix('/').unwrap_or(pattern);
-                let normalized = pattern.replace('\\', "/");
-                let allows_leading_dot = normalized
-                    .split('/')
-                    .any(|segment| segment.starts_with('.') && segment != "." && segment != "..");
-                let text = escape_brackets(&normalized);
+                .map_or((false, raw_member.as_str()), |rest| (true, rest));
+            let normalized = raw_pattern.replace('\\', "/");
+            if is_glob_pattern(&normalized) {
+                let mut trimmed = normalized.as_str();
+                while let Some(rest) = trimmed.strip_prefix("./") {
+                    trimmed = rest;
+                }
+                let trimmed = trimmed.trim_end_matches('/');
+                let member_pattern = if trimmed.is_empty() {
+                    "package.json".to_owned()
+                } else {
+                    format!("{trimmed}/package.json")
+                };
+                let text = escape_brackets(&member_pattern);
                 let glob = GlobBuilder::new(&text)
                     .case_insensitive(true)
                     .literal_separator(true)
@@ -595,16 +597,18 @@ impl WorkspaceMatchers {
                     .build()
                     .with_context(|| format!("invalid workspace member pattern `{raw_member}`"))?;
                 glob_builder.add(glob);
-                glob_rules.push(GlobRule {
-                    order,
-                    negated,
-                    allows_leading_dot,
-                });
+                glob_rules.push(GlobRule { order, negated });
             } else {
+                let trimmed = normalized.trim_end_matches('/');
+                let path = if trimmed.is_empty() {
+                    normalize(&root.join("package.json"))
+                } else {
+                    normalize(&root.join(trimmed).join("package.json"))
+                };
                 literals.push(LiteralRule {
                     order,
                     negated,
-                    path: normalize(&root.join(pattern)),
+                    path,
                 });
             }
         }
@@ -640,11 +644,41 @@ impl WorkspaceMatchers {
             }
         }
         if let Some(globs) = &self.globs {
-            for index in globs.set.matches(relative_manifest) {
+            let mut matched = globs.set.matches(relative_manifest);
+            if has_leading_dot && !matched.is_empty() {
+                // Enforce `require_literal_leading_dot`: for each dot-prefixed
+                // segment in `relative`, reject any glob that still matches
+                // when that leading `.` is replaced with `\0`.
+                let mut disallowed = Vec::new();
+                let segments: Vec<&str> = relative_manifest.split('/').collect();
+                for (dot_index, segment) in segments[..segments.len() - 1].iter().enumerate() {
+                    if !segment.starts_with('.') {
+                        continue;
+                    }
+                    let mut probe = String::with_capacity(relative_manifest.len());
+                    for (index, part) in segments.iter().enumerate() {
+                        if index > 0 {
+                            probe.push('/');
+                        }
+                        if index == dot_index {
+                            probe.push('\0');
+                            probe.push_str(&part[1..]);
+                        } else {
+                            probe.push_str(part);
+                        }
+                    }
+                    globs.set.matches_into(&probe, &mut disallowed);
+                    if !disallowed.is_empty() {
+                        matched.retain(|index| !disallowed.contains(index));
+                        if matched.is_empty() {
+                            break;
+                        }
+                    }
+                }
+            }
+            for index in matched {
                 let rule = &globs.rules[index];
-                if (!has_leading_dot || rule.allows_leading_dot)
-                    && best.is_none_or(|(prev, _)| rule.order > prev)
-                {
+                if best.is_none_or(|(prev, _)| rule.order > prev) {
                     best = Some((rule.order, rule.negated));
                 }
             }
@@ -916,5 +950,30 @@ mod tests {
         assert!(workspace_matches(root, &root.join("packages/lib"), &patterns).unwrap());
         assert!(!workspace_matches(root, &root.join("packages/other"), &patterns).unwrap());
         assert!(workspace_matches(root, &root.join("pages/[id]/demo"), &patterns).unwrap());
+
+        // Windows separators, repeated leading `./`, and trailing slashes.
+        let patterns = vec![
+            r".\packages\*".to_owned(),
+            r"!.\packages\ignored\*".to_owned(),
+            r"tools\*\".to_owned(),
+            "././apps/*//".to_owned(),
+            r"single\pkg\".to_owned(),
+        ];
+        assert!(workspace_matches(root, &root.join("packages/app"), &patterns).unwrap());
+        assert!(!workspace_matches(root, &root.join("packages/ignored/sub"), &patterns).unwrap());
+        assert!(workspace_matches(root, &root.join("tools/cli"), &patterns).unwrap());
+        assert!(workspace_matches(root, &root.join("apps/web"), &patterns).unwrap());
+        assert!(workspace_matches(root, &root.join("single/pkg"), &patterns).unwrap());
+
+        // Exact `require_literal_leading_dot` across nested dots and brace alternatives.
+        let patterns = vec![".internal/**".to_owned()];
+        assert!(workspace_matches(root, &root.join(".internal/app"), &patterns).unwrap());
+        assert!(!workspace_matches(root, &root.join(".internal/.secret"), &patterns).unwrap());
+        assert!(!workspace_matches(root, &root.join(".internal/.secret/app"), &patterns).unwrap());
+
+        let patterns = vec!["{.hidden,packages}/*".to_owned()];
+        assert!(workspace_matches(root, &root.join(".hidden/app"), &patterns).unwrap());
+        assert!(workspace_matches(root, &root.join("packages/app"), &patterns).unwrap());
+        assert!(!workspace_matches(root, &root.join(".hidden/.secret"), &patterns).unwrap());
     }
 }
