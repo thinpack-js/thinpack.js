@@ -17,6 +17,8 @@ const DEFAULT_GNU_MIN_GLIBC = "2.36";
 const DEFAULT_TIMEOUT_MS = 30_000;
 const DEFAULT_MAX_RETRIES = 3;
 const DEFAULT_RETRY_BASE_DELAY_MS = 500;
+const DEFAULT_RENAME_RETRIES = 5;
+const DEFAULT_RENAME_RETRY_DELAY_MS = 50;
 const MAX_REDIRECTS = 5;
 const MAX_TEXT_BYTES = 10 * 1024 * 1024;
 
@@ -35,7 +37,8 @@ const RETRYABLE_ERROR_CODES = new Set([
   "ERR_STREAM_PREMATURE_CLOSE",
 ]);
 const RETRYABLE_CURL_EXIT_CODES = new Set([6, 7, 18, 28, 35, 52, 55, 56, 92]);
-const CONCURRENT_RENAME_ERROR_CODES = new Set(["EEXIST", "ENOTEMPTY", "EACCES", "EPERM"]);
+const CONCURRENT_RENAME_ERROR_CODES = new Set(["EEXIST", "ENOTEMPTY", "EACCES", "EPERM", "EBUSY"]);
+const TRANSIENT_RENAME_ERROR_CODES = new Set(["EBUSY", "EPERM", "EACCES"]);
 
 function fail(message) {
   process.stderr.write(`thinpack: ${message}\n`);
@@ -170,8 +173,16 @@ function hostMatchesNoProxy(host, port, noProxy) {
   return false;
 }
 
-function shouldUseProxy(urlString, env = process.env) {
+function validateHttpUrl(urlString) {
   const parsed = new URL(urlString);
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new Error(`unsupported URL protocol ${parsed.protocol} for ${urlString}`);
+  }
+  return parsed;
+}
+
+function shouldUseProxy(urlString, env = process.env) {
+  const parsed = validateHttpUrl(urlString);
   const proxy =
     parsed.protocol === "http:"
       ? env.HTTP_PROXY || env.http_proxy || env.ALL_PROXY || env.all_proxy
@@ -384,6 +395,10 @@ function buildCurlArgs(url, headerPath, timeoutMs) {
   const timeoutSec = String(Math.max(1, Math.ceil(timeoutMs / 1000)));
   return [
     "-fsSL",
+    "--proto",
+    "=http,https",
+    "--proto-redir",
+    "=http,https",
     "--connect-timeout",
     timeoutSec,
     "--speed-time",
@@ -433,7 +448,11 @@ async function runCurl(url, options, consumeStdout) {
 
     const abort = (err) => {
       if (!abortError) abortError = err;
-      child.kill("SIGKILL");
+      if (!child.killed) {
+        try {
+          child.kill("SIGKILL");
+        } catch {}
+      }
     };
     const timer = createInactivityTimer(timeoutMs, () => abort(createTimeoutError(url, timeoutMs)));
 
@@ -466,7 +485,10 @@ async function runCurl(url, options, consumeStdout) {
     }
     consumePromise = consumePromise.then(
       (value) => ({ value, consumeError: null }),
-      (consumeError) => ({ value: null, consumeError }),
+      (consumeError) => {
+        abort(consumeError);
+        return { value: null, consumeError };
+      },
     );
 
     const [exitResult, consumeResult] = await Promise.all([exitPromise, consumePromise]);
@@ -583,9 +605,11 @@ function runDirectRequest(url, options, redirects, followRedirect, consumeRespon
   if (redirects > MAX_REDIRECTS) {
     return Promise.reject(new Error(`too many redirects for ${url}`));
   }
-  const parsed = new URL(url);
-  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-    return Promise.reject(new Error(`unsupported URL protocol ${parsed.protocol} for ${url}`));
+  let parsed;
+  try {
+    parsed = validateHttpUrl(url);
+  } catch (err) {
+    return Promise.reject(err);
   }
   const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const client = parsed.protocol === "http:" ? http : https;
@@ -613,7 +637,13 @@ function runDirectRequest(url, options, redirects, followRedirect, consumeRespon
         ) {
           res.on("error", () => {});
           res.resume();
-          const nextUrl = new URL(res.headers.location, parsed).toString();
+          let nextUrl;
+          try {
+            nextUrl = validateHttpUrl(new URL(res.headers.location, parsed).toString()).toString();
+          } catch (err) {
+            finish(err);
+            return;
+          }
           finish(null, followRedirect(nextUrl, redirects + 1));
           return;
         }
@@ -771,6 +801,7 @@ function downloadDirectToFile(url, destPath, options = {}, redirects = 0) {
 }
 
 async function fetchTextAttempt(url, options = {}, redirects = 0) {
+  validateHttpUrl(url);
   const env = options.env ?? process.env;
   if (shouldUseProxy(url, env)) {
     const text = await fetchTextWithCurl(url, options);
@@ -780,6 +811,7 @@ async function fetchTextAttempt(url, options = {}, redirects = 0) {
 }
 
 async function downloadToFileAttempt(url, destPath, options = {}, redirects = 0) {
+  validateHttpUrl(url);
   const env = options.env ?? process.env;
   if (shouldUseProxy(url, env)) {
     const result = await downloadWithCurlToFile(url, destPath, options);
@@ -847,17 +879,29 @@ function isCompleteInstall(destDir, exeName) {
   return isFile(path.join(destDir, exeName)) && isFile(path.join(destDir, "link-kit", "kit.json"));
 }
 
-function placeExtractedDir(unpacked, destDir, exeName) {
-  if (isCompleteInstall(destDir, exeName)) {
-    return;
-  }
-  try {
-    fs.renameSync(unpacked, destDir);
-  } catch (err) {
-    if (err && CONCURRENT_RENAME_ERROR_CODES.has(err.code) && isCompleteInstall(destDir, exeName)) {
+async function placeExtractedDir(unpacked, destDir, exeName, options = {}) {
+  const maxRetries = options.maxRenameRetries ?? DEFAULT_RENAME_RETRIES;
+  const baseDelayMs = options.renameRetryDelayMs ?? DEFAULT_RENAME_RETRY_DELAY_MS;
+  const sleep = options.sleep ?? defaultSleep;
+  const renameSync = options.renameSync ?? fs.renameSync;
+
+  for (let attempt = 0; ; attempt++) {
+    if (isCompleteInstall(destDir, exeName)) {
       return;
     }
-    throw err;
+    try {
+      renameSync(unpacked, destDir);
+      return;
+    } catch (err) {
+      if (err && CONCURRENT_RENAME_ERROR_CODES.has(err.code) && isCompleteInstall(destDir, exeName)) {
+        return;
+      }
+      if (err && TRANSIENT_RENAME_ERROR_CODES.has(err.code) && attempt < maxRetries) {
+        await sleep(baseDelayMs * (attempt + 1));
+        continue;
+      }
+      throw err;
+    }
   }
 }
 
@@ -972,7 +1016,11 @@ async function ensureBinary(options = {}) {
     if (!isFile(path.join(unpacked, "link-kit", "kit.json"))) {
       throw new Error(`incomplete link-kit inside ${archiveName}`);
     }
-    placeExtractedDir(unpacked, destDir, exeName);
+    await placeExtractedDir(unpacked, destDir, exeName, {
+      sleep: options.sleep,
+      maxRenameRetries: options.maxRenameRetries,
+      renameRetryDelayMs: options.renameRetryDelayMs,
+    });
   } finally {
     fs.rmSync(stageDir, { recursive: true, force: true });
   }
@@ -985,6 +1033,7 @@ function exitForChildResult(
     kill: process.kill.bind(process),
     exit: process.exit.bind(process),
     pid: process.pid,
+    platform: process.platform,
   },
 ) {
   if (result.error) {
@@ -992,9 +1041,12 @@ function exitForChildResult(
     return;
   }
   if (result.signal) {
-    try {
-      runtime.kill(runtime.pid, result.signal);
-    } catch {}
+    const platform = runtime.platform ?? process.platform;
+    if (platform !== "win32") {
+      try {
+        runtime.kill(runtime.pid, result.signal);
+      } catch {}
+    }
     const signum = os.constants.signals[result.signal] || 0;
     runtime.exit(signum > 0 ? 128 + signum : 1);
     return;
@@ -1023,6 +1075,7 @@ module.exports = {
   DEFAULT_RETRY_BASE_DELAY_MS,
   DEFAULT_TIMEOUT_MS,
   atLeast,
+  buildCurlArgs,
   cacheRoot,
   defaultCandidates,
   downloadDirectToFile,
@@ -1048,5 +1101,6 @@ module.exports = {
   platformPrefix,
   resolveConfig,
   shouldUseProxy,
+  validateHttpUrl,
   withRetry,
 };
