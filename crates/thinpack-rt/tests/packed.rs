@@ -9,7 +9,7 @@ use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use thinpack_pack::{AssetRecord, Compression, FileRecord, Manifest, Template};
+use thinpack_pack::{AssetRecord, Compression, FileRecord, Manifest, SymlinkRecord, Template};
 
 mod cases;
 mod intl;
@@ -39,8 +39,18 @@ const BYTECODE_CACHE_MANIFEST_TEST_NAME: &str = "packed::bytecode-cache-manifest
 const PROCESS_ARGV_TEST_NAME: &str = "packed::process-argv";
 const SELF_EXEC_GUARD_TEST_NAME: &str = "packed::self-exec-guard";
 const SELF_SCRIPT_TEST_NAME: &str = "packed::self-spawn-script";
+const NODE_OPTIONS_ISOLATION_TEST_NAME: &str = "packed::node-options-isolation";
 const VFS_APP_DIRECT_ARGV_TEST_NAME: &str = "packed::vfs-app-direct-argv";
+const VFS_SYMLINKS_TEST_NAME: &str = "packed::fs-vfs-symlinks";
 const SELF_EXEC_GUARD_ERROR: &[&str] = &["nested self-re-exec", "Node CLI options"];
+const VFS_SYMLINKS_FIXTURE: &[(&str, &str)] = &[
+    ("/__thinpack__/link.txt", "/__thinpack__/real/target.txt"),
+    ("/__thinpack__/chain.txt", "/__thinpack__/link.txt"),
+    (
+        "/__thinpack__/node_modules/pkg",
+        "/__thinpack__/node_modules/.pnpm/pkg@1.0.0/node_modules/pkg",
+    ),
+];
 
 struct PackedTest {
     name: &'static str,
@@ -312,15 +322,25 @@ fn run_test(test: &PackedTest) -> super::Outcome {
             return super::Outcome::Failed(format!("cannot create test directory: {error}"));
         }
     };
-    let binary =
-        match build_packed_payload(test.entry, test.files, test.capabilities, directory.path()) {
-            Ok(binary) => binary,
-            Err(error) => {
-                return super::Outcome::Failed(format!(
-                    "cannot build packed test executable: {error}"
-                ));
-            }
-        };
+    let symlinks = if test.name == VFS_SYMLINKS_TEST_NAME {
+        VFS_SYMLINKS_FIXTURE
+    } else {
+        &[]
+    };
+    let binary = match build_packed_payload_full(
+        test.entry,
+        test.files,
+        &[],
+        symlinks,
+        test.capabilities,
+        directory.path(),
+        true,
+    ) {
+        Ok(binary) => binary,
+        Err(error) => {
+            return super::Outcome::Failed(format!("cannot build packed test executable: {error}"));
+        }
+    };
     if test.name == BYTECODE_CACHE_TEST_NAME {
         return run_bytecode_cache_test(&binary, directory.path());
     }
@@ -335,6 +355,9 @@ fn run_test(test: &PackedTest) -> super::Outcome {
     }
     if test.name == SELF_SCRIPT_TEST_NAME {
         return run_self_script_test(&binary, directory.path());
+    }
+    if test.name == NODE_OPTIONS_ISOLATION_TEST_NAME {
+        return run_node_options_isolation_test(&binary, directory.path());
     }
     if test.name == VFS_APP_DIRECT_ARGV_TEST_NAME {
         return run_vfs_app_direct_argv_test(&binary, directory.path());
@@ -396,24 +419,28 @@ fn run_self_script_test(binary: &Path, directory: &Path) -> super::Outcome {
     {
         return super::Outcome::Failed(format!("self-spawn run failed:\n{report}"));
     }
+    // External invocations must pass `/__thinpack__/...` arguments through to the
+    // app's main entry instead of hijacking execution to another bundled script.
     if let super::Outcome::Failed(report) = run_binary_with_args(
         binary,
         directory,
-        &["/__thinpack__/sub.cjs", "direct"],
+        &["/__thinpack__/sub.cjs", "--direct-arg"],
         None,
-        Some("SUB_RAN direct"),
+        Some("MAIN_ARGS /__thinpack__/sub.cjs --direct-arg"),
     ) {
-        return super::Outcome::Failed(format!("direct payload script run failed:\n{report}"));
+        return super::Outcome::Failed(format!(
+            "direct payload script argument run failed:\n{report}"
+        ));
     }
     if let super::Outcome::Failed(report) = run_binary_with_args(
         binary,
         directory,
-        &["--", "/__thinpack__/sub.cjs", "direct-dash"],
+        &["--", "/__thinpack__/sub.cjs", "--direct-arg"],
         None,
-        Some("SUB_RAN direct-dash"),
+        Some("MAIN_ARGS -- /__thinpack__/sub.cjs --direct-arg"),
     ) {
         return super::Outcome::Failed(format!(
-            "direct payload script after -- run failed:\n{report}"
+            "direct payload script after -- argument run failed:\n{report}"
         ));
     }
     let host_script = directory.join("host-arg.cjs");
@@ -432,6 +459,39 @@ fn run_self_script_test(binary: &Path, directory: &Path) -> super::Outcome {
         Some(&expected),
     ) {
         return super::Outcome::Failed(format!("host script argument run failed:\n{report}"));
+    }
+    super::Outcome::Passed
+}
+
+fn run_node_options_isolation_test(binary: &Path, directory: &Path) -> super::Outcome {
+    let injected_env = directory.join("injected.env");
+    if let Err(error) = fs::write(
+        &injected_env,
+        "THINPACK_INJECTED_SECRET=compromised\nFROM_HOST_NODE_OPTIONS=yes\n",
+    ) {
+        return super::Outcome::Failed(format!("cannot write injected.env: {error}"));
+    }
+    let injected_flag = format!("--env-file={}", injected_env.display());
+    for (label, value) in [
+        ("missing env-file", "--env-file=/nonexistent.env"),
+        ("existing env-file", injected_flag.as_str()),
+        (
+            "mixed flags and missing env-file",
+            "--require /nonexistent.js --env-file=/nonexistent.env",
+        ),
+    ] {
+        let mut command = Command::new(binary);
+        command
+            .current_dir(directory)
+            .env("NODE_OPTIONS", value)
+            .env_remove("THINPACK_INJECTED_SECRET")
+            .env_remove("FROM_HOST_NODE_OPTIONS")
+            .stdin(Stdio::null());
+        if let super::Outcome::Failed(report) =
+            run_command(command, None, Some("node options isolation ok"), None)
+        {
+            return super::Outcome::Failed(format!("{label} run failed:\n{report}"));
+        }
     }
     super::Outcome::Passed
 }
@@ -500,25 +560,33 @@ fn run_bytecode_cache_test(binary: &Path, directory: &Path) -> super::Outcome {
 }
 
 fn run_vfs_app_direct_argv_test(binary: &Path, directory: &Path) -> super::Outcome {
-    if let super::Outcome::Failed(report) = run_binary_with_args(
-        binary,
-        directory,
-        &["/app/args.js", "--extra"],
-        None,
-        Some(r#"MAIN_ARGS ["/app/args.js","--extra"]"#),
-    ) {
-        return super::Outcome::Failed(format!("direct /app argument run failed:\n{report}"));
-    }
-    if let super::Outcome::Failed(report) = run_binary_with_args(
-        binary,
-        directory,
-        &["/__thinpack__/sub.cjs", "via-vfs"],
-        None,
-        Some(r#"SUB_RAN ["via-vfs"]"#),
-    ) {
-        return super::Outcome::Failed(format!(
-            "direct /__thinpack__ script dispatch failed:\n{report}"
-        ));
+    for (label, args, expected) in [
+        (
+            "direct /app argument",
+            &["/app/args.js", "--extra"][..],
+            r#"MAIN_ARGS ["/app/args.js","--extra"]"#,
+        ),
+        (
+            "direct /__thinpack__ argument",
+            &["/__thinpack__/sub.cjs", "--extra"][..],
+            r#"MAIN_ARGS ["/__thinpack__/sub.cjs","--extra"]"#,
+        ),
+        (
+            "direct -- /__thinpack__ argument",
+            &["--", "/__thinpack__/sub.cjs", "--extra"][..],
+            r#"MAIN_ARGS ["--","/__thinpack__/sub.cjs","--extra"]"#,
+        ),
+        (
+            "direct --env-file argument",
+            &["--env-file=/nonexistent.env", "--extra"][..],
+            r#"MAIN_ARGS ["--env-file=/nonexistent.env","--extra"]"#,
+        ),
+    ] {
+        if let super::Outcome::Failed(report) =
+            run_binary_with_args(binary, directory, args, None, Some(expected))
+        {
+            return super::Outcome::Failed(format!("{label} run failed:\n{report}"));
+        }
     }
     super::Outcome::Passed
 }
@@ -800,6 +868,26 @@ fn build_packed_payload_with_options(
     directory: &Path,
     bytecode_cache: bool,
 ) -> Result<PathBuf, Box<dyn std::error::Error>> {
+    build_packed_payload_full(
+        entry,
+        source_files,
+        asset_files,
+        &[],
+        capability_roots,
+        directory,
+        bytecode_cache,
+    )
+}
+
+fn build_packed_payload_full(
+    entry: &str,
+    source_files: &[(&str, &str)],
+    asset_files: &[(&str, &[u8])],
+    symlink_entries: &[(&str, &str)],
+    capability_roots: &[&str],
+    directory: &Path,
+    bytecode_cache: bool,
+) -> Result<PathBuf, Box<dyn std::error::Error>> {
     let runtime = Path::new(env!("CARGO_BIN_EXE_thinpack-rt"));
     let template = runtime_template(runtime)?;
     let mut blob = Vec::new();
@@ -826,6 +914,13 @@ fn build_packed_payload_with_options(
         });
         blob.extend_from_slice(contents);
     }
+    let symlinks = symlink_entries
+        .iter()
+        .map(|&(path, target)| SymlinkRecord {
+            path: path.to_owned(),
+            target: target.to_owned(),
+        })
+        .collect();
 
     let capabilities = capabilities(capability_roots);
     let manifest = Manifest {
@@ -836,7 +931,7 @@ fn build_packed_payload_with_options(
         files,
         formats: Vec::new(),
         assets,
-        symlinks: Vec::new(),
+        symlinks,
         bytecode_cache,
     };
     #[cfg(windows)]

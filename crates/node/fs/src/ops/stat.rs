@@ -27,7 +27,9 @@ const STAT_FIELD_COUNT: usize = 18;
 const STAT_BYTE_LEN: usize = STAT_FIELD_COUNT * 8;
 const S_IFREG: u64 = 0o100_000;
 const S_IFDIR: u64 = 0o040_000;
+const S_IFLNK: u64 = 0o120_000;
 const PAYLOAD_MODE: u64 = 0o755;
+const SYMLINK_MODE: u64 = 0o777;
 
 #[expect(
     clippy::cast_precision_loss,
@@ -73,7 +75,9 @@ impl StatFields {
         // Payload files are staged with owner-execute permission before spawning and
         // virtual `access` already accepts `X_OK`. Reporting execute bits keeps
         // launchers that probe `stat` mode from trying to `chmod` the read-only mount.
-        let mode = if stat.is_dir {
+        let mode = if stat.is_symlink {
+            S_IFLNK | SYMLINK_MODE
+        } else if stat.is_dir {
             S_IFDIR | PAYLOAD_MODE
         } else {
             S_IFREG | PAYLOAD_MODE
@@ -87,7 +91,7 @@ impl StatFields {
                 0,
                 0,
                 4096,
-                0,
+                stat.ino,
                 stat.len,
                 stat.len.div_ceil(512),
             ],
@@ -189,14 +193,10 @@ fn unix_time(time: io::Result<SystemTime>) -> (i64, i64) {
 }
 
 fn stat_virtual_fd(state: &OpState, fd: i32) -> Result<StatFields, JsErrorBox> {
-    let len = mount(state)
-        .and_then(|mount| mount.len(fd))
+    let stat = mount(state)
+        .and_then(|mount| mount.fd_stat(fd))
         .ok_or_else(|| errno_error(UV_EIO))?;
-    Ok(StatFields::from_virtual(&VirtualStat {
-        len,
-        is_file: true,
-        is_dir: false,
-    }))
+    Ok(StatFields::from_virtual(&stat))
 }
 
 fn file_stats(file: &File) -> Result<StatFields, JsErrorBox> {
@@ -224,7 +224,12 @@ fn stat_path_sync(
     out: &mut [u8],
 ) -> Result<(), JsErrorBox> {
     let fields = if let Some(mount) = payload_mount(state, path) {
-        let stat = mount.stat(path).ok_or_else(|| errno_error(UV_ENOENT))?;
+        let stat = if follow_links {
+            mount.stat(path)
+        } else {
+            mount.lstat(path)
+        }
+        .ok_or_else(|| errno_error(UV_ENOENT))?;
         StatFields::from_virtual(&stat)
     } else {
         stat_path(path, follow_links)?
@@ -242,7 +247,12 @@ fn stat_path_async(
     let bigint = bool::from_qjs(ctx, qjs_arg(args, 1))?;
     Ok(lazy_op(state, move |state| {
         if let Some(mount) = payload_mount(state, &path) {
-            let stat = mount.stat(&path).ok_or_else(|| errno_error(UV_ENOENT))?;
+            let stat = if follow_links {
+                mount.stat(&path)
+            } else {
+                mount.lstat(&path)
+            }
+            .ok_or_else(|| errno_error(UV_ENOENT))?;
             return Ok(FsStep::ready_ok(FsOutput::Bytes(
                 StatFields::from_virtual(&stat).to_bytes(bigint),
             )));
@@ -504,5 +514,41 @@ mod tests {
         };
         let mut short = [0_u8; STAT_BYTE_LEN - 1];
         assert!(fields.write_into(&mut short, false).is_err());
+    }
+
+    #[test]
+    fn virtual_stat_fields_encode_symlink_file_and_dir_modes_and_ino() {
+        use thinpack_core::VirtualStat;
+
+        let link = StatFields::from_virtual(&VirtualStat {
+            len: 24,
+            is_file: false,
+            is_dir: false,
+            is_symlink: true,
+            ino: 42,
+        });
+        assert_eq!(link.ints[1], 0o120_777);
+        assert_eq!(link.ints[7], 42);
+        assert_eq!(link.ints[8], 24);
+
+        let file = StatFields::from_virtual(&VirtualStat {
+            len: 10,
+            is_file: true,
+            is_dir: false,
+            is_symlink: false,
+            ino: 7,
+        });
+        assert_eq!(file.ints[1], 0o100_755);
+        assert_eq!(file.ints[7], 7);
+
+        let dir = StatFields::from_virtual(&VirtualStat {
+            len: 0,
+            is_file: false,
+            is_dir: true,
+            is_symlink: false,
+            ino: 99,
+        });
+        assert_eq!(dir.ints[1], 0o040_755);
+        assert_eq!(dir.ints[7], 99);
     }
 }

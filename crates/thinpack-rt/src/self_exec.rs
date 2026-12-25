@@ -225,18 +225,21 @@ pub(crate) struct ScriptArgument {
     pub(crate) consumed: u8,
 }
 
-/// Resolves the first OS argument as a JavaScript script target, matching
-/// Node's `node script.js` and `node -- script.js` file-as-script behavior.
+/// Resolves the first OS argument as a JavaScript script target for
+/// self-spawned invocations (`child_process.spawn(process.execPath, ...)`),
+/// matching Node's `node script.js` and `node -- script.js` behavior.
 ///
-/// Direct invocation only recognizes payload scripts (`/__thinpack__/...`) so
-/// ordinary app arguments such as host `.js` files (including `/app/...`) stay
-/// arguments. A self-spawn marked by `child_process` through `SELF_SCRIPT_ENV`
-/// may also name a host file.
+/// Direct external invocations never dispatch script arguments: even paths
+/// under `/__thinpack__/` remain ordinary CLI arguments for the packed app's
+/// entry module so callers cannot hijack execution to another bundled script.
 pub(crate) fn script_argument(
     fs: &ModuleFs,
     self_script: bool,
     offset: usize,
 ) -> Option<ScriptArgument> {
+    if !self_script {
+        return None;
+    }
     script_argument_from(
         fs,
         self_script,
@@ -251,6 +254,9 @@ fn script_argument_from(
     mut arguments: impl Iterator<Item = std::ffi::OsString>,
     offset: usize,
 ) -> Option<ScriptArgument> {
+    if !self_script {
+        return None;
+    }
     let first = arguments.next()?;
     let (argument, extra_consumed) = if first.to_str() == Some("--") {
         (arguments.next()?, 2usize)
@@ -263,9 +269,6 @@ fn script_argument_from(
         return None;
     }
     let base = payload_script_path(argument).or_else(|| {
-        if !self_script {
-            return None;
-        }
         let path = Path::new(argument);
         if path.is_absolute() {
             return Some(thinpack_resolve::normalize(path));
@@ -497,7 +500,7 @@ mod tests {
     }
 
     #[test]
-    fn direct_invocation_forwards_app_paths_and_only_dispatches_virtual_root() {
+    fn direct_invocation_never_dispatches_scripts_while_self_spawn_dispatches_virtual_root() {
         use std::sync::Arc;
         use thinpack_pack::{Backend, Compression, FileRecord, Manifest, Pack, Template};
         use thinpack_vfs::Vfs;
@@ -527,26 +530,34 @@ mod tests {
         let pack = Arc::new(Pack::read(&payload).expect("read pack"));
         let fs = ModuleFs::Packed(Arc::new(Vfs::from_shared(pack).expect("build vfs")));
 
-        // Direct invocation with `/app/...` must never hijack the argument as a payload script.
-        for host_arg in [
-            "/app/sub.js",
-            "/app/foo.js",
-            r"C:\app\sub.js",
-            "/__thinpack__/../app/sub.js",
+        // Direct external invocation must NEVER hijack any argument — including
+        // `/__thinpack__/...`, `-- /__thinpack__/...`, Windows spellings, or `/app/...`.
+        for direct_args in [
+            vec!["/app/sub.js", "--extra"],
+            vec!["/app/foo.js", "--extra"],
+            vec![r"C:\app\sub.js", "--extra"],
+            vec!["/__thinpack__/../app/sub.js", "--extra"],
+            vec!["/__thinpack__/sub.js", "--extra"],
+            vec!["--", "/__thinpack__/sub.js", "--extra"],
+            vec![r"C:\__thinpack__\sub.js", "--extra"],
         ] {
-            let args = [host_arg.to_owned(), "--extra".to_owned()];
             assert!(
-                script_argument_from(&fs, false, args.iter().map(std::ffi::OsString::from), 0)
-                    .is_none(),
-                "{host_arg} must not be dispatched on direct invocation"
+                script_argument_from(
+                    &fs,
+                    false,
+                    direct_args.iter().map(std::ffi::OsString::from),
+                    0
+                )
+                .is_none(),
+                "{direct_args:?} must not be dispatched on direct invocation"
             );
         }
 
-        // Direct invocation with `/__thinpack__/...` still dispatches the packed script.
+        // Self-spawned invocation (`self_script = true`) still dispatches packed virtual scripts.
         let vfs_args = ["/__thinpack__/sub.js".to_owned(), "--extra".to_owned()];
         let resolved =
-            script_argument_from(&fs, false, vfs_args.iter().map(std::ffi::OsString::from), 0)
-                .expect("packed virtual script dispatches");
+            script_argument_from(&fs, true, vfs_args.iter().map(std::ffi::OsString::from), 0)
+                .expect("self-spawned packed virtual script dispatches");
         assert_eq!(
             resolved.path,
             std::path::PathBuf::from("/__thinpack__/sub.js")
@@ -554,14 +565,28 @@ mod tests {
         assert_eq!(resolved.label, "/__thinpack__/sub.js");
         assert_eq!(resolved.consumed, 1);
 
+        let dash_vfs_args = ["--".to_owned(), "/__thinpack__/sub.js".to_owned()];
+        let dash_resolved = script_argument_from(
+            &fs,
+            true,
+            dash_vfs_args.iter().map(std::ffi::OsString::from),
+            0,
+        )
+        .expect("self-spawned packed virtual script after -- dispatches");
+        assert_eq!(
+            dash_resolved.path,
+            std::path::PathBuf::from("/__thinpack__/sub.js")
+        );
+        assert_eq!(dash_resolved.consumed, 2);
+
         let win_vfs_args = [r"C:\__thinpack__\sub.js".to_owned()];
         let win_resolved = script_argument_from(
             &fs,
-            false,
+            true,
             win_vfs_args.iter().map(std::ffi::OsString::from),
             0,
         )
-        .expect("Windows-spelled packed virtual script dispatches");
+        .expect("Windows-spelled self-spawned packed virtual script dispatches");
         assert_eq!(
             win_resolved.path,
             std::path::PathBuf::from("/__thinpack__/sub.js")

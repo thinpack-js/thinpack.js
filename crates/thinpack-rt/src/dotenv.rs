@@ -6,16 +6,17 @@ pub(crate) struct EnvFile {
     pub(crate) optional: bool,
 }
 
+/// Collects `--env-file` / `--env-file-if-exists` flags for a packed invocation.
+///
+/// Standalone packed executables ignore host `NODE_OPTIONS` (matching Node.js SEA
+/// isolation; Node also disallows `--env-file` in `NODE_OPTIONS`). Env files are
+/// loaded only from explicit `child_process.fork` `execArgv` or explicit CLI flags
+/// on a self-spawned `process.execPath` invocation.
 pub(crate) fn read_env_files(
-    node_options: Option<&str>,
     fork_exec_argv: &[String],
     handle_self_exec: bool,
 ) -> Result<ParsedSelfExec, String> {
     let mut env_files = Vec::new();
-    if let Some(options) = node_options {
-        let tokens = tokenize_node_options(options);
-        collect_env_file_flags(&tokens, &mut env_files);
-    }
     collect_env_file_flags(fork_exec_argv, &mut env_files);
 
     if handle_self_exec {
@@ -34,41 +35,6 @@ pub(crate) fn read_env_files(
             script_offset: 0,
         })
     }
-}
-
-/// Tokenizes `NODE_OPTIONS` following Node's `ParseNodeOptionsEnvVariable`:
-/// ASCII whitespace separates arguments, double quotes group spaces, and `\`
-/// escapes the following character inside double quotes.
-fn tokenize_node_options(value: &str) -> Vec<String> {
-    let mut tokens = Vec::new();
-    let mut chars = value.chars();
-    while let Some(ch) = chars.next() {
-        if ch.is_ascii_whitespace() {
-            continue;
-        }
-        let mut token = String::new();
-        let mut current = Some(ch);
-        let mut in_quotes = false;
-        while let Some(c) = current {
-            if c == '"' {
-                in_quotes = !in_quotes;
-            } else if in_quotes && c == '\\' {
-                if let Some(escaped) = chars.next() {
-                    token.push(escaped);
-                }
-            } else if !in_quotes && c.is_ascii_whitespace() {
-                break;
-            } else {
-                token.push(c);
-            }
-            current = chars.next();
-        }
-        if token == "--" {
-            break;
-        }
-        tokens.push(token);
-    }
-    tokens
 }
 
 /// Parses `--env-file[=PATH]` and `--env-file-if-exists[=PATH]` starting at
@@ -272,24 +238,7 @@ pub(crate) fn load_env_files(files: &[EnvFile]) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        EnvFile, collect_env_file_flags, load_env_files, parse_dotenv, tokenize_node_options,
-    };
-
-    #[test]
-    fn tokenizes_node_options_with_quotes_and_escapes() {
-        let tokens = tokenize_node_options(
-            r#"--no-warnings  --env-file="/tmp/my dir/.env"  "--env-file-if-exists=/tmp/a\"b.env" -- --env-file=ignored"#,
-        );
-        assert_eq!(
-            tokens,
-            vec![
-                "--no-warnings",
-                "--env-file=/tmp/my dir/.env",
-                r#"--env-file-if-exists=/tmp/a"b.env"#,
-            ]
-        );
-    }
+    use super::{EnvFile, collect_env_file_flags, load_env_files, parse_dotenv};
 
     #[test]
     fn collects_env_file_flags_and_ignores_unrelated_options() {

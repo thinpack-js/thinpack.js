@@ -242,7 +242,11 @@ mod tests {
 
     impl VirtualFiles for MockVirtualFiles {
         fn read(&self, path: &str) -> Option<Vec<u8>> {
-            (path == "/__thinpack__/hello.txt").then(|| b"virtual-data".to_vec())
+            matches!(
+                path,
+                "/__thinpack__/hello.txt" | "/__thinpack__/link.txt" | "/__thinpack__/chain.txt"
+            )
+            .then(|| b"virtual-data".to_vec())
         }
 
         fn read_cow(&self, path: &str) -> Option<Cow<'_, [u8]>> {
@@ -255,22 +259,79 @@ mod tests {
                     len: 0,
                     is_file: false,
                     is_dir: true,
+                    is_symlink: false,
+                    ino: 1,
                 }),
-                "/__thinpack__/hello.txt" => Some(VirtualStat {
+                "/__thinpack__/hello.txt"
+                | "/__thinpack__/link.txt"
+                | "/__thinpack__/chain.txt" => Some(VirtualStat {
                     len: 12,
                     is_file: true,
                     is_dir: false,
+                    is_symlink: false,
+                    ino: 2,
                 }),
+                _ => None,
+            }
+        }
+
+        fn lstat(&self, path: &str) -> Option<VirtualStat> {
+            match path {
+                "/__thinpack__/link.txt" => Some(VirtualStat {
+                    len: "/__thinpack__/hello.txt".len() as u64,
+                    is_file: false,
+                    is_dir: false,
+                    is_symlink: true,
+                    ino: 3,
+                }),
+                "/__thinpack__/chain.txt" => Some(VirtualStat {
+                    len: "/__thinpack__/link.txt".len() as u64,
+                    is_file: false,
+                    is_dir: false,
+                    is_symlink: true,
+                    ino: 4,
+                }),
+                _ => self.stat(path),
+            }
+        }
+
+        fn readlink(&self, path: &str) -> Option<&str> {
+            match path {
+                "/__thinpack__/link.txt" => Some("/__thinpack__/hello.txt"),
+                "/__thinpack__/chain.txt" => Some("/__thinpack__/link.txt"),
+                _ => None,
+            }
+        }
+
+        fn realpath(&self, path: &str) -> Option<String> {
+            match path {
+                "/__thinpack__" => Some("/__thinpack__".to_owned()),
+                "/__thinpack__/hello.txt"
+                | "/__thinpack__/link.txt"
+                | "/__thinpack__/chain.txt" => Some("/__thinpack__/hello.txt".to_owned()),
                 _ => None,
             }
         }
 
         fn entries(&self, path: &str) -> Option<Vec<VirtualEntry>> {
             (path == "/__thinpack__").then(|| {
-                vec![VirtualEntry {
-                    name: "hello.txt".to_owned(),
-                    is_dir: false,
-                }]
+                vec![
+                    VirtualEntry {
+                        name: "chain.txt".to_owned(),
+                        is_dir: false,
+                        is_symlink: true,
+                    },
+                    VirtualEntry {
+                        name: "hello.txt".to_owned(),
+                        is_dir: false,
+                        is_symlink: false,
+                    },
+                    VirtualEntry {
+                        name: "link.txt".to_owned(),
+                        is_dir: false,
+                        is_symlink: true,
+                    },
+                ]
             })
         }
     }
@@ -398,8 +459,20 @@ async function expectReject(promise, expectedName, expectedMsg) {{
   await expectReject(ops.op_fs_rename_async(keepPath, "/__thinpack__/x"), "FsError", UV_EROFS);
   await expectReject(ops.op_fs_readlink_async("/__thinpack__/hello.txt"), "FsError", UV_EINVAL);
   await expectReject(ops.op_fs_readlink_async("/__thinpack__/nope"), "FsError", UV_ENOENT);
+  const vLinkTarget = await ops.op_fs_readlink_async("/__thinpack__/link.txt");
+  if (vLinkTarget !== "/__thinpack__/hello.txt") throw new Error(`bad vreadlink: ${vLinkTarget}`);
+  const vChainTarget = await ops.op_fs_readlink_async("/__thinpack__/chain.txt");
+  if (vChainTarget !== "/__thinpack__/link.txt") throw new Error(`bad vchain: ${vChainTarget}`);
+  const vChainReal = await ops.op_fs_realpath_async("/__thinpack__/chain.txt");
+  if (vChainReal !== "/__thinpack__/hello.txt") throw new Error(`bad vchain realpath: ${vChainReal}`);
+  const vLstatRaw = await ops.op_fs_lstat_async("/__thinpack__/link.txt", false);
+  const vLstat = new Float64Array(vLstatRaw.buffer, vLstatRaw.byteOffset, 18);
+  if (vLstat[1] !== 0o120777 || vLstat[7] !== 3) throw new Error(`bad vlstat: mode=${vLstat[1]} ino=${vLstat[7]}`);
+  const vFollowRaw = await ops.op_fs_stat_async("/__thinpack__/chain.txt", false);
+  const vFollow = new Float64Array(vFollowRaw.buffer, vFollowRaw.byteOffset, 18);
+  if (vFollow[1] !== 0o100755 || vFollow[8] !== 12) throw new Error(`bad vfollow stat: mode=${vFollow[1]} len=${vFollow[8]}`);
   const vEntries = await ops.op_fs_readdir_async("/__thinpack__", true);
-  if (vEntries !== "hello.txt\x001") throw new Error(`bad vdir: ${vEntries}`);
+  if (vEntries !== "chain.txt\x003\x00hello.txt\x001\x00link.txt\x003") throw new Error(`bad vdir: ${vEntries}`);
   const vBytes = await ops.op_fs_read_file_async("/__thinpack__/hello.txt", 0);
   if (vBytes.length !== 12) throw new Error(`bad vread len: ${vBytes.length}`);
   const vStat = await ops.op_fs_stat_async("/__thinpack__/hello.txt", false);

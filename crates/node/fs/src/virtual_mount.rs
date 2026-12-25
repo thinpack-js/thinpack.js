@@ -22,6 +22,7 @@ impl fmt::Debug for VirtualMount {
 struct Handle {
     path: String,
     len: u64,
+    ino: u64,
     cached: Option<Vec<u8>>,
     position: usize,
 }
@@ -47,6 +48,18 @@ impl VirtualMount {
         self.files.stat(path)
     }
 
+    pub fn lstat(&self, path: &str) -> Option<VirtualStat> {
+        self.files.lstat(path)
+    }
+
+    pub fn readlink(&self, path: &str) -> Option<&str> {
+        self.files.readlink(path)
+    }
+
+    pub fn realpath(&self, path: &str) -> Option<String> {
+        self.files.realpath(path)
+    }
+
     pub fn entries(&self, path: &str) -> Option<Vec<VirtualEntry>> {
         self.files.entries(path)
     }
@@ -63,6 +76,7 @@ impl VirtualMount {
             Handle {
                 path: path.to_owned(),
                 len: stat.len,
+                ino: stat.ino,
                 cached: None,
                 position: 0,
             },
@@ -81,6 +95,16 @@ impl VirtualMount {
 
     pub fn len(&self, fd: i32) -> Option<u64> {
         self.handles.borrow().get(&fd).map(|handle| handle.len)
+    }
+
+    pub fn fd_stat(&self, fd: i32) -> Option<VirtualStat> {
+        self.handles.borrow().get(&fd).map(|handle| VirtualStat {
+            len: handle.len,
+            is_file: true,
+            is_dir: false,
+            is_symlink: false,
+            ino: handle.ino,
+        })
     }
 
     #[expect(
@@ -234,7 +258,13 @@ pub(crate) fn encode_entries(entries: &[VirtualEntry], with_types: bool) -> Stri
         encoded.push_str(&entry.name);
         if with_types {
             encoded.push('\0');
-            encoded.push(if entry.is_dir { '2' } else { '1' });
+            encoded.push(if entry.is_symlink {
+                '3'
+            } else if entry.is_dir {
+                '2'
+            } else {
+                '1'
+            });
         }
     }
     encoded
@@ -278,6 +308,8 @@ mod tests {
                 len: 13,
                 is_file: true,
                 is_dir: false,
+                is_symlink: false,
+                ino: 1,
             })
         }
 

@@ -100,26 +100,45 @@
     return next > 0 ? next : null;
   };
 
-  const SELF_EXEC_EXACT_FLAGS = new Set(["-v", "--version", "-e", "--eval", "-p", "--print", "--input-type"]);
-  const SELF_EXEC_VALUE_PREFIXES = ["--eval=", "--print=", "--input-type="];
+  const SELF_EXEC_ACTION_FLAGS = new Set(["-v", "--version", "-e", "--eval", "-p", "--print"]);
+  const SELF_EXEC_ACTION_PREFIXES = ["--eval=", "--print="];
+  const SELF_EXEC_PREFIX_FLAGS = new Set(["--input-type", "--env-file", "--env-file-if-exists"]);
+  const SELF_EXEC_PREFIX_VALUE_PREFIXES = [
+    "--input-type=",
+    "--env-file=",
+    "--env-file-if-exists=",
+  ];
 
   // A packed executable can run a script target or safe Node eval/version flags
   // when a child spawns `process.execPath` (commander's external subcommands,
-  // wrapper launchers, `-e`/`-p`/`-v` probes). Mark those self-spawns so the
-  // runtime dispatches them while ordinary direct invocations stay app args.
+  // wrapper launchers, `--env-file`/`-e`/`-p`/`-v` probes). Mark those
+  // self-spawns so the runtime dispatches them while ordinary direct
+  // invocations stay app args.
   //
-  // Node's leading `--` ends Node options, so the next argument is the script
-  // path. Otherwise the first argument is either a non-option path or one of
-  // the self-exec runtime flags supported by `run_packed`.
+  // Leading `--env-file`, `--env-file-if-exists`, and `--input-type` options
+  // only arm self-exec when followed by a real action or script target (`--`,
+  // non-option path, or `-v`/`-e`/`-p`), so an app passing bare `--env-file`
+  // flags to itself keeps them as ordinary app arguments.
   const hasSelfExecTarget = (args) => {
-    if (args.length === 0) return false;
-    const first = String(args[0]);
-    if (first === "--") return args.length > 1;
-    if (!first.startsWith("-")) return true;
-    return (
-      SELF_EXEC_EXACT_FLAGS.has(first) ||
-      SELF_EXEC_VALUE_PREFIXES.some((prefix) => first.startsWith(prefix))
-    );
+    let index = 0;
+    while (index < args.length) {
+      const arg = String(args[index]);
+      if (SELF_EXEC_PREFIX_FLAGS.has(arg)) {
+        index += 2;
+        continue;
+      }
+      if (SELF_EXEC_PREFIX_VALUE_PREFIXES.some((prefix) => arg.startsWith(prefix))) {
+        index += 1;
+        continue;
+      }
+      if (arg === "--") return index + 1 < args.length;
+      if (!arg.startsWith("-")) return true;
+      return (
+        SELF_EXEC_ACTION_FLAGS.has(arg) ||
+        SELF_EXEC_ACTION_PREFIXES.some((prefix) => arg.startsWith(prefix))
+      );
+    }
+    return false;
   };
 
   const selfScript = (command, args, options) =>
@@ -460,7 +479,9 @@
         childEnv[FORK_ARGV0_ENV] = String(forkOptions.argv0);
       }
       if (execArgv.length > 0) {
-        childEnv[FORK_EXEC_ARGV_ENV] = execArgv.join("\0");
+        childEnv[FORK_EXEC_ARGV_ENV] = execArgv
+          .map((item) => item.replace(/\\/g, "\\\\").replace(/\x1f/g, "\\s"))
+          .join("\x1f");
       }
     } else {
       spawnArgs = [...execArgv, resolvedEntry, ...forkArgs];

@@ -788,15 +788,22 @@ pub(super) const fn op_fs_lutimes_async() -> OpDecl {
     )
 }
 
+fn readlink_virtual(mount: &VirtualMount, path: &str) -> Result<String, JsErrorBox> {
+    if let Some(target) = mount.readlink(path) {
+        return Ok(target.to_owned());
+    }
+    Err(if mount.stat(path).is_some() {
+        errno_error(UV_EINVAL)
+    } else {
+        errno_error(UV_ENOENT)
+    })
+}
+
 #[op2]
 #[string]
 pub(super) fn op_fs_readlink(state: &OpState, #[string] path: &str) -> Result<String, JsErrorBox> {
     if let Some(mount) = payload_mount(state, path) {
-        return if mount.stat(path).is_some() {
-            Err(errno_error(UV_EINVAL))
-        } else {
-            Err(errno_error(UV_ENOENT))
-        };
+        return readlink_virtual(mount, path);
     }
     std::fs::read_link(path)
         .map(|target: PathBuf| target.to_string_lossy().into_owned())
@@ -810,11 +817,9 @@ pub(super) const fn op_fs_readlink_async() -> OpDecl {
             let path = String::from_qjs(ctx, qjs_arg(args, 0))?;
             Ok(lazy_op(state, move |state| {
                 if let Some(mount) = payload_mount(state, &path) {
-                    return Err(if mount.stat(&path).is_some() {
-                        errno_error(UV_EINVAL)
-                    } else {
-                        errno_error(UV_ENOENT)
-                    });
+                    return Ok(FsStep::Ready(
+                        readlink_virtual(mount, &path).map(FsOutput::String),
+                    ));
                 }
                 Ok(FsStep::blocking_string(move || {
                     std::fs::read_link(&path)
@@ -966,11 +971,7 @@ fn realpath(path: &str) -> Result<String, JsErrorBox> {
 #[string]
 pub(super) fn op_fs_realpath(state: &OpState, #[string] path: &str) -> Result<String, JsErrorBox> {
     if let Some(mount) = payload_mount(state, path) {
-        return if mount.stat(path).is_some() {
-            Ok(path.to_owned())
-        } else {
-            Err(errno_error(UV_ENOENT))
-        };
+        return mount.realpath(path).ok_or_else(|| errno_error(UV_ENOENT));
     }
     realpath(path)
 }
@@ -982,11 +983,10 @@ pub(super) const fn op_fs_realpath_async() -> OpDecl {
             let path = String::from_qjs(ctx, qjs_arg(args, 0))?;
             Ok(lazy_op(state, move |state| {
                 if let Some(mount) = payload_mount(state, &path) {
-                    return if mount.stat(&path).is_some() {
-                        Ok(FsStep::ready_ok(FsOutput::String(path)))
-                    } else {
-                        Err(errno_error(UV_ENOENT))
-                    };
+                    return mount
+                        .realpath(&path)
+                        .map(|resolved| FsStep::ready_ok(FsOutput::String(resolved)))
+                        .ok_or_else(|| errno_error(UV_ENOENT));
                 }
                 Ok(FsStep::blocking_string(move || realpath(&path)))
             }))
@@ -1311,7 +1311,7 @@ mod tests {
     use std::borrow::Cow;
     use std::sync::Arc;
 
-    use thinpack_core::uv::{UV_EEXIST, UV_ENOENT, UV_ENOTDIR, UV_EROFS};
+    use thinpack_core::uv::{UV_EEXIST, UV_EINVAL, UV_ENOENT, UV_ENOTDIR, UV_EROFS};
     use thinpack_core::{VirtualEntry, VirtualFiles, VirtualStat};
     use thinpack_ops::OpState;
 
@@ -1320,7 +1320,7 @@ mod tests {
     use super::super::payload_mount;
     use super::{
         W_OK, access_virtual, copy_file_bytes, mkdir_virtual, random_suffix, read_directory,
-        read_virtual_directory, resolve_virtual_copy, sort_entries_by_name,
+        read_virtual_directory, readlink_virtual, resolve_virtual_copy, sort_entries_by_name,
     };
 
     #[test]
@@ -1356,7 +1356,8 @@ mod tests {
 
     impl VirtualFiles for TestVirtualFiles {
         fn read(&self, path: &str) -> Option<Vec<u8>> {
-            (path == "/__thinpack__/hello.txt").then(|| b"virtual payload".to_vec())
+            matches!(path, "/__thinpack__/hello.txt" | "/__thinpack__/link.txt")
+                .then(|| b"virtual payload".to_vec())
         }
 
         fn read_cow(&self, path: &str) -> Option<Cow<'_, [u8]>> {
@@ -1369,22 +1370,61 @@ mod tests {
                     len: 0,
                     is_file: false,
                     is_dir: true,
+                    is_symlink: false,
+                    ino: 1,
                 }),
-                "/__thinpack__/hello.txt" => Some(VirtualStat {
+                "/__thinpack__/hello.txt" | "/__thinpack__/link.txt" => Some(VirtualStat {
                     len: 15,
                     is_file: true,
                     is_dir: false,
+                    is_symlink: false,
+                    ino: 2,
                 }),
+                _ => None,
+            }
+        }
+
+        fn lstat(&self, path: &str) -> Option<VirtualStat> {
+            if path == "/__thinpack__/link.txt" {
+                return Some(VirtualStat {
+                    len: "/__thinpack__/hello.txt".len() as u64,
+                    is_file: false,
+                    is_dir: false,
+                    is_symlink: true,
+                    ino: 3,
+                });
+            }
+            self.stat(path)
+        }
+
+        fn readlink(&self, path: &str) -> Option<&str> {
+            (path == "/__thinpack__/link.txt").then_some("/__thinpack__/hello.txt")
+        }
+
+        fn realpath(&self, path: &str) -> Option<String> {
+            match path {
+                "/__thinpack__" => Some("/__thinpack__".to_owned()),
+                "/__thinpack__/hello.txt" | "/__thinpack__/link.txt" => {
+                    Some("/__thinpack__/hello.txt".to_owned())
+                }
                 _ => None,
             }
         }
 
         fn entries(&self, path: &str) -> Option<Vec<VirtualEntry>> {
             (path == "/__thinpack__").then(|| {
-                vec![VirtualEntry {
-                    name: "hello.txt".to_owned(),
-                    is_dir: false,
-                }]
+                vec![
+                    VirtualEntry {
+                        name: "hello.txt".to_owned(),
+                        is_dir: false,
+                        is_symlink: false,
+                    },
+                    VirtualEntry {
+                        name: "link.txt".to_owned(),
+                        is_dir: false,
+                        is_symlink: true,
+                    },
+                ]
             })
         }
     }
@@ -1502,5 +1542,37 @@ mod tests {
         )
         .expect_err("missing virtual source must fail");
         assert_eq!(missing_source.get_message(), UV_ENOENT.to_string());
+    }
+
+    #[test]
+    fn virtual_symlinks_answer_readlink_realpath_lstat_and_readdir() {
+        let state = state_with_mount();
+        let mount = payload_mount(&state, "/__thinpack__/link.txt").expect("mount");
+
+        assert_eq!(
+            readlink_virtual(mount, "/__thinpack__/link.txt").expect("symlink target"),
+            "/__thinpack__/hello.txt"
+        );
+        let non_link = readlink_virtual(mount, "/__thinpack__/hello.txt")
+            .expect_err("readlink on regular file fails with EINVAL");
+        assert_eq!(non_link.get_message(), UV_EINVAL.to_string());
+        let missing = readlink_virtual(mount, "/__thinpack__/missing")
+            .expect_err("readlink on missing path fails with ENOENT");
+        assert_eq!(missing.get_message(), UV_ENOENT.to_string());
+
+        assert_eq!(
+            mount.realpath("/__thinpack__/link.txt").as_deref(),
+            Some("/__thinpack__/hello.txt")
+        );
+        assert!(mount.realpath("/__thinpack__/missing").is_none());
+
+        let lstat = mount.lstat("/__thinpack__/link.txt").expect("lstat");
+        assert!(lstat.is_symlink && !lstat.is_file && !lstat.is_dir);
+        let stat = mount.stat("/__thinpack__/link.txt").expect("stat");
+        assert!(stat.is_file && !stat.is_symlink);
+
+        let listed = read_virtual_directory(mount, "/__thinpack__", true).expect("readdir");
+        let parts: Vec<&str> = listed.split('\0').collect();
+        assert_eq!(parts, ["hello.txt", "1", "link.txt", "3"]);
     }
 }

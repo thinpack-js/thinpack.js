@@ -1,5 +1,6 @@
 use super::super::{
-    PROCESS_ARGV_TEST_NAME, PackedTest, SELF_EXEC_GUARD_TEST_NAME, SELF_SCRIPT_TEST_NAME,
+    NODE_OPTIONS_ISOLATION_TEST_NAME, PROCESS_ARGV_TEST_NAME, PackedTest,
+    SELF_EXEC_GUARD_TEST_NAME, SELF_SCRIPT_TEST_NAME,
 };
 
 pub(super) const TESTS: &[PackedTest] = &[
@@ -2116,13 +2117,19 @@ console.log('process report uncaught ok');
         name: "packed::self-exec-flags-and-env-file",
         directory: "self-exec-flags-and-env-file",
         entry: "/__thinpack__/main.cjs",
-        files: &[(
-            "/__thinpack__/main.cjs",
-            r#"
+        files: &[
+            (
+                "/__thinpack__/main.cjs",
+                r#"
 const assert = require('node:assert/strict');
-const { spawnSync } = require('node:child_process');
+const { fork, spawnSync } = require('node:child_process');
 const fs = require('node:fs');
 const path = require('node:path');
+
+if (process.argv[2] === '--env-file=/nonexistent.env') {
+  console.log('BARE_APP_FLAG', JSON.stringify(process.argv.slice(2)));
+  process.exit(0);
+}
 
 const version = spawnSync(process.execPath, ['-v'], { encoding: 'utf8' });
 assert.equal(version.status, 0);
@@ -2134,20 +2141,142 @@ assert.equal(printed.stdout.trim(), '42');
 
 const envFile = path.join(process.cwd(), 'test.env');
 fs.writeFileSync(envFile, '# comment\nFROM_DOTENV=hello_sea\nexport QUOTED="line1\\nline2"\n');
-const evalRes = spawnSync(
+
+// Explicit CLI `--env-file=<path>` and `--env-file <path>` work on self-exec.
+const evalInline = spawnSync(
   process.execPath,
-  ['-e', 'console.log(process.env.FROM_DOTENV + "|" + JSON.stringify(process.env.QUOTED))'],
+  [`--env-file=${envFile}`, '-e', 'console.log(process.env.FROM_DOTENV + "|" + JSON.stringify(process.env.QUOTED))'],
+  { encoding: 'utf8' },
+);
+assert.equal(evalInline.status, 0, evalInline.stderr);
+assert.equal(evalInline.stdout.trim(), 'hello_sea|"line1\\nline2"');
+
+const evalSplit = spawnSync(
+  process.execPath,
+  ['--env-file', envFile, '--env-file-if-exists=/nonexistent.env', '-e', 'console.log(process.env.FROM_DOTENV)'],
+  { encoding: 'utf8' },
+);
+assert.equal(evalSplit.status, 0, evalSplit.stderr);
+assert.equal(evalSplit.stdout.trim(), 'hello_sea');
+
+const scriptRes = spawnSync(
+  process.execPath,
+  [`--env-file=${envFile}`, '/__thinpack__/sub.cjs', 'extra'],
+  { encoding: 'utf8' },
+);
+assert.equal(scriptRes.status, 0, scriptRes.stderr);
+assert.equal(scriptRes.stdout.trim(), 'SUB hello_sea extra');
+
+// A bare `--env-file=...` without an eval/script target stays an ordinary app argument.
+const bareFlag = spawnSync(process.execPath, ['--env-file=/nonexistent.env'], { encoding: 'utf8' });
+assert.equal(bareFlag.status, 0, bareFlag.stderr);
+assert.equal(bareFlag.stdout.trim(), 'BARE_APP_FLAG ["--env-file=/nonexistent.env"]');
+
+// Host NODE_OPTIONS is ignored even on self-exec children (neither crashes nor injects).
+const ignoredMissing = spawnSync(
+  process.execPath,
+  ['-e', 'console.log(String(process.env.FROM_DOTENV))'],
+  {
+    encoding: 'utf8',
+    env: { ...process.env, NODE_OPTIONS: '--env-file=/nonexistent.env' },
+  },
+);
+assert.equal(ignoredMissing.status, 0, ignoredMissing.stderr);
+assert.equal(ignoredMissing.stdout.trim(), 'undefined');
+
+const ignoredPresent = spawnSync(
+  process.execPath,
+  ['-e', 'console.log(String(process.env.FROM_DOTENV))'],
   {
     encoding: 'utf8',
     env: { ...process.env, NODE_OPTIONS: `--env-file=${envFile}` },
   },
 );
-assert.equal(evalRes.status, 0, evalRes.stderr);
-assert.equal(evalRes.stdout.trim(), 'hello_sea|"line1\\nline2"');
-console.log('self exec flags and env file ok');
+assert.equal(ignoredPresent.status, 0, ignoredPresent.stderr);
+assert.equal(ignoredPresent.stdout.trim(), 'undefined');
+
+// Explicit `fork` execArgv `--env-file` still loads the requested env file.
+(async () => {
+  const child = fork('/__thinpack__/worker.cjs', [], {
+    silent: true,
+    execArgv: [`--env-file=${envFile}`, '--env-file-if-exists=/nonexistent.env'],
+  });
+  let msg;
+  child.on('message', (value) => { msg = value; });
+  const code = await new Promise((resolve, reject) => {
+    child.on('error', reject);
+    child.on('close', resolve);
+  });
+  assert.equal(code, 0);
+  assert.deepEqual(msg, { fromDotenv: 'hello_sea', quoted: 'line1\nline2' });
+  console.log('self exec flags and env file ok');
+})().catch((error) => {
+  console.error(error);
+  process.exit(1);
+});
 "#,
-        )],
+            ),
+            (
+                "/__thinpack__/sub.cjs",
+                "console.log('SUB', process.env.FROM_DOTENV, process.argv[2]);\n",
+            ),
+            (
+                "/__thinpack__/worker.cjs",
+                "process.send({ fromDotenv: process.env.FROM_DOTENV, quoted: process.env.QUOTED });\n",
+            ),
+        ],
         capabilities: &["assert", "child_process", "fs", "path"],
+        error: None,
+    },
+    PackedTest {
+        name: NODE_OPTIONS_ISOLATION_TEST_NAME,
+        directory: "node-options-isolation",
+        entry: "/__thinpack__/main.cjs",
+        files: &[
+            (
+                "/__thinpack__/main.cjs",
+                r"
+const assert = require('node:assert/strict');
+const { fork, spawnSync } = require('node:child_process');
+
+assert.equal(process.env.THINPACK_INJECTED_SECRET, undefined);
+assert.equal(process.env.FROM_HOST_NODE_OPTIONS, undefined);
+
+const ver = spawnSync(process.execPath, ['-v'], { encoding: 'utf8' });
+assert.equal(ver.status, 0, ver.stderr);
+assert.equal(ver.stdout.trim(), process.version);
+
+const evalChild = spawnSync(
+  process.execPath,
+  ['-e', 'console.log(JSON.stringify([process.env.THINPACK_INJECTED_SECRET ?? null, process.env.FROM_HOST_NODE_OPTIONS ?? null]))'],
+  { encoding: 'utf8' },
+);
+assert.equal(evalChild.status, 0, evalChild.stderr);
+assert.equal(evalChild.stdout.trim(), '[null,null]');
+
+(async () => {
+  const child = fork('/__thinpack__/worker.cjs', [], { silent: true });
+  let msg;
+  child.on('message', (value) => { msg = value; });
+  const code = await new Promise((resolve, reject) => {
+    child.on('error', reject);
+    child.on('close', resolve);
+  });
+  assert.equal(code, 0);
+  assert.deepEqual(msg, { secret: null, fromHost: null });
+  console.log('node options isolation ok');
+})().catch((error) => {
+  console.error(error);
+  process.exit(1);
+});
+",
+            ),
+            (
+                "/__thinpack__/worker.cjs",
+                "process.send({ secret: process.env.THINPACK_INJECTED_SECRET ?? null, fromHost: process.env.FROM_HOST_NODE_OPTIONS ?? null });\n",
+            ),
+        ],
+        capabilities: &["assert", "child_process"],
         error: None,
     },
     PackedTest {

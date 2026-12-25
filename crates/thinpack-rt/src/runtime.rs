@@ -74,9 +74,27 @@ struct StartupEnv {
     fork_argv0: Option<String>,
     fork_exec_argv: Vec<String>,
     node_query: Option<String>,
-    node_options: Option<String>,
     self_script: bool,
     self_exec_depth: u32,
+}
+
+fn decode_fork_exec_argv(raw: &str) -> Vec<String> {
+    let mut items = Vec::new();
+    let mut current = String::new();
+    let mut chars = raw.chars();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\x1f' => items.push(std::mem::take(&mut current)),
+            '\\' => match chars.next() {
+                Some('s') => current.push('\x1f'),
+                Some(escaped) => current.push(escaped),
+                None => current.push('\\'),
+            },
+            _ => current.push(ch),
+        }
+    }
+    items.push(current);
+    items
 }
 
 fn take_startup_env() -> StartupEnv {
@@ -88,9 +106,8 @@ fn take_startup_env() -> StartupEnv {
         fork_argv0: std::env::var(internal_env::FORK_ARGV0).ok(),
         fork_exec_argv: std::env::var(internal_env::FORK_EXEC_ARGV)
             .ok()
-            .map_or_default(|value| value.split('\0').map(str::to_owned).collect()),
+            .map_or_default(|value| decode_fork_exec_argv(&value)),
         node_query: std::env::var(internal_env::NODE_QUERY).ok(),
-        node_options: std::env::var("NODE_OPTIONS").ok(),
         self_script: std::env::var_os(internal_env::SELF_SCRIPT).is_some(),
         self_exec_depth: std::env::var(internal_env::SELF_EXEC)
             .ok()
@@ -189,7 +206,6 @@ pub(crate) fn run_packed(pack: &Arc<Pack>) -> ExitCode {
     }
 
     let parsed = match read_env_files(
-        startup.node_options.as_deref(),
         &startup.fork_exec_argv,
         startup.fork_entry.is_none() && startup.self_script,
     ) {
@@ -639,7 +655,19 @@ fn packed_parts(pack: &Arc<Pack>) -> Result<(ModuleFs, Assets), thinpack_pack::E
 mod tests {
     use std::ffi::OsStr;
 
-    use super::is_env_flag_enabled;
+    use super::{decode_fork_exec_argv, is_env_flag_enabled};
+
+    #[test]
+    fn decodes_escaped_fork_exec_argv_entries() {
+        assert_eq!(
+            decode_fork_exec_argv("--title=worker"),
+            vec!["--title=worker"]
+        );
+        assert_eq!(
+            decode_fork_exec_argv("--env-file=C:\\\\dir\\\\test.env\x1fa\\sb\x1fc\\\\sd\x1f"),
+            vec![r"--env-file=C:\dir\test.env", "a\x1fb", r"c\sd", ""]
+        );
+    }
 
     #[test]
     fn parses_no_bc_cache_env_flag_as_boolean() {

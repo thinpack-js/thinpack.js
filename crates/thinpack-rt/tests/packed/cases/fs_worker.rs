@@ -1,4 +1,7 @@
-use super::super::{BYTECODE_CACHE_MANIFEST_TEST_NAME, PackedTest, VFS_APP_DIRECT_ARGV_TEST_NAME};
+use super::super::{
+    BYTECODE_CACHE_MANIFEST_TEST_NAME, PackedTest, VFS_APP_DIRECT_ARGV_TEST_NAME,
+    VFS_SYMLINKS_TEST_NAME,
+};
 
 pub(super) const TESTS: &[PackedTest] = &[
     PackedTest {
@@ -635,6 +638,159 @@ const { Worker } = require('node:worker_threads');
             ("/__thinpack__/helper.cjs", "exports.value = 42;\n"),
         ],
         capabilities: &[],
+        error: None,
+    },
+    PackedTest {
+        name: VFS_SYMLINKS_TEST_NAME,
+        directory: "fs-vfs-symlinks",
+        entry: "/__thinpack__/main.mjs",
+        files: &[
+            (
+                "/__thinpack__/main.mjs",
+                r"
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+
+const target = '/__thinpack__/real/target.txt';
+const link = '/__thinpack__/link.txt';
+const chain = '/__thinpack__/chain.txt';
+const pkgLink = '/__thinpack__/node_modules/pkg';
+const pkgReal = '/__thinpack__/node_modules/.pnpm/pkg@1.0.0/node_modules/pkg';
+const pkgIndex = `${pkgLink}/index.txt`;
+const pkgIndexReal = `${pkgReal}/index.txt`;
+const siblingReal = '/__thinpack__/node_modules/.pnpm/pkg@1.0.0/node_modules/sibling.txt';
+
+// 1. readlink (sync, callback, promises)
+assert.equal(fs.readlinkSync(link), target);
+assert.equal(fs.readlinkSync(chain), link);
+assert.equal(fs.readlinkSync(pkgLink), pkgReal);
+assert.throws(() => fs.readlinkSync(target), { code: 'EINVAL' });
+assert.throws(() => fs.readlinkSync('/__thinpack__/real'), { code: 'EINVAL' });
+assert.throws(() => fs.readlinkSync(`${pkgLink}/`), { code: 'EINVAL' });
+assert.throws(() => fs.readlinkSync('/__thinpack__/missing'), { code: 'ENOENT' });
+
+assert.equal(await fs.promises.readlink(link), target);
+assert.equal(await fs.promises.readlink(chain), link);
+assert.equal(await fs.promises.readlink(pkgLink), pkgReal);
+await assert.rejects(fs.promises.readlink(target), { code: 'EINVAL' });
+await assert.rejects(fs.promises.readlink('/__thinpack__/missing'), { code: 'ENOENT' });
+
+const cbReadlink = await new Promise((resolve, reject) =>
+  fs.readlink(chain, (err, value) => (err ? reject(err) : resolve(value))),
+);
+assert.equal(cbReadlink, link);
+
+// 2. lstat vs stat (sync, callback, promises, bigint)
+const linkLstat = fs.lstatSync(link);
+assert.equal(linkLstat.isSymbolicLink(), true);
+assert.equal(linkLstat.isFile(), false);
+assert.equal(linkLstat.isDirectory(), false);
+assert.equal(linkLstat.mode, 0o120777);
+assert.equal(linkLstat.size, target.length);
+assert.ok(linkLstat.ino > 0);
+
+const chainLstat = fs.lstatSync(chain);
+assert.equal(chainLstat.isSymbolicLink(), true);
+assert.equal(chainLstat.mode, 0o120777);
+assert.notEqual(chainLstat.ino, linkLstat.ino);
+
+const chainLstatBig = fs.lstatSync(chain, { bigint: true });
+assert.equal(chainLstatBig.isSymbolicLink(), true);
+assert.equal(chainLstatBig.mode, 0o120777n);
+assert.equal(chainLstatBig.ino, BigInt(chainLstat.ino));
+
+const pkgLstat = fs.lstatSync(pkgLink);
+assert.equal(pkgLstat.isSymbolicLink(), true);
+assert.equal(pkgLstat.isDirectory(), false);
+assert.equal(pkgLstat.mode, 0o120777);
+
+const pkgSlashLstat = fs.lstatSync(`${pkgLink}/`);
+assert.equal(pkgSlashLstat.isSymbolicLink(), false);
+assert.equal(pkgSlashLstat.isDirectory(), true);
+
+const targetStat = fs.statSync(target);
+const chainStat = fs.statSync(chain);
+assert.equal(chainStat.isSymbolicLink(), false);
+assert.equal(chainStat.isFile(), true);
+assert.equal(chainStat.mode, 0o100755);
+assert.equal(chainStat.size, 21);
+assert.equal(chainStat.ino, targetStat.ino);
+
+const pkgStat = fs.statSync(pkgLink);
+assert.equal(pkgStat.isSymbolicLink(), false);
+assert.equal(pkgStat.isDirectory(), true);
+
+const asyncLinkLstat = await fs.promises.lstat(chain);
+assert.equal(asyncLinkLstat.isSymbolicLink(), true);
+assert.equal(asyncLinkLstat.mode, 0o120777);
+const asyncChainStat = await fs.promises.stat(chain);
+assert.equal(asyncChainStat.isFile(), true);
+assert.equal(asyncChainStat.isSymbolicLink(), false);
+assert.equal(asyncChainStat.size, 21);
+await assert.rejects(fs.promises.lstat('/__thinpack__/missing'), { code: 'ENOENT' });
+
+// 3. realpath (sync, sync.native, callback, callback.native, promises)
+assert.equal(fs.realpathSync(link), target);
+assert.equal(fs.realpathSync(chain), target);
+assert.equal(fs.realpathSync(pkgLink), pkgReal);
+assert.equal(fs.realpathSync(pkgIndex), pkgIndexReal);
+assert.throws(() => fs.realpathSync('/__thinpack__/missing'), { code: 'ENOENT' });
+
+assert.equal(fs.realpathSync.native(link), target);
+assert.equal(fs.realpathSync.native(chain), target);
+assert.equal(fs.realpathSync.native(pkgIndex), pkgIndexReal);
+assert.equal(fs.realpathSync.native(`${pkgLink}/../sibling.txt`), siblingReal);
+assert.throws(() => fs.realpathSync.native('/__thinpack__/missing'), { code: 'ENOENT' });
+
+assert.equal(await fs.promises.realpath(link), target);
+assert.equal(await fs.promises.realpath(chain), target);
+assert.equal(await fs.promises.realpath(pkgIndex), pkgIndexReal);
+assert.equal(await fs.promises.realpath(`${pkgLink}/../sibling.txt`), siblingReal);
+await assert.rejects(fs.promises.realpath('/__thinpack__/missing'), { code: 'ENOENT' });
+
+const cbRealpath = await new Promise((resolve, reject) =>
+  fs.realpath(chain, (err, value) => (err ? reject(err) : resolve(value))),
+);
+assert.equal(cbRealpath, target);
+const cbRealpathNative = await new Promise((resolve, reject) =>
+  fs.realpath.native(pkgIndex, (err, value) => (err ? reject(err) : resolve(value))),
+);
+assert.equal(cbRealpathNative, pkgIndexReal);
+
+// 4. Reads, open+fstat, and readdir({ withFileTypes: true }) through symlinks
+assert.equal(fs.readFileSync(chain, 'utf8'), 'hello symlink target\n');
+assert.equal(await fs.promises.readFile(pkgIndex, 'utf8'), 'from pnpm pkg\n');
+const fd = fs.openSync(chain, 'r');
+try {
+  assert.equal(fs.fstatSync(fd).ino, targetStat.ino);
+} finally {
+  fs.closeSync(fd);
+}
+
+const dirents = fs.readdirSync('/__thinpack__/node_modules', { withFileTypes: true });
+const pnpmEntry = dirents.find((entry) => entry.name === '.pnpm');
+const pkgEntry = dirents.find((entry) => entry.name === 'pkg');
+assert.ok(pnpmEntry && pnpmEntry.isDirectory() && !pnpmEntry.isSymbolicLink());
+assert.ok(pkgEntry && pkgEntry.isSymbolicLink() && !pkgEntry.isDirectory() && !pkgEntry.isFile());
+
+const asyncDirents = await fs.promises.readdir('/__thinpack__/node_modules', { withFileTypes: true });
+const asyncPkgEntry = asyncDirents.find((entry) => entry.name === 'pkg');
+assert.ok(asyncPkgEntry && asyncPkgEntry.isSymbolicLink());
+
+console.log('fs vfs symlinks ok');
+",
+            ),
+            ("/__thinpack__/real/target.txt", "hello symlink target\n"),
+            (
+                "/__thinpack__/node_modules/.pnpm/pkg@1.0.0/node_modules/pkg/index.txt",
+                "from pnpm pkg\n",
+            ),
+            (
+                "/__thinpack__/node_modules/.pnpm/pkg@1.0.0/node_modules/sibling.txt",
+                "from sibling\n",
+            ),
+        ],
+        capabilities: &["assert", "fs"],
         error: None,
     },
 ];
