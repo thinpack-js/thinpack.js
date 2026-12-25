@@ -142,6 +142,8 @@ pub(super) fn fake_runtime(
 }
 
 fn fake_linker_script() -> String {
+    let [b0, b1, b2, b3] = thinpack_pack::FORMAT_VERSION.to_le_bytes();
+    let format_version_octal = format!("\\{b0:03o}\\{b1:03o}\\{b2:03o}\\{b3:03o}");
     let (init_extra, sectcreate_case, extra_cases, payload_body) = if cfg!(target_os = "macos") {
         // This trailer lets projection tests inspect the payload; distribution
         // acceptance still checks the real Mach-O section payload.
@@ -149,11 +151,12 @@ fn fake_linker_script() -> String {
             "codesign=false\n",
             "      [ \"$2\" = \"__DATA_CONST\" ] && [ \"$3\" = \"__thinpack\" ] || exit 3\n      payload=$4\n      shift 4",
             "    -adhoc_codesign)\n      codesign=true\n      shift\n      ;;\n",
-            r#"  [ "$codesign" = true ] || exit 4
+            format!(
+                r#"  [ "$codesign" = true ] || exit 4
   printf 'payload\n' >> "$kit/link.log"
   /bin/cat "$payload" > "$kit/observed-payload"
   payload_size=$(/usr/bin/wc -c < "$payload")
-  {
+  {{
     if [ -f "$kit/macho-header" ]; then
       /bin/cat "$kit/macho-header"
     else
@@ -166,8 +169,9 @@ fn fake_linker_script() -> String {
       "$(((payload_size >> 32) & 255))" "$(((payload_size >> 40) & 255))" \
       "$(((payload_size >> 48) & 255))" "$(((payload_size >> 56) & 255))")"
     printf 'THINPACK'
-    printf '\006\000\000\000\000\000\000\000'
-  } > "$output""#,
+    printf '{format_version_octal}\000\000\000\000'
+  }} > "$output""#
+            ),
         )
     } else {
         (
@@ -179,7 +183,8 @@ fn fake_linker_script() -> String {
     /bin/cat "$kit/macho-header" > "$output"
   else
     /bin/cat "$payload" > "$output"
-  fi"#,
+  fi"#
+            .to_owned(),
         )
     };
     format!(

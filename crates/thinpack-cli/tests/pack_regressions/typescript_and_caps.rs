@@ -81,26 +81,26 @@ fn typescript_is_stripped_into_the_payload() {
         .expect("packed JavaScript is UTF-8")
     };
 
-    assert_eq!(pack.manifest.entry, "/app/main.ts");
-    assert!(!contents("/app/main.ts").contains(": string"));
-    assert!(contents("/app/main.ts").contains("greet(name)"));
-    assert!(!contents("/app/helper.ts").contains(": string"));
-    assert!(contents("/app/helper.ts").contains("return `hello ${name}`;"));
+    assert_eq!(pack.manifest.entry, "/__thinpack__/main.ts");
+    assert!(!contents("/__thinpack__/main.ts").contains(": string"));
+    assert!(contents("/__thinpack__/main.ts").contains("greet(name)"));
+    assert!(!contents("/__thinpack__/helper.ts").contains(": string"));
+    assert!(contents("/__thinpack__/helper.ts").contains("return `hello ${name}`;"));
     // Declaration files are data the app may read, not modules: keep them
     // byte for byte even though their last extension is TypeScript.
     assert_eq!(
-        contents("/app/types.d.ts"),
+        contents("/__thinpack__/types.d.ts"),
         "declare const answer: number;\n"
     );
     assert_eq!(
-        contents("/app/node_modules/pkg/types.d.ts"),
+        contents("/__thinpack__/node_modules/pkg/types.d.ts"),
         "declare const installed: number;\n"
     );
     assert!(
         pack.manifest
             .files
             .iter()
-            .any(|file| file.path == "/app/package.json"),
+            .any(|file| file.path == "/__thinpack__/package.json"),
         "the package scope is packed"
     );
 }
@@ -467,7 +467,7 @@ fn compression_modes_pack_and_decode() {
             .manifest
             .files
             .iter()
-            .find(|file| file.path == "/app/main.js")
+            .find(|file| file.path == "/__thinpack__/main.js")
             .expect("packed entry");
         assert_eq!(
             pack.slice_of(packed_entry).as_deref(),
@@ -871,11 +871,30 @@ fn pack_accepts_no_bytecode_cache_flag() {
         &directory.path().join("link-kit"),
         env!("CARGO_PKG_VERSION"),
     );
+    let cli = Path::new(env!("CARGO_BIN_EXE_thinpack"));
+
+    let default_output = directory.path().join("packed-default");
+    let default_output_arg = default_output.to_str().expect("output path is UTF-8");
+    let packed_default = run_pack(
+        cli,
+        directory.path(),
+        &entry,
+        &["--output", default_output_arg],
+    );
+    assert!(
+        packed_default.status.success(),
+        "default pack failed:\n{}",
+        String::from_utf8_lossy(&packed_default.stderr)
+    );
+    let default_manifest = thinpack_pack::read_manifest_from_executable(&default_output)
+        .expect("read default manifest")
+        .expect("default packed payload");
+    assert!(default_manifest.bytecode_cache);
+
     let output = directory.path().join("packed-app");
     let output_arg = output.to_str().expect("output path is UTF-8");
-
     let packed = run_pack(
-        Path::new(env!("CARGO_BIN_EXE_thinpack")),
+        cli,
         directory.path(),
         &entry,
         &["--no-bytecode-cache", "--output", output_arg],
@@ -885,7 +904,10 @@ fn pack_accepts_no_bytecode_cache_flag() {
         "pack --no-bytecode-cache failed:\n{}",
         String::from_utf8_lossy(&packed.stderr)
     );
-    assert!(output.is_file());
+    let manifest = thinpack_pack::read_manifest_from_executable(&output)
+        .expect("read no-bytecode-cache manifest")
+        .expect("no-bytecode-cache packed payload");
+    assert!(!manifest.bytecode_cache);
 }
 
 fn executable_compression(path: &Path) -> u8 {

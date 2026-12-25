@@ -156,7 +156,9 @@ fn optional_legacy_addon_warns_and_is_omitted_from_payload() {
         .payload_files(Path::new("/app"), &fs, |_| {})
         .expect("payload files");
     assert!(
-        !payload.iter().any(|file| file.path == "/app/addon.node"),
+        !payload
+            .iter()
+            .any(|file| file.path == "/__thinpack__/addon.node"),
         "{:?}",
         payload.iter().map(|file| &file.path).collect::<Vec<_>>()
     );

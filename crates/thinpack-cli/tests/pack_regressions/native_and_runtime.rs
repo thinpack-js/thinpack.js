@@ -335,7 +335,7 @@ fn guarded_legacy_addon_omission_allows_catchable_fallback_in_packed_app() {
             .manifest
             .files
             .iter()
-            .any(|file| file.path == "/app/legacy.node")
+            .any(|file| file.path == "/__thinpack__/legacy.node")
     );
 
     let mut command = Command::new(&output);
@@ -375,7 +375,7 @@ fn auto_included_platform_package_binary_runs_without_chmodding_payload() {
     let pack = thinpack_pack::read_from_executable(&output)
         .expect("read packed executable")
         .expect("packed payload");
-    let binary_path = format!("/app/node_modules/{package_name}/bin/ghusage");
+    let binary_path = format!("/__thinpack__/node_modules/{package_name}/bin/ghusage");
     assert!(
         pack.manifest
             .files
@@ -543,11 +543,11 @@ fn parallel_host_assets_pack_deterministically_and_run_in_quickjs() {
         .manifest
         .files
         .iter()
-        .filter(|file| file.path.starts_with("/app/assets/"))
+        .filter(|file| file.path.starts_with("/__thinpack__/assets/"))
         .collect();
     assert_eq!(assets.len(), ASSET_COUNT, "all host assets must be packed");
     for (index, (file, expected)) in assets.iter().zip(&expected_assets).enumerate() {
-        assert_eq!(file.path, format!("/app/assets/{index:02}.txt"));
+        assert_eq!(file.path, format!("/__thinpack__/assets/{index:02}.txt"));
         assert_eq!(
             pack.slice_of(file).as_deref(),
             Some(expected.as_bytes()),
@@ -839,5 +839,125 @@ fn run_conditions_align_with_node_short_flag_imports_fork_and_workers() {
             "selfSpawn": "custom|imp-custom|false",
             "external": "unset",
         })
+    );
+}
+
+#[cfg(target_os = "linux")]
+fn count_qbc_files(root: &Path) -> usize {
+    fn visit(dir: &Path, count: &mut usize) {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                visit(&path, count);
+            } else if path.extension().and_then(|ext| ext.to_str()) == Some("qbc") {
+                *count += 1;
+            }
+        }
+    }
+    let mut count = 0;
+    visit(root, &mut count);
+    count
+}
+
+#[cfg(target_os = "linux")]
+fn run_packed_with_cache(binary: &Path, cwd: &Path, cache: &Path) -> std::process::Output {
+    fs::create_dir_all(cache).expect("create runtime cache directory");
+    let mut command = Command::new(binary);
+    command
+        .current_dir(cwd)
+        .env("THINPACK_CACHE", cache)
+        .env_remove("THINPACK_BC_CACHE_DIR")
+        .env_remove("THINPACK_NO_BC_CACHE");
+    run_with_timeout(&mut command)
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn pack_no_bytecode_cache_disables_runtime_cache_creation() {
+    let directory = TempDir::new("pack-no-bytecode-cache-e2e");
+    let root = directory.path();
+    fs::write(root.join("package.json"), r#"{ "name": "bc-cache-e2e" }"#)
+        .expect("write project manifest");
+    let entry = root.join("main.cjs");
+    fs::write(
+        &entry,
+        "const value = require('./dep.cjs');\nconsole.log(`bc-cache-e2e:${value}`);\n",
+    )
+    .expect("write entry");
+    fs::write(root.join("dep.cjs"), "module.exports = 42;\n").expect("write dependency");
+
+    let cli = copy_cli(&directory);
+    install_quickjs_link_kit(root);
+
+    let pack_binary = |output: &Path, extra_args: &[&str]| {
+        let output_arg = output.to_str().expect("output path is UTF-8");
+        let mut args = vec!["--output", output_arg];
+        args.extend_from_slice(extra_args);
+        for module in all_capability_names() {
+            args.push("--with");
+            args.push(module);
+        }
+        let packed = run_pack_raw(&cli, root, &entry, &args);
+        assert!(
+            packed.status.success(),
+            "pack {extra_args:?} failed:\n{}",
+            String::from_utf8_lossy(&packed.stderr)
+        );
+    };
+
+    let default_output = root.join("app-default");
+    pack_binary(&default_output, &[]);
+    let default_manifest = thinpack_pack::read_manifest_from_executable(&default_output)
+        .expect("read default manifest")
+        .expect("default packed payload");
+    assert!(
+        default_manifest.bytecode_cache,
+        "default pack must keep manifest.bytecode_cache enabled"
+    );
+
+    let no_cache_output = root.join("app-no-cache");
+    pack_binary(&no_cache_output, &["--no-bytecode-cache"]);
+    let no_cache_manifest = thinpack_pack::read_manifest_from_executable(&no_cache_output)
+        .expect("read no-cache manifest")
+        .expect("no-cache packed payload");
+    assert!(
+        !no_cache_manifest.bytecode_cache,
+        "pack --no-bytecode-cache must set manifest.bytecode_cache = false"
+    );
+
+    let enabled_cache = root.join("runtime-cache-enabled");
+    let enabled_run = run_packed_with_cache(&default_output, root, &enabled_cache);
+    assert!(
+        enabled_run.status.success(),
+        "default packed binary failed:\n{}",
+        String::from_utf8_lossy(&enabled_run.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&enabled_run.stdout),
+        "bc-cache-e2e:42\n"
+    );
+    assert!(
+        count_qbc_files(&enabled_cache) > 0,
+        "default packed binary should create .qbc files under THINPACK_CACHE"
+    );
+
+    let disabled_cache = root.join("runtime-cache-disabled");
+    let disabled_run = run_packed_with_cache(&no_cache_output, root, &disabled_cache);
+    assert!(
+        disabled_run.status.success(),
+        "--no-bytecode-cache packed binary failed:\n{}",
+        String::from_utf8_lossy(&disabled_run.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&disabled_run.stdout),
+        "bc-cache-e2e:42\n"
+    );
+    assert_eq!(
+        count_qbc_files(&disabled_cache),
+        0,
+        "pack --no-bytecode-cache binary must create zero .qbc files under THINPACK_CACHE"
     );
 }

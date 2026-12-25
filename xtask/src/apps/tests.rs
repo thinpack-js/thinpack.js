@@ -70,7 +70,7 @@ fn hello_shares_the_app_table_without_a_baseline_delta() {
 #[test]
 fn reads_the_summary_and_measures_a_payload() {
     let manifest = thinpack_pack::Manifest {
-        entry: "/app/main.js".to_owned(),
+        entry: "/__thinpack__/main.js".to_owned(),
         capabilities: vec!["assert".to_owned(), "fs".to_owned()],
         conditions: Vec::new(),
         template: thinpack_pack::Template {
@@ -79,12 +79,13 @@ fn reads_the_summary_and_measures_a_payload() {
             capabilities_hash: 0,
         },
         files: vec![thinpack_pack::FileRecord {
-            path: "/app/main.js".to_owned(),
+            path: "/__thinpack__/main.js".to_owned(),
             offset: 0,
             length: 0,
         }],
         formats: Vec::new(),
         assets: Vec::new(),
+        bytecode_cache: true,
     };
     let payload = thinpack_pack::assemble(
         &manifest,

@@ -133,7 +133,7 @@ fn cross_pack_caches_a_target_runtime_without_executing_it() {
     let manifest = thinpack_pack::read_manifest_from_executable(&output)
         .expect("read cross artifact")
         .expect("cross artifact carries a payload");
-    assert_eq!(manifest.entry, "/app/main.js");
+    assert_eq!(manifest.entry, "/__thinpack__/main.js");
     assert_eq!(
         fs::read_to_string(kit.join("link.log")).expect("linker log"),
         "bare\n"
@@ -407,7 +407,7 @@ fn quickjs_darwin_distribution_pack_links_only_the_payload() {
         "fake linker altered the exact payload"
     );
     let payload = thinpack_pack::Pack::read(&observed).expect("decode payload");
-    assert_eq!(payload.manifest.entry, "/app/main.cjs");
+    assert_eq!(payload.manifest.entry, "/__thinpack__/main.cjs");
     assert_eq!(
         payload.manifest.template.capabilities_hash,
         fixture.capabilities_hash

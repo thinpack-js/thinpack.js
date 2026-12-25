@@ -305,15 +305,18 @@ fn only_rooted_asset_paths_are_inferred_and_packed() {
         .iter()
         .map(|file| file.path.as_str())
         .collect::<BTreeSet<_>>();
-    for expected in ["/app/src/rooted.txt", "/app/src/resolved.txt"] {
+    for expected in [
+        "/__thinpack__/src/rooted.txt",
+        "/__thinpack__/src/resolved.txt",
+    ] {
         assert!(paths.contains(expected), "{paths:?}");
     }
     for omitted in [
-        "/app/data.txt",
-        "/app/other.txt",
-        "/app/src/data.txt",
-        "/app/src/other.txt",
-        "/app/src/nested/relative.txt",
+        "/__thinpack__/data.txt",
+        "/__thinpack__/other.txt",
+        "/__thinpack__/src/data.txt",
+        "/__thinpack__/src/other.txt",
+        "/__thinpack__/src/nested/relative.txt",
     ] {
         assert!(!paths.contains(omitted), "{paths:?}");
     }
@@ -1721,18 +1724,27 @@ fn shared_constants_reuse_sources_for_analysis_and_payload() {
         .unwrap();
     let source = |path| &files.iter().find(|file| file.path == path).unwrap().source;
     assert!(matches!(
-        source("/app/package.json"),
+        source("/__thinpack__/package.json"),
         PayloadSource::Bytes(b"{}\n")
     ));
     assert!(
-        matches!(source("/app/a.mjs"), PayloadSource::Bytes(bytes) if *bytes == importer.as_bytes())
+        matches!(source("/__thinpack__/a.mjs"), PayloadSource::Bytes(bytes) if *bytes == importer.as_bytes())
     );
     assert!(
-        matches!(source("/app/options.ts"), PayloadSource::JavaScript(js) if !js.contains(": object"))
+        matches!(source("/__thinpack__/options.ts"), PayloadSource::JavaScript(js) if !js.contains(": object"))
     );
-    assert!(matches!(source("/app/options.js"), PayloadSource::Bytes(_)));
-    assert!(matches!(source("/app/data.txt"), PayloadSource::Host(_)));
-    assert!(matches!(source("/app/data.json"), PayloadSource::Host(_)));
+    assert!(matches!(
+        source("/__thinpack__/options.js"),
+        PayloadSource::Bytes(_)
+    ));
+    assert!(matches!(
+        source("/__thinpack__/data.txt"),
+        PayloadSource::Host(_)
+    ));
+    assert!(matches!(
+        source("/__thinpack__/data.json"),
+        PayloadSource::Host(_)
+    ));
     for path in ["/app/options.ts", "/app/options.js", "/app/package.json"] {
         assert_eq!(
             fs.reads.lock().unwrap().get(Path::new(path)),
@@ -2745,8 +2757,8 @@ fn included_virtual_app_assets_do_not_warn_as_missing() {
         (
             "/project/asset.js",
             "const fs = require('node:fs');\n\
-             fs.readFileSync('/app/data.txt', 'utf8');\n\
-             fs.readFileSync('/app/nested/info.txt', 'utf8');\n",
+             fs.readFileSync('/__thinpack__/data.txt', 'utf8');\n\
+             fs.readFileSync('/__thinpack__/nested/info.txt', 'utf8');\n",
         ),
         ("/project/data.txt", "hello\n"),
         ("/project/nested/info.txt", "nested\n"),
@@ -2774,9 +2786,12 @@ fn included_virtual_app_assets_do_not_warn_as_missing() {
         .payload_files(Path::new("/project"), &fs, |_| {})
         .unwrap();
     let payload_paths: BTreeSet<&str> = payload.iter().map(|file| file.path.as_str()).collect();
-    assert!(payload_paths.contains("/app/data.txt"), "{payload_paths:?}");
     assert!(
-        payload_paths.contains("/app/nested/info.txt"),
+        payload_paths.contains("/__thinpack__/data.txt"),
+        "{payload_paths:?}"
+    );
+    assert!(
+        payload_paths.contains("/__thinpack__/nested/info.txt"),
         "{payload_paths:?}"
     );
 
@@ -2785,8 +2800,8 @@ fn included_virtual_app_assets_do_not_warn_as_missing() {
         (
             "/project/src/asset.js",
             "const fs = require('node:fs');\n\
-             fs.readFileSync('/app/src/data.txt', 'utf8');\n\
-             fs.readFileSync('/app/data.txt', 'utf8');\n\
+             fs.readFileSync('/__thinpack__/src/data.txt', 'utf8');\n\
+             fs.readFileSync('/__thinpack__/data.txt', 'utf8');\n\
              fs.readFileSync('/etc/missing.conf', 'utf8');\n",
         ),
         ("/project/src/data.txt", "nested\n"),
@@ -2812,7 +2827,7 @@ fn included_virtual_app_assets_do_not_warn_as_missing() {
     assert!(
         nested_warnings
             .iter()
-            .any(|message| message.contains("static asset /app/data.txt is missing")),
+            .any(|message| message.contains("static asset /__thinpack__/data.txt is missing")),
         "{:?}",
         nested_analysis.warnings
     );
@@ -2826,7 +2841,7 @@ fn included_virtual_app_assets_do_not_warn_as_missing() {
     assert!(
         !nested_warnings
             .iter()
-            .any(|message| message.contains("/app/src/data.txt")),
+            .any(|message| message.contains("/__thinpack__/src/data.txt")),
         "{:?}",
         nested_analysis.warnings
     );
@@ -2840,8 +2855,8 @@ fn included_virtual_app_assets_match_windows_drive_project_paths() {
         (
             "C:\\project\\src\\asset.js",
             "const fs = require('node:fs');\n\
-             fs.readFileSync('/app/src/data.txt', 'utf8');\n\
-             fs.readFileSync('/app/data.txt', 'utf8');\n",
+             fs.readFileSync('/__thinpack__/src/data.txt', 'utf8');\n\
+             fs.readFileSync('/__thinpack__/data.txt', 'utf8');\n",
         ),
         ("C:\\project\\src\\data.txt", "nested\n"),
     ]);
@@ -2854,7 +2869,7 @@ fn included_virtual_app_assets_match_windows_drive_project_paths() {
         .collect();
     assert_eq!(messages.len(), 1, "{:?}", analysis.warnings);
     assert!(
-        messages[0].contains("static asset /app/data.txt is missing"),
+        messages[0].contains("static asset /__thinpack__/data.txt is missing"),
         "{:?}",
         analysis.warnings
     );
