@@ -7,7 +7,7 @@ use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::sync::RwLock;
 
-use package::{ExportValue, Live, ManifestCache, PackageJson, Pass};
+use package::{ExportValue, Live, ManifestCache, PackageJson, Pass, SubpathResolution};
 use rustc_hash::FxHashMap;
 
 pub use package::{is_optional_dependency, package_name};
@@ -343,9 +343,9 @@ impl<'a> Conditions<'a> {
     #[must_use]
     pub fn accepts(self, condition: &str) -> bool {
         match condition {
-            "node" | "default" | "module-sync" => true,
-            "import" => self.import,
-            "require" => !self.import,
+            "node" | "node-addons" | "default" | "module-sync" => true,
+            "import" if self.import => true,
+            "require" if !self.import => true,
             custom => self.custom.iter().any(|candidate| candidate == custom),
         }
     }
@@ -644,11 +644,20 @@ fn resolve_export<P: Pass + ?Sized>(
     conditions: Conditions<'_>,
     pass: &P,
 ) -> Result<PathBuf, Error> {
-    let target = package::resolve_subpath(exports, subpath, conditions).ok_or_else(|| {
-        Error::NotExported {
-            subpath: subpath.to_owned(),
+    let target = match package::resolve_subpath(exports, subpath, conditions) {
+        SubpathResolution::Resolved(target) => target,
+        SubpathResolution::NotExported => {
+            return Err(Error::NotExported {
+                subpath: subpath.to_owned(),
+            });
         }
-    })?;
+        SubpathResolution::InvalidExports(message) => {
+            return Err(Error::InvalidPackage {
+                path: directory.join("package.json"),
+                message: message.to_owned(),
+            });
+        }
+    };
     // Export targets may carry `.` segments, and the payload's virtual file
     // system only knows normalized paths.
     let path = normalize(&directory.join(target));
@@ -1836,6 +1845,187 @@ mod tests {
             resolve_from(&fs, "blocked/internal", "/app/main.js"),
             Err(Error::NotExported {
                 subpath: "internal".to_owned()
+            })
+        );
+    }
+
+    #[test]
+    fn default_conditions_include_node_addons_and_additive_custom_conditions() {
+        let fs = MemoryFs::new(&[
+            ("/app/main.js", ""),
+            (
+                "/app/node_modules/addons/package.json",
+                r#"{"exports":{".":{"node-addons":"./addon.js","node":"./node.js"}}}"#,
+            ),
+            ("/app/node_modules/addons/addon.js", ""),
+            ("/app/node_modules/addons/node.js", ""),
+            (
+                "/app/node_modules/dual/package.json",
+                r#"{"exports":{".":{"import":"./esm.js","require":"./cjs.js"}}}"#,
+            ),
+            ("/app/node_modules/dual/esm.js", ""),
+            ("/app/node_modules/dual/cjs.js", ""),
+        ]);
+
+        // `node-addons` is active by default for both require and import.
+        for conditions in [Conditions::require(), Conditions::import()] {
+            assert_eq!(
+                resolve_with_conditions("addons", Path::new("/app/main.js"), &fs, conditions)
+                    .unwrap()
+                    .path,
+                PathBuf::from("/app/node_modules/addons/addon.js")
+            );
+        }
+
+        // Custom `--conditions` are additive (they keep `node-addons` and can enable `import`/`require`).
+        let custom = ["custom".to_owned()];
+        assert_eq!(
+            resolve_with_conditions(
+                "addons",
+                Path::new("/app/main.js"),
+                &fs,
+                Conditions::with_custom(false, &custom),
+            )
+            .unwrap()
+            .path,
+            PathBuf::from("/app/node_modules/addons/addon.js")
+        );
+
+        let import_custom = ["import".to_owned()];
+        assert_eq!(
+            resolve_with_conditions(
+                "dual",
+                Path::new("/app/main.js"),
+                &fs,
+                Conditions::with_custom(false, &import_custom),
+            )
+            .unwrap()
+            .path,
+            PathBuf::from("/app/node_modules/dual/esm.js")
+        );
+
+        let require_custom = ["require".to_owned()];
+        assert!(Conditions::with_custom(true, &require_custom).accepts("require"));
+        assert!(Conditions::require().accepts("node-addons"));
+        assert!(Conditions::import().accepts("node-addons"));
+        assert!(Conditions::require().accepts("module-sync"));
+        assert!(Conditions::import().accepts("module-sync"));
+    }
+
+    #[test]
+    fn matched_null_condition_blocks_resolution_in_exports_and_imports() {
+        let fs = MemoryFs::new(&[
+            ("/app/main.js", ""),
+            (
+                "/app/package.json",
+                r##"{
+                    "imports": {
+                        "#blocked": {"custom": null, "default": "./fallback.js"},
+                        "#array-fb": [{"custom": null, "default": "./inner.js"}, "./fallback.js"]
+                    }
+                }"##,
+            ),
+            ("/app/fallback.js", ""),
+            ("/app/inner.js", ""),
+            (
+                "/app/node_modules/pkg/package.json",
+                r#"{
+                    "exports": {
+                        ".": {"custom": null, "default": "./fallback.js"},
+                        "./array": [{"custom": null, "default": "./inner.js"}, "./fallback.js"]
+                    }
+                }"#,
+            ),
+            ("/app/node_modules/pkg/fallback.js", ""),
+            ("/app/node_modules/pkg/inner.js", ""),
+        ]);
+        let custom = ["custom".to_owned()];
+        let with_custom = Conditions::with_custom(false, &custom);
+
+        assert_eq!(
+            resolve_with_conditions("pkg", Path::new("/app/main.js"), &fs, with_custom),
+            Err(Error::NotExported {
+                subpath: String::new(),
+            })
+        );
+        assert_eq!(
+            resolve_from(&fs, "pkg", "/app/main.js").unwrap().path,
+            PathBuf::from("/app/node_modules/pkg/fallback.js")
+        );
+        assert_eq!(
+            resolve_with_conditions("pkg/array", Path::new("/app/main.js"), &fs, with_custom)
+                .unwrap()
+                .path,
+            PathBuf::from("/app/node_modules/pkg/fallback.js")
+        );
+        assert_eq!(
+            resolve_from(&fs, "pkg/array", "/app/main.js").unwrap().path,
+            PathBuf::from("/app/node_modules/pkg/inner.js")
+        );
+
+        assert_eq!(
+            resolve_with_conditions("#blocked", Path::new("/app/main.js"), &fs, with_custom),
+            Err(Error::NotFound)
+        );
+        assert_eq!(
+            resolve_from(&fs, "#blocked", "/app/main.js").unwrap().path,
+            PathBuf::from("/app/fallback.js")
+        );
+        assert_eq!(
+            resolve_with_conditions("#array-fb", Path::new("/app/main.js"), &fs, with_custom)
+                .unwrap()
+                .path,
+            PathBuf::from("/app/fallback.js")
+        );
+        assert_eq!(
+            resolve_from(&fs, "#array-fb", "/app/main.js").unwrap().path,
+            PathBuf::from("/app/inner.js")
+        );
+    }
+
+    #[test]
+    fn mixed_exports_keys_and_primitive_top_level_exports_match_node() {
+        let fs = MemoryFs::new(&[
+            ("/app/main.js", ""),
+            (
+                "/app/node_modules/mixed/package.json",
+                r#"{"type":"module","exports":{".":"./a.js","default":"./b.js"}}"#,
+            ),
+            ("/app/node_modules/mixed/a.js", ""),
+            ("/app/node_modules/mixed/b.js", ""),
+            (
+                "/app/node_modules/bool-exports/package.json",
+                r#"{"main":"./a.js","exports":false}"#,
+            ),
+            ("/app/node_modules/bool-exports/a.js", ""),
+            (
+                "/app/node_modules/empty-array/package.json",
+                r#"{"main":"./a.js","exports":[]}"#,
+            ),
+            ("/app/node_modules/empty-array/a.js", ""),
+        ]);
+
+        assert!(matches!(
+            resolve_from(&fs, "mixed", "/app/main.js"),
+            Err(Error::InvalidPackage { .. })
+        ));
+        // Direct file format lookup still succeeds on a package with mixed exports keys.
+        assert_eq!(
+            format_of(Path::new("/app/node_modules/mixed/a.js"), &fs),
+            Ok(Format::Esm)
+        );
+        // Non-object/non-string/non-array top-level `exports` falls back to `main`.
+        assert_eq!(
+            resolve_from(&fs, "bool-exports", "/app/main.js")
+                .unwrap()
+                .path,
+            PathBuf::from("/app/node_modules/bool-exports/a.js")
+        );
+        // Empty `exports: []` does NOT fall back to `main`.
+        assert_eq!(
+            resolve_from(&fs, "empty-array", "/app/main.js"),
+            Err(Error::NotExported {
+                subpath: String::new(),
             })
         );
     }

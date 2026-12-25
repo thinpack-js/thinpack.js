@@ -20,6 +20,12 @@ pub(crate) enum ExportValue {
     Object(Vec<(String, Self)>),
 }
 
+pub(crate) enum ExportsKind<'a> {
+    Subpaths(&'a [(String, ExportValue)]),
+    Target(&'a ExportValue),
+    MixedKeys,
+}
+
 impl ExportValue {
     pub(crate) const fn object_map(&self) -> Option<&[(String, Self)]> {
         match self {
@@ -28,12 +34,25 @@ impl ExportValue {
         }
     }
 
-    pub(crate) fn subpath_map(&self) -> Option<&[(String, Self)]> {
-        match self {
-            Self::Object(entries) if entries.iter().all(|(key, _)| key.starts_with('.')) => {
-                Some(entries.as_slice())
+    pub(crate) fn exports_kind(&self) -> ExportsKind<'_> {
+        let Self::Object(entries) = self else {
+            return ExportsKind::Target(self);
+        };
+        let mut has_dot = false;
+        let mut has_non_dot = false;
+        for (key, _) in entries {
+            if key.starts_with('.') {
+                has_dot = true;
+            } else {
+                has_non_dot = true;
             }
-            _ => None,
+        }
+        match (has_dot, has_non_dot) {
+            (true, true) => ExportsKind::MixedKeys,
+            (false, true) => ExportsKind::Target(self),
+            // Both an all-dot map and an empty `{}` map are subpath maps
+            // (an empty `{}` exports nothing, matching Node.js).
+            (_, false) => ExportsKind::Subpaths(entries.as_slice()),
         }
     }
 }
@@ -296,7 +315,10 @@ impl<'de> Deserialize<'de> for RawPackageJson {
                             package_type = Some(map.next_value::<RawPackageType>()?);
                         }
                         PackageField::Exports => {
-                            exports = map.next_value::<Option<ExportValue>>()?;
+                            exports = match map.next_value::<ExportValue>()? {
+                                ExportValue::Null => None,
+                                value => Some(value),
+                            };
                         }
                         PackageField::Imports => {
                             imports = Some(map.next_value::<ExportValue>()?);
@@ -751,30 +773,49 @@ pub(crate) fn split_package(specifier: &str) -> (&str, &str) {
     )
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum SubpathResolution {
+    Resolved(String),
+    NotExported,
+    InvalidExports(&'static str),
+}
+
 pub(crate) fn resolve_subpath(
     exports: &ExportValue,
     subpath: &str,
     conditions: Conditions<'_>,
-) -> Option<String> {
-    if let Some(map) = exports.subpath_map() {
-        let key = if subpath.is_empty() {
-            ".".to_owned()
-        } else {
-            format!("./{subpath}")
-        };
-        if let Some(target) = lookup_exact(map, &key) {
-            return resolve_target(target, conditions, strip_relative);
+) -> SubpathResolution {
+    match exports.exports_kind() {
+        ExportsKind::MixedKeys => SubpathResolution::InvalidExports(
+            "\"exports\" cannot contain some keys starting with '.' and some not",
+        ),
+        ExportsKind::Subpaths(map) => {
+            let key = if subpath.is_empty() {
+                ".".to_owned()
+            } else {
+                format!("./{subpath}")
+            };
+            let resolved = lookup_exact(map, &key).map_or_else(
+                || lookup_pattern(map, &key, conditions),
+                |target| resolve_target(target, conditions, strip_relative).into_option(),
+            );
+            resolved.map_or(SubpathResolution::NotExported, SubpathResolution::Resolved)
         }
-        return lookup_pattern(map, &key, conditions);
+        ExportsKind::Target(target) => {
+            if !subpath.is_empty() {
+                return SubpathResolution::NotExported;
+            }
+            resolve_target(target, conditions, strip_relative)
+                .into_option()
+                .map_or(SubpathResolution::NotExported, SubpathResolution::Resolved)
+        }
     }
-
-    if !subpath.is_empty() {
-        return None;
-    }
-    resolve_target(exports, conditions, strip_relative)
 }
 
 fn lookup_exact<'a>(map: &'a [(String, ExportValue)], key: &str) -> Option<&'a ExportValue> {
+    if key.contains('*') {
+        return None;
+    }
     map.iter()
         .find(|(pattern, _)| pattern == key)
         .map(|(_, target)| target)
@@ -786,8 +827,9 @@ fn lookup_pattern(
     conditions: Conditions<'_>,
 ) -> Option<String> {
     lookup_star(map, key, &|target| {
-        resolve_target(target, conditions, strip_relative)
+        resolve_target(target, conditions, strip_relative).into_option()
     })
+    .filter(|path| !has_parent_segment(path))
 }
 
 fn lookup_star(
@@ -800,10 +842,14 @@ fn lookup_star(
         let Some((prefix, suffix)) = pattern.split_once('*') else {
             continue;
         };
-        if !key.starts_with(prefix) || !key.ends_with(suffix) {
+        if suffix.contains('*') {
             continue;
         }
-        if key.len() < prefix.len() + suffix.len() {
+        // Node requires `*` to match at least one character (`pattern.len() <= key.len()`).
+        if key.len() <= prefix.len() + suffix.len() {
+            continue;
+        }
+        if !key.starts_with(prefix) || !key.ends_with(suffix) {
             continue;
         }
         // Node compares the prefix first, then the whole pattern, so
@@ -816,26 +862,77 @@ fn lookup_star(
     }
     let (prefix, suffix, target) = best?;
     let star = &key[prefix.len()..key.len() - suffix.len()];
+    if has_parent_segment(star) {
+        return None;
+    }
     resolve(target).map(|path| path.replace('*', star))
+}
+
+/// Outcome of Node's `PACKAGE_TARGET_RESOLVE` algorithm.
+///
+/// Distinguishes an explicit block (`null`, empty fallback array, or invalid
+/// target) from an unmatched condition object (`undefined` in Node):
+/// - Condition objects stop on `Resolved` or `Blocked`, and only continue to
+///   later keys (like `"default"`) on `Unmatched`.
+/// - Fallback arrays stop on `Resolved`, continue past both `Blocked` and
+///   `Unmatched`, and return `Blocked` if any entry was `Blocked` (or the array
+///   was empty) so an enclosing condition object does not fall through.
+#[derive(Debug, PartialEq, Eq)]
+enum TargetResolution {
+    Resolved(String),
+    Blocked,
+    Unmatched,
+}
+
+impl TargetResolution {
+    fn into_option(self) -> Option<String> {
+        match self {
+            Self::Resolved(target) => Some(target),
+            Self::Blocked | Self::Unmatched => None,
+        }
+    }
 }
 
 fn resolve_target(
     value: &ExportValue,
     conditions: Conditions<'_>,
     parse_path: impl Fn(&str) -> Option<String> + Copy,
-) -> Option<String> {
+) -> TargetResolution {
     match value {
-        ExportValue::Str(target) => parse_path(target),
-        ExportValue::Array(targets) => targets
-            .iter()
-            .find_map(|target| resolve_target(target, conditions, parse_path)),
-        ExportValue::Object(entries) => entries.iter().find_map(|(condition, target)| {
-            conditions
-                .accepts(condition)
-                .then(|| resolve_target(target, conditions, parse_path))
-                .flatten()
-        }),
-        ExportValue::Null => None,
+        ExportValue::Str(target) => {
+            parse_path(target).map_or(TargetResolution::Blocked, TargetResolution::Resolved)
+        }
+        ExportValue::Null => TargetResolution::Blocked,
+        ExportValue::Array(targets) => {
+            if targets.is_empty() {
+                return TargetResolution::Blocked;
+            }
+            let mut blocked = false;
+            for target in targets {
+                match resolve_target(target, conditions, parse_path) {
+                    TargetResolution::Resolved(path) => return TargetResolution::Resolved(path),
+                    TargetResolution::Blocked => blocked = true,
+                    TargetResolution::Unmatched => {}
+                }
+            }
+            if blocked {
+                TargetResolution::Blocked
+            } else {
+                TargetResolution::Unmatched
+            }
+        }
+        ExportValue::Object(entries) => {
+            for (condition, target) in entries {
+                if !conditions.accepts(condition) {
+                    continue;
+                }
+                match resolve_target(target, conditions, parse_path) {
+                    TargetResolution::Unmatched => {}
+                    terminal => return terminal,
+                }
+            }
+            TargetResolution::Unmatched
+        }
     }
 }
 
@@ -844,8 +941,13 @@ pub(crate) fn resolve_import(
     specifier: &str,
     conditions: Conditions<'_>,
 ) -> Option<String> {
+    if matches!(specifier, "#" | "#/") {
+        return None;
+    }
     let map = imports.object_map()?;
-    let resolve = |target: &ExportValue| resolve_target(target, conditions, parse_import_target);
+    let resolve = |target: &ExportValue| {
+        resolve_target(target, conditions, parse_import_target).into_option()
+    };
     if let Some(target) = lookup_exact(map, specifier) {
         return resolve(target);
     }
@@ -923,21 +1025,38 @@ mod tests {
         serde_json::from_str(source).unwrap()
     }
 
+    fn resolve_subpath_ok(
+        exports: &ExportValue,
+        subpath: &str,
+        conditions: Conditions<'_>,
+    ) -> Option<String> {
+        match resolve_subpath(exports, subpath, conditions) {
+            SubpathResolution::Resolved(target) => Some(target),
+            SubpathResolution::NotExported => None,
+            SubpathResolution::InvalidExports(message) => {
+                panic!("unexpected invalid exports: {message}")
+            }
+        }
+    }
+
     #[test]
     fn resolves_root_string() {
         let value = exports(r#""./index.js""#);
         assert_eq!(
-            resolve_subpath(&value, "", Conditions::require()).as_deref(),
+            resolve_subpath_ok(&value, "", Conditions::require()).as_deref(),
             Some("index.js")
         );
-        assert_eq!(resolve_subpath(&value, "sub", Conditions::require()), None);
+        assert_eq!(
+            resolve_subpath_ok(&value, "sub", Conditions::require()),
+            None
+        );
     }
 
     #[test]
     fn follows_condition_order() {
         let value = exports(r#"{"import": "./esm.js", "default": "./cjs.js"}"#);
         assert_eq!(
-            resolve_subpath(&value, "", Conditions::require()).as_deref(),
+            resolve_subpath_ok(&value, "", Conditions::require()).as_deref(),
             Some("cjs.js")
         );
     }
@@ -960,11 +1079,14 @@ mod tests {
         );
         for conditions in [Conditions::require(), Conditions::import()] {
             assert_eq!(
-                resolve_subpath(&value, "", conditions).as_deref(),
+                resolve_subpath_ok(&value, "", conditions).as_deref(),
                 Some("index.js")
             );
         }
-        assert_eq!(resolve_subpath(&value, "sub", Conditions::require()), None);
+        assert_eq!(
+            resolve_subpath_ok(&value, "sub", Conditions::require()),
+            None
+        );
     }
 
     #[test]
@@ -978,7 +1100,7 @@ mod tests {
         assert_eq!(entries[0].1, ExportValue::Str("./c.js".to_owned()));
         assert_eq!(entries[1].0, "default");
         assert_eq!(
-            resolve_subpath(&value, "", Conditions::require()).as_deref(),
+            resolve_subpath_ok(&value, "", Conditions::require()).as_deref(),
             Some("c.js")
         );
     }
@@ -1022,15 +1144,15 @@ mod tests {
     fn resolves_subpath_map_and_patterns() {
         let value = exports(r#"{"./a": "./a.js", "./lib/*": "./src/*.js"}"#);
         assert_eq!(
-            resolve_subpath(&value, "a", Conditions::require()).as_deref(),
+            resolve_subpath_ok(&value, "a", Conditions::require()).as_deref(),
             Some("a.js")
         );
         assert_eq!(
-            resolve_subpath(&value, "lib/x", Conditions::require()).as_deref(),
+            resolve_subpath_ok(&value, "lib/x", Conditions::require()).as_deref(),
             Some("src/x.js")
         );
         assert_eq!(
-            resolve_subpath(&value, "other", Conditions::require()),
+            resolve_subpath_ok(&value, "other", Conditions::require()),
             None
         );
     }
@@ -1039,7 +1161,7 @@ mod tests {
     fn prefers_the_longer_pattern_when_prefixes_match() {
         let value = exports(r#"{"./x/*": "./old/*.js", "./x/*.js": "./new/*.js"}"#);
         assert_eq!(
-            resolve_subpath(&value, "x/a.js", Conditions::require()).as_deref(),
+            resolve_subpath_ok(&value, "x/a.js", Conditions::require()).as_deref(),
             Some("new/a.js")
         );
     }
@@ -1047,7 +1169,7 @@ mod tests {
     #[test]
     fn rejects_escaping_targets() {
         let value = exports(r#""../outside.js""#);
-        assert_eq!(resolve_subpath(&value, "", Conditions::require()), None);
+        assert_eq!(resolve_subpath_ok(&value, "", Conditions::require()), None);
     }
 
     #[test]
@@ -1056,6 +1178,322 @@ mod tests {
         assert_eq!(
             resolve_import(&value, "#alias", Conditions::require()),
             None
+        );
+    }
+
+    #[test]
+    fn null_and_invalid_targets_block_later_conditions() {
+        let custom = ["custom".to_owned()];
+        let with_custom = Conditions::with_custom(false, &custom);
+
+        let direct = exports(r#"{".": {"custom": null, "default": "./fallback.js"}}"#);
+        assert_eq!(resolve_subpath_ok(&direct, "", with_custom), None);
+        assert_eq!(
+            resolve_subpath_ok(&direct, "", Conditions::require()).as_deref(),
+            Some("fallback.js")
+        );
+
+        let nested = exports(
+            r#"{".": {"node": {"custom": null, "default": "./inner.js"}, "default": "./outer.js"}}"#,
+        );
+        assert_eq!(resolve_subpath_ok(&nested, "", with_custom), None);
+        assert_eq!(
+            resolve_subpath_ok(&nested, "", Conditions::require()).as_deref(),
+            Some("inner.js")
+        );
+
+        let nested_no_inner_default =
+            exports(r#"{".": {"node": {"custom": null}, "default": "./outer.js"}}"#);
+        assert_eq!(
+            resolve_subpath_ok(&nested_no_inner_default, "", with_custom),
+            None
+        );
+        // Without `custom`, the inner object returns Unmatched so outer `default` still runs.
+        assert_eq!(
+            resolve_subpath_ok(&nested_no_inner_default, "", Conditions::require()).as_deref(),
+            Some("outer.js")
+        );
+
+        // Unmatched nested object and empty object fall through; empty array blocks.
+        let unmatched_nested =
+            exports(r#"{".": {"node": {"custom": "./b.js"}, "default": "./a.js"}}"#);
+        assert_eq!(
+            resolve_subpath_ok(&unmatched_nested, "", Conditions::require()).as_deref(),
+            Some("a.js")
+        );
+        let empty_obj = exports(r#"{".": {"node": {}, "default": "./a.js"}}"#);
+        assert_eq!(
+            resolve_subpath_ok(&empty_obj, "", Conditions::require()).as_deref(),
+            Some("a.js")
+        );
+        let empty_arr = exports(r#"{".": {"node": [], "default": "./a.js"}}"#);
+        assert_eq!(
+            resolve_subpath_ok(&empty_arr, "", Conditions::require()),
+            None
+        );
+
+        // Invalid primitive, empty string, and escaping targets also block later conditions.
+        for source in [
+            r#"{".": {"custom": false, "default": "./a.js"}}"#,
+            r#"{".": {"custom": 123, "default": "./a.js"}}"#,
+            r#"{".": {"custom": "", "default": "./a.js"}}"#,
+            r#"{".": {"custom": "../escape.js", "default": "./a.js"}}"#,
+        ] {
+            let value = exports(source);
+            assert_eq!(
+                resolve_subpath_ok(&value, "", with_custom),
+                None,
+                "{source}"
+            );
+            assert_eq!(
+                resolve_subpath_ok(&value, "", Conditions::require()).as_deref(),
+                Some("a.js"),
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
+    fn fallback_arrays_match_node_package_target_resolve() {
+        let custom = ["custom".to_owned()];
+        let with_custom = Conditions::with_custom(false, &custom);
+
+        // Null, invalid, and blocked condition objects fall through inside a fallback array.
+        for source in [
+            r#"{".": [null, "./a.js"]}"#,
+            r#"{".": [{"custom": null}, "./a.js"]}"#,
+            r#"{".": [{"custom": null, "default": "./b.js"}, "./a.js"]}"#,
+            r#"{".": [{"custom": "../escape.js", "default": "./b.js"}, "./a.js"]}"#,
+            r#"{".": [false, "./a.js"]}"#,
+            r#"{".": ["", "./a.js"]}"#,
+            r#"{".": ["../escape.js", "./a.js"]}"#,
+            r#"{".": [[null], "./a.js"]}"#,
+            r#"{".": {"node": [null, "./a.js"], "default": "./b.js"}}"#,
+        ] {
+            let value = exports(source);
+            assert_eq!(
+                resolve_subpath_ok(&value, "", with_custom).as_deref(),
+                Some("a.js"),
+                "{source}"
+            );
+        }
+
+        // Without `custom`, `{"custom": null, "default": "./b.js"}` resolves to `./b.js`.
+        let arr_cond_default =
+            exports(r#"{".": [{"custom": null, "default": "./b.js"}, "./a.js"]}"#);
+        assert_eq!(
+            resolve_subpath_ok(&arr_cond_default, "", Conditions::require()).as_deref(),
+            Some("b.js")
+        );
+
+        // Arrays ending in Blocked stop an enclosing condition object from falling through.
+        for source in [
+            r#"{".": {"node": [null], "default": "./a.js"}}"#,
+            r#"{".": {"node": [false], "default": "./a.js"}}"#,
+            r#"{".": {"node": ["../escape.js"], "default": "./a.js"}}"#,
+            r#"{".": {"node": [null, {"custom": "./b.js"}], "default": "./a.js"}}"#,
+            r#"{".": {"node": [{"custom": "./b.js"}, null], "default": "./a.js"}}"#,
+            r#"{".": {"node": [[], {"custom": "./b.js"}], "default": "./a.js"}}"#,
+            r#"{".": {"node": [[null]], "default": "./a.js"}}"#,
+        ] {
+            let value = exports(source);
+            assert_eq!(
+                resolve_subpath_ok(&value, "", Conditions::require()),
+                None,
+                "{source}"
+            );
+        }
+
+        // Arrays whose entries are all Unmatched allow the enclosing condition object to continue.
+        let nested_cond_null =
+            exports(r#"{".": {"node": [{"custom": null}], "default": "./a.js"}}"#);
+        assert_eq!(resolve_subpath_ok(&nested_cond_null, "", with_custom), None);
+        assert_eq!(
+            resolve_subpath_ok(&nested_cond_null, "", Conditions::require()).as_deref(),
+            Some("a.js")
+        );
+
+        let nested_unmatched =
+            exports(r#"{".": {"node": [[{"custom": "./b.js"}]], "default": "./a.js"}}"#);
+        assert_eq!(
+            resolve_subpath_ok(&nested_unmatched, "", Conditions::require()).as_deref(),
+            Some("a.js")
+        );
+    }
+
+    #[test]
+    fn subpath_patterns_handle_null_exclusions_and_wildcard_rules() {
+        let custom = ["custom".to_owned()];
+        let with_custom = Conditions::with_custom(false, &custom);
+
+        let value = exports(
+            r#"{
+                "./*": "./src/*.js",
+                "./secret": null,
+                "./priv/*": null,
+                "./special/*": {"custom": null, "default": "./src/*.js"}
+            }"#,
+        );
+        assert_eq!(
+            resolve_subpath_ok(&value, "x", Conditions::require()).as_deref(),
+            Some("src/x.js")
+        );
+        assert_eq!(
+            resolve_subpath_ok(&value, "secret", Conditions::require()),
+            None
+        );
+        assert_eq!(
+            resolve_subpath_ok(&value, "priv/x", Conditions::require()),
+            None
+        );
+        assert_eq!(resolve_subpath_ok(&value, "special/x", with_custom), None);
+        assert_eq!(
+            resolve_subpath_ok(&value, "special/x", Conditions::require()).as_deref(),
+            Some("src/x.js")
+        );
+        assert_eq!(
+            resolve_subpath_ok(&value, "../secret", Conditions::require()),
+            None
+        );
+
+        // `*` must match at least one character.
+        let non_empty = exports(r#"{"./a*": "./a.js", "./b*c": "./b.js"}"#);
+        assert_eq!(
+            resolve_subpath_ok(&non_empty, "a", Conditions::require()),
+            None
+        );
+        assert_eq!(
+            resolve_subpath_ok(&non_empty, "ax", Conditions::require()).as_deref(),
+            Some("a.js")
+        );
+        assert_eq!(
+            resolve_subpath_ok(&non_empty, "bc", Conditions::require()),
+            None
+        );
+        assert_eq!(
+            resolve_subpath_ok(&non_empty, "bxc", Conditions::require()).as_deref(),
+            Some("b.js")
+        );
+
+        // Patterns with more than one `*` are ignored, even on literal match.
+        let multi_star = exports(r#"{"./a*b*c": "./a.js"}"#);
+        assert_eq!(
+            resolve_subpath_ok(&multi_star, "a1b*c", Conditions::require()),
+            None
+        );
+        assert_eq!(
+            resolve_subpath_ok(&multi_star, "a*b*c", Conditions::require()),
+            None
+        );
+
+        // Multiple `*` occurrences in the target are all replaced.
+        let multi_target = exports(r#"{"./*": "./*/*.js"}"#);
+        assert_eq!(
+            resolve_subpath_ok(&multi_target, "x", Conditions::require()).as_deref(),
+            Some("x/x.js")
+        );
+    }
+
+    #[test]
+    fn mixed_subpath_and_condition_keys_report_invalid_exports() {
+        for source in [
+            r#"{".": "./a.js", "default": "./b.js"}"#,
+            r#"{"default": "./b.js", ".": "./a.js"}"#,
+            r#"{"./sub": "./a.js", "node": "./b.js"}"#,
+        ] {
+            let value = exports(source);
+            assert!(
+                matches!(
+                    resolve_subpath(&value, "", Conditions::require()),
+                    SubpathResolution::InvalidExports(_)
+                ),
+                "{source}"
+            );
+        }
+        // Empty `{}` is valid and exports nothing.
+        assert_eq!(
+            resolve_subpath(&exports("{}"), "", Conditions::require()),
+            SubpathResolution::NotExported
+        );
+    }
+
+    #[test]
+    fn package_imports_block_on_matched_null_and_honor_fallback_arrays() {
+        let custom = ["custom".to_owned()];
+        let with_custom = Conditions::with_custom(false, &custom);
+        let value = exports(
+            r##"{
+                "#null-cond": {"custom": null, "default": "./a.js"},
+                "#null-nested": {"node": {"custom": null}, "default": "./a.js"},
+                "#arr-null": [null, "./a.js"],
+                "#arr-cond-null": [{"custom": null, "default": "./b.js"}, "./a.js"],
+                "#cond-empty-arr": {"node": [], "default": "./a.js"},
+                "#cond-only-null": {"node": [null], "default": "./a.js"},
+                "#cond-unmatched-arr": {"node": [{"custom": null}], "default": "./a.js"},
+                "#pat/*": "./*.js",
+                "#pat/blocked": null,
+                "#pat/priv/*": null,
+                "#": "./a.js",
+                "#/": "./a.js",
+                "#/ok": "./a.js"
+            }"##,
+        );
+
+        assert_eq!(resolve_import(&value, "#null-cond", with_custom), None);
+        assert_eq!(
+            resolve_import(&value, "#null-cond", Conditions::require()).as_deref(),
+            Some("./a.js")
+        );
+        assert_eq!(resolve_import(&value, "#null-nested", with_custom), None);
+        assert_eq!(
+            resolve_import(&value, "#null-nested", Conditions::require()).as_deref(),
+            Some("./a.js")
+        );
+        assert_eq!(
+            resolve_import(&value, "#arr-null", Conditions::require()).as_deref(),
+            Some("./a.js")
+        );
+        assert_eq!(
+            resolve_import(&value, "#arr-cond-null", with_custom).as_deref(),
+            Some("./a.js")
+        );
+        assert_eq!(
+            resolve_import(&value, "#arr-cond-null", Conditions::require()).as_deref(),
+            Some("./b.js")
+        );
+        assert_eq!(
+            resolve_import(&value, "#cond-empty-arr", Conditions::require()),
+            None
+        );
+        assert_eq!(
+            resolve_import(&value, "#cond-only-null", Conditions::require()),
+            None
+        );
+        assert_eq!(
+            resolve_import(&value, "#cond-unmatched-arr", with_custom),
+            None
+        );
+        assert_eq!(
+            resolve_import(&value, "#cond-unmatched-arr", Conditions::require()).as_deref(),
+            Some("./a.js")
+        );
+        assert_eq!(
+            resolve_import(&value, "#pat/x", Conditions::require()).as_deref(),
+            Some("./x.js")
+        );
+        assert_eq!(
+            resolve_import(&value, "#pat/blocked", Conditions::require()),
+            None
+        );
+        assert_eq!(
+            resolve_import(&value, "#pat/priv/x", Conditions::require()),
+            None
+        );
+        assert_eq!(resolve_import(&value, "#", Conditions::require()), None);
+        assert_eq!(resolve_import(&value, "#/", Conditions::require()), None);
+        assert_eq!(
+            resolve_import(&value, "#/ok", Conditions::require()).as_deref(),
+            Some("./a.js")
         );
     }
 
