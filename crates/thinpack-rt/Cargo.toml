@@ -42,6 +42,7 @@ thinpack-node-fs = { workspace = true, optional = true }
 thinpack-node-net = { workspace = true, optional = true }
 thinpack-node-dns = { workspace = true, optional = true }
 thinpack-node-dgram = { workspace = true, optional = true }
+thinpack-node-fetch = { workspace = true, optional = true }
 thinpack-node-tls = { workspace = true, optional = true }
 thinpack-node-http2 = { workspace = true, optional = true }
 thinpack-node-intl = { workspace = true, optional = true }
@@ -84,7 +85,7 @@ node-dns = ["dep:thinpack-node-dns"]
 node-domain = ["dep:thinpack-node-builtins", "thinpack-node-builtins/domain", "node-events"]
 node-encoding = ["dep:thinpack-node-builtins", "thinpack-node-builtins/encoding"]
 node-events = ["dep:thinpack-node-builtins", "thinpack-node-builtins/events", "node-process"]
-node-fetch = ["dep:thinpack-node-builtins", "thinpack-node-builtins/fetch", "node-async-hooks", "node-buffer", "node-diagnostics-channel", "node-events", "node-http", "node-net", "node-stream", "node-tls", "node-url", "node-util", "node-zlib"]
+node-fetch = ["dep:thinpack-node-fetch", "node-buffer", "node-events", "node-stream", "node-url", "node-util"]
 node-ffi = ["dep:thinpack-node-ffi"]
 node-fs = ["dep:thinpack-node-fs", "node-buffer", "node-path", "node-events", "node-readline", "node-string-decoder", "node-stream", "node-timers", "node-util", "dep:thinpack-glob"]
 node-http = ["dep:thinpack-node-builtins", "thinpack-node-builtins/http", "node-stream", "node-net"]
@@ -117,7 +118,7 @@ node-util = ["dep:thinpack-node-builtins", "thinpack-node-builtins/util", "node-
 node-v8 = ["dep:thinpack-node-builtins", "thinpack-node-builtins/v8", "node-buffer", "node-stream"]
 node-vm = ["dep:thinpack-node-vm", "node-buffer"]
 node-wasm = ["dep:thinpack-node-builtins", "thinpack-node-builtins/wasm"]
-node-websocket = ["dep:thinpack-node-builtins", "thinpack-node-builtins/websocket", "node-fetch", "node-crypto"]
+node-websocket = ["dep:thinpack-node-builtins", "thinpack-node-builtins/websocket", "node-crypto", "node-net", "node-tls"]
 node-worker-threads = ["dep:thinpack-node-worker-threads", "node-events", "node-path"]
 node-zlib = ["dep:thinpack-node-zlib", "node-buffer", "node-stream"]
 link-kit = ["node-all", "thinpack-engine/static-wamr"]

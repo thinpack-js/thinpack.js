@@ -201,29 +201,23 @@ optional_deps = ["https", "crypto", "buffer"]
 
 # The internal bundle is the capability marker; a reference to any global below selects it.
 [modules.fetch]
-js_only = true
 builtins = ["thinpack/internal/undici"]
 deps = [
-    "async_hooks",
     "buffer",
-    "diagnostics_channel",
     "events",
-    "http",
-    "net",
     "stream",
-    "tls",
     "url",
     "util",
-    "zlib",
 ]
 globals = ["fetch", "Headers", "Request", "Response", "FormData"]
-optional_deps = ["crypto", "http2"]
+optional_deps = ["crypto", "http2", "tls"]
 
 [modules.websocket]
 js_only = true
 builtins = ["thinpack/internal/undici/websocket"]
-deps = ["fetch", "crypto"]
+deps = ["crypto", "net", "tls"]
 globals = ["WebSocket"]
+optional_deps = ["zlib"]
 
 [modules.https]
 js_only = true

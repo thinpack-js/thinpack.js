@@ -113,7 +113,7 @@ pub(crate) fn needs_io() -> bool {
     registrations().iter().any(|entry| {
         matches!(
             entry.name,
-            Some("net" | "dgram" | "dns" | "tls" | "http2" | "child_process" | "cluster")
+            Some("net" | "dgram" | "dns" | "fetch" | "tls" | "http2" | "child_process" | "cluster")
         )
     })
 }
@@ -124,6 +124,7 @@ pub(crate) const fn needs_io() -> bool {
         feature = "node-net",
         feature = "node-dgram",
         feature = "node-dns",
+        feature = "node-fetch",
         feature = "node-tls",
         feature = "node-http2",
         feature = "node-child-process",

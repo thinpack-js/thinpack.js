@@ -1,11 +1,11 @@
 (() => {
-  const undici = () => globalThis.__thinpack_require__("node:thinpack/internal/undici");
+  const mod = () => globalThis.__thinpack_require__("node:thinpack/internal/undici");
   const loads = {
-    fetch: () => undici().fetch,
-    Headers: () => undici().Headers,
-    Request: () => undici().Request,
-    Response: () => undici().Response,
-    FormData: () => undici().FormData,
+    fetch: () => mod().fetch,
+    Headers: () => mod().Headers,
+    Request: () => mod().Request,
+    Response: () => mod().Response,
+    FormData: () => mod().FormData,
   };
 
   // Node only exposes EventSource with --experimental-eventsource (respecting
@@ -46,13 +46,19 @@
       get() {
         const value = load();
         Object.defineProperty(globalThis, name, {
-          value, writable: true, configurable: true, enumerable: false,
+          value,
+          writable: true,
+          configurable: true,
+          enumerable: false,
         });
         return value;
       },
       set(value) {
         Object.defineProperty(globalThis, name, {
-          value, writable: true, configurable: true, enumerable: false,
+          value,
+          writable: true,
+          configurable: true,
+          enumerable: false,
         });
       },
     });

@@ -25,7 +25,6 @@ all = [
     "diagnostics-channel",
     "domain",
     "events",
-    "fetch",
     "http",
     "https",
     "inspector",
@@ -55,7 +54,6 @@ diagnostics-channel = []
 domain = []
 encoding = ["dep:encoding_rs", "dep:thinpack-ops"]
 events = []
-fetch = []
 http = ["dep:httparse", "dep:thinpack-ops"]
 https = []
 inspector = []

@@ -650,50 +650,56 @@ mod tests {
         let mut fetch_roots: Vec<String> = super::baseline().map(|m| m.name.to_owned()).collect();
         fetch_roots.push("fetch".to_owned());
 
-        // Excluding `tls` while `fetch` is active must fail naming both.
-        let conflict = closure_excluding(&fetch_roots, &["tls".to_owned()])
-            .expect_err("excluding hard dependency tls of fetch must fail");
+        // Excluding `stream` while `fetch` is active must fail naming both.
+        let conflict = closure_excluding(&fetch_roots, &["stream".to_owned()])
+            .expect_err("excluding hard dependency stream of fetch must fail");
         assert_eq!(
             conflict,
             Error::RequiredByIncluded {
-                excluded: "tls",
+                excluded: "stream",
                 required_by: vec!["fetch"],
             }
         );
         assert_eq!(
             conflict.to_string(),
-            "cannot exclude `tls` because it is required by `fetch`"
+            "cannot exclude `stream` because it is required by `fetch`"
         );
 
         // Multiple retained dependents are reported in canonical order.
         let mut fetch_and_https = fetch_roots.clone();
         fetch_and_https.push("https".to_owned());
-        let multi = closure_excluding(&fetch_and_https, &["tls".to_owned()])
-            .expect_err("excluding tls with fetch and https must fail");
+        let multi = closure_excluding(&fetch_and_https, &["stream".to_owned()])
+            .expect_err("excluding stream with fetch and https must fail");
         assert_eq!(
             multi,
             Error::RequiredByIncluded {
-                excluded: "tls",
-                required_by: vec!["fetch", "https"],
+                excluded: "stream",
+                required_by: vec!["fetch", "http", "https", "net", "tls"],
             }
         );
         assert_eq!(
             multi.to_string(),
-            "cannot exclude `tls` because it is required by `fetch`, `https`"
+            "cannot exclude `stream` because it is required by `fetch`, `http`, `https`, `net`, `tls`"
         );
 
-        // Excluding both `tls` and `fetch` succeeds cleanly.
-        let without_both = closure_excluding(&fetch_roots, &["tls".to_owned(), "fetch".to_owned()])
-            .expect("excluding both tls and fetch succeeds");
+        // Excluding both `stream` and `fetch` succeeds cleanly.
+        let without_both =
+            closure_excluding(&fetch_roots, &["stream".to_owned(), "fetch".to_owned()])
+                .expect("excluding both stream and fetch succeeds");
         assert!(!without_both.iter().any(|m| m.name == "fetch"));
-        assert!(!without_both.iter().any(|m| m.name == "tls"));
+        assert!(!without_both.iter().any(|m| m.name == "stream"));
         assert!(without_both.iter().any(|m| m.name == "url"));
 
-        // `http2` is an optional_dep of `fetch`, so `--without http2` succeeds even if also in roots.
+        // `http2` and `tls` are optional_deps of `fetch`, so `--without` succeeds even if also in roots.
         let without_http2 = closure_excluding(&fetch_roots, &["http2".to_owned()])
             .expect("excluding optional_dep http2 succeeds");
         assert!(without_http2.iter().any(|m| m.name == "fetch"));
         assert!(!without_http2.iter().any(|m| m.name == "http2"));
+
+        let without_tls = closure_excluding(&fetch_roots, &["tls".to_owned()])
+            .expect("excluding optional_dep tls succeeds");
+        assert!(without_tls.iter().any(|m| m.name == "fetch"));
+        assert!(!without_tls.iter().any(|m| m.name == "tls"));
 
         let mut fetch_with_http2 = fetch_roots;
         fetch_with_http2.push("http2".to_owned());

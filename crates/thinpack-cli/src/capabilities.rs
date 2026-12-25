@@ -969,7 +969,7 @@ mod tests {
             ("encoding", vec!["analyzer (encoding)"]),
             ("fetch", vec!["analyzer (fetch)", cli.as_str()]),
             ("perf_hooks", vec!["global performance", cli.as_str()]),
-            ("tls", vec!["via fetch"]),
+            ("stream", vec!["via fetch"]),
             ("querystring", vec!["via "]),
         ] {
             let row = lines

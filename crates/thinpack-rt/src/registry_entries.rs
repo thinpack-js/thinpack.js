@@ -81,6 +81,8 @@ registrations! {
     THINPACK_LINK_MODULE_CHILD_PROCESS: Some("child_process") => push thinpack_node_child_process,
     #[cfg(feature = "node-crypto")]
     THINPACK_LINK_MODULE_CRYPTO: Some("crypto") => push thinpack_node_crypto,
+    #[cfg(feature = "node-fetch")]
+    THINPACK_LINK_MODULE_FETCH: Some("fetch") => push thinpack_node_fetch,
     #[cfg(feature = "node-fs")]
     THINPACK_LINK_MODULE_FS: Some("fs") => extend thinpack_node_fs,
     #[cfg(feature = "node-net")]
@@ -97,8 +99,6 @@ registrations! {
     THINPACK_LINK_MODULE_TEST: Some("test") => push thinpack_node_builtins::test,
     #[cfg(feature = "node-tls")]
     THINPACK_LINK_MODULE_TLS: Some("tls") => push thinpack_node_tls,
-    #[cfg(feature = "node-fetch")]
-    THINPACK_LINK_MODULE_FETCH: Some("fetch") => push thinpack_node_builtins::fetch,
     #[cfg(feature = "node-http2")]
     THINPACK_LINK_MODULE_HTTP2: Some("http2") => push thinpack_node_http2,
     #[cfg(feature = "node-https")]

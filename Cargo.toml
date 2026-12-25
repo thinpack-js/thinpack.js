@@ -137,6 +137,7 @@ thinpack-node-fs = { path = "crates/node/fs" }
 thinpack-node-net = { path = "crates/node/net" }
 thinpack-node-dns = { path = "crates/node/dns" }
 thinpack-node-dgram = { path = "crates/node/dgram" }
+thinpack-node-fetch = { path = "crates/node/fetch" }
 thinpack-node-tls = { path = "crates/node/tls" }
 thinpack-node-http2 = { path = "crates/node/http2" }
 thinpack-node-zlib = { path = "crates/node/zlib" }

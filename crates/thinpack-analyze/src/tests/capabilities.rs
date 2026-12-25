@@ -99,7 +99,7 @@ fn detects_fetch_globals() {
         let fs = MemoryFs::new(&[("/app/main.js", source)]);
         let analysis = analyze(Path::new("/app/main.js"), &fs).unwrap();
         let capabilities = capabilities(&analysis);
-        for name in ["fetch", "http", "net", "tls", "buffer", "stream", "zlib"] {
+        for name in ["fetch", "buffer", "events", "stream", "url", "util"] {
             assert!(
                 capabilities.iter().any(|capability| capability == name),
                 "{source} did not pull {name}: {capabilities:?}"
@@ -108,6 +108,12 @@ fn detects_fetch_globals() {
         for name in [
             "websocket",
             "crypto",
+            "http",
+            "net",
+            "tls",
+            "zlib",
+            "async_hooks",
+            "diagnostics_channel",
             "assert",
             "perf_hooks",
             "worker_threads",
@@ -143,23 +149,16 @@ fn detects_websocket_global_separately_from_fetch() {
             analysis.builtins
         );
         let capabilities = capabilities(&analysis);
-        for name in [
-            "websocket",
-            "fetch",
-            "crypto",
-            "http",
-            "net",
-            "tls",
-            "buffer",
-            "stream",
-            "zlib",
-        ] {
+        for name in ["websocket", "crypto", "net", "tls", "buffer", "stream"] {
             assert!(
                 capabilities.iter().any(|capability| capability == name),
                 "{source} did not pull {name}: {capabilities:?}"
             );
         }
         for name in [
+            "fetch",
+            "http",
+            "zlib",
             "assert",
             "perf_hooks",
             "worker_threads",
@@ -184,11 +183,15 @@ fn fetch_selects_the_capability_and_its_closure() {
         "missing the fetch marker: {:?}",
         analysis.builtins
     );
-    // `crypto`, `http2`, and `sqlite` stay out: fetch guards SRI and http2 lazily,
-    // and WebSocket lives in its own capability.
+    // `crypto`, `http2`, `tls`, and `sqlite` stay out: fetch uses native Rust
+    // HTTP/1.1 + rustls, guards SRI/http2 lazily, and WebSocket is separate.
     for builtin in [
         "crypto",
         "http2",
+        "tls",
+        "http",
+        "net",
+        "zlib",
         "sqlite",
         "thinpack/internal/undici/websocket",
     ] {
@@ -199,11 +202,15 @@ fn fetch_selects_the_capability_and_its_closure() {
         );
     }
     let capabilities = capabilities(&analysis);
-    assert_eq!(capabilities.len(), 16, "{capabilities:?}");
+    assert_eq!(capabilities.len(), 10, "{capabilities:?}");
     assert!(capabilities.iter().any(|name| name == "fetch"));
     assert!(capabilities.iter().any(|name| name == "timers"));
     assert!(!capabilities.iter().any(|name| name == "websocket"));
     assert!(!capabilities.iter().any(|name| name == "crypto"));
+    assert!(!capabilities.iter().any(|name| name == "http"));
+    assert!(!capabilities.iter().any(|name| name == "net"));
+    assert!(!capabilities.iter().any(|name| name == "tls"));
+    assert!(!capabilities.iter().any(|name| name == "zlib"));
 }
 
 #[test]

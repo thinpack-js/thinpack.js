@@ -88,8 +88,6 @@ pub mod domain;
 pub mod encoding;
 #[cfg(feature = "events")]
 pub mod events;
-#[cfg(feature = "fetch")]
-pub mod fetch;
 #[cfg(feature = "http")]
 pub mod http;
 #[cfg(feature = "https")]

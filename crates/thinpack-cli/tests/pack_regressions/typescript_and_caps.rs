@@ -686,24 +686,24 @@ fn without_rejects_ambient_modules_and_hard_dependencies() {
         );
     }
 
-    // Hard dependency `tls` of active `fetch` cannot be excluded alone.
-    let tls_conflict = run_pack(
+    // Hard dependency `stream` of active `fetch` cannot be excluded alone.
+    let stream_conflict = run_pack(
         cli,
         directory.path(),
         &net,
-        &["--list-capabilities", "--without", "tls"],
+        &["--list-capabilities", "--without", "stream"],
     );
     assert!(
-        !tls_conflict.status.success(),
-        "--without tls with fetch must fail"
+        !stream_conflict.status.success(),
+        "--without stream with fetch must fail"
     );
-    let stderr = String::from_utf8_lossy(&tls_conflict.stderr);
+    let stderr = String::from_utf8_lossy(&stream_conflict.stderr);
     assert!(
-        stderr.contains("tls") && stderr.contains("fetch") && stderr.contains("--without"),
+        stderr.contains("stream") && stderr.contains("fetch") && stderr.contains("--without"),
         "{stderr}"
     );
 
-    // Excluding both `tls` and `fetch` succeeds cleanly.
+    // Excluding both `stream` and `fetch` succeeds cleanly.
     let without_both = run_pack(
         cli,
         directory.path(),
@@ -711,19 +711,19 @@ fn without_rejects_ambient_modules_and_hard_dependencies() {
         &[
             "--list-capabilities",
             "--without",
-            "tls",
+            "stream",
             "--without",
             "fetch",
         ],
     );
     assert!(
         without_both.status.success(),
-        "--without tls --without fetch failed:\n{}",
+        "--without stream --without fetch failed:\n{}",
         String::from_utf8_lossy(&without_both.stderr)
     );
     let names = listed_capabilities(&without_both.stdout);
     assert!(!names.iter().any(|name| name == "fetch"), "{names:?}");
-    assert!(!names.iter().any(|name| name == "tls"), "{names:?}");
+    assert!(!names.iter().any(|name| name == "stream"), "{names:?}");
 
     // `http2` is an optional dependency of `fetch`, so `--without http2` succeeds.
     let without_http2 = run_pack(

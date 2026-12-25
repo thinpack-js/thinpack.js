@@ -140,7 +140,6 @@ class EventSourceParser {
       return;
     }
     if (line.charCodeAt(0) === 0x3a) {
-      // Comment line starting with ':'.
       return;
     }
 
@@ -181,7 +180,6 @@ class EventSourceParser {
   }
 
   #dispatchEvent() {
-    // Commit lastEventId even when data is empty (WHATWG §9.2.6).
     this.#onLastEventId(this.#lastEventIdBuffer);
 
     const data = this.#data;
@@ -285,12 +283,6 @@ class EventSource extends EventTarget {
       if (this.#readyState === CLOSED || controller.signal.aborted) return;
       this.#reestablishConnection(err);
       return;
-    } finally {
-      // Flush the streaming TextDecoder so its native encoding_rs resource in
-      // OpState is always released on abort, close, or read errors.
-      try {
-        decoder.decode();
-      } catch {}
     }
 
     if (this.#readyState === CLOSED || controller.signal.aborted) {
@@ -377,8 +369,6 @@ class EventSource extends EventTarget {
       this.#reestablishConnection(err);
       return;
     } finally {
-      // Flush the streaming TextDecoder so its native encoding_rs resource in
-      // OpState is always released on abort, close, or read errors.
       try {
         decoder.decode();
       } catch {}

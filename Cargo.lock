@@ -3502,6 +3502,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "thinpack-node-fetch"
+version = "0.8.12"
+dependencies = [
+ "brotli-decompressor",
+ "flate2",
+ "httparse",
+ "rustc-hash",
+ "rustls",
+ "rustls-native-certs",
+ "serde",
+ "thinpack-engine",
+ "thinpack-js",
+ "thinpack-ops",
+ "tokio",
+ "tokio-rustls",
+ "url",
+]
+
+[[package]]
 name = "thinpack-node-ffi"
 version = "0.8.12"
 dependencies = [
@@ -3774,6 +3793,7 @@ dependencies = [
  "thinpack-node-crypto",
  "thinpack-node-dgram",
  "thinpack-node-dns",
+ "thinpack-node-fetch",
  "thinpack-node-ffi",
  "thinpack-node-fs",
  "thinpack-node-http2",
