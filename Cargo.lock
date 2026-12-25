@@ -3266,6 +3266,7 @@ version = "0.8.11"
 dependencies = [
  "anyhow",
  "clap",
+ "flate2",
  "globset",
  "libc",
  "object",
@@ -3273,6 +3274,8 @@ dependencies = [
  "same-file",
  "serde",
  "serde_json",
+ "sha2",
+ "tar",
  "tempfile",
  "thinpack-analyze",
  "thinpack-caps",

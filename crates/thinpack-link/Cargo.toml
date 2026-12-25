@@ -11,8 +11,8 @@ flate2.workspace = true
 object = { workspace = true, features = ["read_core", "elf", "macho", "pe", "coff", "write_std"] }
 serde.workspace = true
 serde_json.workspace = true
-sha2 = "0.11"
-tar = "0.4"
+sha2.workspace = true
+tar.workspace = true
 tempfile.workspace = true
 thinpack-caps.workspace = true
 thinpack-pack.workspace = true

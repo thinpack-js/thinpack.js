@@ -37,6 +37,8 @@ pub(crate) enum Command {
     WarmCache(WarmCacheArgs),
     /// Inspect and manage the Thinpack cache.
     Cache(CacheArgs),
+    /// Manage cross-compilation target link kits.
+    Target(TargetArgs),
     /// List cached runtime templates.
     Templates,
     /// List the capability modules supported by this CLI.
@@ -83,6 +85,40 @@ pub(crate) struct CacheCleanArgs {
     /// Clear all cache buckets.
     #[arg(long)]
     pub all: bool,
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct TargetArgs {
+    #[command(subcommand)]
+    pub command: TargetCommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum TargetCommand {
+    /// List supported targets and whether their link kits are installed.
+    List,
+    /// Download and install a target's standalone link kit into the cache.
+    Add(TargetAddArgs),
+    /// Remove a cached target link kit.
+    Remove(TargetRemoveArgs),
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct TargetAddArgs {
+    /// Target triple or alias (e.g. linux-x64, darwin-arm64, windows-x64).
+    #[arg(value_name = "target", value_parser = parse_target)]
+    pub target: Target,
+
+    /// Refuse network downloads and fail if the target kit is not already cached.
+    #[arg(long)]
+    pub offline: bool,
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct TargetRemoveArgs {
+    /// Target triple or alias (e.g. linux-x64, darwin-arm64, windows-x64).
+    #[arg(value_name = "target", value_parser = parse_target)]
+    pub target: Target,
 }
 
 #[derive(Debug, Args)]
@@ -162,13 +198,17 @@ pub(crate) struct PackArgs {
     #[arg(long, value_name = "path")]
     pub include: Vec<PathBuf>,
 
-    /// Target platform triple (defaults to the host).
-    #[arg(long, value_name = "triple", value_parser = parse_target)]
+    /// Target platform triple or alias (e.g. linux-x64, darwin-arm64, windows-x64; defaults to the host).
+    #[arg(long, value_name = "target", value_parser = parse_target)]
     pub target: Option<Target>,
 
-    /// Link kit directory for the target (defaults to the adjacent kit or link-kits/<triple>).
+    /// Link kit directory for the target (defaults to the adjacent kit, link-kits/<triple>, or cached kit).
     #[arg(long, value_name = "path")]
     pub link_kit: Option<PathBuf>,
+
+    /// Refuse automatic network downloads of missing cross-compilation link kits.
+    #[arg(long)]
+    pub offline: bool,
 
     /// Print the derived capability set and exit.
     #[arg(long)]
@@ -215,6 +255,10 @@ pub(crate) struct CommonOptions {
 }
 
 #[derive(Debug)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "pack options mirror distinct CLI flags directly"
+)]
 pub(crate) struct PackOptions {
     pub common: CommonOptions,
     pub output: Option<PathBuf>,
@@ -223,6 +267,7 @@ pub(crate) struct PackOptions {
     pub include: Vec<PathBuf>,
     pub target: Option<Target>,
     pub link_kit: Option<PathBuf>,
+    pub offline: bool,
     pub list_capabilities: bool,
     pub no_bytecode_cache: bool,
     pub bytecode_cache: bool,
@@ -290,6 +335,7 @@ impl PackArgs {
             include: self.include,
             target: self.target,
             link_kit: self.link_kit,
+            offline: self.offline,
             list_capabilities: self.list_capabilities,
             no_bytecode_cache: self.no_bytecode_cache,
             bytecode_cache,
@@ -346,14 +392,7 @@ fn parse_backend(value: &str) -> Result<Backend, String> {
 }
 
 fn parse_target(value: &str) -> Result<Target, String> {
-    Target::parse(value).ok_or_else(|| {
-        let supported = Target::ALL
-            .iter()
-            .map(|target| target.triple)
-            .collect::<Vec<_>>()
-            .join(", ");
-        format!("unsupported target `{value}`; expected one of {supported}")
-    })
+    Target::parse(value).ok_or_else(|| Target::unsupported_target_message(value))
 }
 
 fn parse_module_list(value: &str) -> Result<ModuleList, String> {
@@ -508,6 +547,53 @@ mod tests {
             "{rendered}"
         );
         assert!(rendered.contains("x86_64-unknown-linux-gnu"), "{rendered}");
+        assert!(rendered.contains("linux-x64"), "{rendered}");
+
+        for (alias, expected) in [
+            ("linux-x64", "x86_64-unknown-linux-gnu"),
+            ("linux-arm64", "aarch64-unknown-linux-gnu"),
+            ("linux-x64-musl", "x86_64-unknown-linux-musl"),
+            ("darwin-arm64", "aarch64-apple-darwin"),
+            ("macos-x64", "x86_64-apple-darwin"),
+            ("windows-x64", "x86_64-pc-windows-gnullvm"),
+            ("x86_64-pc-windows-msvc", "x86_64-pc-windows-gnullvm"),
+        ] {
+            let cli = parse(&["pack", "app.js", "--target", alias, "--offline"])
+                .expect("parse target alias");
+            let Command::Pack(args) = cli.command else {
+                panic!("expected pack subcommand");
+            };
+            let options = args.into_options();
+            assert_eq!(options.target.map(|t| t.triple), Some(expected));
+            assert!(options.offline);
+        }
+
+        assert!(matches!(
+            parse(&["target", "list"]).expect("target list").command,
+            Command::Target(TargetArgs {
+                command: TargetCommand::List
+            })
+        ));
+        let Command::Target(TargetArgs {
+            command: TargetCommand::Add(add),
+        }) = parse(&["target", "add", "darwin-arm64", "--offline"])
+            .expect("target add")
+            .command
+        else {
+            panic!("expected target add");
+        };
+        assert_eq!(add.target.triple, "aarch64-apple-darwin");
+        assert!(add.offline);
+
+        let Command::Target(TargetArgs {
+            command: TargetCommand::Remove(remove),
+        }) = parse(&["target", "remove", "windows-x64"])
+            .expect("target remove")
+            .command
+        else {
+            panic!("expected target remove");
+        };
+        assert_eq!(remove.target.triple, "x86_64-pc-windows-gnullvm");
     }
 
     #[test]

@@ -5,7 +5,7 @@ use std::io::{self, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use anyhow::{Context as _, Result, anyhow, bail};
+use anyhow::{Context as _, Result, bail};
 use rayon::prelude::*;
 use thinpack_analyze::{Analysis, PayloadFile, PayloadSource, virtual_path};
 use thinpack_caps::Module;
@@ -17,10 +17,7 @@ use crate::options::{AssetInput, CompressionLevel, PackOptions};
 use crate::templates::{ResolvedTemplate, TemplateInfo};
 use thinpack_link::Target;
 
-pub(crate) enum Runtime {
-    Template(ResolvedTemplate),
-    MachO(Selection),
-}
+pub(crate) struct Runtime(ResolvedTemplate);
 
 impl Runtime {
     pub(crate) fn resolve(
@@ -32,21 +29,16 @@ impl Runtime {
             target,
             options.common.backend,
             options.link_kit.as_deref(),
+            options.offline,
             required,
         )?;
         let wasm_library = selected.wasm_library();
-        if selected.packs_macho() {
-            return Ok((Self::MachO(selected), wasm_library));
-        }
         let cache = thinpack_secure_fs::cache_root()?;
-        Ok((selected.resolve(&cache).map(Self::Template)?, wasm_library))
+        Ok((selected.resolve(&cache).map(Self)?, wasm_library))
     }
 
     pub(crate) const fn info(&self) -> &TemplateInfo {
-        match self {
-            Self::Template(template) => &template.info,
-            Self::MachO(selected) => &selected.info,
-        }
+        &self.0.info
     }
 }
 
@@ -155,40 +147,10 @@ pub(crate) fn write(
             .with_context(|| format!("cannot create output directory {}", parent.display()))?;
     }
 
-    match runtime {
-        Runtime::Template(template) => {
-            let written = thinpack_pack::write_artifact(
-                &template.path,
-                manifest,
-                &compressed,
-                compression,
-                output,
-            )?;
-            set_executable_permissions(output)?;
-            Ok((written.payload, written.total))
-        }
-        Runtime::MachO(selection) => {
-            let output = std::path::absolute(output)?;
-            let parent = output
-                .parent()
-                .ok_or_else(|| anyhow!("output has no parent directory"))?;
-            let scratch = tempfile::tempdir_in(parent)?;
-            let input = scratch.path().canonicalize()?.join("payload");
-            let mut input_file = fs::File::create(&input)?;
-            let payload_len =
-                thinpack_pack::write_payload(manifest, &compressed, compression, &mut input_file)?;
-            drop(input_file);
-            let signed = input.with_file_name("app");
-            selection.link_macho(&input, &signed)?;
-            selection.validate_binary(&signed)?;
-            #[cfg(windows)]
-            if fs::symlink_metadata(&output).is_ok() {
-                fs::remove_file(&output)?;
-            }
-            fs::rename(signed, &output)?;
-            Ok((payload_len, fs::metadata(output)?.len()))
-        }
-    }
+    let written =
+        thinpack_pack::write_artifact(&runtime.0.path, manifest, &compressed, compression, output)?;
+    set_executable_permissions(output)?;
+    Ok((written.payload, written.total))
 }
 
 /// Gives the packed artifact normal umask-respecting executable permissions
@@ -694,7 +656,7 @@ mod tests {
                 assets: Vec::new(),
                 bytecode_cache: true,
             };
-            let runtime = Runtime::Template(ResolvedTemplate {
+            let runtime = Runtime(ResolvedTemplate {
                 path: source.to_path_buf(),
                 info,
             });
@@ -831,7 +793,7 @@ mod tests {
             assets: Vec::new(),
             bytecode_cache: true,
         };
-        let runtime = Runtime::Template(ResolvedTemplate {
+        let runtime = Runtime(ResolvedTemplate {
             path: runtime_path,
             info,
         });

@@ -59,7 +59,10 @@ def platform_checks(runtimes, target):
         for runtime in runtimes:
             sp.run(["/usr/bin/codesign", "--verify", "--strict", runtime.resolve()], check=True)
         headers = run("/usr/bin/otool", "-l", runtimes[-1])
-        section = re.search(r"sectname __thinpack\s+segname __DATA_CONST\s+addr \S+\s+size (\S+)\s+offset (\d+)", headers)
+        section = re.search(
+            r"sectname __thinpack\s+segname (?:__THINPACK|__DATA_CONST)\s+addr \S+\s+size (\S+)\s+offset (\d+)",
+            headers,
+        )
         signature = re.search(r"cmd LC_CODE_SIGNATURE\s+cmdsize \d+\s+dataoff (\d+)\s+datasize (\d+)", headers)
         if section is None or signature is None:
             raise ValueError("missing Mach-O payload section or embedded signature")
@@ -157,7 +160,6 @@ def detached(distribution, workspace, target, backend):
     kit = installed_cli.with_name("link-kit")
     host = installed_cli.with_name("host")
     runtime_files = [installed_cli]
-    lazy_quickjs_darwin = target.endswith("-darwin") and backend == "quickjs"
     expected_app = {"answer": 42, "greeting": "from fs", "hash": hashlib.sha256(b"from SEA").hexdigest()}
     version = json.loads((kit / "kit.json").read_text())["version"]
 
@@ -184,7 +186,7 @@ def detached(distribution, workspace, target, backend):
     run_expected = list_capabilities(cli, loose, run_env, workspace)
     if "console" not in run_expected:
         raise ValueError("loose run did not derive the console capability")
-    if run(cli, "run", loose.name, env=run_env, cwd=workspace).strip() != "loose":
+    if run(cli, "run", "--exact-capabilities", loose.name, env=run_env, cwd=workspace).strip() != "loose":
         raise ValueError("thinpack run did not execute the source")
     run_runtime = verify_cached_runtime(run_cache, backend, version, run_expected,
                                         run_env, "run")
@@ -201,15 +203,10 @@ def detached(distribution, workspace, target, backend):
     output = workspace / "app"
     print(run(cli, "pack", "app.cjs", "--asset", "seed=asset.bin",
               "-o", output, env=pack_env, cwd=workspace), end="", flush=True)
-    pack_runtimes = cached_runtimes(pack_cache)
-    if lazy_quickjs_darwin:
-        if pack_runtimes:
-            raise ValueError(f"Darwin QuickJS pack eagerly linked a runtime: {pack_runtimes}")
-    else:
-        packed_runtime = verify_cached_runtime(pack_cache, backend, version, app_expected,
-                                               pack_env, "pack")
-        check_linked_napi_exports(packed_runtime, target)
-        runtime_files.append(packed_runtime)
+    packed_runtime = verify_cached_runtime(pack_cache, backend, version, app_expected,
+                                           pack_env, "pack")
+    check_linked_napi_exports(packed_runtime, target)
+    runtime_files.append(packed_runtime)
 
     marker = workspace / "app executed.marker"
     (workspace / "message.txt").unlink()
@@ -239,7 +236,7 @@ def detached(distribution, workspace, target, backend):
     usage_rejection([cli, "pack", loose.name, "--template", "unused", "-o", rejected],
                     "--template", workspace, run_env, rejected)
     for unsupported in ("--link-kit", "--target"):
-        usage_rejection([cli, "run", loose.name, unsupported, "unused"], unsupported,
+        usage_rejection([cli, "run", unsupported, "unused", loose.name], unsupported,
                         workspace, run_env)
         usage_rejection([cli, "warm-cache", output, unsupported, "unused"], unsupported,
                         workspace, warm_env)

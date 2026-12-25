@@ -747,6 +747,7 @@ mod tests {
             include: vec![PathBuf::from("extra.txt")],
             target: None,
             link_kit: None,
+            offline: false,
             list_capabilities: false,
             no_bytecode_cache: false,
             bytecode_cache: true,

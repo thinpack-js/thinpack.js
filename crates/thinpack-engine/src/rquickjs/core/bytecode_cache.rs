@@ -341,9 +341,12 @@ fn refresh_cached_mtime(file: &std::fs::File, _path: &Path, now: SystemTime) {
 fn refresh_cached_mtime(_file: &std::fs::File, path: &Path, now: SystemTime) {
     use std::os::windows::fs::OpenOptionsExt as _;
 
+    const FILE_READ_ATTRIBUTES: u32 = 0x0080;
     const FILE_WRITE_ATTRIBUTES: u32 = 0x0100;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
     if let Ok(attr_file) = std::fs::OpenOptions::new()
-        .access_mode(FILE_WRITE_ATTRIBUTES)
+        .access_mode(FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
         .open(path)
         && attr_file
             .metadata()
