@@ -4,7 +4,7 @@
 
 <h1 align="center">thinpack.js</h1>
 
-<p align="center"><b>把你现有的 Node.js CLI 打包成 2.6–5.2 MiB 的单文件可执行程序。</b><br>无需用 Rust 重写 · 覆盖 7 个目标平台 · 运行时无需安装 Node.js、Bun 或 npm。</p>
+<p align="center"><b>把你现有的 Node.js CLI 打包成 2.2–5.0 MiB 的单文件可执行程序。</b><br>无需用 Rust 重写 · 覆盖 7 个目标平台 · 运行时无需安装 Node.js、Bun 或 npm。</p>
 
 <p align="center"><a href="README.md">English</a> | <b>简体中文</b> | <a href="https://thinpack.dev/zh">官网与交互式跑分</a></p>
 
@@ -18,7 +18,7 @@
 
 <p align="center">
   <a href="https://thinpack.dev/zh">
-    <img src="docs/assets/benchmark-v0.8.7.svg" alt="Thinpack.js v0.8.7 与 Node.js、Bun 在 Linux x86_64 下的单文件体积与运行时性能对比" width="900">
+    <img src="docs/assets/benchmark-v0.8.13.svg" alt="Thinpack.js v0.8.13 与 Node.js、Bun 在 Linux x86_64 下的单文件体积与运行时性能对比" width="900">
   </a>
 </p>
 
@@ -26,23 +26,23 @@
 
 Thinpack 不再为每个小工具捆绑 104–158 MiB 的完整运行时，而是通过 `oxc` 静态分析 JavaScript 依赖图，在链接期**只编入程序实际用到的 Node.js 标准库模块**，产出极小的 QuickJS-NG 单文件可执行程序。
 
-以下为 Linux x86_64 实测数据，基于 [`tests/apps/`](tests/apps/) 中的固定样本（`Thinpack v0.8.7` Debian 12 Size CI 基线 `aefe4cea`，记录于 [`tests/apps/baseline.toml`](tests/apps/baseline.toml)），数值越低越好：
+以下为 Linux x86_64 实测数据，基于 [`tests/apps/`](tests/apps/) 中的固定样本（`Thinpack v0.8.13` Debian 12 Size CI 基线 `933657d5`，记录于 [`tests/apps/baseline.toml`](tests/apps/baseline.toml)），数值越低越好：
 
-| 打包后的 CLI | Thinpack `v0.8.7` | gzip |
+| 打包后的 CLI | Thinpack `v0.8.13` | gzip |
 | --- | ---: | ---: |
-| Hello World | **2.62 MiB** | 1.40 MiB |
-| `js-yaml@5.5.0` | **3.00 MiB** | 1.67 MiB |
-| `terser@5.51.3` | **3.31 MiB** | 1.92 MiB |
-| `eslint@10.15.0` | **5.13 MiB** | 3.12 MiB |
-| `tsc` (`typescript@5.9.3`) | **5.20 MiB** | 3.30 MiB |
-| `prettier@3.10.1` | **5.75 MiB** | 3.81 MiB |
-| `pi-coding-agent@1.8.0` | **11.13 MiB** | 7.58 MiB |
+| Hello World | **2.21 MiB** | 1.20 MiB |
+| `js-yaml@5.5.0` | **2.59 MiB** | 1.46 MiB |
+| `terser@5.51.3` | **2.90 MiB** | 1.71 MiB |
+| `eslint@10.15.0` | **4.92 MiB** | 3.04 MiB |
+| `tsc` (`typescript@5.9.3`) | **4.99 MiB** | 3.21 MiB |
+| `prettier@3.10.1` | **5.67 MiB** | 3.74 MiB |
+| `pi-coding-agent@1.8.0` | **11.18 MiB** | 7.56 MiB |
 
 来自 [基准测试文档（英文）](docs/benchmarks.md) 的跨运行时对比要点：
-- **单文件体积（`v0.5.0` 同批次跨运行时对比）：** 在同批次 `v0.5.0` Linux x86_64 实测中（[详情](docs/benchmarks.md#v050-cross-runtime-size-reference)），Thinpack `v0.5.0`（`2.20–10.28 MiB`）比 Node.js `26.12.0` SEA（`143.50–158.32 MiB`）小 **15–65 倍**，比 Bun `1.4.4` `--compile`（`104.07–115.90 MiB`）小 **11–47 倍**（`tsc`：**4.55 MiB** vs 149.69 MiB / 109.56 MiB）。Bun 与 Node.js SEA 体积未在 `v0.8.7` 重新测量。
-- **峰值内存（`v0.8.7` `aefe4cea`，15 项工作负载同批次实测）：** 峰值内存中位数比 Node.js `26.12.0` 低 **6.4 倍**（**8.1 MiB** vs 52.1 MiB），比 Bun `1.4.4` 低 **3.9 倍**（31.4 MiB）。
-- **启动耗时（`v0.8.7` `aefe4cea`，同批次实测）：** 冷启动比 Node.js `26.12.0` 快 **2.1 倍**（**6.9 ms** vs 14.7 ms），热 `.qbc` 字节码缓存下快 **4.3 倍**（**3.4 ms**，快于 Bun `1.4.4` 冷启动的 3.7 ms）。
-- **计算吞吐取舍（`v0.8.7` `aefe4cea`，同批次实测）：** QuickJS-NG **没有 JIT**，持续 JS 计算慢于 V8/JSC（`tsc`：**3.27 s** vs Node.js `26.12.0` 的 **0.45 s**、Bun `1.4.4` 的 **0.43 s**，慢 **7.3 倍**）。
+- **单文件体积（`v0.8.13` CI 对比 `v0.5.0` 跨运行时参考）：** Thinpack `v0.8.13`（`2.21–11.18 MiB`）相比 `v0.5.0` 同批次参考中的 Node.js `26.12.0` SEA（`143.50–158.32 MiB`）小 **14–65 倍**，比 Bun `1.4.4` `--compile`（`104.07–115.90 MiB`）小 **10–47 倍**（`tsc`：**4.99 MiB** vs 149.69 MiB / 109.56 MiB；[详情](docs/benchmarks.md#v050-cross-runtime-size-reference)）。Bun 与 Node.js SEA 单文件体积来自 `v0.5.0` 参考数据（未在 `v0.8.13` 重新测量）。
+- **峰值内存（`v0.8.13` `933657d5`，15 项工作负载同批次实测）：** 峰值内存中位数比 Node.js `26.12.0` 低 **7.0 倍**（**7.4 MiB** vs 52.3 MiB），比 Bun `1.4.4` 低 **4.3 倍**（31.8 MiB）。
+- **启动耗时（`v0.8.13` `933657d5`，同批次实测）：** 冷启动比 Node.js `26.12.0` 快 **1.9 倍**（**8.1 ms** vs 15.1 ms，默认 `--precompile` 零磁盘写入），按需启用热 `.qbc` 字节码缓存后（`--bytecode-cache`）快 **4.4 倍**（**3.5 ms**，快于 Bun `1.4.4` 冷启动的 3.9 ms）。
+- **计算吞吐取舍（`v0.8.13` `933657d5`，同批次实测）：** QuickJS-NG **没有 JIT**，持续 JS 计算慢于 V8/JSC（`tsc`：**4.08 s** vs Node.js `26.12.0` 的 **0.45 s**、Bun `1.4.4` 的 **0.44 s**，比 Node.js 慢 **9.0 倍**）。
 
 ## 快速开始
 
@@ -54,7 +54,7 @@ npx thinpack pack hello.js -o hello
 ./hello
 ```
 
-首次运行会下载对应平台的发布包（Linux x64 约 105 MiB）并在本地缓存 CLI、链接器与链接套件（约 330 MiB）；对外分发只需打包产出的单个可执行文件。
+首次运行会下载对应平台的发布包（Linux x64 约 78 MiB）并在本地缓存 CLI、链接器与链接套件（约 246 MiB）；对外分发只需打包产出的单个可执行文件。
 
 或全局安装：
 
@@ -107,10 +107,10 @@ thinpack pack app.js --target darwin-arm64 -o app-macos
 **用 GitHub Actions 在打 tag 时自动发布全平台二进制**（支持原生矩阵，也支持单 Linux Runner 传 `target:` 交叉打包）：
 
 ```yaml
-- uses: thinpack-js/thinpack.js@d22c63caa27ad56c39941ef7d0bae7ecd7f2ae3d # v0.8.12
+- uses: thinpack-js/thinpack.js@933657d597cda9775d764d02c72e08ad5b642240 # v0.8.13
   id: pack
   with:
-    version: v0.8.12
+    version: v0.8.13
     entry: src/cli.js
     name: my-cli
 ```
@@ -135,20 +135,20 @@ Thinpack 面向分发**JavaScript（`.js`/`.mjs`/`.cjs`）命令行工具、lint
 | | Thinpack | Bun 1.4.4 `--compile` | Node.js 26.12.0 SEA | @yao-pkg/pkg |
 | --- | --- | --- | --- | --- |
 | 运行时 | QuickJS-NG（解释器，无 JIT） | Bun（JavaScriptCore + JIT） | Node.js（V8 + JIT） | Node.js（V8 + JIT） |
-| Hello / `tsc` 体积（`v0.8.7` 基线） | **2.62 / 5.20 MiB**（`v0.8.7`） | `v0.8.7` 未重新测量 | `v0.8.7` 未重新测量 | 未测量 |
+| Hello / `tsc` 体积（`v0.8.13` 基线） | **2.21 / 4.99 MiB**（`v0.8.13`） | `v0.8.13` 未重新测量 | `v0.8.13` 未重新测量 | 未测量 |
 | Hello / `tsc` 体积（`v0.5.0` 同批次） | **2.20 / 4.55 MiB**（`v0.5.0`） | 104.1 / 109.6 MiB | 143.5 / 149.7 MiB | 完整 Node 二进制（未测量） |
-| Hello 启动：冷 / 热 `.qbc`（`v0.8.7`） | 6.9 ms / **3.4 ms** | 3.7 ms（冷启动） | 14.7 ms（冷启动） | 未测量 |
-| 峰值内存中位数：15 项负载（`v0.8.7`） | **8.1 MiB** | 31.4 MiB | 52.1 MiB | 未测量 |
-| `tsc` 耗时（`v0.8.7`） | 3.27 s | **0.43 s** | 0.45 s | 未测量 |
+| Hello 启动：冷 / 热 `.qbc`（`v0.8.13`） | 8.1 ms / **3.5 ms** | 3.9 ms（冷启动） | 15.1 ms（冷启动） | 未测量 |
+| 峰值内存中位数：15 项负载（`v0.8.13`） | **7.4 MiB** | 31.8 MiB | 52.3 MiB | 未测量 |
+| `tsc` 耗时（`v0.8.13`） | 4.08 s | **0.44 s** | 0.45 s | 未测量 |
 | TypeScript | **不直接支持**（需先编译为 JS） | 内置支持 | 默认 Strip-only | 需先编译为 JS |
 | Node.js 兼容性 | 覆盖广泛；[差异清单](docs/gaps.md) | 较高；部分 API 有差异 | 完整 Node.js 运行时 | 完整 Node.js |
 | 原生扩展 | Node-API 桥接（Linux 已验证）；不支持 V8/NAN | 部分 N-API | 完整 Node.js 支持 | 支持 |
 | 交叉编译 | 支持（7 平台自动拉取链接套件） | 支持（`--target`） | 按目标平台构建 | 支持（`--targets`） |
 
 - **仅支持 JavaScript（不直接支持 TypeScript）：** Thinpack 面向 JavaScript（`.js`/`.mjs`/`.cjs`），**不直接支持** TypeScript。请先使用 `tsc`、`esbuild` 或 `tsdown` 将 TypeScript 编译为 JavaScript，再打包输出的 JS 入口文件（`thinpack pack dist/cli.js -o my-cli`）。
-- **无 JIT 解释器与正则性能取舍：** QuickJS-NG **没有 JIT** 且采用回溯式正则引擎，持续 CPU 密集型 JS（如 `tsc`：`3.27 s` vs Node.js `26.12.0` 的 `0.45 s` / Bun `1.4.4` 的 `0.43 s`，慢 **7.3 倍**）及正则/解析器密集型热循环（如 `marked.parse()`）会明显慢于 V8/JSC（热点循环常见 7–75 倍差距）。Thinpack 更适合看重体积、低内存与快速启动的短生命周期 CLI 及原生操作主导型工具。
+- **无 JIT 解释器与正则性能取舍：** QuickJS-NG **没有 JIT** 且采用回溯式正则引擎，持续 CPU 密集型 JS（如 `tsc`：`4.08 s` vs Node.js `26.12.0` 的 `0.45 s` / Bun `1.4.4` 的 `0.44 s`，比 Node.js 慢 **9.0 倍**）及正则/解析器密集型热循环（如 `marked.parse()`）会明显慢于 V8/JSC（热点循环常见 7–75 倍差距）。Thinpack 更适合看重体积、低内存与快速启动的短生命周期 CLI 及原生操作主导型工具。
 - **非英语 `Intl` 国际化限制：** QuickJS-NG 不包含完整 ICU 数据，也不支持 `Temporal`；`Intl` 是可选能力（`[modules.intl]`，仅在被引用时打入）并遵循如实的 ECMA-402 区域解析语义（`supportedLocalesOf` 与 `resolvedOptions().locale`）。`Intl.DateTimeFormat` 与 `Intl.DisplayNames` 仅内嵌**英语** CLDR 48.0 数据并如实报告英语区域（`"en"` / `"en-US"`），不再静默回显不支持的非英语标签；日历与数字系统固定为公历/拉丁数字（`gregory`/`latn`）；`Intl.NumberFormat`/`PluralRules`/`RelativeTimeFormat`/`ListFormat` 仅报告并格式化内置 CLDR 主要语言子集，其余语言回退为 `"en-US"`；`Intl.Collator`/`Locale`/`DurationFormat` 为确定性英语近似实现，不含 ICU 排序表。详见[国际化差异清单](docs/gaps.md#internationalization)。
-- **大型多文件 CLI 建议先预打包：** 首页启动数据（冷启 `6.9 ms` / 热 `.qbc` `3.4 ms`）基于紧凑入口；打包期字节码预编译（`--precompile`，`fast`/`balanced` 默认开启、`--compression max` 默认关闭）已可在不写入磁盘的前提下消除冷启动 JS 解析开销，但对包含 100+ 未合并文件的多文件 CLI，在 `thinpack pack` 前先用 `esbuild`、`rolldown` 或 `tsdown` 预打包仍能进一步降低逐文件模块解析开销并减小产物体积。
+- **大型多文件 CLI 建议先预打包：** 首页启动数据（冷启 `8.1 ms` / 按需启用热 `.qbc` `3.5 ms`）基于紧凑入口；打包期字节码预编译（`--precompile`，`fast`/`balanced` 默认开启、`--compression max` 默认关闭）已可在不写入磁盘的前提下消除冷启动 JS 解析开销，但对包含 100+ 未合并文件的多文件 CLI，在 `thinpack pack` 前先用 `esbuild`、`rolldown` 或 `tsdown` 预打包仍能进一步降低逐文件模块解析开销并减小产物体积。
 - 依赖外部平台二进制的 npm CLI（如 `typescript@7.x`）无法打包为自包含 JS 可执行文件。
 - 重计算/重正则吞吐或需要完整 ICU `Intl` 请选 **Bun `--compile`** / **Node.js SEA**；依赖旧版 V8/NAN 或非 Linux 原生扩展请选 **`@yao-pkg/pkg`**（或 Node.js SEA）。
 

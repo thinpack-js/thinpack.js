@@ -160,7 +160,7 @@ if (keys.join(",") !== expected.join(",")) {
 }
 if (
   process.versions.node !== "26.13.1" ||
-  process.versions.thinpack !== "0.8.12" ||
+  process.versions.thinpack !== "0.8.13" ||
   process.versions.modules !== "147" ||
   process.versions.napi !== "10" ||
   process.versions.uv !== "1.52.1"
@@ -203,7 +203,7 @@ const expected = {
   napi: "10",
   nghttp2: "1.70.0",
   node: "26.13.1",
-  thinpack: "0.8.12",
+  thinpack: "0.8.13",
   uv: "1.52.1",
   zlib: "1.3.2.1-motley-456ae73",
   zstd: "1.5.7",
@@ -252,7 +252,7 @@ const expected = {
   node: "26.13.1",
   openssl: "3.5.9",
   sqlite: "3.54.1",
-  thinpack: "0.8.12",
+  thinpack: "0.8.13",
   undici: "8.12.4",
   uv: "1.52.1",
   v8: "14.6.202.34-node.40",

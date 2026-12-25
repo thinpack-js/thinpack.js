@@ -607,7 +607,7 @@
     }
     const versions = {
       node: "26.13.1",
-      thinpack: "0.8.12",
+      thinpack: "0.8.13",
       modules: "147",
       napi: "10",
       uv: "1.52.1",
