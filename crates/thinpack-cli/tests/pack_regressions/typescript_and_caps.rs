@@ -743,6 +743,126 @@ fn without_rejects_ambient_modules_and_hard_dependencies() {
 }
 
 #[test]
+fn without_reports_transitive_dependents_for_multi_hop_conflicts() {
+    let directory = TempDir::new("without-transitive");
+    let cli = Path::new(env!("CARGO_BIN_EXE_thinpack"));
+
+    // Multi-hop hard dependencies report all transitive dependents so the
+    // suggested `--without` list succeeds on the first try.
+    let https_entry = directory.path().join("https.js");
+    fs::write(&https_entry, "require('node:https');\n").expect("write https entry");
+    let https_net = run_pack(
+        cli,
+        directory.path(),
+        &https_entry,
+        &["--list-capabilities", "--without", "net"],
+    );
+    assert!(
+        !https_net.status.success(),
+        "--without net with https must fail"
+    );
+    let stderr = String::from_utf8_lossy(&https_net.stderr);
+    assert!(
+        stderr.contains("`net`")
+            && stderr.contains("`http`")
+            && stderr.contains("`https`")
+            && stderr.contains("`tls`")
+            && stderr.contains("--without net,http,https,tls"),
+        "{stderr}"
+    );
+    let https_suggested = run_pack(
+        cli,
+        directory.path(),
+        &https_entry,
+        &["--list-capabilities", "--without", "net,http,https,tls"],
+    );
+    assert!(
+        https_suggested.status.success(),
+        "suggested --without net,http,https,tls failed:\n{}",
+        String::from_utf8_lossy(&https_suggested.stderr)
+    );
+    let names = listed_capabilities(&https_suggested.stdout);
+    for removed in ["net", "http", "https", "tls"] {
+        assert!(!names.iter().any(|name| name == removed), "{names:?}");
+    }
+
+    let cluster_entry = directory.path().join("cluster.js");
+    fs::write(&cluster_entry, "require('node:cluster');\n").expect("write cluster entry");
+    let cluster_sd = run_pack(
+        cli,
+        directory.path(),
+        &cluster_entry,
+        &["--list-capabilities", "--without", "string_decoder"],
+    );
+    assert!(
+        !cluster_sd.status.success(),
+        "--without string_decoder with cluster must fail"
+    );
+    let stderr = String::from_utf8_lossy(&cluster_sd.stderr);
+    assert!(
+        stderr.contains("`string_decoder`")
+            && stderr.contains("`cluster`")
+            && stderr.contains("`net`")
+            && stderr.contains("`stream`")
+            && stderr.contains("--without string_decoder,cluster,net,stream"),
+        "{stderr}"
+    );
+    let cluster_suggested = run_pack(
+        cli,
+        directory.path(),
+        &cluster_entry,
+        &[
+            "--list-capabilities",
+            "--without",
+            "string_decoder,cluster,net,stream",
+        ],
+    );
+    assert!(
+        cluster_suggested.status.success(),
+        "suggested --without string_decoder,cluster,net,stream failed:\n{}",
+        String::from_utf8_lossy(&cluster_suggested.stderr)
+    );
+}
+
+#[test]
+fn with_and_without_overrides_enforce_hard_dependencies() {
+    let directory = TempDir::new("with-and-without");
+    let cli = Path::new(env!("CARGO_BIN_EXE_thinpack"));
+    let hello = directory.path().join("hello.js");
+    fs::write(&hello, "console.log('hello');\n").expect("write hello entry");
+
+    let with_https_without_tls = run_pack(
+        cli,
+        directory.path(),
+        &hello,
+        &["--list-capabilities", "--with", "https", "--without", "tls"],
+    );
+    assert!(
+        !with_https_without_tls.status.success(),
+        "--with https --without tls must fail"
+    );
+    let stderr = String::from_utf8_lossy(&with_https_without_tls.stderr);
+    assert!(
+        stderr.contains("`tls`") && stderr.contains("`https`"),
+        "{stderr}"
+    );
+
+    let with_dns_without_dns = run_pack(
+        cli,
+        directory.path(),
+        &hello,
+        &["--list-capabilities", "--with", "dns", "--without", "dns"],
+    );
+    assert!(
+        with_dns_without_dns.status.success(),
+        "--with dns --without dns failed:\n{}",
+        String::from_utf8_lossy(&with_dns_without_dns.stderr)
+    );
+    let names = listed_capabilities(&with_dns_without_dns.stdout);
+    assert!(!names.iter().any(|name| name == "dns"), "{names:?}");
+}
+
+#[test]
 fn pack_accepts_no_bytecode_cache_flag() {
     let directory = TempDir::new("pack-no-bytecode-cache");
     let entry = directory.path().join("main.js");

@@ -115,7 +115,8 @@ pub enum Error {
         module: &'static str,
         via: Option<&'static str>,
     },
-    /// An excluded module is still required as a hard dependency by one or more retained modules.
+    /// An excluded module is still required (directly or transitively) as a hard dependency
+    /// by one or more retained modules.
     RequiredByIncluded {
         excluded: &'static str,
         required_by: Vec<&'static str>,
@@ -356,18 +357,42 @@ fn check_hard_dependencies(included: u64, excluded_mask: u64) -> Result<(), Erro
     while excluded_remaining != 0 {
         let excluded_index = excluded_remaining.trailing_zeros() as usize;
         excluded_remaining &= excluded_remaining - 1;
+        let excluded_bit = 1u64 << excluded_index;
         let excluded_name = MODULES[excluded_index].name;
 
-        let mut required_by = Vec::new();
-        let mut included_remaining = included;
-        while included_remaining != 0 {
-            let index = included_remaining.trailing_zeros() as usize;
-            included_remaining &= included_remaining - 1;
-            if MODULES[index].deps.contains(&excluded_name) {
+        // Compute reverse hard-dependency reachability within `included` so all
+        // retained modules that directly or transitively require `excluded_name`
+        // are reported together (making `--without <excluded>,<dependents>` succeed
+        // on the first try).
+        let mut needing = excluded_bit;
+        loop {
+            let mut added = 0u64;
+            let mut candidates = included & !needing;
+            while candidates != 0 {
+                let index = candidates.trailing_zeros() as usize;
+                let bit = 1u64 << index;
+                candidates &= candidates - 1;
+                if MODULES[index].deps.iter().any(|&dep| {
+                    module_index(dep).is_some_and(|dep_index| needing & (1u64 << dep_index) != 0)
+                }) {
+                    added |= bit;
+                }
+            }
+            if added == 0 {
+                break;
+            }
+            needing |= added;
+        }
+
+        let dependents = needing & !excluded_bit;
+        if dependents != 0 {
+            let mut required_by = Vec::with_capacity(dependents.count_ones() as usize);
+            let mut remaining = dependents;
+            while remaining != 0 {
+                let index = remaining.trailing_zeros() as usize;
+                remaining &= remaining - 1;
                 required_by.push(MODULES[index].name);
             }
-        }
-        if !required_by.is_empty() {
             return Err(Error::RequiredByIncluded {
                 excluded: excluded_name,
                 required_by,
@@ -676,6 +701,63 @@ mod tests {
             .expect("excluding optional_dep http2 from roots succeeds");
         assert!(pruned_http2.iter().any(|m| m.name == "fetch"));
         assert!(!pruned_http2.iter().any(|m| m.name == "http2"));
+    }
+
+    #[test]
+    fn closure_excluding_reports_full_transitive_dependents_for_multi_hop_conflicts() {
+        let baseline: Vec<String> = super::baseline().map(|m| m.name.to_owned()).collect();
+
+        // Multi-hop: `https` -> `http`/`tls` -> `net`.
+        let mut https_roots = baseline.clone();
+        https_roots.push("https".to_owned());
+        let error = closure_excluding(&https_roots, &["net".to_owned()])
+            .expect_err("excluding transitive hard dep net of https must fail");
+        assert_eq!(
+            error,
+            Error::RequiredByIncluded {
+                excluded: "net",
+                required_by: vec!["http", "https", "tls"],
+            }
+        );
+        let Error::RequiredByIncluded {
+            excluded,
+            required_by,
+        } = error
+        else {
+            unreachable!();
+        };
+        let mut suggested = vec![excluded.to_owned()];
+        suggested.extend(required_by.into_iter().map(str::to_owned));
+        let resolved = closure_excluding(&https_roots, &suggested)
+            .expect("excluding reported transitive dependents succeeds on the first try");
+        assert!(!resolved.iter().any(|m| m.name == "https"));
+        assert!(!resolved.iter().any(|m| m.name == "net"));
+
+        // 3-hop: `cluster` -> `net` -> `stream` -> `string_decoder`.
+        let mut cluster_roots = baseline;
+        cluster_roots.push("cluster".to_owned());
+        let error = closure_excluding(&cluster_roots, &["string_decoder".to_owned()])
+            .expect_err("excluding 3-hop hard dep string_decoder of cluster must fail");
+        assert_eq!(
+            error,
+            Error::RequiredByIncluded {
+                excluded: "string_decoder",
+                required_by: vec!["cluster", "net", "stream"],
+            }
+        );
+        let Error::RequiredByIncluded {
+            excluded,
+            required_by,
+        } = error
+        else {
+            unreachable!();
+        };
+        let mut suggested = vec![excluded.to_owned()];
+        suggested.extend(required_by.into_iter().map(str::to_owned));
+        let resolved = closure_excluding(&cluster_roots, &suggested)
+            .expect("excluding cluster transitive dependents succeeds on the first try");
+        assert!(!resolved.iter().any(|m| m.name == "cluster"));
+        assert!(!resolved.iter().any(|m| m.name == "string_decoder"));
     }
 
     #[test]
