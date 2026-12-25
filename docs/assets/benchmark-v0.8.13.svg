@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="900" height="782" viewBox="0 0 900 782" role="img" aria-label="Thinpack v0.8.7 vs Node.js and Bun: executable size, startup latency, memory and tsc performance on Linux x86_64">
+<svg xmlns="http://www.w3.org/2000/svg" width="900" height="782" viewBox="0 0 900 782" role="img" aria-label="Thinpack v0.8.13 vs Node.js and Bun: executable size, startup latency, memory and tsc performance on Linux x86_64">
   <defs>
     <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
       <stop offset="0" stop-color="#0b1220"/>
@@ -8,15 +8,15 @@
   <rect x="0.0" y="0.0" width="900.0" height="782.0" rx="18" fill="url(#bg)"/>
   <rect x="1" y="1" width="898" height="780" rx="17" fill="none" stroke="#22314a" stroke-width="1.5"/>
   <text x="32.0" y="34.0" fill="#34d399" font-family="Inter, system-ui, -apple-system, Segoe UI, sans-serif" font-size="9.5" font-weight="700" text-anchor="start" letter-spacing="1.4">BENCHMARK  ·  LINUX X86_64  ·  REAL MEASUREMENTS</text>
-  <text x="32.0" y="66.0" fill="#f8fafc" font-family="Inter, system-ui, -apple-system, Segoe UI, sans-serif" font-size="25" font-weight="800" text-anchor="start">Thinpack v0.8.7 vs Node.js vs Bun</text>
-  <text x="32.0" y="88.0" fill="#94a3b8" font-family="Inter, system-ui, -apple-system, Segoe UI, sans-serif" font-size="11.2" font-weight="400" text-anchor="start">Thinpack v0.8.7 (aefe4cea, QuickJS)  ·  Node.js 26.12.0 SEA  ·  Bun 1.4.4  ·  lower is better</text>
+  <text x="32.0" y="66.0" fill="#f8fafc" font-family="Inter, system-ui, -apple-system, Segoe UI, sans-serif" font-size="25" font-weight="800" text-anchor="start">Thinpack v0.8.13 vs Node.js vs Bun</text>
+  <text x="32.0" y="88.0" fill="#94a3b8" font-family="Inter, system-ui, -apple-system, Segoe UI, sans-serif" font-size="11.2" font-weight="400" text-anchor="start">Thinpack v0.8.13 (933657d5, QuickJS)  ·  Node.js 26.12.0 SEA  ·  Bun 1.4.4  ·  lower is better</text>
   <text x="868.0" y="34.0" fill="#64748b" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" font-weight="500" text-anchor="end">thinpack.dev/benchmarks</text>
   <rect x="32.0" y="99.0" width="11.0" height="9.0" rx="2.5" fill="#10b981"/>
-  <text x="49.0" y="107.5" fill="#34d399" font-family="Inter, system-ui, -apple-system, Segoe UI, sans-serif" font-size="11" font-weight="600" text-anchor="start">Thinpack v0.8.7</text>
-  <rect x="163.1" y="99.0" width="11.0" height="9.0" rx="2.5" fill="#f59e0b"/>
-  <text x="180.1" y="107.5" fill="#fbbf24" font-family="Inter, system-ui, -apple-system, Segoe UI, sans-serif" font-size="11" font-weight="500" text-anchor="start">Bun 1.4.4</text>
-  <rect x="263.5" y="99.0" width="11.0" height="9.0" rx="2.5" fill="#94a3b8"/>
-  <text x="280.5" y="107.5" fill="#cbd5e1" font-family="Inter, system-ui, -apple-system, Segoe UI, sans-serif" font-size="11" font-weight="500" text-anchor="start">Node.js 26.12.0</text>
+  <text x="49.0" y="107.5" fill="#34d399" font-family="Inter, system-ui, -apple-system, Segoe UI, sans-serif" font-size="11" font-weight="600" text-anchor="start">Thinpack v0.8.13</text>
+  <rect x="170.0" y="99.0" width="11.0" height="9.0" rx="2.5" fill="#f59e0b"/>
+  <text x="187.0" y="107.5" fill="#fbbf24" font-family="Inter, system-ui, -apple-system, Segoe UI, sans-serif" font-size="11" font-weight="500" text-anchor="start">Bun 1.4.4</text>
+  <rect x="270.4" y="99.0" width="11.0" height="9.0" rx="2.5" fill="#94a3b8"/>
+  <text x="287.4" y="107.5" fill="#cbd5e1" font-family="Inter, system-ui, -apple-system, Segoe UI, sans-serif" font-size="11" font-weight="500" text-anchor="start">Node.js 26.12.0</text>
   <text x="32.0" y="142.0" fill="#f8fafc" font-family="Inter, system-ui, -apple-system, Segoe UI, sans-serif" font-size="17" font-weight="750" text-anchor="start">Executable size</text>
   <text x="868.0" y="142.0" fill="#94a3b8" font-family="Inter, system-ui, -apple-system, Segoe UI, sans-serif" font-size="10.5" font-weight="500" text-anchor="end">MiB · smaller is better</text>
   <line x1="176.0" y1="162.0" x2="176.0" y2="412.0" stroke="#22314a" stroke-width="1" opacity="0.75"/>
@@ -30,105 +30,105 @@
   <line x1="814.0" y1="162.0" x2="814.0" y2="412.0" stroke="#22314a" stroke-width="1" opacity="0.75"/>
   <text x="814.0" y="158.0" fill="#64748b" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.3" font-weight="500" text-anchor="middle">160</text>
   <text x="32.0" y="187.5" fill="#e2e8f0" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.7" font-weight="650" text-anchor="start">Hello World</text>
-  <rect x="176.0" y="170.0" width="10.4" height="6.3" rx="2.5" fill="#10b981"/>
-  <text x="192.4" y="176.0" fill="#34d399" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.2" font-weight="700" text-anchor="start">2.62</text>
+  <rect x="176.0" y="170.0" width="8.8" height="6.3" rx="2.5" fill="#10b981"/>
+  <text x="190.8" y="176.0" fill="#34d399" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.2" font-weight="700" text-anchor="start">2.21</text>
   <rect x="176.0" y="179.4" width="415.1" height="6.3" rx="2.5" fill="#f59e0b"/>
   <text x="597.1" y="185.4" fill="#fbbf24" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.2" font-weight="500" text-anchor="start">104.1</text>
   <rect x="176.0" y="188.8" width="572.2" height="6.3" rx="2.5" fill="#94a3b8"/>
   <text x="754.2" y="194.8" fill="#cbd5e1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.2" font-weight="500" text-anchor="start">143.5</text>
   <text x="32.0" y="222.5" fill="#e2e8f0" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.7" font-weight="650" text-anchor="start">js-yaml 5.5</text>
-  <rect x="176.0" y="205.0" width="12.0" height="6.3" rx="2.5" fill="#10b981"/>
-  <text x="194.0" y="211.0" fill="#34d399" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.2" font-weight="700" text-anchor="start">3.00</text>
+  <rect x="176.0" y="205.0" width="10.3" height="6.3" rx="2.5" fill="#10b981"/>
+  <text x="192.3" y="211.0" fill="#34d399" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.2" font-weight="700" text-anchor="start">2.59</text>
   <rect x="176.0" y="214.4" width="415.9" height="6.3" rx="2.5" fill="#f59e0b"/>
   <text x="597.9" y="220.4" fill="#fbbf24" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.2" font-weight="500" text-anchor="start">104.3</text>
   <rect x="176.0" y="223.8" width="573.0" height="6.3" rx="2.5" fill="#94a3b8"/>
   <text x="755.0" y="229.8" fill="#cbd5e1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.2" font-weight="500" text-anchor="start">143.7</text>
   <text x="32.0" y="257.5" fill="#e2e8f0" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.7" font-weight="650" text-anchor="start">terser 5.51</text>
-  <rect x="176.0" y="240.0" width="13.2" height="6.3" rx="2.5" fill="#10b981"/>
-  <text x="195.2" y="246.0" fill="#34d399" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.2" font-weight="700" text-anchor="start">3.31</text>
+  <rect x="176.0" y="240.0" width="11.6" height="6.3" rx="2.5" fill="#10b981"/>
+  <text x="193.6" y="246.0" fill="#34d399" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.2" font-weight="700" text-anchor="start">2.90</text>
   <rect x="176.0" y="249.4" width="420.3" height="6.3" rx="2.5" fill="#f59e0b"/>
   <text x="602.3" y="255.4" fill="#fbbf24" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.2" font-weight="500" text-anchor="start">105.4</text>
   <rect x="176.0" y="258.8" width="577.8" height="6.3" rx="2.5" fill="#94a3b8"/>
   <text x="759.8" y="264.8" fill="#cbd5e1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.2" font-weight="500" text-anchor="start">144.9</text>
   <text x="32.0" y="292.5" fill="#e2e8f0" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.7" font-weight="650" text-anchor="start">eslint 10.15</text>
-  <rect x="176.0" y="275.0" width="20.5" height="6.3" rx="2.5" fill="#10b981"/>
-  <text x="202.5" y="281.0" fill="#34d399" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.2" font-weight="700" text-anchor="start">5.13</text>
+  <rect x="176.0" y="275.0" width="19.6" height="6.3" rx="2.5" fill="#10b981"/>
+  <text x="201.6" y="281.0" fill="#34d399" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.2" font-weight="700" text-anchor="start">4.92</text>
   <rect x="176.0" y="284.4" width="427.1" height="6.3" rx="2.5" fill="#f59e0b"/>
   <text x="609.1" y="290.4" fill="#fbbf24" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.2" font-weight="500" text-anchor="start">107.1</text>
   <rect x="176.0" y="293.8" width="587.0" height="6.3" rx="2.5" fill="#94a3b8"/>
   <text x="769.0" y="299.8" fill="#cbd5e1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.2" font-weight="500" text-anchor="start">147.2</text>
   <text x="32.0" y="327.5" fill="#e2e8f0" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.7" font-weight="650" text-anchor="start">prettier 3.10</text>
-  <rect x="176.0" y="310.0" width="22.9" height="6.3" rx="2.5" fill="#10b981"/>
-  <text x="204.9" y="316.0" fill="#34d399" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.2" font-weight="700" text-anchor="start">5.75</text>
+  <rect x="176.0" y="310.0" width="22.6" height="6.3" rx="2.5" fill="#10b981"/>
+  <text x="204.6" y="316.0" fill="#34d399" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.2" font-weight="700" text-anchor="start">5.67</text>
   <rect x="176.0" y="319.4" width="438.6" height="6.3" rx="2.5" fill="#f59e0b"/>
   <text x="620.6" y="325.4" fill="#fbbf24" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.2" font-weight="500" text-anchor="start">110.0</text>
   <rect x="176.0" y="328.8" width="572.2" height="6.3" rx="2.5" fill="#94a3b8"/>
   <text x="754.2" y="334.8" fill="#cbd5e1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.2" font-weight="500" text-anchor="start">143.5</text>
   <text x="32.0" y="362.5" fill="#e2e8f0" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.7" font-weight="650" text-anchor="start">tsc / TS 5.9</text>
-  <rect x="176.0" y="345.0" width="20.7" height="6.3" rx="2.5" fill="#10b981"/>
-  <text x="202.7" y="351.0" fill="#34d399" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.2" font-weight="700" text-anchor="start">5.20</text>
+  <rect x="176.0" y="345.0" width="19.9" height="6.3" rx="2.5" fill="#10b981"/>
+  <text x="201.9" y="351.0" fill="#34d399" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.2" font-weight="700" text-anchor="start">4.99</text>
   <rect x="176.0" y="354.4" width="437.0" height="6.3" rx="2.5" fill="#f59e0b"/>
   <text x="619.0" y="360.4" fill="#fbbf24" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.2" font-weight="500" text-anchor="start">109.6</text>
   <rect x="176.0" y="363.8" width="596.9" height="6.3" rx="2.5" fill="#94a3b8"/>
   <text x="778.9" y="369.8" fill="#cbd5e1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.2" font-weight="500" text-anchor="start">149.7</text>
   <text x="32.0" y="397.5" fill="#e2e8f0" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.7" font-weight="650" text-anchor="start">pi 1.8</text>
-  <rect x="176.0" y="380.0" width="44.4" height="6.3" rx="2.5" fill="#10b981"/>
-  <text x="226.4" y="386.0" fill="#34d399" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.2" font-weight="700" text-anchor="start">11.13</text>
+  <rect x="176.0" y="380.0" width="44.6" height="6.3" rx="2.5" fill="#10b981"/>
+  <text x="226.6" y="386.0" fill="#34d399" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.2" font-weight="700" text-anchor="start">11.18</text>
   <rect x="176.0" y="389.4" width="462.2" height="6.3" rx="2.5" fill="#f59e0b"/>
   <text x="644.2" y="395.4" fill="#fbbf24" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.2" font-weight="500" text-anchor="start">115.9</text>
   <rect x="176.0" y="398.8" width="631.2" height="6.3" rx="2.5" fill="#94a3b8"/>
   <text x="813.2" y="404.8" fill="#cbd5e1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.2" font-weight="500" text-anchor="start">158.3</text>
-  <text x="32.0" y="434.0" fill="#94a3b8" font-family="Inter, system-ui, -apple-system, Segoe UI, sans-serif" font-size="10.8" font-weight="500" text-anchor="start">Thinpack packs the pinned apps 14–55× smaller than Node.js SEA and 10–40× smaller than Bun --compile.</text>
+  <text x="32.0" y="434.0" fill="#94a3b8" font-family="Inter, system-ui, -apple-system, Segoe UI, sans-serif" font-size="10.8" font-weight="500" text-anchor="start">Thinpack packs the pinned apps 14–65× smaller than Node.js SEA and 10–47× smaller than Bun --compile.</text>
   <line x1="32.0" y1="448.0" x2="868.0" y2="448.0" stroke="#22314a" stroke-width="1" opacity="1"/>
   <text x="32.0" y="478.0" fill="#f8fafc" font-family="Inter, system-ui, -apple-system, Segoe UI, sans-serif" font-size="17" font-weight="750" text-anchor="start">Runtime performance</text>
   <text x="868.0" y="478.0" fill="#94a3b8" font-family="Inter, system-ui, -apple-system, Segoe UI, sans-serif" font-size="10.5" font-weight="500" text-anchor="end">medians · 9 samples, 2 warmups · caches disabled</text>
   <rect x="32.0" y="494.0" width="269.0" height="220.0" rx="12" fill="#101b2f" stroke="#22314a" stroke-width="1"/>
   <text x="48.0" y="521.0" fill="#f8fafc" font-family="Inter, system-ui, -apple-system, Segoe UI, sans-serif" font-size="13.5" font-weight="750" text-anchor="start">Startup time</text>
-  <text x="48.0" y="539.0" fill="#94a3b8" font-family="Inter, system-ui, -apple-system, Segoe UI, sans-serif" font-size="9.8" font-weight="400" text-anchor="start">hello fixture · milliseconds</text>
+  <text x="48.0" y="539.0" fill="#94a3b8" font-family="Inter, system-ui, -apple-system, Segoe UI, sans-serif" font-size="9.8" font-weight="400" text-anchor="start">startup fixture · milliseconds</text>
   <text x="48.0" y="571.0" fill="#34d399" font-family="Inter, system-ui, -apple-system, Segoe UI, sans-serif" font-size="11.3" font-weight="650" text-anchor="start">Thinpack</text>
-  <rect x="112.0" y="559.0" width="43.1" height="14.0" rx="4" fill="#10b981"/>
-  <text x="285.0" y="570.3" fill="#34d399" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.4" font-weight="750" text-anchor="end">6.90 ms</text>
+  <rect x="112.0" y="559.0" width="50.9" height="14.0" rx="4" fill="#10b981"/>
+  <text x="285.0" y="570.3" fill="#34d399" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.4" font-weight="750" text-anchor="end">8.14 ms</text>
   <text x="48.0" y="603.0" fill="#fbbf24" font-family="Inter, system-ui, -apple-system, Segoe UI, sans-serif" font-size="11.3" font-weight="500" text-anchor="start">Bun</text>
-  <rect x="112.0" y="591.0" width="23.0" height="14.0" rx="4" fill="#f59e0b"/>
-  <text x="285.0" y="602.3" fill="#fbbf24" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.4" font-weight="600" text-anchor="end">3.68 ms</text>
+  <rect x="112.0" y="591.0" width="24.4" height="14.0" rx="4" fill="#f59e0b"/>
+  <text x="285.0" y="602.3" fill="#fbbf24" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.4" font-weight="600" text-anchor="end">3.91 ms</text>
   <text x="48.0" y="635.0" fill="#cbd5e1" font-family="Inter, system-ui, -apple-system, Segoe UI, sans-serif" font-size="11.3" font-weight="500" text-anchor="start">Node.js</text>
-  <rect x="112.0" y="623.0" width="91.8" height="14.0" rx="4" fill="#94a3b8"/>
-  <text x="285.0" y="634.3" fill="#cbd5e1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.4" font-weight="600" text-anchor="end">14.68 ms</text>
+  <rect x="112.0" y="623.0" width="94.6" height="14.0" rx="4" fill="#94a3b8"/>
+  <text x="285.0" y="634.3" fill="#cbd5e1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.4" font-weight="600" text-anchor="end">15.14 ms</text>
   <rect x="48.0" y="661.0" width="237.0" height="28.0" rx="8" fill="#063a2c" stroke="#10b981" stroke-opacity="0.55"/>
-  <text x="60.0" y="679.5" fill="#a7f3d0" font-family="Inter, system-ui, -apple-system, Segoe UI, sans-serif" font-size="11.2" font-weight="700" text-anchor="start">2.1× faster than Node.js</text>
-  <text x="48.0" y="709.0" fill="#94a3b8" font-family="Inter, system-ui, -apple-system, Segoe UI, sans-serif" font-size="9.5" font-weight="400" text-anchor="start">Warm .qbc cache: 3.40 ms (faster than Bun).</text>
+  <text x="60.0" y="679.5" fill="#a7f3d0" font-family="Inter, system-ui, -apple-system, Segoe UI, sans-serif" font-size="11.2" font-weight="700" text-anchor="start">1.9× faster than Node.js</text>
+  <text x="48.0" y="709.0" fill="#94a3b8" font-family="Inter, system-ui, -apple-system, Segoe UI, sans-serif" font-size="9.5" font-weight="400" text-anchor="start">Warm .qbc cache: 3.45 ms (faster than Bun).</text>
   <rect x="315.0" y="494.0" width="269.0" height="220.0" rx="12" fill="#101b2f" stroke="#22314a" stroke-width="1"/>
   <text x="331.0" y="521.0" fill="#f8fafc" font-family="Inter, system-ui, -apple-system, Segoe UI, sans-serif" font-size="13.5" font-weight="750" text-anchor="start">Peak resident memory</text>
   <text x="331.0" y="539.0" fill="#94a3b8" font-family="Inter, system-ui, -apple-system, Segoe UI, sans-serif" font-size="9.8" font-weight="400" text-anchor="start">median of 15 workloads · MiB</text>
   <text x="331.0" y="571.0" fill="#34d399" font-family="Inter, system-ui, -apple-system, Segoe UI, sans-serif" font-size="11.3" font-weight="650" text-anchor="start">Thinpack</text>
-  <rect x="395.0" y="559.0" width="14.7" height="14.0" rx="4" fill="#10b981"/>
-  <text x="568.0" y="570.3" fill="#34d399" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.4" font-weight="750" text-anchor="end">8.1 MiB</text>
+  <rect x="395.0" y="559.0" width="13.5" height="14.0" rx="4" fill="#10b981"/>
+  <text x="568.0" y="570.3" fill="#34d399" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.4" font-weight="750" text-anchor="end">7.4 MiB</text>
   <text x="331.0" y="603.0" fill="#fbbf24" font-family="Inter, system-ui, -apple-system, Segoe UI, sans-serif" font-size="11.3" font-weight="500" text-anchor="start">Bun</text>
-  <rect x="395.0" y="591.0" width="57.1" height="14.0" rx="4" fill="#f59e0b"/>
-  <text x="568.0" y="602.3" fill="#fbbf24" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.4" font-weight="600" text-anchor="end">31.4 MiB</text>
+  <rect x="395.0" y="591.0" width="57.8" height="14.0" rx="4" fill="#f59e0b"/>
+  <text x="568.0" y="602.3" fill="#fbbf24" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.4" font-weight="600" text-anchor="end">31.8 MiB</text>
   <text x="331.0" y="635.0" fill="#cbd5e1" font-family="Inter, system-ui, -apple-system, Segoe UI, sans-serif" font-size="11.3" font-weight="500" text-anchor="start">Node.js</text>
-  <rect x="395.0" y="623.0" width="94.8" height="14.0" rx="4" fill="#94a3b8"/>
-  <text x="568.0" y="634.3" fill="#cbd5e1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.4" font-weight="600" text-anchor="end">52.1 MiB</text>
+  <rect x="395.0" y="623.0" width="95.0" height="14.0" rx="4" fill="#94a3b8"/>
+  <text x="568.0" y="634.3" fill="#cbd5e1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.4" font-weight="600" text-anchor="end">52.3 MiB</text>
   <rect x="331.0" y="661.0" width="237.0" height="28.0" rx="8" fill="#063a2c" stroke="#10b981" stroke-opacity="0.55"/>
-  <text x="343.0" y="679.5" fill="#a7f3d0" font-family="Inter, system-ui, -apple-system, Segoe UI, sans-serif" font-size="11.2" font-weight="700" text-anchor="start">6.4× less than Node.js</text>
-  <text x="331.0" y="709.0" fill="#94a3b8" font-family="Inter, system-ui, -apple-system, Segoe UI, sans-serif" font-size="9.5" font-weight="400" text-anchor="start">3.9× less than Bun on the same suite.</text>
+  <text x="343.0" y="679.5" fill="#a7f3d0" font-family="Inter, system-ui, -apple-system, Segoe UI, sans-serif" font-size="11.2" font-weight="700" text-anchor="start">7.0× less than Node.js</text>
+  <text x="331.0" y="709.0" fill="#94a3b8" font-family="Inter, system-ui, -apple-system, Segoe UI, sans-serif" font-size="9.5" font-weight="400" text-anchor="start">4.3× less than Bun on the same suite.</text>
   <rect x="598.0" y="494.0" width="269.0" height="220.0" rx="12" fill="#101b2f" stroke="#22314a" stroke-width="1"/>
   <text x="614.0" y="521.0" fill="#f8fafc" font-family="Inter, system-ui, -apple-system, Segoe UI, sans-serif" font-size="13.5" font-weight="750" text-anchor="start">TypeScript compile (tsc)</text>
   <text x="614.0" y="539.0" fill="#94a3b8" font-family="Inter, system-ui, -apple-system, Segoe UI, sans-serif" font-size="9.8" font-weight="400" text-anchor="start">24 files · type-check and emit · seconds</text>
   <text x="851.0" y="521.0" fill="#fbbf24" font-family="Inter, system-ui, -apple-system, Segoe UI, sans-serif" font-size="8.8" font-weight="700" text-anchor="end" letter-spacing="1.1">TRADE-OFF</text>
   <text x="614.0" y="571.0" fill="#34d399" font-family="Inter, system-ui, -apple-system, Segoe UI, sans-serif" font-size="11.3" font-weight="650" text-anchor="start">Thinpack</text>
-  <rect x="678.0" y="559.0" width="92.7" height="14.0" rx="4" fill="#10b981"/>
-  <text x="851.0" y="570.3" fill="#34d399" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.4" font-weight="750" text-anchor="end">3.27 s</text>
+  <rect x="678.0" y="559.0" width="92.6" height="14.0" rx="4" fill="#10b981"/>
+  <text x="851.0" y="570.3" fill="#34d399" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.4" font-weight="750" text-anchor="end">4.08 s</text>
   <text x="614.0" y="603.0" fill="#fbbf24" font-family="Inter, system-ui, -apple-system, Segoe UI, sans-serif" font-size="11.3" font-weight="500" text-anchor="start">Bun</text>
-  <rect x="678.0" y="591.0" width="12.2" height="14.0" rx="4" fill="#f59e0b"/>
-  <text x="851.0" y="602.3" fill="#fbbf24" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.4" font-weight="600" text-anchor="end">0.43 s</text>
+  <rect x="678.0" y="591.0" width="10.0" height="14.0" rx="4" fill="#f59e0b"/>
+  <text x="851.0" y="602.3" fill="#fbbf24" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.4" font-weight="600" text-anchor="end">0.44 s</text>
   <text x="614.0" y="635.0" fill="#cbd5e1" font-family="Inter, system-ui, -apple-system, Segoe UI, sans-serif" font-size="11.3" font-weight="500" text-anchor="start">Node.js</text>
-  <rect x="678.0" y="623.0" width="12.8" height="14.0" rx="4" fill="#94a3b8"/>
+  <rect x="678.0" y="623.0" width="10.3" height="14.0" rx="4" fill="#94a3b8"/>
   <text x="851.0" y="634.3" fill="#cbd5e1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.4" font-weight="600" text-anchor="end">0.45 s</text>
   <rect x="614.0" y="661.0" width="237.0" height="28.0" rx="8" fill="#3a210d" stroke="#f59e0b" stroke-opacity="0.55"/>
-  <text x="626.0" y="679.5" fill="#fde68a" font-family="Inter, system-ui, -apple-system, Segoe UI, sans-serif" font-size="11.2" font-weight="700" text-anchor="start">7.3× slower than Node.js on tsc</text>
-  <text x="614.0" y="709.0" fill="#94a3b8" font-family="Inter, system-ui, -apple-system, Segoe UI, sans-serif" font-size="9.5" font-weight="400" text-anchor="start">In-process work: 0.80× Node.js geomean.</text>
+  <text x="626.0" y="679.5" fill="#fde68a" font-family="Inter, system-ui, -apple-system, Segoe UI, sans-serif" font-size="11.2" font-weight="700" text-anchor="start">9.0× slower than Node.js on tsc</text>
+  <text x="614.0" y="709.0" fill="#94a3b8" font-family="Inter, system-ui, -apple-system, Segoe UI, sans-serif" font-size="9.5" font-weight="400" text-anchor="start">In-process work: 0.82× Node.js geomean.</text>
   <line x1="32.0" y1="730.0" x2="868.0" y2="730.0" stroke="#22314a" stroke-width="1" opacity="1"/>
-  <text x="32.0" y="749.0" fill="#64748b" font-family="Inter, system-ui, -apple-system, Segoe UI, sans-serif" font-size="9.2" font-weight="500" text-anchor="start">Suite note: 15-workload wall geomean 0.95× Node.js (0.80× in-process work); total wall time is 4.5× Node.js.</text>
-  <text x="32.0" y="765.0" fill="#64748b" font-family="Inter, system-ui, -apple-system, Segoe UI, sans-serif" font-size="9.2" font-weight="400" text-anchor="start">Sizes: Thinpack v0.8.7 Debian 12 Size CI (aefe4cea; Bun/Node SEA sizes: v0.5.0 ref); runtime: pinned suite (aefe4cea, i5-13600KF) · docs/benchmarks.md</text>
+  <text x="32.0" y="749.0" fill="#64748b" font-family="Inter, system-ui, -apple-system, Segoe UI, sans-serif" font-size="9.2" font-weight="500" text-anchor="start">Suite note: 15-workload wall geomean 1.10× Node.js (0.82× in-process work); total wall time is 5.5× Node.js.</text>
+  <text x="32.0" y="765.0" fill="#64748b" font-family="Inter, system-ui, -apple-system, Segoe UI, sans-serif" font-size="9.2" font-weight="400" text-anchor="start">Sizes: Thinpack v0.8.13 Debian 12 CI (933657d5; Bun/Node SEA: v0.5.0 ref); runtime: Node 26.12.0, Bun 1.4.4 (933657d5, i5-13600KF) · docs/benchmarks.md</text>
 </svg>
