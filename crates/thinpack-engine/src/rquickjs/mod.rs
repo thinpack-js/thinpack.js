@@ -233,11 +233,77 @@ pub use self::core::set_bytecode_cache_dir;
 pub use self::error::{RQuickJsError, exception_details};
 pub use self::esm_detect::is_esm_syntax;
 pub use self::modules::JsModuleHost;
+#[cfg(feature = "wasm")]
+pub use self::wasm::wasm_extension;
+
+#[cfg(feature = "wasm")]
+type WasmLibraryLoader = Box<dyn FnOnce() -> Option<Vec<u8>> + Send + Sync>;
+
+#[cfg(feature = "wasm")]
+pub(crate) enum PendingWasmLibrary {
+    Path(std::path::PathBuf),
+    Embedded(Vec<u8>),
+    EmbeddedLazy(WasmLibraryLoader),
+}
+
+#[cfg(feature = "wasm")]
+struct PendingWasmLibrarySlot {
+    installed: bool,
+    pending: Option<PendingWasmLibrary>,
+}
+
+#[cfg(feature = "wasm")]
+impl PendingWasmLibrarySlot {
+    const fn new() -> Self {
+        Self {
+            installed: false,
+            pending: None,
+        }
+    }
+
+    fn set(&mut self, config: PendingWasmLibrary) {
+        if !self.installed && self.pending.is_none() {
+            self.pending = Some(config);
+        }
+    }
+
+    fn flush(&mut self, consume: impl FnOnce(PendingWasmLibrary)) {
+        if !self.installed {
+            self.installed = true;
+            if let Some(pending) = self.pending.take() {
+                consume(pending);
+            }
+        }
+    }
+}
+
+/// Process-wide WAMR library registration stored with pure `std` types so
+/// callers (`thinpack-rt` startup) never strongly reference `thinpack-wasm`
+/// when the `wasm` capability is omitted by `--gc-sections`.
+#[cfg(feature = "wasm")]
+static PENDING_WASM_LIBRARY: std::sync::Mutex<PendingWasmLibrarySlot> =
+    std::sync::Mutex::new(PendingWasmLibrarySlot::new());
+
+#[cfg(feature = "wasm")]
+fn set_pending_wasm_library(config: PendingWasmLibrary) {
+    PENDING_WASM_LIBRARY
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .set(config);
+}
+
+#[cfg(feature = "wasm")]
+pub(crate) fn flush_pending_wasm_library(consume: impl FnOnce(PendingWasmLibrary)) {
+    PENDING_WASM_LIBRARY
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .flush(consume);
+}
 
 /// Registers embedded WAMR shared-library bytes for `WebAssembly`.
 #[cfg(feature = "wasm")]
 pub fn install_wasm_library(bytes: Vec<u8>) {
-    thinpack_wasm::install_embedded_library(bytes);
+    set_pending_wasm_library(PendingWasmLibrary::Embedded(bytes));
 }
 
 /// Registers embedded WAMR shared-library bytes for `WebAssembly` (no-op without the `wasm` feature).
@@ -250,7 +316,7 @@ pub fn install_wasm_library(_bytes: Vec<u8>) {}
 pub fn install_wasm_library_loader(
     loader: impl FnOnce() -> Option<Vec<u8>> + Send + Sync + 'static,
 ) {
-    thinpack_wasm::install_embedded_library_loader(loader);
+    set_pending_wasm_library(PendingWasmLibrary::EmbeddedLazy(Box::new(loader)));
 }
 
 /// Registers a lazy loader for embedded WAMR shared-library bytes (no-op without the `wasm` feature).
@@ -263,7 +329,7 @@ pub fn install_wasm_library_loader(
 /// Registers a host path to a WAMR shared library for `WebAssembly`.
 #[cfg(feature = "wasm")]
 pub fn install_wasm_library_path(path: std::path::PathBuf) {
-    thinpack_wasm::install_library_path(path);
+    set_pending_wasm_library(PendingWasmLibrary::Path(path));
 }
 
 /// Registers a host path to a WAMR shared library (no-op without the `wasm` feature).
@@ -467,7 +533,7 @@ pub(crate) struct RQuickJsRuntime {
     promise_hooks: Rc<RefCell<core::PromiseHooksState>>,
     promise_hook: core::PromiseHookController,
     #[cfg(feature = "wasm")]
-    wasm: Rc<RefCell<wasm::WasmState>>,
+    realm_hooks: Rc<RefCell<core::RealmHooks>>,
     napi: Rc<RefCell<thinpack_napi::NativeAddonState>>,
     pub(crate) bridge: Rc<RefCell<BridgeHelpers>>,
     pub(crate) last_formatted_exception: RefCell<Option<String>>,
@@ -489,7 +555,11 @@ pub(crate) struct RQuickJsRuntime {
 impl Drop for RQuickJsRuntime {
     fn drop(&mut self) {
         self.promise_hook.detach();
-        self.context.with(|ctx| remove_view_getters(&ctx));
+        self.context.with(|ctx| {
+            remove_view_getters(&ctx);
+            #[cfg(feature = "wasm")]
+            core::remove_realm_hook_registrar(&ctx);
+        });
         self.bridge.borrow_mut().clear();
         self.regexp_legacy.clear();
         self.ab_tracker.clear_values();
@@ -497,8 +567,8 @@ impl Drop for RQuickJsRuntime {
         self.callbacks.borrow_mut().clear();
         self.registered.clear_compile_import_callbacks();
         #[cfg(feature = "wasm")]
-        if let Ok(mut wasm) = self.wasm.try_borrow_mut() {
-            wasm.clear();
+        if let Ok(mut realm_hooks) = self.realm_hooks.try_borrow_mut() {
+            realm_hooks.clear();
         }
         if let Ok(mut hooks) = self.promise_hooks.try_borrow_mut() {
             hooks.clear();
@@ -553,7 +623,7 @@ impl RQuickJsRuntime {
         let realms = Rc::new(RefCell::new(core::RealmTable::default()));
         let promise_hooks = Rc::new(RefCell::new(core::PromiseHooksState::default()));
         #[cfg(feature = "wasm")]
-        let wasm_state = Rc::new(RefCell::new(wasm::WasmState::default()));
+        let realm_hooks = Rc::new(RefCell::new(core::RealmHooks::default()));
         let napi_state = Rc::new(RefCell::new(thinpack_napi::NativeAddonState::default()));
         runtime.set_loader(registered.clone(), registered.clone());
         let promise_hooks_active = Rc::new(Cell::new(false));
@@ -586,7 +656,7 @@ impl RQuickJsRuntime {
             promise_hooks,
             promise_hook,
             #[cfg(feature = "wasm")]
-            wasm: wasm_state,
+            realm_hooks,
             napi: napi_state,
             bridge,
             last_formatted_exception: RefCell::new(None),
@@ -629,6 +699,8 @@ impl RQuickJsRuntime {
                 install_promise_bridge(&ctx, &self.dispatcher)?;
                 install_module_hooks(&ctx, &self.registered.modules)?;
                 install_timer_bridge(&ctx, &self.timers)?;
+                #[cfg(feature = "wasm")]
+                core::install_realm_hook_registrar(&ctx, Rc::clone(&self.realm_hooks));
                 core::install_core_facade(
                     &ctx,
                     &self.registered,
@@ -639,7 +711,7 @@ impl RQuickJsRuntime {
                     promise_hooks_active,
                     self.promise_hook.downgrade(),
                     #[cfg(feature = "wasm")]
-                    &self.wasm,
+                    &self.realm_hooks,
                     &self.napi,
                     self.ab_tracker.counters(),
                 )?;

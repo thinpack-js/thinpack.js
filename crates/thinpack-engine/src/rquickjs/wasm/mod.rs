@@ -86,7 +86,7 @@ pub(super) struct TableRecord {
 
 /// Per-runtime WebAssembly state shared by every realm in the runtime.
 #[derive(Default)]
-pub(crate) struct WasmState {
+pub(super) struct WasmState {
     runtime: Option<RuntimeState>,
     next_id: u32,
     modules: FxHashMap<u32, Rc<ModuleRecord>>,
@@ -111,7 +111,7 @@ impl std::fmt::Debug for WasmState {
 }
 
 impl WasmState {
-    pub(crate) fn clear(&mut self) {
+    fn clear(&mut self) {
         self.funcs.clear();
         self.memories.clear();
         self.globals.clear();
@@ -132,6 +132,15 @@ impl WasmState {
         if let Some(runtime) = &self.runtime {
             return Ok(Rc::clone(&runtime.store));
         }
+        super::flush_pending_wasm_library(|pending| match pending {
+            super::PendingWasmLibrary::Path(path) => thinpack_wasm::install_library_path(path),
+            super::PendingWasmLibrary::Embedded(bytes) => {
+                thinpack_wasm::install_embedded_library(bytes);
+            }
+            super::PendingWasmLibrary::EmbeddedLazy(loader) => {
+                thinpack_wasm::install_embedded_library_loader(loader);
+            }
+        });
         let engine = WasmEngine::new().map_err(|error| unavailable_message(&error))?;
         let store = engine
             .store()
@@ -213,9 +222,63 @@ const WASM_LAZY_SCRIPT: &str = r#"
 })();
 "#;
 
+struct WasmRealmHook {
+    state: Rc<RefCell<WasmState>>,
+}
+
+impl super::core::RealmHook for WasmRealmHook {
+    fn install(&self, ctx: &Ctx<'_>) -> rquickjs::Result<()> {
+        install(ctx, &self.state)
+    }
+
+    fn clear(&self) {
+        if let Ok(mut state) = self.state.try_borrow_mut() {
+            state.clear();
+        }
+    }
+}
+
+fn op_install_wasm(
+    ctx: &Ctx<'_>,
+    _args: &[qjs::JSValue],
+) -> Result<qjs::JSValue, crate::error::JsError> {
+    let hook: Rc<dyn super::core::RealmHook> = Rc::new(WasmRealmHook {
+        state: Rc::new(RefCell::new(WasmState::default())),
+    });
+    super::core::register_realm_hook(ctx, hook).map_err(|error| {
+        match super::error::map_engine_error(ctx, error) {
+            super::RQuickJsError::JsException(exception) => exception,
+            other => crate::error::JsError::generic(other.to_string()),
+        }
+    })?;
+    Ok(qjs::JS_UNDEFINED)
+}
+
+/// Builds the `WebAssembly` engine extension.
+///
+/// Registering this extension installs `globalThis.WebAssembly` in the main
+/// context and every `vm.createContext()` realm created in the same runtime.
+#[must_use]
+pub fn wasm_extension() -> crate::Extension {
+    const OPS: &[crate::OpDecl] = &[crate::OpDecl::direct_sync(
+        "op_thinpack_wasm_install",
+        op_install_wasm,
+    )];
+    const STARTUP: &[ExtensionFileSource] = &[ExtensionFileSource::new(
+        "<wasm-init>",
+        "__thinpack.ops.op_thinpack_wasm_install(); delete __thinpack.ops.op_thinpack_wasm_install;",
+    )];
+    crate::Extension {
+        name: "thinpack_node_wasm",
+        ops: Cow::Borrowed(OPS),
+        js_files: Cow::Borrowed(STARTUP),
+        ..crate::Extension::default()
+    }
+}
+
 /// Installs a lazy `globalThis.WebAssembly` proxy; the script and native
 /// helpers are materialized only when the object is first accessed.
-pub(crate) fn install(ctx: &Ctx<'_>, state: &Rc<RefCell<WasmState>>) -> rquickjs::Result<()> {
+fn install(ctx: &Ctx<'_>, state: &Rc<RefCell<WasmState>>) -> rquickjs::Result<()> {
     let ensure_state = Rc::clone(state);
     let ensure = Function::new(
         ctx.clone(),

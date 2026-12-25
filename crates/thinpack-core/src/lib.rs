@@ -29,7 +29,8 @@ pub use isolate::IsolateInputs;
 pub use process::kill_process;
 pub use runtime::{Runtime, file_url, path_from_url, spawn_blocking};
 pub use thinpack_engine::{
-    install_wasm_library, install_wasm_library_path, js_string_literal, set_bytecode_cache_dir,
+    install_wasm_library, install_wasm_library_loader, install_wasm_library_path,
+    js_string_literal, set_bytecode_cache_dir,
 };
 pub use virtual_files::{VirtualEntry, VirtualFiles, VirtualFilesRef, VirtualStat};
 

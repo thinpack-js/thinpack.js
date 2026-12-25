@@ -27,6 +27,11 @@ pub(crate) use self::promise_hooks::{
     PromiseHookController, PromiseHooksState, WeakPromiseHookController,
 };
 pub(crate) use self::realm::RealmTable;
+#[cfg(feature = "wasm")]
+pub(crate) use self::realm::{
+    RealmHook, RealmHooks, install_realm_hook_registrar, register_realm_hook,
+    remove_realm_hook_registrar,
+};
 use self::realm::{
     ScriptTable, ScriptTimeoutState, realm_compile_function, realm_compile_script_function,
     realm_create_function, realm_destroy_function, realm_destroy_script_function,
@@ -60,7 +65,7 @@ pub(crate) fn install_core_facade<'js>(
     promise_hooks: &Rc<RefCell<PromiseHooksState>>,
     promise_hooks_active: &Rc<Cell<bool>>,
     promise_hook: WeakPromiseHookController,
-    #[cfg(feature = "wasm")] wasm: &Rc<RefCell<super::wasm::WasmState>>,
+    #[cfg(feature = "wasm")] realm_hooks: &Rc<RefCell<RealmHooks>>,
     napi: &Rc<RefCell<thinpack_napi::NativeAddonState>>,
     memory_counters: Arc<super::ab_tracker::MemoryCounters>,
 ) -> rquickjs::Result<()> {
@@ -110,7 +115,7 @@ pub(crate) fn install_core_facade<'js>(
             Rc::clone(realms),
             runtime.clone(),
             #[cfg(feature = "wasm")]
-            Rc::clone(wasm),
+            Rc::clone(realm_hooks),
         )?,
     )?;
     helpers.set(
@@ -150,8 +155,6 @@ pub(crate) fn install_core_facade<'js>(
         realm_compile_function(ctx, realms.clone(), registered.clone())?,
     )?;
     super::structured_clone::install_helpers(ctx, &helpers)?;
-    #[cfg(feature = "wasm")]
-    super::wasm::install(ctx, wasm)?;
     eval_script_with_name(ctx, CORE_FACADE.specifier, core_facade_source())?;
     Ok(())
 }

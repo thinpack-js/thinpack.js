@@ -2395,8 +2395,57 @@ fn wasm_library_available() -> bool {
 
 #[cfg(feature = "wasm")]
 #[test]
-fn webassembly_installs_with_expected_node_surface() {
+fn pending_wasm_library_slot_is_first_write_wins_and_flushes_once() {
+    use super::{PendingWasmLibrary, PendingWasmLibrarySlot};
+
+    let mut slot = PendingWasmLibrarySlot::new();
+    slot.set(PendingWasmLibrary::Path(std::path::PathBuf::from(
+        "/first/libiwasm.so",
+    )));
+    slot.set(PendingWasmLibrary::Embedded(vec![1, 2, 3]));
+
+    let mut seen = Vec::new();
+    slot.flush(|config| match config {
+        PendingWasmLibrary::Path(path) => seen.push(path.to_string_lossy().into_owned()),
+        PendingWasmLibrary::Embedded(_) => seen.push("embedded".to_owned()),
+        PendingWasmLibrary::EmbeddedLazy(_) => seen.push("lazy".to_owned()),
+    });
+    assert_eq!(seen, vec!["/first/libiwasm.so"]);
+
+    // Subsequent writes and flushes after installation are no-ops.
+    slot.set(PendingWasmLibrary::EmbeddedLazy(Box::new(|| {
+        panic!("late wasm library loader must not be invoked")
+    })));
+    slot.flush(|_| panic!("second flush must not invoke consumer"));
+}
+
+#[cfg(feature = "wasm")]
+#[test]
+fn webassembly_is_absent_without_wasm_extension() {
     let mut core = test_core(Extension::new("empty"));
+    let script = r#"
+      const [id, realmGlobal] = __thinpack.core.realmCreate();
+      const [threw, realmType] = __thinpack.core.realmRun(id, "typeof WebAssembly", "<realm>", 0, 0, 0);
+      __thinpack.core.realmDestroy(id);
+      globalThis.__wasmAbsent = [
+        typeof globalThis.WebAssembly,
+        typeof realmGlobal.WebAssembly,
+        threw,
+        realmType,
+      ].join("|");
+    "#;
+    core.evaluate(script)
+        .expect("check WebAssembly absent without wasm extension");
+    assert_eq!(
+        eval_text(&mut core, "globalThis.__wasmAbsent"),
+        "undefined|undefined|false|undefined"
+    );
+}
+
+#[cfg(feature = "wasm")]
+#[test]
+fn webassembly_installs_with_expected_node_surface() {
+    let mut core = test_core(crate::wasm_extension());
     let script = r#"
       const descriptor = Object.getOwnPropertyDescriptor(globalThis, "WebAssembly");
       const memory = new WebAssembly.Memory({ initial: 2, maximum: 4 });
@@ -2440,11 +2489,68 @@ fn webassembly_installs_with_expected_node_surface() {
 
 #[cfg(feature = "wasm")]
 #[test]
+fn webassembly_installs_in_vm_realms_and_hides_init_op() {
+    let mut core = test_core(crate::wasm_extension());
+    let script = r#"
+      const hasInitOp = Object.prototype.hasOwnProperty.call(
+        __thinpack.ops,
+        "op_thinpack_wasm_install",
+      );
+      const [id] = __thinpack.core.realmCreate();
+      const [threw, result] = __thinpack.core.realmRun(
+        id,
+        `(() => {
+          const memory = new WebAssembly.Memory({ initial: 1, maximum: 2 });
+          const view = new Uint8Array(memory.buffer);
+          view[0] = 17;
+          const global = new WebAssembly.Global({ value: "i32", mutable: true }, 5);
+          global.value = 11;
+          return [
+            typeof WebAssembly,
+            Object.prototype.toString.call(WebAssembly),
+            memory instanceof WebAssembly.Memory,
+            memory.buffer.byteLength,
+            view[0],
+            global.value,
+            new WebAssembly.CompileError("x") instanceof Error,
+          ].join("|");
+        })()`,
+        "<wasm-realm>",
+        0,
+        0,
+        0,
+      );
+      const [threwSame, sameGlobal] = __thinpack.core.realmRun(
+        id,
+        "WebAssembly",
+        "<wasm-realm-ref>",
+        0,
+        0,
+        0,
+      );
+      __thinpack.core.realmDestroy(id);
+      globalThis.__wasmRealmResult = [
+        hasInitOp,
+        threw,
+        result,
+        threwSame,
+        sameGlobal !== globalThis.WebAssembly,
+      ].join("::");
+    "#;
+    core.evaluate(script).expect("vm realm WebAssembly script");
+    assert_eq!(
+        eval_text(&mut core, "globalThis.__wasmRealmResult"),
+        "false::false::object|[object WebAssembly]|true|65536|17|11|true::false::true"
+    );
+}
+
+#[cfg(feature = "wasm")]
+#[test]
 fn webassembly_missing_library_reports_wamr_env_hint() {
     if std::env::var_os("THINPACK_WAMR_LIB").is_some() {
         return;
     }
-    let mut core = test_core(Extension::new("empty"));
+    let mut core = test_core(crate::wasm_extension());
     core.evaluate(
         r#"
         globalThis.__wasmMissingResult = (() => {
@@ -2479,7 +2585,7 @@ async fn webassembly_validates_compiles_instantiates_and_marshals_values() {
     if !wasm_library_available() {
         return;
     }
-    let mut core = test_core(Extension::new("empty"));
+    let mut core = test_core(crate::wasm_extension());
     let script = format!(
         r#"
         const mainBytes = {};
@@ -2584,7 +2690,7 @@ fn webassembly_exported_memory_growth_refreshes_and_detaches_buffer() {
     if !wasm_library_available() {
         return;
     }
-    let mut core = test_core(Extension::new("empty"));
+    let mut core = test_core(crate::wasm_extension());
     let script = format!(
         r#"
         const module = new WebAssembly.Module({});
@@ -2626,7 +2732,7 @@ fn webassembly_globals_imports_and_custom_sections_work() {
     if !wasm_library_available() {
         return;
     }
-    let mut core = test_core(Extension::new("empty"));
+    let mut core = test_core(crate::wasm_extension());
     let script = format!(
         r#"
         const module = new WebAssembly.Module({});

@@ -70,6 +70,8 @@ pub use js_util::{
 pub use loader::{ModuleFormat, ModuleHost, ModuleLoader, ModuleSource, ResolvedModule};
 pub use module::{ModuleId, ModuleStatus};
 pub use op_state::{OpState, ResourceId, ResourceTable};
+#[cfg(feature = "wasm")]
+pub use qjs_backend::wasm_extension;
 pub use qjs_backend::{
     JsModuleHost, RQuickJsError, array_buffer_raw, big_int_from_string, big_int_to_string,
     data_view_raw, exception_details, install_wasm_library, install_wasm_library_loader,

@@ -213,6 +213,7 @@ pub(crate) fn run_packed(pack: &Arc<Pack>) -> ExitCode {
         return ExitCode::FAILURE;
     }
 
+    #[cfg(feature = "node-wasm")]
     if pack
         .manifest
         .assets
@@ -220,7 +221,7 @@ pub(crate) fn run_packed(pack: &Arc<Pack>) -> ExitCode {
         .any(|asset| asset.key == thinpack_pack::WASM_LIBRARY_ASSET)
     {
         let pack_for_wasm = Arc::clone(pack);
-        thinpack_engine::install_wasm_library_loader(move || {
+        thinpack_core::install_wasm_library_loader(move || {
             pack_for_wasm
                 .asset(thinpack_pack::WASM_LIBRARY_ASSET)
                 .map(std::borrow::Cow::into_owned)

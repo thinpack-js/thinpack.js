@@ -13,8 +13,6 @@ use rustc_hash::FxHashMap;
 
 use super::super::convert::js_string_to_rust;
 use super::super::modules::{CompileImportRoute, RegisteredModules};
-#[cfg(feature = "wasm")]
-use super::super::wasm;
 use super::bytecode_cache::{
     VM_CACHE_HASH_LEN, bytecode_cache_hash, decode_vm_cached_data, deserialize_bytecode_function,
     encode_vm_cached_data, serialize_bytecode_function,
@@ -65,11 +63,82 @@ impl RealmTable {
     }
 }
 
+/// Per-runtime hook installed into the main context and every `vm` realm.
+///
+/// Extensions that expose native globals across realms register a hook here so
+/// new realms created by `vm.createContext()` receive the same globals and
+/// persistent `QuickJS` handles are released before `JS_FreeRuntime`.
+#[cfg(feature = "wasm")]
+pub(crate) trait RealmHook {
+    fn install(&self, ctx: &Ctx<'_>) -> rquickjs::Result<()>;
+    fn clear(&self);
+}
+
+#[cfg(feature = "wasm")]
+#[derive(Default)]
+pub(crate) struct RealmHooks {
+    hooks: Vec<Rc<dyn RealmHook>>,
+}
+
+#[cfg(feature = "wasm")]
+impl RealmHooks {
+    pub(crate) fn clear(&mut self) {
+        for hook in &self.hooks {
+            hook.clear();
+        }
+        self.hooks.clear();
+    }
+}
+
+#[cfg(feature = "wasm")]
+struct RealmHookRegistrar {
+    hooks: Rc<RefCell<RealmHooks>>,
+}
+
+// SAFETY: `RealmHookRegistrar` carries no borrowed `'js` lifetime; its owned
+// `Rc<RefCell<RealmHooks>>` is removed in `RQuickJsRuntime::drop` before
+// `Runtime` is freed.
+#[cfg(feature = "wasm")]
+unsafe impl rquickjs::JsLifetime<'_> for RealmHookRegistrar {
+    type Changed<'to> = Self;
+}
+
+#[cfg(feature = "wasm")]
+pub(crate) fn install_realm_hook_registrar(ctx: &Ctx<'_>, hooks: Rc<RefCell<RealmHooks>>) {
+    let _ = ctx.store_userdata(RealmHookRegistrar { hooks });
+}
+
+#[cfg(feature = "wasm")]
+pub(crate) fn remove_realm_hook_registrar(ctx: &Ctx<'_>) {
+    let _ = ctx.remove_userdata::<RealmHookRegistrar>();
+}
+
+#[cfg(feature = "wasm")]
+pub(crate) fn register_realm_hook(ctx: &Ctx<'_>, hook: Rc<dyn RealmHook>) -> rquickjs::Result<()> {
+    hook.install(ctx)?;
+    if let Some(registrar) = ctx.userdata::<RealmHookRegistrar>() {
+        registrar.hooks.borrow_mut().hooks.push(hook);
+    }
+    Ok(())
+}
+
+#[cfg(feature = "wasm")]
+fn install_realm_hooks(hooks: &RefCell<RealmHooks>, ctx: &Ctx<'_>) -> rquickjs::Result<()> {
+    let len = hooks.borrow().hooks.len();
+    for index in 0..len {
+        let hook = hooks.borrow().hooks.get(index).cloned();
+        if let Some(hook) = hook {
+            hook.install(ctx)?;
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn realm_create_function<'js>(
     ctx: &Ctx<'js>,
     realms: Rc<RefCell<RealmTable>>,
     runtime: Runtime,
-    #[cfg(feature = "wasm")] wasm: Rc<RefCell<wasm::WasmState>>,
+    #[cfg(feature = "wasm")] realm_hooks: Rc<RefCell<RealmHooks>>,
 ) -> rquickjs::Result<Function<'js>> {
     Function::new(
         ctx.clone(),
@@ -101,7 +170,7 @@ pub(super) fn realm_create_function<'js>(
             // held; the temporary `Ctx` only borrows the context for this callback.
             let realm_ctx: Ctx<'js> = unsafe { Ctx::from_raw(raw_context) };
             #[cfg(feature = "wasm")]
-            wasm::install(&realm_ctx, &wasm)?;
+            install_realm_hooks(&realm_hooks, &realm_ctx)?;
             let global = realm_ctx.globals().into_value();
             let out = Array::new(call_ctx.clone())?;
             out.set(0, id)?;
