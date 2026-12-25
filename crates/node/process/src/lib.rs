@@ -404,4 +404,66 @@ if (microtaskCalled !== 0) {
             )
             .expect("nextTick validation and dedicated queue");
     }
+
+    #[op2]
+    #[buffer]
+    fn op_require_source_bytes(#[string] url: &str) -> Vec<u8> {
+        url.as_bytes().to_vec()
+    }
+
+    #[test]
+    fn dlopen_validates_arguments_and_delegates_to_load_native_addon() {
+        const OPS: &[OpDecl] = &[op_require_source_bytes()];
+        let source_bytes_ext = Extension {
+            name: "thinpack_test_source_bytes",
+            ops: Cow::Borrowed(OPS),
+            ..Default::default()
+        };
+        let mut extensions = vec![loader_stub(), source_bytes_ext, io::init(), init()];
+        let builtins = BuiltinSources::collect(&mut extensions);
+        let mut runtime =
+            Runtime::new(extensions, builtins, Rc::new(NoopModuleLoader)).expect("start runtime");
+        runtime
+            .execute_script(
+                "<check-dlopen>",
+                r#"
+if (typeof process.dlopen !== "function") {
+  throw new Error("expected process.dlopen to be a function");
+}
+for (const badModule of [null, undefined, 42, "str"]) {
+  let code = null;
+  try {
+    process.dlopen(badModule, "/__thinpack__/a.node");
+  } catch (error) {
+    code = error.code;
+  }
+  if (code !== "ERR_INVALID_ARG_TYPE") {
+    throw new Error(`expected ERR_INVALID_ARG_TYPE for module ${String(badModule)}, got ${code}`);
+  }
+}
+for (const badFilename of [null, undefined, 42, {}]) {
+  let code = null;
+  try {
+    process.dlopen({ exports: {} }, badFilename);
+  } catch (error) {
+    code = error.code;
+  }
+  if (code !== "ERR_INVALID_ARG_TYPE") {
+    throw new Error(`expected ERR_INVALID_ARG_TYPE for filename ${String(badFilename)}, got ${code}`);
+  }
+}
+
+let message = "";
+try {
+  process.dlopen({ exports: {} }, "/__thinpack__/addon.node");
+} catch (error) {
+  message = String(error.message);
+}
+if (!message.includes("/__thinpack__/addon.node") || !message.includes("require the `napi` capability")) {
+  throw new Error(`unexpected dlopen error: ${message}`);
+}
+"#,
+            )
+            .expect("process.dlopen behavior");
+    }
 }

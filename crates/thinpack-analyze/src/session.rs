@@ -278,7 +278,7 @@ impl<'a> AnalysisSession<'a> {
                 .filter(|path| !files.contains(path)),
         );
         let mut warnings = self.output.warnings;
-        let global_modules = self.output.global_modules;
+        let mut global_modules = self.output.global_modules;
         warnings.extend(
             self.optional_modules
                 .into_values()
@@ -292,6 +292,13 @@ impl<'a> AnalysisSession<'a> {
             &required_addons,
             &mut warnings,
         )?;
+        if files
+            .iter()
+            .chain(data_files.iter())
+            .any(|path| is_native_addon(path))
+        {
+            global_modules.insert("napi".to_owned());
+        }
         let ManifestCollection {
             manifests,
             symlinks,
@@ -610,6 +617,9 @@ impl<'a> AnalysisSession<'a> {
         }
         let optional_dependencies = self.optional_dependencies_for(path);
         for ((specifier, is_import), usage) in &parsed.specifiers {
+            if crate::collector::is_native_addon_loader_package(specifier) {
+                self.output.global_modules.insert("napi".to_owned());
+            }
             // A dependency listed in `optionalDependencies` is optional even when the
             // request is unguarded, so a hoisted install the payload cannot reach is
             // omitted with a warning instead of failing the pack. The inherited edge is

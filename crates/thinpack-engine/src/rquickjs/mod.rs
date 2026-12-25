@@ -231,6 +231,8 @@ pub use self::convert::{
     js_value_to_op_value, make_js_error, make_rejected_promise, op_value_to_js, throw_js_error,
     typed_array_raw_inner, value_into_raw,
 };
+#[cfg(feature = "napi")]
+pub use self::core::napi_extension;
 pub use self::core::set_bytecode_cache_dir;
 pub use self::error::{RQuickJsError, exception_details};
 pub use self::esm_detect::is_esm_syntax;
@@ -616,7 +618,8 @@ pub(crate) struct RQuickJsRuntime {
     promise_hook: core::PromiseHookController,
     #[cfg(feature = "wasm")]
     realm_hooks: Rc<RefCell<core::RealmHooks>>,
-    napi: Rc<RefCell<thinpack_napi::NativeAddonState>>,
+    #[cfg(feature = "napi")]
+    napi: Rc<RefCell<core::NativeAddonSlot>>,
     pub(crate) bridge: Rc<RefCell<BridgeHelpers>>,
     next_tick: Rc<NextTickState>,
     pub(crate) last_formatted_exception: RefCell<Option<String>>,
@@ -642,6 +645,8 @@ impl Drop for RQuickJsRuntime {
             remove_view_getters(&ctx);
             #[cfg(feature = "wasm")]
             core::remove_realm_hook_registrar(&ctx);
+            #[cfg(feature = "napi")]
+            core::remove_native_addon_registrar(&ctx);
         });
         self.bridge.borrow_mut().clear();
         self.next_tick.clear();
@@ -660,6 +665,7 @@ impl Drop for RQuickJsRuntime {
         if let Ok(mut realms) = self.realms.try_borrow_mut() {
             realms.clear();
         }
+        #[cfg(feature = "napi")]
         if let Ok(mut napi) = self.napi.try_borrow_mut() {
             napi.clear();
         }
@@ -708,7 +714,8 @@ impl RQuickJsRuntime {
         let promise_hooks = Rc::new(RefCell::new(core::PromiseHooksState::default()));
         #[cfg(feature = "wasm")]
         let realm_hooks = Rc::new(RefCell::new(core::RealmHooks::default()));
-        let napi_state = Rc::new(RefCell::new(thinpack_napi::NativeAddonState::default()));
+        #[cfg(feature = "napi")]
+        let napi_state = Rc::new(RefCell::new(core::NativeAddonSlot::default()));
         runtime.set_loader(registered.clone(), registered.clone());
         let promise_hooks_active = Rc::new(Cell::new(false));
         let context = rquickjs::Context::full(&runtime).map_err(RQuickJsError::Engine)?;
@@ -741,6 +748,7 @@ impl RQuickJsRuntime {
             promise_hook,
             #[cfg(feature = "wasm")]
             realm_hooks,
+            #[cfg(feature = "napi")]
             napi: napi_state,
             bridge,
             next_tick: Rc::new(NextTickState::default()),
@@ -787,6 +795,8 @@ impl RQuickJsRuntime {
                 install_next_tick_bridge(&ctx, &helpers, &self.next_tick)?;
                 #[cfg(feature = "wasm")]
                 core::install_realm_hook_registrar(&ctx, Rc::clone(&self.realm_hooks));
+                #[cfg(feature = "napi")]
+                core::install_native_addon_registrar(&ctx, Rc::clone(&self.napi));
                 core::install_core_facade(
                     &ctx,
                     &self.registered,
@@ -798,6 +808,7 @@ impl RQuickJsRuntime {
                     self.promise_hook.downgrade(),
                     #[cfg(feature = "wasm")]
                     &self.realm_hooks,
+                    #[cfg(feature = "napi")]
                     &self.napi,
                     self.ab_tracker.counters(),
                 )?;

@@ -12,7 +12,7 @@ use thinpack_caps::Module;
 use thinpack_pack::{AssetRecord, Compression, FileRecord, FormatRecord, Manifest, SymlinkRecord};
 use thinpack_resolve::{HostFs, normalize};
 
-use crate::link_kit::Selection;
+use crate::link_kit::{Selection, WasmSupport};
 use crate::options::{AssetInput, CompressionLevel, PackOptions};
 use crate::templates::{ResolvedTemplate, TemplateInfo};
 use thinpack_link::Target;
@@ -24,7 +24,7 @@ impl Runtime {
         options: &PackOptions,
         target: Target,
         required: &[&'static Module],
-    ) -> Result<(Self, Option<PathBuf>)> {
+    ) -> Result<(Self, WasmSupport)> {
         let selected = Selection::open(
             target,
             options.common.backend,
@@ -32,9 +32,9 @@ impl Runtime {
             options.offline,
             required,
         )?;
-        let wasm_library = selected.wasm_library();
+        let wasm_support = selected.wasm_support();
         let cache = thinpack_secure_fs::cache_root()?;
-        Ok((selected.resolve(&cache).map(Self)?, wasm_library))
+        Ok((selected.resolve(&cache).map(Self)?, wasm_support))
     }
 
     pub(crate) const fn info(&self) -> &TemplateInfo {

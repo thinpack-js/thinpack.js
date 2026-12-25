@@ -1135,6 +1135,62 @@
       }
     },
     nextTick,
+    dlopen: (module, filename, _flags) => {
+      if (
+        module === null ||
+        (typeof module !== "object" && typeof module !== "function")
+      ) {
+        throw invalidArgument("module", "object");
+      }
+      let resolvedPath;
+      let fileUrl;
+      if (typeof filename === "string") {
+        resolvedPath = filename;
+      } else if (typeof Buffer === "function" && Buffer.isBuffer(filename)) {
+        resolvedPath = filename.toString("utf8");
+      } else if (
+        filename !== null &&
+        typeof filename === "object" &&
+        filename.protocol === "file:" &&
+        typeof filename.href === "string"
+      ) {
+        fileUrl = filename.href;
+        resolvedPath = globalThis
+          .__thinpack_require__("node:thinpack/internal/url")
+          .fileURLToPath(filename);
+      } else {
+        throw invalidArgument("filename", "string");
+      }
+      if (fileUrl === undefined) {
+        let pathname = resolvedPath;
+        const isWindowsAbs =
+          platform === "win32" &&
+          (/^[A-Za-z]:[\\/]/.test(pathname) || pathname.startsWith("\\\\"));
+        if (!pathname.startsWith("/") && !isWindowsAbs) {
+          const cwd = ops.op_process_cwd();
+          pathname = cwd.endsWith("/") || cwd.endsWith("\\")
+            ? cwd + pathname
+            : cwd + "/" + pathname;
+        }
+        pathname = pathname.replace(/\\/g, "/");
+        if (!pathname.startsWith("/")) pathname = "/" + pathname;
+        const prefix = platform === "win32" && pathname.startsWith("//")
+          ? "file:"
+          : "file://";
+        fileUrl =
+          prefix +
+          encodeURI(pathname)
+            .replace(/\?/g, "%3F")
+            .replace(/#/g, "%23");
+      }
+      if (typeof ops.op_require_source_bytes !== "function") {
+        throw new Error(
+          `${resolvedPath}: native addon loader is unavailable in this runtime`,
+        );
+      }
+      const bytes = ops.op_require_source_bytes(fileUrl);
+      module.exports = core.loadNativeAddon(resolvedPath, bytes);
+    },
     emitWarning,
     get sourceMapsEnabled() {
       return sourceMapsEnabled;

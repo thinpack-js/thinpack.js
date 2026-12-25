@@ -30,6 +30,7 @@ all = [
     "https",
     "inspector",
     "module",
+    "napi",
     "path",
     "punycode",
     "querystring",
@@ -59,6 +60,7 @@ http = ["dep:httparse", "dep:thinpack-ops"]
 https = []
 inspector = []
 module = ["dep:thinpack-loader"]
+napi = ["thinpack-engine/napi"]
 path = []
 punycode = []
 querystring = []

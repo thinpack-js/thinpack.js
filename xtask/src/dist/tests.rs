@@ -555,6 +555,8 @@ for x64 in (True, False):
     assert '--as-needed' in flags
     assert 'pack-relative-relocs' in flags
     assert not any(f.startswith('--lto-') or f == '-mllvm' for f in flags)
+    assert not any(f.startswith('--export-dynamic-symbol=') for f in flags)
+assert len(link.napi_export_flags()) == 157
 
 inputs, libs, out = link.rust_inputs([
     '-flavor', 'gnu', 'a.o', 'b.rlib', '-lstdc++', '-ldl', '-lc', '-ldl',
@@ -579,6 +581,96 @@ else:
         assert!(
             output.status.success(),
             "link.py check failed:\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn musl_link_plan_places_libiwasm_before_c_runtime_archives() {
+        let scripts = crate::repo_root().join("scripts/link-kit");
+        let output = std::process::Command::new("python3")
+            .args([
+                "-B",
+                "-c",
+                r"
+from pathlib import Path
+import sys
+
+sys.path.insert(0, sys.argv[1])
+import link
+
+def plan(args):
+    link_args, libs, out = link.musl_link_plan(
+        args,
+        lambda name: Path('/sys') / name,
+        lambda path: f'stored/{path.name}',
+    )
+    return link_args, libs, out
+
+# 1. Bundled liblibc-*.rlib and self-contained/libc.a before -lgcc (no earlier -l*).
+args, libs, out = plan([
+    '-flavor', 'gnu',
+    '/crt/rcrt1.o', '/crt/crti.o', '/crt/crtbeginS.o',
+    '/build/thinpack_rt.rcgu.o',
+    '--as-needed', '-Bstatic',
+    '/deps/libthinpack_wasm-1234.rlib',
+    '/deps/libstd-5678.rlib',
+    '/rustlib/liblibc-9abc.rlib',
+    '/rustlib/self-contained/libc.a',
+    '/rustlib/libcompiler_builtins-def0.rlib',
+    '-Bdynamic', '--gc-sections', '-static', '-pie',
+    '-lstdc++', '-lgcc',
+    '/crt/crtendS.o', '/crt/crtn.o',
+    '-o', '/build/thinpack-rt',
+    '--thinpack-kit-stage=/tmp/stage',
+])
+assert out.name == 'thinpack-rt'
+assert libs == ['libgcc.a']
+wamr_idx = args.index('inputs/libiwasm.a')
+assert args.index('stored/thinpack_rt.rcgu.o') < wamr_idx
+assert args.index('stored/libthinpack_wasm-1234.rlib') < wamr_idx
+assert args.index('stored/libstd-5678.rlib') < wamr_idx
+assert wamr_idx < args.index('stored/liblibc-9abc.rlib')
+assert wamr_idx < args.index('stored/libc.a')
+assert wamr_idx < args.index('stored/libcompiler_builtins-def0.rlib')
+assert wamr_idx < args.index('stored/libgcc.a')
+
+# 2. Direct self-contained/libc.a without liblibc-*.rlib.
+args, libs, _ = plan([
+    '/crt/rcrt1.o', '/build/thinpack_rt.rcgu.o',
+    '/rustlib/self-contained/libc.a', '-lgcc', '/crt/crtendS.o',
+    '-o', '/build/thinpack-rt',
+])
+assert args.index('stored/thinpack_rt.rcgu.o') < args.index('inputs/libiwasm.a') < args.index('stored/libc.a')
+
+# 3. rustc lto=yes layout with -lunwind / -lc / libcompiler_builtins / -lgcc.
+args, libs, _ = plan([
+    '/crt/rcrt1.o', '/crt/crti.o', '/crt/crtbeginS.o',
+    '/build/thinpack_rt.rcgu.o', '--as-needed', '-Bstatic',
+    '/deps/librquickjs_sys-1111.rlib',
+    '-lunwind', '-lc', '/rustlib/libcompiler_builtins-2222.rlib',
+    '-Bdynamic', '--gc-sections', '-static', '-pie', '-lgcc',
+    '/crt/crtendS.o', '/crt/crtn.o', '-o', '/build/thinpack-rt',
+])
+assert libs == ['libunwind.a', 'libc.a', 'libgcc.a']
+wamr_idx = args.index('inputs/libiwasm.a')
+assert args.index('stored/librquickjs_sys-1111.rlib') < wamr_idx < args.index('stored/libunwind.a') < args.index('stored/libc.a')
+
+# 4. Fallback before crtendS.o when no C-runtime archives or -l* flags appear.
+args, _, _ = plan([
+    '/crt/rcrt1.o', '/build/thinpack_rt.rcgu.o', '/crt/crtendS.o', '/crt/crtn.o',
+    '-o', '/build/thinpack-rt',
+])
+assert args.index('stored/thinpack_rt.rcgu.o') < args.index('inputs/libiwasm.a') < args.index('stored/crtendS.o')
+",
+            ])
+            .arg(&scripts)
+            .output()
+            .expect("run python3 musl_link_plan unit check");
+        assert!(
+            output.status.success(),
+            "musl_link_plan check failed:\n{}",
             String::from_utf8_lossy(&output.stderr)
         );
     }

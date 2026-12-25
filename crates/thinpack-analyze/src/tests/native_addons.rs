@@ -334,5 +334,114 @@ fn node_api_addons_are_not_rejected() {
             "{format:?}: {:?}",
             analysis.warnings
         );
+        assert!(
+            analysis.global_modules.contains("napi"),
+            "{format:?}: expected retained .node addon to select `napi`, got {:?}",
+            analysis.global_modules
+        );
+    }
+}
+
+#[test]
+fn napi_capability_auto_selection_covers_addons_dlopen_and_loaders_without_false_positives() {
+    // Plain JS selects no `napi`.
+    let plain = MemoryFs::new(&[("/app/main.js", "console.log('hello');\n")]);
+    assert!(
+        !analyze(Path::new("/app/main.js"), &plain)
+            .unwrap()
+            .global_modules
+            .contains("napi")
+    );
+
+    // Omitted optional legacy V8/NAN addon must NOT select `napi`.
+    let mut legacy_opt = MemoryFs::new(&[(
+        "/app/main.js",
+        "try { require('./addon.node'); } catch {}\n",
+    )]);
+    legacy_opt.insert_bytes("/app/addon.node", &legacy_elf_addon());
+    assert!(
+        !analyze(Path::new("/app/main.js"), &legacy_opt)
+            .unwrap()
+            .global_modules
+            .contains("napi")
+    );
+
+    // Retained data-only `.node` file (via `require.resolve`) selects `napi`.
+    let mut data_addon = MemoryFs::new(&[("/app/main.js", "require.resolve('./addon.node');\n")]);
+    data_addon.insert_bytes(
+        "/app/addon.node",
+        &addon_object(
+            BinaryFormat::Elf,
+            Architecture::X86_64,
+            &["napi_register_module_v1"],
+            &["napi_create_object"],
+        ),
+    );
+    assert!(
+        analyze(Path::new("/app/main.js"), &data_addon)
+            .unwrap()
+            .global_modules
+            .contains("napi")
+    );
+
+    // `process.dlopen` forms select `napi`.
+    for source in [
+        "process.dlopen(module, './a.node');\n",
+        "globalThis.process.dlopen(module, './a.node');\n",
+        "process['dlopen'](module, './a.node');\n",
+        "const { dlopen } = process; dlopen(module, './a.node');\n",
+        "import { dlopen } from 'node:process'; dlopen(module, './a.node');\n",
+        "const proc = require('node:process'); proc.dlopen(module, './a.node');\n",
+    ] {
+        let fs = MemoryFs::new(&[("/app/main.mjs", source)]);
+        let analysis = analyze(Path::new("/app/main.mjs"), &fs).unwrap();
+        assert!(
+            analysis.global_modules.contains("napi"),
+            "expected `napi` for {source:?}, got {:?}",
+            analysis.global_modules
+        );
+    }
+
+    // `node:ffi` `dlopen` and shadowed `process` must NOT select `napi`.
+    for source in [
+        "const { dlopen } = require('node:ffi'); dlopen('libc.so.6', {});\n",
+        "const ffi = require('node:ffi'); ffi.dlopen('libc.so.6', {});\n",
+        "function demo(process) { process.dlopen({}, './a.node'); }\n",
+    ] {
+        let fs = MemoryFs::new(&[("/app/main.js", source)]);
+        let analysis = analyze(Path::new("/app/main.js"), &fs).unwrap();
+        assert!(
+            !analysis.global_modules.contains("napi"),
+            "unexpected `napi` for {source:?}: {:?}",
+            analysis.global_modules
+        );
+    }
+
+    // Dynamic addon loader packages select `napi`.
+    for pkg in [
+        "node-gyp-build",
+        "node-pre-gyp",
+        "@mapbox/node-pre-gyp",
+        "bindings",
+        "require-addon",
+        "prebuild-install",
+    ] {
+        let fs = MemoryFs::new(&[
+            ("/app/main.js", &format!("require('{pkg}');\n")),
+            (
+                &format!("/app/node_modules/{pkg}/package.json"),
+                &format!(r#"{{"name":"{pkg}","main":"index.js"}}"#),
+            ),
+            (
+                &format!("/app/node_modules/{pkg}/index.js"),
+                "module.exports = () => ({});\n",
+            ),
+        ]);
+        let analysis = analyze(Path::new("/app/main.js"), &fs).unwrap();
+        assert!(
+            analysis.global_modules.contains("napi"),
+            "expected `napi` for package `{pkg}`, got {:?}",
+            analysis.global_modules
+        );
     }
 }

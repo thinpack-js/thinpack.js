@@ -504,7 +504,7 @@ fn render_manifest(manifest: &str, modules: &[Module]) -> Result<String> {
         entries.extend(module.layers.iter().map(|layer| format!("\"dep:{layer}\"")));
         let _ = writeln!(block, "{} = [{}]", module.feature, entries.join(", "));
     }
-    block.push_str("link-kit = [\"node-all\"]\n");
+    block.push_str("link-kit = [\"node-all\", \"thinpack-engine/static-wamr\"]\n");
     block.push_str(FEATURES_END);
 
     let mut rendered = String::with_capacity(manifest.len() + block.len());
@@ -608,6 +608,7 @@ mod tests {
         )));
         assert!(rendered.contains("default = [\"backend-quickjs\", \"node-all\"]"));
         assert!(rendered.contains("node-all = [\"node-path\", \"node-process\"]"));
+        assert!(rendered.contains("link-kit = [\"node-all\", \"thinpack-engine/static-wamr\"]"));
     }
 
     #[test]

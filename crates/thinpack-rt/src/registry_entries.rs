@@ -15,6 +15,8 @@ registrations! {
     THINPACK_LINK_MODULE_INSPECTOR: Some("inspector") => push thinpack_node_builtins::inspector,
     #[cfg(feature = "node-intl")]
     THINPACK_LINK_MODULE_INTL: Some("intl") => push thinpack_node_intl,
+    #[cfg(feature = "node-napi")]
+    THINPACK_LINK_MODULE_NAPI: Some("napi") => push thinpack_node_builtins::napi,
     #[cfg(feature = "node-perf-hooks")]
     THINPACK_LINK_MODULE_PERF_HOOKS: Some("perf_hooks") => push thinpack_node_perf_hooks,
     #[cfg(feature = "node-process")]

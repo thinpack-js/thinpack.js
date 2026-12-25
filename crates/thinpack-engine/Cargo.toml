@@ -6,8 +6,10 @@ edition.workspace = true
 license.workspace = true
 
 [features]
-default = ["wasm"]
+default = ["wasm", "napi"]
 wasm = ["dep:thinpack-wasm"]
+static-wamr = ["wasm", "thinpack-wasm/static-wamr"]
+napi = ["dep:thinpack-napi"]
 
 [dependencies]
 brotli-decompressor = "6"
@@ -17,7 +19,7 @@ percent-encoding = "2"
 rustc-hash.workspace = true
 smallvec.workspace = true
 thinpack-js.workspace = true
-thinpack-napi.workspace = true
+thinpack-napi = { workspace = true, optional = true }
 thinpack-secure-fs.workspace = true
 thinpack-wasm = { path = "../thinpack-wasm", optional = true }
 thiserror.workspace = true

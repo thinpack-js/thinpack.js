@@ -70,6 +70,8 @@ pub use js_util::{
 pub use loader::{ModuleFormat, ModuleHost, ModuleLoader, ModuleSource, ResolvedModule};
 pub use module::{ModuleId, ModuleStatus};
 pub use op_state::{OpState, ResourceId, ResourceTable};
+#[cfg(feature = "napi")]
+pub use qjs_backend::napi_extension;
 #[cfg(feature = "wasm")]
 pub use qjs_backend::wasm_extension;
 pub use qjs_backend::{

@@ -53,11 +53,33 @@ struct Kit {
     backend: Backend,
 }
 
+pub(crate) enum WasmSupport {
+    /// WAMR (`inputs/libiwasm.a`) is statically linked into the runtime when
+    /// `wasm` is selected; no shared library asset needs to be embedded.
+    Static,
+    /// Dynamic WAMR shared library bundled in an older kit or specified via
+    /// `THINPACK_WAMR_LIB`.
+    Dynamic(PathBuf),
+    /// Neither static `inputs/libiwasm.a` nor a dynamic WAMR shared library is
+    /// available for this kit.
+    Unavailable,
+}
+
+impl WasmSupport {
+    pub(crate) fn dynamic_library(self) -> Option<PathBuf> {
+        match self {
+            Self::Dynamic(path) => Some(path),
+            Self::Static | Self::Unavailable => None,
+        }
+    }
+}
+
 pub(crate) struct Selection {
     root: PathBuf,
     target: Target,
     kit_id: String,
     linker: Linker,
+    wamr: Option<String>,
     modules: Vec<&'static Module>,
     pub(crate) info: TemplateInfo,
 }
@@ -215,6 +237,7 @@ impl Kit {
             target: self.target,
             kit_id: self.manifest.id,
             linker: self.manifest.linker,
+            wamr: self.manifest.wamr,
             modules,
             info,
         })
@@ -329,6 +352,7 @@ impl Selection {
             thinpack_link::selection(self.target, &self.modules)?,
         )?;
         let host = HostTool::discover()?;
+        let export_napi = self.modules.iter().any(|module| module.name == "napi");
         let mut command = self
             .linker
             .command(&LinkRequest {
@@ -339,6 +363,7 @@ impl Selection {
                 selection: &selection,
                 payload: None,
                 output,
+                export_napi,
             })
             .map_err(anyhow::Error::msg)?;
         let artifact = "runtime";
@@ -405,20 +430,35 @@ impl Selection {
         kit.select_dev(required)
     }
 
-    /// The WAMR shared library bundled with this target kit, or an explicit override.
-    pub(crate) fn wasm_library(&self) -> Option<PathBuf> {
-        let names: &[&str] = match self.target.platform {
-            Platform::Gnu => &["libiwasm.so"],
-            Platform::Darwin => &["libiwasm.dylib"],
-            Platform::GnuPe => &["iwasm.dll", "libiwasm.dll"],
-            Platform::Musl => return None,
-        };
+    /// How this target kit provides the WAMR WebAssembly runtime.
+    pub(crate) fn wasm_support(&self) -> WasmSupport {
+        if self.wamr.is_none() && self.root.join("inputs/libiwasm.a").is_file() {
+            return WasmSupport::Static;
+        }
+        self.dynamic_wasm_library()
+            .map_or(WasmSupport::Unavailable, WasmSupport::Dynamic)
+    }
+
+    /// Legacy/override dynamic WAMR shared library path when WAMR is not linked statically.
+    fn dynamic_wasm_library(&self) -> Option<PathBuf> {
         if let Some(path) = std::env::var_os("THINPACK_WAMR_LIB")
             .filter(|value| !value.is_empty())
             .map(PathBuf::from)
         {
             return Some(path);
         }
+        if let Some(relative) = self.wamr.as_deref() {
+            let candidate = self.root.join(relative);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+        let names: &[&str] = match self.target.platform {
+            Platform::Gnu => &["libiwasm.so"],
+            Platform::Darwin => &["libiwasm.dylib"],
+            Platform::GnuPe => &["iwasm.dll", "libiwasm.dll"],
+            Platform::Musl => return None,
+        };
         names
             .iter()
             .map(|name| self.root.join("lib").join(name))

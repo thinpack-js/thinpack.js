@@ -20,7 +20,7 @@ pub use kit_fetch::{
     AddKitResult, FetchConfig, FetchEvent, InstallStatus, InstalledKit, KitFetchError, KitLocation,
     LINK_KIT_DOCS_URL, RemoveKitResult, TargetStatus,
 };
-pub use manifest::{KitManifest, LinkRequest, Linker};
+pub use manifest::{KitManifest, LinkRequest, Linker, napi_symbols};
 
 pub const KIT_FORMAT: u32 = 3;
 

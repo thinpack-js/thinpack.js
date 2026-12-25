@@ -40,20 +40,24 @@ pub(crate) fn pack_command(mut options: PackOptions) -> Result<()> {
         .unwrap_or_else(|| bundle::default_output(&analyzed.entry, target));
     bundle::check_output(&analyzed.entry, &output)?;
 
-    let (runtime, wasm_library) =
+    let (runtime, wasm_support) =
         bundle::Runtime::resolve(&options, target, &analyzed.capabilities)?;
     if uses_wasm(&analyzed.capabilities) {
-        let library = wasm_library.ok_or_else(|| {
-            anyhow!(
-                "this app uses WebAssembly, but this link kit has no bundled WAMR shared \
-                 library; static musl binaries cannot dlopen one, and dynamically linked \
-                 targets need a kit built with its WAMR library (or THINPACK_WAMR_LIB)"
-            )
-        })?;
-        options.assets.push(crate::options::AssetInput {
-            key: thinpack_pack::WASM_LIBRARY_ASSET.to_owned(),
-            path: library,
-        });
+        match wasm_support {
+            link_kit::WasmSupport::Static => {}
+            link_kit::WasmSupport::Dynamic(library) => {
+                options.assets.push(crate::options::AssetInput {
+                    key: thinpack_pack::WASM_LIBRARY_ASSET.to_owned(),
+                    path: library,
+                });
+            }
+            link_kit::WasmSupport::Unavailable => {
+                return Err(anyhow!(
+                    "this app uses WebAssembly, but this link kit has neither static \
+                     libiwasm.a nor a bundled WAMR shared library (or THINPACK_WAMR_LIB)"
+                ));
+            }
+        }
     }
     let compression = options.compression();
     // Consume `analyzed.analysis` by value so its `contents` and `stripped`
@@ -121,20 +125,20 @@ pub(crate) fn run_command(mut options: RunOptions) -> Result<i32> {
         } else {
             let selection =
                 Selection::open_host_dev(options.common.backend, &analyzed.capabilities)?;
-            let wasm_library = selection.wasm_library();
+            let wasm_library = selection.wasm_support().dynamic_library();
             let template = selection.resolve(&thinpack_secure_fs::cache_root()?)?;
             (template.path, wasm_library)
         }
     } else if use_exact {
         let selection = Selection::open_host(options.common.backend, &analyzed.capabilities)?;
         let wasm_library = uses_wasm(&analyzed.capabilities)
-            .then(|| selection.wasm_library())
+            .then(|| selection.wasm_support().dynamic_library())
             .flatten();
         let template = selection.resolve(&thinpack_secure_fs::cache_root()?)?;
         (template.path, wasm_library)
     } else {
         let selection = Selection::open_host_dev(options.common.backend, &analyzed.capabilities)?;
-        let wasm_library = selection.wasm_library();
+        let wasm_library = selection.wasm_support().dynamic_library();
         let template = selection.resolve(&thinpack_secure_fs::cache_root()?)?;
         (template.path, wasm_library)
     };

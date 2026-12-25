@@ -8,6 +8,16 @@ use thinpack_pack::{Backend, MACHO_PAYLOAD_SECTION, MACHO_PAYLOAD_SEGMENT};
 
 use crate::{Error, KIT_FORMAT, Platform, Target, VersionMismatch};
 
+const NAPI_SYMBOLS_RAW: &str = include_str!("../../thinpack-napi/napi-symbols.txt");
+
+/// Canonical Node-API symbols exported when the `napi` capability is selected.
+pub fn napi_symbols() -> impl Iterator<Item = &'static str> {
+    NAPI_SYMBOLS_RAW
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+}
+
 #[derive(Debug, Deserialize)]
 pub struct KitManifest {
     format: u32,
@@ -19,6 +29,8 @@ pub struct KitManifest {
     pub id: String,
     modules: Vec<String>,
     pub linker: Linker,
+    #[serde(default)]
+    pub wamr: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize)]
@@ -37,6 +49,7 @@ pub struct LinkRequest<'a> {
     pub selection: &'a Path,
     pub payload: Option<&'a Path>,
     pub output: &'a Path,
+    pub export_napi: bool,
 }
 
 impl Linker {
@@ -108,6 +121,30 @@ impl Linker {
             .env("TEMP", request.scratch)
             .env("TMP", request.scratch);
         command.arg(request.selection).args(args.lines());
+        if request.export_napi {
+            match request.target.platform {
+                Platform::Gnu => {
+                    for symbol in napi_symbols() {
+                        command.arg(format!("--export-dynamic-symbol={symbol}"));
+                    }
+                }
+                Platform::Musl => {
+                    // Static musl executables have no dynamic symbol table and cannot
+                    // dlopen native addons; musl kits also ship GNU ld 2.33.1 which
+                    // does not support `--export-dynamic-symbol=`.
+                }
+                Platform::Darwin => {
+                    for symbol in napi_symbols() {
+                        command.args(["-exported_symbol", &format!("_{symbol}")]);
+                    }
+                }
+                Platform::GnuPe => {
+                    for symbol in napi_symbols() {
+                        command.arg(format!("/export:{symbol}"));
+                    }
+                }
+            }
+        }
         if let Some(payload) = request.payload {
             command
                 .args(["-sectcreate", MACHO_PAYLOAD_SEGMENT, MACHO_PAYLOAD_SECTION])
@@ -297,8 +334,10 @@ mod tests {
         let host = root.join("host");
         let bin = host.join("bin");
         fs::create_dir_all(&bin).expect("create fake host bin");
-        let lld = bin.join(format!("lld{}", std::env::consts::EXE_SUFFIX));
-        fs::write(&lld, b"").expect("create fake lld");
+        for name in ["lld", "ld"] {
+            let tool = bin.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
+            fs::write(&tool, b"").expect("create fake host linker");
+        }
         host
     }
 
@@ -327,6 +366,7 @@ mod tests {
             id: "a".repeat(64),
             modules: vec!["fs".to_owned()],
             linker: Linker::Lld,
+            wamr: None,
         }
     }
 
@@ -424,11 +464,16 @@ mod tests {
                     selection: &selection,
                     payload: None,
                     output: &output,
+                    export_napi: false,
                 })
                 .expect("build darwin template link command");
             let args = command_args(&command);
             assert_eq!(&args[..2], ["-flavor", "darwin"]);
             assert!(!args.iter().any(|arg| arg == "-sectcreate"), "{args:?}");
+            assert!(
+                !args.iter().any(|arg| arg == "-exported_symbol"),
+                "{args:?}"
+            );
             assert!(
                 args.windows(2)
                     .any(|pair| pair == ["-headerpad", Linker::DARWIN_TEMPLATE_HEADERPAD]),
@@ -462,6 +507,7 @@ mod tests {
                 selection: &selection,
                 payload: Some(&payload),
                 output: &output,
+                export_napi: false,
             })
             .expect("build legacy darwin command");
         let legacy_args = command_args(&legacy);
@@ -494,10 +540,17 @@ mod tests {
                 selection: &selection,
                 payload: None,
                 output: &output,
+                export_napi: false,
             })
             .expect("build linux template command");
         let elf_args = command_args(&elf);
         assert_eq!(&elf_args[..2], ["-flavor", "gnu"]);
+        assert!(
+            !elf_args
+                .iter()
+                .any(|arg| arg.starts_with("--export-dynamic-symbol=")),
+            "{elf_args:?}"
+        );
         assert!(
             !elf_args.iter().any(|arg| arg == "-headerpad"),
             "{elf_args:?}"
@@ -510,5 +563,128 @@ mod tests {
             !elf_args.iter().any(|arg| arg == "-sectcreate"),
             "{elf_args:?}"
         );
+    }
+
+    #[test]
+    fn export_napi_emits_platform_specific_flags_only_when_enabled() {
+        let temp = TempDir::new();
+        let host = fake_host_tool(&temp.0);
+        let kit = fake_kit(&temp.0, "");
+        let selection = temp.0.join("selection.o");
+        let output = temp.0.join("thinpack-rt");
+        let expected_count = super::napi_symbols().count();
+        assert_eq!(expected_count, 157);
+
+        for (triple, expect_flag) in [
+            (
+                "x86_64-unknown-linux-gnu",
+                "--export-dynamic-symbol=napi_module_register",
+            ),
+            ("x86_64-pc-windows-gnullvm", "/export:napi_module_register"),
+        ] {
+            let target = Target::parse(triple).expect("target");
+            let off = Linker::Lld
+                .command(&LinkRequest {
+                    target_kit: &kit,
+                    host_tool: &host,
+                    target,
+                    scratch: &temp.0,
+                    selection: &selection,
+                    payload: None,
+                    output: &output,
+                    export_napi: false,
+                })
+                .expect("command without napi");
+            let off_args = command_args(&off);
+            assert!(
+                !off_args.iter().any(|arg| arg.contains("napi_")),
+                "{triple}: {off_args:?}"
+            );
+
+            let on = Linker::Lld
+                .command(&LinkRequest {
+                    target_kit: &kit,
+                    host_tool: &host,
+                    target,
+                    scratch: &temp.0,
+                    selection: &selection,
+                    payload: None,
+                    output: &output,
+                    export_napi: true,
+                })
+                .expect("command with napi");
+            let on_args = command_args(&on);
+            assert!(
+                on_args.iter().any(|arg| arg == expect_flag),
+                "{triple}: missing {expect_flag}"
+            );
+            let exported = on_args
+                .iter()
+                .filter(|arg| arg.contains("napi_") || arg.contains("node_api_"))
+                .count();
+            assert_eq!(exported, expected_count, "{triple}");
+        }
+
+        let darwin = Target::parse("aarch64-apple-darwin").expect("darwin target");
+        let darwin_on = Linker::Lld
+            .command(&LinkRequest {
+                target_kit: &kit,
+                host_tool: &host,
+                target: darwin,
+                scratch: &temp.0,
+                selection: &selection,
+                payload: None,
+                output: &output,
+                export_napi: true,
+            })
+            .expect("darwin command with napi");
+        let darwin_args = command_args(&darwin_on);
+        assert!(
+            darwin_args
+                .windows(2)
+                .any(|pair| pair == ["-exported_symbol", "_napi_module_register"]),
+            "{darwin_args:?}"
+        );
+        let darwin_count = darwin_args
+            .iter()
+            .filter(|arg| arg.as_str() == "-exported_symbol")
+            .count();
+        assert_eq!(darwin_count, expected_count);
+    }
+
+    #[test]
+    fn musl_omits_napi_export_flags_even_when_enabled() {
+        let temp = TempDir::new();
+        let host = fake_host_tool(&temp.0);
+        let kit = fake_kit(&temp.0, "");
+        let selection = temp.0.join("selection.o");
+        let output = temp.0.join("thinpack-rt");
+
+        for triple in ["x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl"] {
+            let musl = Target::parse(triple).expect("musl target");
+            for linker in [Linker::GnuLd, Linker::Lld] {
+                let cmd = linker
+                    .command(&LinkRequest {
+                        target_kit: &kit,
+                        host_tool: &host,
+                        target: musl,
+                        scratch: &temp.0,
+                        selection: &selection,
+                        payload: None,
+                        output: &output,
+                        export_napi: true,
+                    })
+                    .expect("musl command with napi");
+                let args = command_args(&cmd);
+                assert!(
+                    !args.iter().any(|arg| {
+                        arg.starts_with("--export-dynamic-symbol=")
+                            || arg.contains("napi_")
+                            || arg.contains("node_api_")
+                    }),
+                    "{triple} ({linker:?}) must not emit N-API export flags: {args:?}"
+                );
+            }
+        }
     }
 }

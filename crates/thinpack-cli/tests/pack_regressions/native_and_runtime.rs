@@ -226,7 +226,7 @@ fn write_parallel_host_asset_project(root: &Path, asset_count: usize) -> (PathBu
             "const fs = require(\"node:fs\");\n\
                  const path = require(\"node:path\");\n\
                  const r = require;\n\
-                 if (false) {{\n{builtin_loads}\n{global_references}\n    new TextDecoder(\"shift_jis\");\n                 }}\n\
+                 if (false) {{\n{builtin_loads}\n{global_references}\n    new TextDecoder(\"shift_jis\");\n    process.dlopen(module, \"./unused.node\");\n                 }}\n\
                  (async () => {{\n\
                    const {{ marker }} = await import(\"./tier0.mjs\");\n\
                    const bridge = r(\"./bridge.ts\");\n\
@@ -504,6 +504,86 @@ fn webassembly_apps_embed_the_kit_wamr_library() {
     let stderr = String::from_utf8_lossy(&result.stderr);
     assert!(stderr.contains("WebAssembly"), "{stderr}");
     assert!(stderr.contains("WAMR"), "{stderr}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn static_wamr_kit_skips_embedding_wamr_library() {
+    let directory = TempDir::new("webassembly-static-wamr");
+    let root = directory.path();
+    let cli = copy_cli(&directory);
+    fake_link_kit(&root.join("link-kit"), env!("CARGO_PKG_VERSION"));
+    let kit_inputs = root.join("link-kit/inputs");
+    fs::create_dir_all(&kit_inputs).expect("create fake kit inputs dir");
+    fs::write(kit_inputs.join("libiwasm.a"), b"!<arch>\n").expect("write fake static libiwasm.a");
+
+    let entry = root.join("main.cjs");
+    fs::write(
+        &entry,
+        "const module = new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]));\n",
+    )
+    .expect("write WebAssembly entry");
+    let static_output = root.join("static-wasm");
+    let static_arg = static_output.to_string_lossy().into_owned();
+    preseed_selected_runtime(&cli, root, &entry, &["-o", static_arg.as_str()]);
+
+    let mut command = Command::new(&cli);
+    command
+        .current_dir(root)
+        .env("THINPACK_CACHE", root.join("cache"))
+        .env_remove("THINPACK_WAMR_LIB")
+        .args(["pack", "main.cjs", "-o"])
+        .arg(&static_output);
+    let result = run_with_timeout(&mut command);
+    assert!(
+        result.status.success(),
+        "static-WAMR pack failed:\n{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let pack = thinpack_pack::read_from_executable(&static_output)
+        .expect("read static-WAMR executable")
+        .expect("packed payload");
+    assert!(
+        pack.manifest
+            .capabilities
+            .iter()
+            .any(|capability| capability == "wasm")
+    );
+    assert!(
+        pack.asset(thinpack_pack::WASM_LIBRARY_ASSET).is_none(),
+        "static-WAMR kit must not embed __thinpack/wasm/wamr into payload"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn napi_capability_is_listed_only_when_addons_or_dlopen_are_used() {
+    let directory = TempDir::new("napi-list-capabilities");
+    let root = directory.path();
+    let cli = copy_cli(&directory);
+    fake_link_kit(&root.join("link-kit"), env!("CARGO_PKG_VERSION"));
+
+    let plain = root.join("plain.cjs");
+    fs::write(&plain, "console.log('hi');\n").expect("write plain entry");
+    let plain_out = run_pack_raw(&cli, root, &plain, &["--list-capabilities"]);
+    assert!(plain_out.status.success());
+    let plain_text = String::from_utf8_lossy(&plain_out.stdout);
+    assert!(
+        !plain_text.lines().any(|line| line.starts_with("napi ")),
+        "plain app must not select napi:\n{plain_text}"
+    );
+
+    let dlopen_entry = root.join("dlopen.cjs");
+    fs::write(&dlopen_entry, "process.dlopen(module, './x.node');\n").expect("write dlopen entry");
+    let dlopen_out = run_pack_raw(&cli, root, &dlopen_entry, &["--list-capabilities"]);
+    assert!(dlopen_out.status.success());
+    let dlopen_text = String::from_utf8_lossy(&dlopen_out.stdout);
+    assert!(
+        dlopen_text
+            .lines()
+            .any(|line| line.starts_with("napi ") && line.contains("analyzer (napi)")),
+        "expected analyzer (napi) provenance:\n{dlopen_text}"
+    );
 }
 
 #[cfg(target_os = "linux")]

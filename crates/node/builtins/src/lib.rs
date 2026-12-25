@@ -98,6 +98,8 @@ pub mod https;
 pub mod inspector;
 #[cfg(feature = "module")]
 pub mod module;
+#[cfg(feature = "napi")]
+pub mod napi;
 #[cfg(feature = "path")]
 pub mod path;
 #[cfg(feature = "punycode")]

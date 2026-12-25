@@ -71,7 +71,7 @@ def platform_checks(runtimes, target):
             raise ValueError("Mach-O payload is outside the signed image")
 
 
-def check_linked_napi_exports(path, target):
+def check_linked_napi_exports(path, target, *, expect_napi):
     if target.endswith("-musl"):
         return
     if target.endswith("-darwin"):
@@ -80,9 +80,13 @@ def check_linked_napi_exports(path, target):
     else:
         output = sp.check_output(["nm", "-D", "--defined-only", str(path)], text=True)
         names = {line.split()[-1] for line in output.splitlines() if len(line.split()) >= 3}
-    missing = set(napi_symbols()) - names
-    if missing:
-        raise ValueError(f"{path}: missing Node-API exports {sorted(missing)}")
+    napi_names = {name for name in names if name.startswith(("napi_", "node_api_"))}
+    if expect_napi:
+        missing = set(napi_symbols()) - napi_names
+        if missing:
+            raise ValueError(f"{path}: missing Node-API exports {sorted(missing)}")
+    elif napi_names:
+        raise ValueError(f"{path}: unexpected Node-API exports without napi capability: {sorted(napi_names)[:5]}")
 
 
 def runtime_capabilities(runtime, env):
@@ -190,7 +194,7 @@ def detached(distribution, workspace, target, backend):
         raise ValueError("thinpack run did not execute the source")
     run_runtime = verify_cached_runtime(run_cache, backend, version, run_expected,
                                         run_env, "run")
-    check_linked_napi_exports(run_runtime, target)
+    check_linked_napi_exports(run_runtime, target, expect_napi=False)
     runtime_files.append(run_runtime)
 
     pack_env, pack_cache = fresh_env("pack")
@@ -205,7 +209,7 @@ def detached(distribution, workspace, target, backend):
               "-o", output, env=pack_env, cwd=workspace), end="", flush=True)
     packed_runtime = verify_cached_runtime(pack_cache, backend, version, app_expected,
                                            pack_env, "pack")
-    check_linked_napi_exports(packed_runtime, target)
+    check_linked_napi_exports(packed_runtime, target, expect_napi=False)
     runtime_files.append(packed_runtime)
 
     marker = workspace / "app executed.marker"
@@ -229,8 +233,17 @@ def detached(distribution, workspace, target, backend):
         raise ValueError("cold warm-cache did not create QuickJS bytecode cache files")
     warm_runtime = verify_cached_runtime(warm_cache, backend, version, app_expected,
                                          warm_env, "warm-cache")
-    check_linked_napi_exports(warm_runtime, target)
+    check_linked_napi_exports(warm_runtime, target, expect_napi=False)
     runtime_files.append(warm_runtime)
+
+    if not target.endswith("-musl"):
+        napi_env, napi_cache = fresh_env("napi-pack")
+        napi_output = workspace / "napi-app"
+        run(cli, "pack", loose.name, "--with", "napi", "-o", napi_output, env=napi_env, cwd=workspace)
+        napi_runtime = verify_cached_runtime(
+            napi_cache, backend, version, run_expected | {"napi"}, napi_env, "napi",
+        )
+        check_linked_napi_exports(napi_runtime, target, expect_napi=True)
 
     rejected = workspace / "rejected"
     usage_rejection([cli, "pack", loose.name, "--template", "unused", "-o", rejected],
@@ -253,7 +266,7 @@ def detached(distribution, workspace, target, backend):
         regression_env, _ = fresh_env("pack regressions")
         packed_regressions(cli, workspace, regression_env)
 
-    if backend == "quickjs" and not target.endswith("-musl"):
+    if backend == "quickjs":
         wasm_entry = workspace / "wasm.cjs"
         wasm_entry.write_text(
             "const bytes = Uint8Array.from([0,97,115,109,1,0,0,0,1,5,1,96,0,1,127,"
@@ -271,7 +284,7 @@ def detached(distribution, workspace, target, backend):
         if "THINPACK_WAMR_LIB" in wasm_env:
             raise ValueError("WASM smoke environment unexpectedly sets THINPACK_WAMR_LIB")
         if run(wasm_output, env=wasm_env, cwd=empty_path).strip() != "wasm-ok":
-            raise ValueError("packed executable could not run embedded WebAssembly runtime")
+            raise ValueError("packed executable could not run statically linked WebAssembly runtime")
 
     if target == "aarch64-unknown-linux-gnu":
         # Exercise the libffi closure allocator that needed the C atomic helper.

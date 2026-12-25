@@ -10,12 +10,16 @@ import tomllib
 
 from manifest import finish
 from symbols import check_napi_exports, napi_symbols
-from wamr import build as build_wamr
+from wamr import build_static as build_static_wamr
 
 CRT_OBJECTS = {
     "crt1.o", "crt1S.o", "rcrt1.o", "Scrt1.o", "crti.o", "crtn.o",
     "crtbegin.o", "crtbeginS.o", "crtend.o", "crtendS.o",
 }
+MUSL_SYSTEM_INPUTS = frozenset({
+    "libc.a", "libm.a", "libpthread.a", "librt.a", "libdl.a", "libutil.a",
+    "libatomic.a", "libunwind.a", "crtend.o", "crtendS.o", "crtn.o",
+})
 SHARED = {
     "atomic": "libatomic.so.1",
     "c": "libc.so.6",
@@ -35,10 +39,14 @@ def gnu_flags(x64):
         "--dynamic-linker=" + ("/lib64/ld-linux-x86-64.so.2" if x64 else "/lib/ld-linux-aarch64.so.1"),
         "--as-needed", "--gc-sections", "--icf=safe", "--eh-frame-hdr", "--strip-all",
         "-z", "noexecstack", "-z", "relro", "-z", "now", "-z", "pack-relative-relocs",
-        # Node-API native addons resolve these entry points from the host executable
-        # when dlopen loads the .node shared library.
-        *[f"--export-dynamic-symbol={symbol}" for symbol in napi_symbols()],
     ]
+
+
+def napi_export_flags():
+    # Node-API native addons resolve these entry points from the host executable
+    # when dlopen loads the .node shared library. Kept off static kit/link.args
+    # and supplied only when linking the all-module seed or when `napi` is selected.
+    return [f"--export-dynamic-symbol={symbol}" for symbol in napi_symbols()]
 
 
 def compiler_file(name):
@@ -168,7 +176,55 @@ def host_dirs(stage):
     return host
 
 
-def build_musl(args, stage, kit, seed, modules):
+def is_musl_system_input(name):
+    return (
+        name in MUSL_SYSTEM_INPUTS
+        or (name.startswith("liblibc-") and name.endswith(".rlib"))
+        or (name.startswith("libunwind-") and name.endswith(".rlib"))
+        or (name.startswith("libcompiler_builtins-") and name.endswith(".rlib"))
+        or (name.startswith("libgcc") and name.endswith(".a"))
+    )
+
+
+def musl_link_plan(args, resolve_lib, store_path):
+    remaining = iter(args)
+    link_args = []
+    libraries = []
+    output = None
+    first_system_lib = None
+    for arg in remaining:
+        if arg in {"-flavor", "-L"}:
+            next(remaining)
+        elif arg == "-o":
+            output = Path(next(remaining)).resolve()
+        elif arg in {"-lstdc++", "-l:libstdc++.a", "-lstdc++.a"}:
+            # The cjs lexer provides the six C++ allocation symbols it needs.
+            pass
+        elif arg.startswith("-l"):
+            if first_system_lib is None:
+                first_system_lib = len(link_args)
+            name = arg[3:] if arg.startswith("-l:") else f"lib{arg[2:]}.a"
+            link_args.append(store_path(resolve_lib(name)))
+            libraries.append(name)
+        elif Path(arg).suffix in {".a", ".o", ".rlib"}:
+            path = Path(arg).resolve()
+            if first_system_lib is None and is_musl_system_input(path.name):
+                first_system_lib = len(link_args)
+            link_args.append(store_path(path))
+        elif not arg.startswith("--thinpack-kit-stage="):
+            link_args.append(arg)
+    if output is None:
+        raise ValueError("missing -o output path in rustc musl link arguments")
+    # GNU ld scans static archives left-to-right in a single pass: place
+    # libiwasm.a after Rust objects/rlibs (so `wasm_*` refs are visible and
+    # --gc-sections drops it when `wasm` is unselected) and before C-runtime
+    # and system archives (liblibc-*.rlib, libc.a, libm.a, libunwind, libgcc).
+    insert_at = len(link_args) if first_system_lib is None else first_system_lib
+    link_args.insert(insert_at, "inputs/libiwasm.a")
+    return link_args, libraries, output
+
+
+def build_musl(args, stage, kit, seed, modules, target):
     cc = os.environ["CC"]
     configured = sp.check_output([cc, "-print-prog-name=ld"], text=True).strip()
     linker = shutil.which(configured, path=str(Path(cc).resolve().parent))
@@ -182,6 +238,11 @@ def build_musl(args, stage, kit, seed, modules):
     shutil.copy2(tool, host / "bin/ld")
     search = [Path(args[i + 1]) for i, arg in enumerate(args) if arg == "-L"]
     inputs = {}
+
+    def resolve_lib(name):
+        path = next((directory / name for directory in search if (directory / name).is_file()), None)
+        return compiler_file(name) if path is None else path
+
     def store(path):
         if path not in inputs:
             name = f"inputs/{len(inputs):03}-{path.name}"
@@ -193,35 +254,14 @@ def build_musl(args, stage, kit, seed, modules):
                 strip_eh_frame(kit / name)
         return inputs[path]
 
-    remaining = iter(args)
-    link_args = []
-    libraries = []
-    for arg in remaining:
-        if arg in {"-flavor", "-L"}:
-            next(remaining)
-        elif arg == "-o":
-            output = Path(next(remaining)).resolve()
-        elif arg in {"-lstdc++", "-l:libstdc++.a", "-lstdc++.a"}:
-            # The cjs lexer provides the six C++ allocation symbols it needs.
-            pass
-        elif arg.startswith("-l"):
-            name = arg[3:] if arg.startswith("-l:") else f"lib{arg[2:]}.a"
-            path = next((directory / name for directory in search if (directory / name).is_file()), None)
-            if path is None:
-                path = compiler_file(name)
-            link_args.append(store(path))
-            libraries.append(name)
-        elif Path(arg).suffix in {".a", ".o", ".rlib"}:
-            link_args.append(store(Path(arg).resolve()))
-        elif not arg.startswith("--thinpack-kit-stage="):
-            link_args.append(arg)
+    link_args, libraries, output = musl_link_plan(args, resolve_lib, store)
+    wamr_archive = build_static_wamr(kit, target)
+    strip_eh_frame(wamr_archive)
     (kit / "link.args").write_text("\n".join(link_args) + "\n")
     probe = stage / "seed"
     sp.run([host / "bin/ld", seed, *link_args, "-o", probe], cwd=kit, check=True)
     if "INTERP" in sp.check_output(["readelf", "-lW", probe], text=True):
         raise ValueError("the musl seed executable is dynamically linked")
-    # Static musl binaries have no dynamic loader, so there is no shared WAMR
-    # library to dlopen; WebAssembly packing reports that when selected.
     finish(kit, modules, probe, "musl-static", "gnu-ld", libraries)
     shutil.copy2(probe, output)
 
@@ -250,19 +290,22 @@ def build_gnu(args, stage, kit, seed, modules, target):
                            for group in (crt_start, syslibs, crt_end))
 
     explicit_objects = collect_native(inputs, stage, kit)
-    link_args = [*flags, *start, *explicit_objects, "inputs/native.a", *dynamic, *end]
+    wamr_archive = build_static_wamr(kit, target)
+    sp.run(["objcopy", *STRIP_NATIVE_SECTIONS, wamr_archive], check=True)
+    link_args = [
+        *flags, *start, *explicit_objects, "inputs/native.a", "inputs/libiwasm.a", *dynamic, *end,
+    ]
     if any("\n" in arg or "\r" in arg for arg in link_args):
         raise ValueError("link kit arguments cannot contain newlines")
     (kit / "link.args").write_text("\n".join(link_args) + "\n", encoding="utf-8", newline="\n")
 
     probe = stage / "seed"
     sp.run(
-        [host / "bin/lld", "-flavor", "gnu", seed, *link_args, "-o", probe],
+        [host / "bin/lld", "-flavor", "gnu", seed, *link_args, *napi_export_flags(), "-o", probe],
         cwd=kit,
         env={"LD_LIBRARY_PATH": str(host / "lib")},
         check=True,
     )
-    build_wamr(kit, target)
 
     check_napi_exports(os.environ["THINPACK_KIT_XTASK"], probe)
     finish(kit, modules, probe, "glibc-2.36", "lld", syslibs)
@@ -278,7 +321,7 @@ def capture(args):
     kit = stage / "kit"
     kit.mkdir()
     if target.endswith("-musl"):
-        build_musl(args, stage, kit, seed, modules)
+        build_musl(args, stage, kit, seed, modules, target)
     else:
         build_gnu(args, stage, kit, seed, modules, target)
 

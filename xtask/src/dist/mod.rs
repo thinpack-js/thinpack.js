@@ -318,7 +318,25 @@ fn verify(config: &Config, stage: &Path) -> Result<()> {
         )?;
     }
     if !config.target.contains("-musl") {
-        crate::kit::validate_napi_exports(&artifact)?;
+        let exported = crate::kit::napi_exports(&artifact)?;
+        if !exported.is_empty() {
+            bail!(
+                "{} unexpectedly exported {} Node-API symbol(s) without `napi`: {}",
+                artifact.display(),
+                exported.len(),
+                exported.join(", ")
+            );
+        }
+        let napi_artifact = scratch.join(config.file_name("hello-napi", true));
+        build::run_output(
+            Command::new(&cli)
+                .current_dir(crate::repo_root())
+                .env("THINPACK_CACHE", &cache)
+                .args(["pack", PROBE, "--with", "napi", "-o"])
+                .arg(&napi_artifact),
+            &cli.display().to_string(),
+        )?;
+        crate::kit::validate_napi_exports(&napi_artifact)?;
     }
     let stdout = build::run_output(
         &mut Command::new(&artifact),

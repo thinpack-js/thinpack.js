@@ -10,6 +10,7 @@ import subprocess as sp
 import sys
 
 from symbols import check_napi_exports, napi_symbols
+from wamr import build_static as build_static_wamr
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -35,10 +36,12 @@ VALUE_FLAGS = {"-m", "--subsystem", "-e", "--entry", "-u", "--undefined", "--req
 def capture(args):
     record = Path(os.environ["THINPACK_PROBE_RECORD"])
     (record / "cwd.txt").write_text(str(Path.cwd()), encoding="utf-8")
+    wamr_archive = build_static_wamr(record / "wamr", RUST_TARGET, copy_notices=True)
     env = {**os.environ, "CC_PRINT_OPTIONS": "1",
            "CC_PRINT_OPTIONS_FILE": str(record / "clang.log")}
     # Keep rustc's arguments (including any @file) and let Clang expand them.
-    sp.run([os.environ["CC"], *args, "-Xlinker", f"{TRACE}{(record / 'opened.rsp').as_posix()}"],
+    sp.run([os.environ["CC"], *args, str(wamr_archive), "-Xlinker",
+            f"{TRACE}{(record / 'opened.rsp').as_posix()}"],
            env=env, check=True)
 
 
@@ -141,7 +144,11 @@ def relocate(args, cwd, inputs, directories, selection=None):
             name = arg.split(":", 1)[1]
             if name not in set(napi_symbols()):
                 raise ValueError(f"unexpected COFF export {arg!r}")
-            output.append(arg)
+            # Keep /export flags out of packaged kit/link.args so non-napi apps
+            # export zero N-API symbols; thinpack-link emits them when `napi` is
+            # selected, while standalone replay reproduces the captured link.
+            if selection is None:
+                output.append(arg)
         elif arg in FLAGS or re.fullmatch(r"-O[0-3]|-l:?[\w.+-]+", arg):
             output.append(arg)
         elif not arg.startswith(("-", "@")):
@@ -205,6 +212,9 @@ def stage_link(record, kit, host, env, selection=None, audit=None):
         "project": (Path(env["CARGO_TARGET_DIR"]) / env["RUST_TARGET"]
                     / "release").resolve(strict=True),
     }
+    wamr_root = record / "wamr"
+    if wamr_root.is_dir():
+        roots["wamr"] = wamr_root.resolve(strict=True)
     exe, args = clang_command((record / "clang.log").read_text(encoding="utf-8-sig"))
     linker = cwd / exe
     if linker.name.lower() == "ld.lld":
@@ -222,9 +232,15 @@ def stage_link(record, kit, host, env, selection=None, audit=None):
         del opened[selection]
     for source in opened:
         origin = input_origin(source, roots)
-        directory = directories.setdefault(source.parent, Path("inputs") / str(len(directories)))
-        relative = directory / source.name
-        source_name = source.relative_to(roots[origin])
+        if origin == "wamr":
+            if source.name != "libiwasm.a":
+                raise ValueError(f"unexpected WAMR input {source}")
+            relative = Path("inputs/libiwasm.a")
+            source_name = Path("libiwasm.a")
+        else:
+            directory = directories.setdefault(source.parent, Path("inputs") / str(len(directories)))
+            relative = directory / source.name
+            source_name = source.relative_to(roots[origin])
         if audit is not None:
             audit(origin, source_name, relative)
         dest = kit / relative
@@ -268,7 +284,6 @@ def package(record, scratch, selection, xtask, channel):
 
     from accept_windows_gnullvm import check_pe
     from manifest import finish
-    from wamr import build as build_wamr
     from windows_gnullvm_notice import Notice
 
     env = {**os.environ, "RUST_TARGET": RUST_TARGET}
@@ -288,8 +303,9 @@ def package(record, scratch, selection, xtask, channel):
     seed = scratch / OUTPUT
     trace = scratch / "seed.rsp"
     clean = detached_env(scratch / "tmp")
-    sp.run([tool, "-flavor", "gnu", selection, *args, "-o", seed, f"{TRACE}{trace.as_posix()}"],
-           cwd=kit, env=clean, check=True)
+    napi_exports = [f"/export:{symbol}" for symbol in napi_symbols()]
+    sp.run([tool, "-flavor", "gnu", selection, *args, *napi_exports, "-o", seed,
+            f"{TRACE}{trace.as_posix()}"], cwd=kit, env=clean, check=True)
     check_trace(trace, expected | {selection.resolve(strict=True)})
     check_napi_exports(xtask, seed)
     print(f"PASS GNU PE seed opened exactly {len(expected)} staged inputs plus its selection")
@@ -304,7 +320,9 @@ def package(record, scratch, selection, xtask, channel):
     system = Path(os.environ["SystemRoot"]) / "System32"
     if check_pe(readobj, seed, system) != {dll.lower() for dll in libraries}:
         raise ValueError("seed imports differ from the kit manifest")
-    build_wamr(kit, RUST_TARGET)
+    wamr_licenses = record / "wamr/licenses"
+    if wamr_licenses.is_dir():
+        shutil.copytree(wamr_licenses, kit / "licenses", dirs_exist_ok=True)
     notice.write(kit, ROOT, env, channel)
     finish(kit, modules, seed, "gnu-pe-ucrt", "lld", libraries, env=manifest_env)
 

@@ -13,7 +13,7 @@ import tomllib
 
 from manifest import finish
 from symbols import check_napi_exports, napi_symbols
-from wamr import build as build_wamr
+from wamr import build_static as build_static_wamr
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -66,7 +66,6 @@ def capture(args):
     if any("\n" in arg or "\r" in arg for arg in packed_args):
         raise ValueError("link kit arguments cannot contain newlines")
     (kit / "link.args").write_text("\n".join(packed_args) + "\n", encoding="utf-8", newline="\n")
-    build_wamr(kit, target)
     modules = tomllib.loads((ROOT / "capabilities.toml").read_text())["modules"]
     finish(kit, modules, probe, "darwin", "lld", libraries)
     shutil.copy2(probe, output)
@@ -132,6 +131,7 @@ def darwin_kit(argv, stage, kit, host, selection, target, xtask):
         if source.is_relative_to(sdk):
             raise ValueError(f"the link kit cannot distribute SDK object code: {source}")
 
+    wamr_archive = build_static_wamr(kit, target)
     probe = stage / "seed"
     seed_args = argv.copy()
     seed_args[output_index] = str(probe)
@@ -139,17 +139,19 @@ def darwin_kit(argv, stage, kit, host, selection, target, xtask):
         if path.exists() or (path.is_absolute() and (sdk / path.relative_to(path.anchor)).is_dir()):
             continue
         del seed_args[start:end]
-    run(host / "bin/lld", "-flavor", "darwin", selection, *seed_args,
+    run(host / "bin/lld", "-flavor", "darwin", selection, *seed_args, str(wamr_archive),
         env={"DYLD_LIBRARY_PATH": str(host / "lib")})
     interfaces = json.loads(sp.check_output(
         [xtask, "macho-imports", probe], env=without_capture(), text=True,
     ))
+    portable.append("inputs/libiwasm.a")
     portable.extend(darwin_interfaces(interfaces, target, kit))
 
+    napi_export_args = []
     for symbol in napi_symbols():
-        portable.extend(["-exported_symbol", f"_{symbol}"])
+        napi_export_args.extend(["-exported_symbol", f"_{symbol}"])
     detached = stage / "detached"
-    run(host / "bin/lld", "-flavor", "darwin", selection, *portable,
+    run(host / "bin/lld", "-flavor", "darwin", selection, *portable, *napi_export_args,
         "-adhoc_codesign", "-o", detached, cwd=kit,
         env={"DYLD_LIBRARY_PATH": str(host / "lib")})
     run("/usr/bin/codesign", "--verify", "--strict", detached)

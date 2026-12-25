@@ -109,6 +109,13 @@ deps = []
 globals = ["Intl"]
 analyzer_selected = true
 
+# Node-API native addon host bridge (`.node` shared libraries).
+[modules.napi]
+js_only = true
+builtins = []
+deps = []
+analyzer_selected = true
+
 [modules.os]
 builtins = ["os"]
 deps = ["process"]

@@ -591,7 +591,7 @@ fn module_provenance(
     let mut reasons = Vec::new();
     if analysis.global_modules.contains(module.name) {
         match module.name {
-            "ts_strip" | "wasm" | "encoding" => {
+            "ts_strip" | "wasm" | "encoding" | "napi" => {
                 reasons.push(format!("analyzer ({})", module.name));
                 reasons.extend(direct);
             }

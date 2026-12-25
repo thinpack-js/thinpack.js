@@ -3305,3 +3305,61 @@ fn review_regressions_prepare_stack_trace_ab_ctor_regexp_snapshot_and_frozen_imp
     core.evaluate_module("file:///app/frozen_meta.mjs")
         .expect("evaluate frozen import.meta module");
 }
+
+#[test]
+fn load_native_addon_throws_clear_error_without_napi_extension() {
+    let mut core = test_core(Extension::new("no-napi"));
+    let message = eval_text(
+        &mut core,
+        r#"
+        (() => {
+          try {
+            __thinpack.core.loadNativeAddon("/app/native.node", new Uint8Array([1, 2, 3]));
+            return "unexpected-success";
+          } catch (error) {
+            return String(error.message);
+          }
+        })()
+        "#,
+    );
+    assert!(
+        message.contains("/app/native.node"),
+        "missing filename: {message}"
+    );
+    assert!(
+        message.contains(
+            "native addons (.node) require the `napi` capability; re-pack with --with napi"
+        ),
+        "unexpected error message: {message}"
+    );
+}
+
+#[cfg(feature = "napi")]
+#[test]
+fn load_native_addon_uses_napi_bridge_only_after_napi_extension_is_registered() {
+    let mut core = test_core(crate::napi_extension());
+    let message = eval_text(
+        &mut core,
+        r#"
+        (() => {
+          if ("op_thinpack_napi_install" in __thinpack.ops) {
+            return "install-op-leaked";
+          }
+          try {
+            __thinpack.core.loadNativeAddon("/app/bad.node", new Uint8Array([0, 1, 2, 3]));
+            return "unexpected-success";
+          } catch (error) {
+            return String(error.message);
+          }
+        })()
+        "#,
+    );
+    assert!(
+        message.contains("/app/bad.node"),
+        "missing filename: {message}"
+    );
+    assert!(
+        !message.contains("require the `napi` capability"),
+        "expected napi loader to run instead of capability error: {message}"
+    );
+}

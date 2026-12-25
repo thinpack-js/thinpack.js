@@ -57,12 +57,16 @@ def check_pe(readobj, path, system, kit_dlls=()):
     return imports
 
 
-def check_napi_exports(readobj, path):
+def check_napi_exports(readobj, path, *, expect_napi):
     output = run(readobj, "--coff-exports", path)
-    names = set(re.findall(r"^\s*Name: (\S+)\s*$", output, re.M))
-    missing = set(napi_symbols()) - names
-    if missing:
-        raise ValueError(f"{path}: missing Node-API exports {sorted(missing)}")
+    names = {name for name in re.findall(r"^\s*Name: (\S+)\s*$", output, re.M)
+             if name.startswith(("napi_", "node_api_"))}
+    if expect_napi:
+        missing = set(napi_symbols()) - names
+        if missing:
+            raise ValueError(f"{path}: missing Node-API exports {sorted(missing)}")
+    elif names:
+        raise ValueError(f"{path}: unexpected Node-API exports without napi capability: {sorted(names)[:5]}")
 
 
 def capabilities(exe, env, cwd):
@@ -157,7 +161,7 @@ def accept_windows_examples(cli, mode, env, readobj, system, empty):
             required, {"inspector"},
         )
         imports = check_pe(readobj, runtime, system)
-        check_napi_exports(readobj, runtime)
+        check_napi_exports(readobj, runtime, expect_napi=False)
         artifact = standalone(artifact)
         output = run(artifact, env=env, cwd=empty)
         if not all(text in output for text in expected_output):
@@ -206,9 +210,10 @@ def accept(distribution, work, readobj, seed_size=None):
     source_kit = distribution / "link-kit"
     if (distribution / "thinpack-rt.exe").exists():
         raise ValueError("release distribution unexpectedly ships a sibling runtime")
-    # The DLL is loaded with LoadLibraryExW in a clean environment, so it may
-    # only depend on Windows system DLLs (not a winpthread/libgcc runtime DLL).
-    check_pe(readobj, source_kit / "lib/iwasm.dll", system)
+    if not (source_kit / "inputs/libiwasm.a").is_file():
+        raise ValueError("release kit is missing static inputs/libiwasm.a")
+    if (source_kit / "lib/iwasm.dll").exists():
+        raise ValueError("release kit unexpectedly ships dynamic lib/iwasm.dll alongside static libiwasm.a")
     manifest = json.loads((source_kit / "kit.json").read_text(encoding="utf-8"))
     expected = (3, "x86_64-pc-windows-gnullvm", "gnu-pe-ucrt", "quickjs", "lld")
     if tuple(manifest[key] for key in ("format", "target", "abi", "backend", "linker")) != expected:
@@ -264,11 +269,19 @@ def accept(distribution, work, readobj, seed_size=None):
     if not set(manifest["modules"]) >= capabilities(hello_runtime, env, hello):
         raise ValueError("selected hello runtime exceeds the kit capability manifest")
     hello_imports = check_pe(readobj, hello_runtime, system)
-    check_napi_exports(readobj, hello_runtime)
+    check_napi_exports(readobj, hello_runtime, expect_napi=False)
     hello_exe = standalone(hello_exe)
     greeting, microtask = run(hello_exe, env=env, cwd=empty).splitlines()
     if "answer: 42" not in greeting or microtask != "microtask completed":
         raise ValueError("hello failed to print the answer and drain its microtask")
+
+    napi_case = work / "napi case"
+    napi_case.mkdir()
+    napi_runtime, _ = pack_case(
+        cli, napi_case, env, "napi.cjs", "console.log('napi-ok');\n",
+        {"console", "napi"}, set(), ("--with", "napi"),
+    )
+    check_napi_exports(readobj, napi_runtime, expect_napi=True)
 
     wasm = work / "wasm case"
     wasm.mkdir()
@@ -302,7 +315,7 @@ def accept(distribution, work, readobj, seed_size=None):
     if not capabilities(app_runtime, env, app) <= set(manifest["modules"]):
         raise ValueError("selected app runtime exceeds the kit capability manifest")
     app_imports = check_pe(readobj, app_runtime, system)
-    check_napi_exports(readobj, app_runtime)
+    check_napi_exports(readobj, app_runtime, expect_napi=False)
     (app / "message.txt").unlink()
     (app / "asset.bin").unlink()
     app_exe = standalone(app_exe)
@@ -320,7 +333,7 @@ def accept(distribution, work, readobj, seed_size=None):
         raise ValueError("cold QuickJS warm-cache did not create bytecode cache files")
     warm_runtime = cached_runtime(app / "warm cache", capabilities(app_runtime, env, app),
                                   version, warm_env, empty, "warm-cache")
-    check_napi_exports(readobj, warm_runtime)
+    check_napi_exports(readobj, warm_runtime, expect_napi=False)
     warm_imports = check_pe(readobj, warm_runtime, system)
     if warm_imports != app_imports:
         raise ValueError("warm-cache linked different PE imports from pack")

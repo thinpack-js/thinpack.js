@@ -64,6 +64,8 @@ def reviewed_input(origin, source):
                 or (source.parent == Path("deps") and re.fullmatch(r"thinpack_rt-.+\.rcgu\.o", source.name))
                 or (source.parent.parent == Path("deps") and source.parent.name.startswith("rustc")
                     and match and match[1] in PROJECT_RLIBS))
+    if origin == "wamr":
+        return source == Path("libiwasm.a")
     # The capture driver already verifies the windows-rs path, archive type and SHA-256.
     return origin == "windows-rs"
 
@@ -122,9 +124,9 @@ licenses/cargo/rquickjs-sys-0.15.0/quickjs/LICENSE and the distribution's
 LICENSE for the built sources represented in the link inventory. libloading 0.8.9
 supplies dynamic library loading for Node-API addons and WebAssembly under ISC terms;
 see licenses/cargo. The bundled SQLite C amalgamation is in the public domain.
-lib/iwasm.dll is an unmodified WAMR 2.4.6 interpreter build with SIMDe 0.8.2; see
-licenses/wamr and licenses/simde. The DLL is embedded into packed executables that
-use WebAssembly and loaded from a per-user cache at runtime.
+inputs/libiwasm.a is a static WAMR 2.4.6 interpreter build (with Thinpack's
+memory/table patches) and SIMDe 0.8.2; see licenses/wamr and licenses/simde.
+Linker archive extraction links it only when WebAssembly is selected.
 
 Link input inventory (file hashes are in SHA256SUMS)
 """
