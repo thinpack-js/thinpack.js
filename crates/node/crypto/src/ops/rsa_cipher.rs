@@ -7,17 +7,14 @@
 
 use std::cmp::Ordering;
 
-use blake2::{Blake2b512, Blake2s256};
 use getrandom::SysRng;
-use md5::Md5;
 use rsa::hazmat::{rsa_decrypt_and_check, rsa_encrypt};
 use rsa::traits::PublicKeyParts as _;
-use rsa::{BoxedUint, Oaep, Pkcs1v15Encrypt, PrivateKey, PublicKey};
-use sha2::Sha224;
+use rsa::{BoxedUint, Pkcs1v15Encrypt, PrivateKey, PublicKey};
 use subtle::{Choice, ConditionallySelectable as _, ConstantTimeEq as _};
 use thinpack_ops::{JsErrorBox, op2};
 
-use super::{RingSha1, RingSha256, RingSha384, RingSha512, hash, keys};
+use super::{hash, keys};
 
 const RSA_PKCS1_PADDING: u32 = 1;
 const RSA_NO_PADDING: u32 = 3;
@@ -197,10 +194,11 @@ pub(super) fn mgf1_xor(output: &mut [u8], seed: &[u8], digest: &str) -> Result<(
     let mut input = Vec::with_capacity(seed.len() + 4);
     input.extend_from_slice(seed);
     input.resize(seed.len() + 4, 0);
+    let mut block = [0u8; 64];
     while offset < output.len() {
         input[seed.len()..].copy_from_slice(&counter.to_be_bytes());
-        let block = hash::hash(digest, &input)?;
-        let take = block.len().min(output.len() - offset);
+        let block_len = hash::hash_into(digest, &input, &mut block)?;
+        let take = block_len.min(output.len() - offset);
         for (byte, mask) in output[offset..offset + take].iter_mut().zip(&block[..take]) {
             *byte ^= mask;
         }
@@ -286,52 +284,7 @@ fn validate_digests(
     Ok((oaep, mgf1))
 }
 
-macro_rules! oaep_with_digest {
-    ($digest:expr, $label:expr, $run:expr) => {{
-        let label = (!$label.is_empty()).then(|| $label.to_vec().into_boxed_slice());
-        match $digest {
-            OaepDigest::Sha1 => {
-                let scheme =
-                    label.map_or_else(Oaep::<RingSha1>::new, Oaep::<RingSha1>::new_with_label);
-                $run(scheme)
-            }
-            OaepDigest::Sha224 => {
-                let scheme = label.map_or_else(Oaep::<Sha224>::new, Oaep::<Sha224>::new_with_label);
-                $run(scheme)
-            }
-            OaepDigest::Sha256 => {
-                let scheme =
-                    label.map_or_else(Oaep::<RingSha256>::new, Oaep::<RingSha256>::new_with_label);
-                $run(scheme)
-            }
-            OaepDigest::Sha384 => {
-                let scheme =
-                    label.map_or_else(Oaep::<RingSha384>::new, Oaep::<RingSha384>::new_with_label);
-                $run(scheme)
-            }
-            OaepDigest::Sha512 => {
-                let scheme =
-                    label.map_or_else(Oaep::<RingSha512>::new, Oaep::<RingSha512>::new_with_label);
-                $run(scheme)
-            }
-            OaepDigest::Md5 => {
-                let scheme = label.map_or_else(Oaep::<Md5>::new, Oaep::<Md5>::new_with_label);
-                $run(scheme)
-            }
-            OaepDigest::Blake2b512 => {
-                let scheme =
-                    label.map_or_else(Oaep::<Blake2b512>::new, Oaep::<Blake2b512>::new_with_label);
-                $run(scheme)
-            }
-            OaepDigest::Blake2s256 => {
-                let scheme =
-                    label.map_or_else(Oaep::<Blake2s256>::new, Oaep::<Blake2s256>::new_with_label);
-                $run(scheme)
-            }
-        }
-    }};
-}
-
+/// RFC 8017 §7.1.1 RSAES-OAEP-ENCRYPT for both same-digest and cross-MGF1 inputs.
 fn oaep_encrypt(
     key: &PublicKey,
     data: &[u8],
@@ -344,19 +297,14 @@ fn oaep_encrypt(
     if k < 2 * h_len + 2 || data.len() > k - 2 * h_len - 2 {
         return Err(data_too_large());
     }
-    if oaep_hash == mgf1_hash {
-        return oaep_with_digest!(oaep_hash, label, |scheme| {
-            key.encrypt(&mut SysRng, scheme, data)
-                .map_err(|_| data_too_large())
-        });
-    }
 
-    let label_hash = hash::hash(oaep_hash.name(), label)?;
+    let mut label_hash = [0u8; 64];
+    hash::hash_into(oaep_hash.name(), label, &mut label_hash)?;
     let mut encoded = vec![0u8; k];
     let (_, payload) = encoded.split_at_mut(1);
     let (seed, db) = payload.split_at_mut(h_len);
     super::fill_random(seed)?;
-    db[..h_len].copy_from_slice(&label_hash);
+    db[..h_len].copy_from_slice(&label_hash[..h_len]);
     let separator = db.len() - data.len() - 1;
     db[separator] = 1;
     db[separator + 1..].copy_from_slice(data);
@@ -401,8 +349,9 @@ fn oaep_decrypt(
     mgf1_xor(seed, db, mgf1_hash.name())?;
     mgf1_xor(db, seed, mgf1_hash.name())?;
 
-    let expected_hash = hash::hash(oaep_hash.name(), label)?;
-    let hash_ok = db[..h_len].ct_eq(&expected_hash);
+    let mut expected_hash = [0u8; 64];
+    hash::hash_into(oaep_hash.name(), label, &mut expected_hash)?;
+    let hash_ok = db[..h_len].ct_eq(&expected_hash[..h_len]);
     let mut looking_for_sep = Choice::from(1u8);
     let mut sep_index = 0u32;
     let mut bad_ps = Choice::from(0u8);
@@ -662,6 +611,54 @@ mod tests {
             assert!(
                 err.to_string().contains("ERR_OSSL_RSA_OAEP_DECODING_ERROR"),
                 "unexpected error: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn oaep_roundtrip_all_digests_labels_and_boundary_errors() {
+        let private = PrivateKey::new(&mut SysRng, 2048).expect("rsa keygen");
+        let public = PublicKey::from(&private);
+        let k = public.size();
+
+        for digest in [
+            OaepDigest::Sha1,
+            OaepDigest::Sha224,
+            OaepDigest::Sha256,
+            OaepDigest::Sha384,
+            OaepDigest::Sha512,
+            OaepDigest::Md5,
+            OaepDigest::Blake2b512,
+            OaepDigest::Blake2s256,
+        ] {
+            let max_len = k - 2 * digest.digest_len() - 2;
+            for (msg, label) in [
+                (&b""[..], &b""[..]),
+                (&b"oaep-vector"[..], &b"oaep-label"[..]),
+            ] {
+                let ct = oaep_encrypt(&public, msg, digest, digest, label).expect("encrypt");
+                let pt = oaep_decrypt(&private, &ct, digest, digest, label).expect("decrypt");
+                assert_eq!(pt, msg);
+                let wrong_label_err = oaep_decrypt(&private, &ct, digest, digest, b"wrong")
+                    .expect_err("wrong label must fail");
+                assert!(
+                    wrong_label_err
+                        .to_string()
+                        .contains("ERR_OSSL_RSA_OAEP_DECODING_ERROR")
+                );
+            }
+            let max_msg = vec![0x5au8; max_len];
+            let ct = oaep_encrypt(&public, &max_msg, digest, digest, b"").expect("max encrypt");
+            assert_eq!(
+                oaep_decrypt(&private, &ct, digest, digest, b"").expect("max decrypt"),
+                max_msg
+            );
+            let oversize = vec![0x5au8; max_len + 1];
+            let err = oaep_encrypt(&public, &oversize, digest, digest, b"")
+                .expect_err("oversize must fail");
+            assert!(
+                err.to_string()
+                    .contains("ERR_OSSL_RSA_DATA_TOO_LARGE_FOR_KEY_SIZE")
             );
         }
     }

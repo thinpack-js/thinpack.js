@@ -10,7 +10,9 @@
 
 use std::fmt::Display;
 
-use thinpack_ops::serde::{Deserialize, Serialize};
+use der::asn1::ObjectIdentifier;
+use thinpack_ops::serde::ser::SerializeStruct as _;
+use thinpack_ops::serde::{Deserialize, Serialize, Serializer};
 use thinpack_ops::{JsBuffer, JsErrorBox, op2};
 
 use super::{ShaDigest, blocking, invalid_digest};
@@ -21,10 +23,36 @@ mod okp;
 mod pem;
 mod rsa;
 
-pub(super) use rsa::PssRestrictions;
+pub(super) use rsa::{PssRestrictions, parse_pss_restrictions};
 
+/// Flat wire representation for `op_crypto_generate_key_pair*` to avoid serde's
+/// internally-tagged `Content` buffering deserializer.
 #[derive(Deserialize)]
-#[serde(crate = "thinpack_ops::serde", tag = "type", rename_all = "kebab-case")]
+#[serde(crate = "thinpack_ops::serde", rename_all = "camelCase")]
+struct KeyGenerationInput {
+    r#type: String,
+    #[serde(default)]
+    bits: Option<u32>,
+    #[serde(default)]
+    exponent: Option<u32>,
+    #[serde(default)]
+    hash_algorithm: Option<String>,
+    #[serde(default)]
+    mgf1_hash_algorithm: Option<String>,
+    #[serde(default)]
+    salt_length: Option<u32>,
+    #[serde(default)]
+    curve: Option<String>,
+    #[serde(default)]
+    explicit: Option<bool>,
+    #[serde(default)]
+    group: Option<String>,
+    #[serde(default)]
+    prime: Option<Vec<u8>>,
+    #[serde(default)]
+    generator: Option<u32>,
+}
+
 enum KeyGeneration {
     Rsa {
         bits: u32,
@@ -33,11 +61,8 @@ enum KeyGeneration {
     RsaPss {
         bits: u32,
         exponent: u32,
-        #[serde(default, rename = "hashAlgorithm")]
         hash_algorithm: Option<String>,
-        #[serde(default, rename = "mgf1HashAlgorithm")]
         mgf1_hash_algorithm: Option<String>,
-        #[serde(default, rename = "saltLength")]
         salt_length: Option<u32>,
     },
     Dsa {
@@ -59,6 +84,45 @@ enum KeyGeneration {
     },
 }
 
+impl TryFrom<KeyGenerationInput> for KeyGeneration {
+    type Error = JsErrorBox;
+
+    fn try_from(input: KeyGenerationInput) -> Result<Self, Self::Error> {
+        let missing = |field: &str| JsErrorBox::type_error(format!("missing field `{field}`"));
+        match input.r#type.as_str() {
+            "rsa" => Ok(Self::Rsa {
+                bits: input.bits.ok_or_else(|| missing("bits"))?,
+                exponent: input.exponent.ok_or_else(|| missing("exponent"))?,
+            }),
+            "rsa-pss" => Ok(Self::RsaPss {
+                bits: input.bits.ok_or_else(|| missing("bits"))?,
+                exponent: input.exponent.ok_or_else(|| missing("exponent"))?,
+                hash_algorithm: input.hash_algorithm,
+                mgf1_hash_algorithm: input.mgf1_hash_algorithm,
+                salt_length: input.salt_length,
+            }),
+            "dsa" => Ok(Self::Dsa {
+                bits: input.bits.ok_or_else(|| missing("bits"))?,
+            }),
+            "ec" => Ok(Self::Ec {
+                curve: input.curve.ok_or_else(|| missing("curve"))?,
+                explicit: input.explicit.ok_or_else(|| missing("explicit"))?,
+            }),
+            "ed25519" => Ok(Self::Ed25519),
+            "ed448" => Ok(Self::Ed448),
+            "x25519" => Ok(Self::X25519),
+            "x448" => Ok(Self::X448),
+            "dh" => Ok(Self::Dh {
+                group: input.group,
+                bits: input.bits,
+                prime: input.prime,
+                generator: input.generator.ok_or_else(|| missing("generator"))?,
+            }),
+            other => Err(JsErrorBox::type_error(format!("unknown variant `{other}`"))),
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 enum KeyKind {
     Rsa,
@@ -77,6 +141,20 @@ impl KeyKind {
             Self::Ed25519 => "ed25519",
             Self::X25519 => "x25519",
         }
+    }
+
+    fn from_algorithm_oid(oid: &ObjectIdentifier) -> Option<Self> {
+        const TABLE: &[(ObjectIdentifier, KeyKind)] = &[
+            (rsa::RSA_ENCRYPTION, KeyKind::Rsa),
+            (rsa::RSA_PSS, KeyKind::RsaPss),
+            (ec::ALGORITHM_OID, KeyKind::Ec),
+            (okp::ED25519, KeyKind::Ed25519),
+            (okp::X25519, KeyKind::X25519),
+        ];
+        let target = oid.as_bytes();
+        TABLE
+            .iter()
+            .find_map(|(candidate, kind)| (candidate.as_bytes() == target).then_some(*kind))
     }
 }
 
@@ -167,29 +245,46 @@ impl PublicKey {
     }
 }
 
-#[derive(Serialize)]
-#[serde(crate = "thinpack_ops::serde", rename_all = "camelCase")]
 struct KeyData {
     der: JsBuffer,
     kind: &'static str,
-    #[serde(flatten)]
     details: KeyDetails,
 }
 
-#[derive(Serialize, Default)]
-#[serde(crate = "thinpack_ops::serde", rename_all = "camelCase")]
+impl Serialize for KeyData {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut state = serializer.serialize_struct("KeyData", 8)?;
+        state.serialize_field("der", &self.der)?;
+        state.serialize_field("kind", self.kind)?;
+        if let Some(value) = self.details.named_curve {
+            state.serialize_field("namedCurve", value)?;
+        }
+        if let Some(value) = self.details.modulus_length {
+            state.serialize_field("modulusLength", &value)?;
+        }
+        if let Some(value) = &self.details.public_exponent {
+            state.serialize_field("publicExponent", value)?;
+        }
+        if let Some(value) = self.details.hash_algorithm {
+            state.serialize_field("hashAlgorithm", value)?;
+        }
+        if let Some(value) = self.details.mgf1_hash_algorithm {
+            state.serialize_field("mgf1HashAlgorithm", value)?;
+        }
+        if let Some(value) = self.details.salt_length {
+            state.serialize_field("saltLength", &value)?;
+        }
+        state.end()
+    }
+}
+
+#[derive(Default)]
 struct KeyDetails {
-    #[serde(skip_serializing_if = "Option::is_none")]
     named_curve: Option<&'static str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     modulus_length: Option<u32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     public_exponent: Option<JsBuffer>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     hash_algorithm: Option<&'static str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     mgf1_hash_algorithm: Option<&'static str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     salt_length: Option<u32>,
 }
 
@@ -336,31 +431,32 @@ fn generate_key_pair(generation: KeyGeneration) -> Result<KeyPair, JsErrorBox> {
 #[op2]
 #[serde]
 pub(super) fn op_crypto_generate_key_pair(
-    #[serde] generation: KeyGeneration,
+    #[serde] generation: KeyGenerationInput,
 ) -> Result<KeyPair, JsErrorBox> {
-    generate_key_pair(generation)
+    generate_key_pair(KeyGeneration::try_from(generation)?)
 }
 
 #[op2(async(lazy))]
 #[serde]
 pub(super) async fn op_crypto_generate_key_pair_async(
-    #[serde] generation: KeyGeneration,
+    #[serde] generation: KeyGenerationInput,
 ) -> Result<KeyPair, JsErrorBox> {
+    let generation = KeyGeneration::try_from(generation)?;
     blocking(move || generate_key_pair(generation)).await
 }
 
 fn parse_private_pkcs8(der: &[u8]) -> Result<PrivateKey, JsErrorBox> {
     let info = pkcs8::PrivateKeyInfoRef::try_from(der).map_err(invalid_key)?;
-    match info.algorithm.oid {
-        rsa::RSA_ENCRYPTION => rsa::parse_pkcs8_info(&info, false).map(PrivateKey::Rsa),
-        rsa::RSA_PSS => rsa::parse_pkcs8_info(&info, true).map(PrivateKey::Rsa),
-        ec::ALGORITHM_OID => {
+    match KeyKind::from_algorithm_oid(&info.algorithm.oid) {
+        Some(KeyKind::Rsa) => rsa::parse_pkcs8_info(&info, false).map(PrivateKey::Rsa),
+        Some(KeyKind::RsaPss) => rsa::parse_pkcs8_info(&info, true).map(PrivateKey::Rsa),
+        Some(KeyKind::Ec) => {
             let (key, explicit) = ec::parse_pkcs8_info(info)?;
             Ok(PrivateKey::Ec { key, explicit })
         }
-        okp::ED25519 => okp::ed25519_parse_private_info(&info).map(PrivateKey::Ed25519),
-        okp::X25519 => okp::x25519_parse_private_info(&info).map(PrivateKey::X25519),
-        _ => Err(invalid_key("unsupported private key")),
+        Some(KeyKind::Ed25519) => okp::ed25519_parse_private_info(&info).map(PrivateKey::Ed25519),
+        Some(KeyKind::X25519) => okp::x25519_parse_private_info(&info).map(PrivateKey::X25519),
+        None => Err(invalid_key("unsupported private key")),
     }
 }
 
@@ -431,16 +527,16 @@ fn read_private(
 
 fn parse_public_spki(der: &[u8]) -> Result<PublicKey, JsErrorBox> {
     let info = spki::SubjectPublicKeyInfoRef::try_from(der).map_err(invalid_key)?;
-    match info.algorithm.oid {
-        rsa::RSA_ENCRYPTION => rsa::parse_spki_info(&info, false).map(PublicKey::Rsa),
-        rsa::RSA_PSS => rsa::parse_spki_info(&info, true).map(PublicKey::Rsa),
-        ec::ALGORITHM_OID => {
+    match KeyKind::from_algorithm_oid(&info.algorithm.oid) {
+        Some(KeyKind::Rsa) => rsa::parse_spki_info(&info, false).map(PublicKey::Rsa),
+        Some(KeyKind::RsaPss) => rsa::parse_spki_info(&info, true).map(PublicKey::Rsa),
+        Some(KeyKind::Ec) => {
             let (key, explicit) = ec::parse_spki_info(&info)?;
             Ok(PublicKey::Ec { key, explicit })
         }
-        okp::ED25519 => okp::ed25519_parse_public_info(&info).map(PublicKey::Ed25519),
-        okp::X25519 => okp::x25519_parse_public_info(&info).map(PublicKey::X25519),
-        _ => Err(invalid_key("unsupported public key")),
+        Some(KeyKind::Ed25519) => okp::ed25519_parse_public_info(&info).map(PublicKey::Ed25519),
+        Some(KeyKind::X25519) => okp::x25519_parse_public_info(&info).map(PublicKey::X25519),
+        None => Err(invalid_key("unsupported public key")),
     }
 }
 
@@ -600,11 +696,15 @@ fn import_key(
 
 #[op2]
 #[serde]
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "#[op2] #[serde] parameters are owned"
+)]
 pub(super) fn op_crypto_import_jwk(
     #[string] kind: &str,
     #[serde] jwk: jwk::Jwk,
 ) -> Result<KeyData, JsErrorBox> {
-    jwk::import(jwk, kind == "private")
+    jwk::import(&jwk, kind == "private")
 }
 
 #[op2(async(lazy))]
@@ -612,7 +712,7 @@ pub(super) fn op_crypto_import_jwk(
 pub(super) async fn op_crypto_import_jwk_async(
     #[serde] jwk: jwk::Jwk,
 ) -> Result<KeyData, JsErrorBox> {
-    blocking(move || jwk::import(jwk, false)).await
+    blocking(move || jwk::import(&jwk, false)).await
 }
 
 #[op2]
@@ -632,32 +732,32 @@ pub(super) fn op_crypto_export_jwk(
 /// so PKCS#8 export can skip decoding and re-encoding key material (notably RSA CRT precompute).
 fn is_canonical_private_pkcs8(der: &[u8]) -> Result<bool, JsErrorBox> {
     let info = pkcs8::PrivateKeyInfoRef::try_from(der).map_err(invalid_key)?;
-    match info.algorithm.oid {
-        rsa::RSA_ENCRYPTION | rsa::RSA_PSS => Ok(true),
-        okp::ED25519 | okp::X25519 => {
+    match KeyKind::from_algorithm_oid(&info.algorithm.oid) {
+        Some(KeyKind::Rsa | KeyKind::RsaPss) => Ok(true),
+        Some(KeyKind::Ed25519 | KeyKind::X25519) => {
             if info.algorithm.parameters.is_some() {
                 Err(invalid_key("unsupported private key"))
             } else {
                 Ok(true)
             }
         }
-        ec::ALGORITHM_OID => {
+        Some(KeyKind::Ec) => {
             ec::parse_algorithm_parameters(info.algorithm.parameters)?;
             Ok(true)
         }
-        _ => Err(invalid_key("unsupported private key")),
+        None => Err(invalid_key("unsupported private key")),
     }
 }
 
 fn is_canonical_public_spki(der: &[u8]) -> Result<bool, JsErrorBox> {
     let info = spki::SubjectPublicKeyInfoRef::try_from(der).map_err(invalid_key)?;
-    match info.algorithm.oid {
-        rsa::RSA_ENCRYPTION | rsa::RSA_PSS | okp::ED25519 | okp::X25519 => Ok(true),
-        ec::ALGORITHM_OID => {
+    match KeyKind::from_algorithm_oid(&info.algorithm.oid) {
+        Some(KeyKind::Rsa | KeyKind::RsaPss | KeyKind::Ed25519 | KeyKind::X25519) => Ok(true),
+        Some(KeyKind::Ec) => {
             ec::parse_algorithm_parameters(info.algorithm.parameters)?;
             Ok(true)
         }
-        _ => Err(invalid_key("unsupported public key")),
+        None => Err(invalid_key("unsupported public key")),
     }
 }
 
@@ -768,17 +868,17 @@ fn export_public(key: &PublicKey, format: &str, encoding: &str) -> Result<Vec<u8
 /// EC parameters) are rewritten to the equivalent canonical form before signing.
 pub(super) fn normalize_private_key_der(der: &[u8]) -> Result<Option<Vec<u8>>, JsErrorBox> {
     let info = pkcs8::PrivateKeyInfoRef::try_from(der).map_err(invalid_key)?;
-    match info.algorithm.oid {
-        rsa::RSA_PSS => rsa::ring_pkcs8_der(&info).map(Some),
-        ec::ALGORITHM_OID => {
-            let (_, explicit) = ec::parse_algorithm_parameters(info.algorithm.parameters)?;
-            if !explicit {
-                return Ok(None);
-            }
-            let (key, _) = ec::parse_pkcs8_info(info)?;
-            ec::pkcs8_der(&key, false).map(Some)
+    if info.algorithm.oid == rsa::RSA_PSS {
+        rsa::ring_pkcs8_der(&info).map(Some)
+    } else if info.algorithm.oid == ec::ALGORITHM_OID {
+        let (_, explicit) = ec::parse_algorithm_parameters(info.algorithm.parameters)?;
+        if !explicit {
+            return Ok(None);
         }
-        _ => Ok(None),
+        let (key, _) = ec::parse_pkcs8_info(info)?;
+        ec::pkcs8_der(&key, false).map(Some)
+    } else {
+        Ok(None)
     }
 }
 
@@ -907,11 +1007,11 @@ mod tests {
             // JWK roundtrip (uses base64ct + zero-clone coordinates)
             let priv_jwk = jwk::export_private(&parse_private_pkcs8(priv_der).expect("parse priv"))
                 .expect("export priv jwk");
-            let imported_priv = jwk::import(priv_jwk, true).expect("import priv jwk");
+            let imported_priv = jwk::import(&priv_jwk, true).expect("import priv jwk");
             assert_eq!(imported_priv.der.as_ref(), priv_der);
 
             let pub_jwk = jwk::export_public(&parse_public_spki(pub_der).expect("parse pub"));
-            let imported_pub = jwk::import(pub_jwk, false).expect("import pub jwk");
+            let imported_pub = jwk::import(&pub_jwk, false).expect("import pub jwk");
             assert_eq!(imported_pub.der.as_ref(), pub_der);
         }
     }

@@ -172,15 +172,18 @@ const fn digest_oid(digest: ShaDigest) -> ObjectIdentifier {
     }
 }
 
-const fn digest_from_oid(oid: ObjectIdentifier) -> Option<ShaDigest> {
-    match oid {
-        OID_SHA1 => Some(ShaDigest::Sha1),
-        OID_SHA224 => Some(ShaDigest::Sha224),
-        OID_SHA256 => Some(ShaDigest::Sha256),
-        OID_SHA384 => Some(ShaDigest::Sha384),
-        OID_SHA512 => Some(ShaDigest::Sha512),
-        _ => None,
-    }
+fn digest_from_oid(oid: ObjectIdentifier) -> Option<ShaDigest> {
+    const TABLE: &[(ObjectIdentifier, ShaDigest)] = &[
+        (OID_SHA1, ShaDigest::Sha1),
+        (OID_SHA224, ShaDigest::Sha224),
+        (OID_SHA256, ShaDigest::Sha256),
+        (OID_SHA384, ShaDigest::Sha384),
+        (OID_SHA512, ShaDigest::Sha512),
+    ];
+    let target = oid.as_bytes();
+    TABLE
+        .iter()
+        .find_map(|(candidate, digest)| (candidate.as_bytes() == target).then_some(*digest))
 }
 
 fn encode_pss_params(
@@ -277,7 +280,7 @@ fn pss_parameters(parameters: Option<AnyRef<'_>>) -> Result<Vec<u8>, JsErrorBox>
     }
 }
 
-pub(super) fn parse_pss_restrictions(parameters: &[u8]) -> Option<PssRestrictions> {
+pub(in crate::ops) fn parse_pss_restrictions(parameters: &[u8]) -> Option<PssRestrictions> {
     let params = RsaPssParamsAsn1::from_der(parameters).ok()?;
     let hash = digest_from_oid(params.hash.oid);
     let mgf1_hash = (params.mask_gen.oid == OID_MGF1)

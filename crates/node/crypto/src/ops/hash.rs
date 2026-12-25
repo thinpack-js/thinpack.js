@@ -45,21 +45,38 @@ const fn parse_sha(name: &str) -> Option<ShaDigest> {
     }
 }
 
-pub(super) fn hash(name: &str, data: &[u8]) -> Result<Vec<u8>, JsErrorBox> {
+pub(super) fn hash_into(name: &str, data: &[u8], out: &mut [u8; 64]) -> Result<usize, JsErrorBox> {
     if name.eq_ignore_ascii_case("md5") {
-        return Ok(Md5::digest(data).to_vec());
+        let bytes = Md5::digest(data);
+        out[..bytes.len()].copy_from_slice(&bytes);
+        return Ok(bytes.len());
     }
     if is_blake2b512(name) {
-        return Ok(Blake2b512::digest(data).to_vec());
+        let bytes = Blake2b512::digest(data);
+        out[..bytes.len()].copy_from_slice(&bytes);
+        return Ok(bytes.len());
     }
     if is_blake2s256(name) {
-        return Ok(Blake2s256::digest(data).to_vec());
+        let bytes = Blake2s256::digest(data);
+        out[..bytes.len()].copy_from_slice(&bytes);
+        return Ok(bytes.len());
     }
     let sha = parse_sha(name).ok_or_else(|| invalid_digest(name))?;
     let Some(algorithm) = digest_algorithm(sha) else {
-        return Ok(Sha224::digest(data).to_vec());
+        let bytes = Sha224::digest(data);
+        out[..bytes.len()].copy_from_slice(&bytes);
+        return Ok(bytes.len());
     };
-    Ok(digest::digest(algorithm, data).as_ref().to_vec())
+    let digest = digest::digest(algorithm, data);
+    let slice = digest.as_ref();
+    out[..slice.len()].copy_from_slice(slice);
+    Ok(slice.len())
+}
+
+pub(super) fn hash(name: &str, data: &[u8]) -> Result<Vec<u8>, JsErrorBox> {
+    let mut out = [0u8; 64];
+    let len = hash_into(name, data, &mut out)?;
+    Ok(out[..len].to_vec())
 }
 
 fn new_simple_hmac<D>(key: &[u8]) -> SimpleHmac<D>

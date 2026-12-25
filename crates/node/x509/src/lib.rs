@@ -9,7 +9,7 @@ use std::fmt::{self, Write as _};
 use std::net::IpAddr;
 
 use der::asn1::{Any, ObjectIdentifier, Uint};
-use der::{Decode as _, Encode as _, Sequence, Tag, Tagged as _};
+use der::{Decode as _, Encode as _, Header, Reader as _, Sequence, SliceReader, Tag, Tagged as _};
 use ring::digest::{Algorithm, SHA1_FOR_LEGACY_USE_ONLY, SHA256, SHA512, digest};
 use thinpack_ops::JsBuffer;
 use thinpack_ops::serde::{Deserialize, Serialize, Serializer};
@@ -319,32 +319,65 @@ fn attribute_value_to_string(value: &Any) -> Option<String> {
     }
 }
 
-const fn attribute_short_name(oid: &ObjectIdentifier) -> Option<&'static str> {
-    match *oid {
-        OID_C => Some("C"),
-        OID_ST => Some("ST"),
-        OID_L => Some("L"),
-        OID_O => Some("O"),
-        OID_OU => Some("OU"),
-        OID_CN => Some("CN"),
-        OID_EMAIL_ADDRESS => Some("emailAddress"),
-        OID_SERIAL_NUMBER => Some("serialNumber"),
-        OID_STREET => Some("street"),
-        OID_TITLE => Some("title"),
-        OID_SN => Some("SN"),
-        OID_GN => Some("GN"),
-        OID_INITIALS => Some("initials"),
-        OID_PSEUDONYM => Some("pseudonym"),
-        OID_DN_QUALIFIER => Some("dnQualifier"),
-        OID_DESCRIPTION => Some("description"),
-        OID_BUSINESS_CATEGORY => Some("businessCategory"),
-        OID_POSTAL_CODE => Some("postalCode"),
-        OID_NAME => Some("name"),
-        OID_ORG_IDENTIFIER => Some("organizationIdentifier"),
-        OID_DC => Some("DC"),
-        OID_UID => Some("UID"),
-        _ => None,
-    }
+const ATTRIBUTE_SHORT_NAMES: &[(ObjectIdentifier, &str)] = &[
+    (OID_C, "C"),
+    (OID_ST, "ST"),
+    (OID_L, "L"),
+    (OID_O, "O"),
+    (OID_OU, "OU"),
+    (OID_CN, "CN"),
+    (OID_EMAIL_ADDRESS, "emailAddress"),
+    (OID_SERIAL_NUMBER, "serialNumber"),
+    (OID_STREET, "street"),
+    (OID_TITLE, "title"),
+    (OID_SN, "SN"),
+    (OID_GN, "GN"),
+    (OID_INITIALS, "initials"),
+    (OID_PSEUDONYM, "pseudonym"),
+    (OID_DN_QUALIFIER, "dnQualifier"),
+    (OID_DESCRIPTION, "description"),
+    (OID_BUSINESS_CATEGORY, "businessCategory"),
+    (OID_POSTAL_CODE, "postalCode"),
+    (OID_NAME, "name"),
+    (OID_ORG_IDENTIFIER, "organizationIdentifier"),
+    (OID_DC, "DC"),
+    (OID_UID, "UID"),
+];
+
+const SIGNATURE_ALGORITHMS: &[(ObjectIdentifier, &str)] = &[
+    (OID_MD5_WITH_RSA, "md5WithRSAEncryption"),
+    (OID_SHA1_WITH_RSA, "sha1WithRSAEncryption"),
+    (OID_SHA256_WITH_RSA, "sha256WithRSAEncryption"),
+    (OID_SHA384_WITH_RSA, "sha384WithRSAEncryption"),
+    (OID_SHA512_WITH_RSA, "sha512WithRSAEncryption"),
+    (OID_RSASSA_PSS, "rsassaPss"),
+    (OID_ECDSA_SHA1, "ecdsa-with-SHA1"),
+    (OID_ECDSA_SHA256, "ecdsa-with-SHA256"),
+    (OID_ECDSA_SHA384, "ecdsa-with-SHA384"),
+    (OID_ECDSA_SHA512, "ecdsa-with-SHA512"),
+    (OID_ED25519, "ED25519"),
+    (OID_ED448, "ED448"),
+];
+
+const EC_CURVES: &[(ObjectIdentifier, &str, &str, u32)] = &[
+    (OID_SECP224R1, "secp224r1", "P-224", 224),
+    (OID_PRIME256V1, "prime256v1", "P-256", 256),
+    (OID_SECP384R1, "secp384r1", "P-384", 384),
+    (OID_SECP521R1, "secp521r1", "P-521", 521),
+];
+
+fn lookup_oid_name(
+    oid: &ObjectIdentifier,
+    table: &[(ObjectIdentifier, &'static str)],
+) -> Option<&'static str> {
+    let target = oid.as_bytes();
+    table
+        .iter()
+        .find_map(|(candidate, name)| (candidate.as_bytes() == target).then_some(*name))
+}
+
+fn attribute_short_name(oid: &ObjectIdentifier) -> Option<&'static str> {
+    lookup_oid_name(oid, ATTRIBUTE_SHORT_NAMES)
 }
 
 fn push_attribute_name(output: &mut String, oid: &ObjectIdentifier) {
@@ -403,17 +436,22 @@ fn parse_name(name: &x509_cert::name::Name) -> NameInfo {
                 }
                 rdn_started = true;
             }
-            push_attribute_name(&mut text, &attribute.oid);
+            let short = attribute_short_name(&attribute.oid);
+            if let Some(short) = short {
+                text.push_str(short);
+            } else {
+                let _ = write!(text, "{}", attribute.oid);
+            }
             text.push('=');
             push_escaped_dn_value(&mut text, &value);
-            match attribute.oid {
-                OID_C => legacy.c.push(value),
-                OID_ST => legacy.st.push(value),
-                OID_L => legacy.l.push(value),
-                OID_O => legacy.o.push(value),
-                OID_OU => legacy.ou.push(value),
-                OID_CN => legacy.cn.push(value),
-                OID_EMAIL_ADDRESS => legacy.email_address.push(value),
+            match short {
+                Some("C") => legacy.c.push(value),
+                Some("ST") => legacy.st.push(value),
+                Some("L") => legacy.l.push(value),
+                Some("O") => legacy.o.push(value),
+                Some("OU") => legacy.ou.push(value),
+                Some("CN") => legacy.cn.push(value),
+                Some("emailAddress") => legacy.email_address.push(value),
                 _ => {}
             }
         }
@@ -588,10 +626,12 @@ fn parse_info_access(certificate: &Certificate) -> InfoAccess {
     let mut entries = Vec::new();
     let mut grouped: Vec<(String, Vec<String>)> = Vec::new();
     for description in &access.0 {
-        let method = match description.access_method {
-            OID_AD_OCSP => "OCSP - URI",
-            OID_AD_CA_ISSUERS => "CA Issuers - URI",
-            _ => continue,
+        let method = if description.access_method == OID_AD_OCSP {
+            "OCSP - URI"
+        } else if description.access_method == OID_AD_CA_ISSUERS {
+            "CA Issuers - URI"
+        } else {
+            continue;
         };
         let GeneralName::UniformResourceIdentifier(uri) = &description.access_location else {
             continue;
@@ -621,22 +661,8 @@ fn parse_info_access(certificate: &Certificate) -> InfoAccess {
     }
 }
 
-const fn signature_algorithm_name(oid: &ObjectIdentifier) -> Option<&'static str> {
-    match *oid {
-        OID_MD5_WITH_RSA => Some("md5WithRSAEncryption"),
-        OID_SHA1_WITH_RSA => Some("sha1WithRSAEncryption"),
-        OID_SHA256_WITH_RSA => Some("sha256WithRSAEncryption"),
-        OID_SHA384_WITH_RSA => Some("sha384WithRSAEncryption"),
-        OID_SHA512_WITH_RSA => Some("sha512WithRSAEncryption"),
-        OID_RSASSA_PSS => Some("rsassaPss"),
-        OID_ECDSA_SHA1 => Some("ecdsa-with-SHA1"),
-        OID_ECDSA_SHA256 => Some("ecdsa-with-SHA256"),
-        OID_ECDSA_SHA384 => Some("ecdsa-with-SHA384"),
-        OID_ECDSA_SHA512 => Some("ecdsa-with-SHA512"),
-        OID_ED25519 => Some("ED25519"),
-        OID_ED448 => Some("ED448"),
-        _ => None,
-    }
+fn signature_algorithm_name(oid: &ObjectIdentifier) -> Option<&'static str> {
+    lookup_oid_name(oid, SIGNATURE_ALGORITHMS)
 }
 
 #[derive(Default)]
@@ -652,75 +678,58 @@ struct KeyInfo {
 // Adapted from Deno `x509.rs::extract_key_info`: RSA exposes the full SPKI DER
 // plus modulus/exponent; EC exposes the raw point, curve names and bit size.
 fn extract_key_info(spki: &x509_cert::spki::SubjectPublicKeyInfoOwned, spki_der: &[u8]) -> KeyInfo {
-    match spki.algorithm.oid {
-        OID_RSA_ENCRYPTION | OID_RSASSA_PSS => {
-            let Ok(key) = RsaPublicKey::from_der(spki.subject_public_key.raw_bytes()) else {
-                return KeyInfo::default();
-            };
-            let modulus_bytes = key.modulus.as_bytes();
-            let bits = u32::try_from(modulus_bytes.len() * 8).ok();
-            let exponent_bytes = key.public_exponent.as_bytes();
-            let mut exp_hex = String::with_capacity(exponent_bytes.len() * 2);
-            for byte in exponent_bytes {
-                let _ = write!(exp_hex, "{byte:02x}");
-            }
-            let exp_trimmed = exp_hex.trim_start_matches('0');
-            let exponent = format!(
-                "0x{}",
-                if exp_trimmed.is_empty() {
-                    "0"
-                } else {
-                    exp_trimmed
-                }
-            );
-            KeyInfo {
-                bits,
-                exponent: Some(exponent),
-                modulus: Some(format_hex(modulus_bytes)),
-                pubkey: Some(spki_der.to_vec()),
-                asn1_curve: None,
-                nist_curve: None,
-            }
+    if spki.algorithm.oid == OID_RSA_ENCRYPTION || spki.algorithm.oid == OID_RSASSA_PSS {
+        let Ok(key) = RsaPublicKey::from_der(spki.subject_public_key.raw_bytes()) else {
+            return KeyInfo::default();
+        };
+        let modulus_bytes = key.modulus.as_bytes();
+        let bits = u32::try_from(modulus_bytes.len() * 8).ok();
+        let exponent_bytes = key.public_exponent.as_bytes();
+        let mut exp_hex = String::with_capacity(exponent_bytes.len() * 2);
+        for byte in exponent_bytes {
+            let _ = write!(exp_hex, "{byte:02x}");
         }
-        OID_EC_PUBLIC_KEY => {
-            let mut info = KeyInfo {
-                pubkey: Some(spki.subject_public_key.raw_bytes().to_vec()),
-                ..KeyInfo::default()
-            };
-            let Some(parameters) = &spki.algorithm.parameters else {
-                return info;
-            };
-            let Ok(oid) = parameters.decode_as::<ObjectIdentifier>() else {
-                return info;
-            };
-            match oid {
-                OID_SECP224R1 => {
-                    info.asn1_curve = Some("secp224r1".to_owned());
-                    info.nist_curve = Some("P-224".to_owned());
-                    info.bits = Some(224);
-                }
-                OID_PRIME256V1 => {
-                    info.asn1_curve = Some("prime256v1".to_owned());
-                    info.nist_curve = Some("P-256".to_owned());
-                    info.bits = Some(256);
-                }
-                OID_SECP384R1 => {
-                    info.asn1_curve = Some("secp384r1".to_owned());
-                    info.nist_curve = Some("P-384".to_owned());
-                    info.bits = Some(384);
-                }
-                OID_SECP521R1 => {
-                    info.asn1_curve = Some("secp521r1".to_owned());
-                    info.nist_curve = Some("P-521".to_owned());
-                    info.bits = Some(521);
-                }
-                other => {
-                    info.asn1_curve = Some(other.to_string());
-                }
+        let exp_trimmed = exp_hex.trim_start_matches('0');
+        let exponent = format!(
+            "0x{}",
+            if exp_trimmed.is_empty() {
+                "0"
+            } else {
+                exp_trimmed
             }
-            info
+        );
+        KeyInfo {
+            bits,
+            exponent: Some(exponent),
+            modulus: Some(format_hex(modulus_bytes)),
+            pubkey: Some(spki_der.to_vec()),
+            asn1_curve: None,
+            nist_curve: None,
         }
-        _ => KeyInfo::default(),
+    } else if spki.algorithm.oid == OID_EC_PUBLIC_KEY {
+        let mut info = KeyInfo {
+            pubkey: Some(spki.subject_public_key.raw_bytes().to_vec()),
+            ..KeyInfo::default()
+        };
+        let Some(parameters) = &spki.algorithm.parameters else {
+            return info;
+        };
+        let Ok(oid) = parameters.decode_as::<ObjectIdentifier>() else {
+            return info;
+        };
+        if let Some((_, asn1_curve, nist_curve, bits)) = EC_CURVES
+            .iter()
+            .find(|(candidate, ..)| candidate.as_bytes() == oid.as_bytes())
+        {
+            info.asn1_curve = Some((*asn1_curve).to_owned());
+            info.nist_curve = Some((*nist_curve).to_owned());
+            info.bits = Some(*bits);
+        } else {
+            info.asn1_curve = Some(oid.to_string());
+        }
+        info
+    } else {
+        KeyInfo::default()
     }
 }
 
@@ -866,6 +875,19 @@ pub struct SignatureParts {
     pub signature_algorithm_parameters: Option<Vec<u8>>,
 }
 
+/// Extracts the raw DER-encoded `TBSCertificate` TLV slice directly from a
+/// DER `Certificate` without re-encoding, preserving the exact signed bytes.
+fn raw_tbs_der(der: &[u8]) -> Result<&[u8], der::Error> {
+    let mut reader = SliceReader::new(der)?;
+    let header = Header::decode(&mut reader)?;
+    header.tag().assert_eq(Tag::Sequence)?;
+    reader.read_nested(header.length(), |seq| {
+        let tbs = seq.tlv_bytes()?;
+        let _ = seq.read_slice(seq.remaining_len())?;
+        Ok(tbs)
+    })
+}
+
 /// Extracts the signed TBS bytes and signature algorithm from a certificate.
 ///
 /// # Errors
@@ -873,6 +895,7 @@ pub struct SignatureParts {
 /// Returns an error when the certificate or its signature fields cannot be decoded.
 pub fn signature_parts(der: &[u8]) -> Result<SignatureParts, Error> {
     let certificate = parse_der_certificate(der)?;
+    let tbs_der = raw_tbs_der(der)?.to_vec();
     let algorithm = certificate.signature_algorithm();
     let parameters = algorithm
         .parameters
@@ -880,7 +903,7 @@ pub fn signature_parts(der: &[u8]) -> Result<SignatureParts, Error> {
         .map(der::Encode::to_der)
         .transpose()?;
     Ok(SignatureParts {
-        tbs_der: certificate.tbs_certificate().to_der()?,
+        tbs_der,
         signature: certificate.signature().raw_bytes().to_vec(),
         signature_algorithm_oid: algorithm.oid.to_string(),
         signature_algorithm_parameters: parameters,
@@ -1167,7 +1190,7 @@ pub fn check_issued(der: &[u8], other_der: &[u8]) -> Result<bool, Error> {
     let other = parse_der_certificate(other_der)?;
     let tbs = certificate.tbs_certificate();
     let other_tbs = other.tbs_certificate();
-    if tbs.issuer().to_der()? != other_tbs.subject().to_der()? {
+    if tbs.issuer() != other_tbs.subject() {
         return Ok(false);
     }
     let authority_key_id = tbs
@@ -1196,6 +1219,8 @@ pub fn check_issued(der: &[u8], other_der: &[u8]) -> Result<bool, Error> {
 
 #[cfg(test)]
 mod tests {
+    use der::Encode as _;
+
     use super::{
         CheckFlags, CheckIpResult, SubjectMode, check_email, check_host, check_ip, check_issued,
         decode_pem_certificate, encode_pem, parse_certificate, parse_certificate_input,
@@ -1304,6 +1329,20 @@ mod tests {
         assert_eq!(parts.signature_algorithm_oid, "1.2.840.113549.1.1.11");
         assert_ne!(parts.tbs_der.len(), 0);
         assert_eq!(parts.signature.len(), 256);
+        let reencoded_tbs = super::parse_der_certificate(&server_der)
+            .expect("der cert")
+            .tbs_certificate()
+            .to_der()
+            .expect("tbs der");
+        assert_eq!(parts.tbs_der, reencoded_tbs);
+        let mut with_trailing = server_der.clone();
+        with_trailing.extend_from_slice(&[0xde, 0xad]);
+        assert_eq!(
+            signature_parts(&with_trailing)
+                .expect("trailing bytes")
+                .tbs_der,
+            reencoded_tbs
+        );
         assert!(parse_certificate(b"not a certificate").is_err());
         assert!(
             parse_certificate_input(

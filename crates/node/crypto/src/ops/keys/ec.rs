@@ -90,14 +90,17 @@ impl Curve {
         }
     }
 
-    pub(super) const fn from_oid(oid: ObjectIdentifier) -> Option<Self> {
-        match oid {
-            P256_OID => Some(Self::P256),
-            P384_OID => Some(Self::P384),
-            P521_OID => Some(Self::P521),
-            SECP256K1_OID => Some(Self::Secp256k1),
-            _ => None,
-        }
+    pub(super) fn from_oid(oid: ObjectIdentifier) -> Option<Self> {
+        const TABLE: &[(ObjectIdentifier, Curve)] = &[
+            (P256_OID, Curve::P256),
+            (P384_OID, Curve::P384),
+            (P521_OID, Curve::P521),
+            (SECP256K1_OID, Curve::Secp256k1),
+        ];
+        let target = oid.as_bytes();
+        TABLE
+            .iter()
+            .find_map(|(candidate, curve)| (candidate.as_bytes() == target).then_some(*curve))
     }
 }
 

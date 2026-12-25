@@ -69,10 +69,7 @@ pub(super) fn op_crypto_x509_check_issued(
 
 use der::asn1::ObjectIdentifier;
 
-const OID_SHA1: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.14.3.2.26");
-const OID_SHA256: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.16.840.1.101.3.4.2.1");
-const OID_SHA384: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.16.840.1.101.3.4.2.2");
-const OID_SHA512: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.16.840.1.101.3.4.2.3");
+use super::ShaDigest;
 
 const OID_RSA_ENCRYPTION: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.1.1");
 const OID_RSASSA_PSS: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.1.10");
@@ -83,31 +80,15 @@ const OID_P256: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.10045.3
 const OID_P384: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.132.0.34");
 const OID_P521: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.132.0.35");
 
-const fn digest_oid_name(oid: &ObjectIdentifier) -> Option<&'static str> {
-    match *oid {
-        OID_SHA1 => Some("sha1"),
-        OID_SHA256 => Some("sha256"),
-        OID_SHA384 => Some("sha384"),
-        OID_SHA512 => Some("sha512"),
-        _ => None,
-    }
-}
-
 fn pss_algorithm(
     parameters: Option<&[u8]>,
 ) -> Option<&'static dyn signature::VerificationAlgorithm> {
-    let hash = match parameters {
-        None | Some([]) => "sha1",
-        Some(parameters) => {
-            let params = pkcs1::RsaPssParamsOwned::try_from(parameters).ok()?;
-            digest_oid_name(&params.hash.oid)?
-        }
-    };
-    match hash {
-        "sha256" => Some(&signature::RSA_PSS_2048_8192_SHA256),
-        "sha384" => Some(&signature::RSA_PSS_2048_8192_SHA384),
-        "sha512" => Some(&signature::RSA_PSS_2048_8192_SHA512),
-        _ => None,
+    let parameters = parameters.filter(|bytes| !bytes.is_empty())?;
+    match super::keys::parse_pss_restrictions(parameters)?.hash? {
+        ShaDigest::Sha256 => Some(&signature::RSA_PSS_2048_8192_SHA256),
+        ShaDigest::Sha384 => Some(&signature::RSA_PSS_2048_8192_SHA384),
+        ShaDigest::Sha512 => Some(&signature::RSA_PSS_2048_8192_SHA512),
+        ShaDigest::Sha1 | ShaDigest::Sha224 => None,
     }
 }
 
@@ -139,12 +120,20 @@ fn ecdsa_algorithm(
     signature_oid: &str,
     curve_oid: &ObjectIdentifier,
 ) -> Option<&'static dyn signature::VerificationAlgorithm> {
-    match (*curve_oid, signature_oid) {
-        (OID_P256, "1.2.840.10045.4.3.2") => Some(&signature::ECDSA_P256_SHA256_ASN1),
-        (OID_P256, "1.2.840.10045.4.3.3") => Some(&signature::ECDSA_P256_SHA384_ASN1),
-        (OID_P384, "1.2.840.10045.4.3.2") => Some(&signature::ECDSA_P384_SHA256_ASN1),
-        (OID_P384, "1.2.840.10045.4.3.3") => Some(&signature::ECDSA_P384_SHA384_ASN1),
-        _ => None,
+    if *curve_oid == OID_P256 {
+        match signature_oid {
+            "1.2.840.10045.4.3.2" => Some(&signature::ECDSA_P256_SHA256_ASN1),
+            "1.2.840.10045.4.3.3" => Some(&signature::ECDSA_P256_SHA384_ASN1),
+            _ => None,
+        }
+    } else if *curve_oid == OID_P384 {
+        match signature_oid {
+            "1.2.840.10045.4.3.2" => Some(&signature::ECDSA_P384_SHA256_ASN1),
+            "1.2.840.10045.4.3.3" => Some(&signature::ECDSA_P384_SHA384_ASN1),
+            _ => None,
+        }
+    } else {
+        None
     }
 }
 
@@ -170,13 +159,13 @@ fn verify_signature(der: &[u8], public_key_spki: &[u8]) -> Result<bool, JsErrorB
         return Ok(false);
     };
     let key_bytes = spki.subject_public_key.raw_bytes();
-    let algorithm: Option<&'static dyn signature::VerificationAlgorithm> = match spki.algorithm.oid
-    {
-        OID_RSA_ENCRYPTION | OID_RSASSA_PSS => rsa_algorithm(
-            &parts.signature_algorithm_oid,
-            parts.signature_algorithm_parameters.as_deref(),
-        ),
-        OID_EC_PUBLIC_KEY => {
+    let algorithm: Option<&'static dyn signature::VerificationAlgorithm> =
+        if spki.algorithm.oid == OID_RSA_ENCRYPTION || spki.algorithm.oid == OID_RSASSA_PSS {
+            rsa_algorithm(
+                &parts.signature_algorithm_oid,
+                parts.signature_algorithm_parameters.as_deref(),
+            )
+        } else if spki.algorithm.oid == OID_EC_PUBLIC_KEY {
             let Some(parameters) = &spki.algorithm.parameters else {
                 return Ok(false);
             };
@@ -192,12 +181,11 @@ fn verify_signature(der: &[u8], public_key_spki: &[u8]) -> Result<bool, JsErrorB
                 ));
             }
             ecdsa_algorithm(&parts.signature_algorithm_oid, &curve)
-        }
-        OID_ED25519 => {
+        } else if spki.algorithm.oid == OID_ED25519 {
             (parts.signature_algorithm_oid == "1.3.101.112").then_some(&signature::ED25519)
-        }
-        _ => None,
-    };
+        } else {
+            None
+        };
     let Some(algorithm) = algorithm else {
         return Ok(false);
     };

@@ -7,10 +7,6 @@ mod sign;
 mod x509;
 
 use ring::rand::{SecureRandom, SystemRandom};
-use sha2::digest::{
-    FixedOutput, FixedOutputReset, HashMarker, Output, OutputSizeUser, Reset, Update,
-    consts::{U20, U32, U48, U64},
-};
 use subtle::ConstantTimeEq as _;
 use thinpack_ops::{JsErrorBox, OpDecl, op2};
 
@@ -69,57 +65,6 @@ pub(crate) const OPS: &[OpDecl] = &[
     x509::op_crypto_x509_check_issued(),
     x509::op_crypto_x509_verify(),
 ];
-
-macro_rules! ring_digest_adapter {
-    ($name:ident, $size:ty, $alg:expr) => {
-        #[derive(Clone)]
-        pub(super) struct $name(ring::digest::Context);
-
-        impl Default for $name {
-            fn default() -> Self {
-                Self(ring::digest::Context::new($alg))
-            }
-        }
-
-        impl OutputSizeUser for $name {
-            type OutputSize = $size;
-        }
-
-        impl HashMarker for $name {}
-
-        impl Update for $name {
-            fn update(&mut self, data: &[u8]) {
-                self.0.update(data);
-            }
-        }
-
-        impl Reset for $name {
-            fn reset(&mut self) {
-                self.0 = ring::digest::Context::new($alg);
-            }
-        }
-
-        impl FixedOutput for $name {
-            fn finalize_into(self, out: &mut Output<Self>) {
-                let digest = self.0.finish();
-                out.copy_from_slice(digest.as_ref());
-            }
-        }
-
-        impl FixedOutputReset for $name {
-            fn finalize_into_reset(&mut self, out: &mut Output<Self>) {
-                let prev = std::mem::replace(&mut self.0, ring::digest::Context::new($alg));
-                let digest = prev.finish();
-                out.copy_from_slice(digest.as_ref());
-            }
-        }
-    };
-}
-
-ring_digest_adapter!(RingSha1, U20, &ring::digest::SHA1_FOR_LEGACY_USE_ONLY);
-ring_digest_adapter!(RingSha256, U32, &ring::digest::SHA256);
-ring_digest_adapter!(RingSha384, U48, &ring::digest::SHA384);
-ring_digest_adapter!(RingSha512, U64, &ring::digest::SHA512);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ShaDigest {
