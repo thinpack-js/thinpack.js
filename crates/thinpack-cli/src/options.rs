@@ -1,6 +1,7 @@
 use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
+use serde::Deserialize;
 use thinpack_link::Target;
 use thinpack_pack::Backend;
 
@@ -34,6 +35,8 @@ pub(crate) enum Command {
     Run(Box<RunArgs>),
     /// Pre-compile a packed executable's modules without running its app code.
     WarmCache(WarmCacheArgs),
+    /// Inspect and manage the Thinpack cache.
+    Cache(CacheArgs),
     /// List cached runtime templates.
     Templates,
     /// List the capability modules supported by this CLI.
@@ -41,10 +44,52 @@ pub(crate) enum Command {
 }
 
 #[derive(Debug, Args)]
+pub(crate) struct CacheArgs {
+    #[command(subcommand)]
+    pub command: CacheCommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum CacheCommand {
+    /// Print the resolved cache root directory.
+    Dir,
+    /// Show disk usage breakdown across cache buckets.
+    #[command(alias = "status")]
+    Info,
+    /// Remove stale runtime templates, unused kits, and trim the bytecode cache.
+    Prune,
+    /// Clear selected or all cache buckets.
+    Clean(CacheCleanArgs),
+}
+
+#[derive(Debug, Args)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "CLI clean bucket flags map directly to cache categories"
+)]
+pub(crate) struct CacheCleanArgs {
+    /// Clear cached linked runtime templates.
+    #[arg(long)]
+    pub templates: bool,
+
+    /// Clear cached `QuickJS` bytecode (`.qbc`) files.
+    #[arg(long)]
+    pub bytecode: bool,
+
+    /// Clear cached WAMR WebAssembly shared libraries.
+    #[arg(long)]
+    pub wasm: bool,
+
+    /// Clear all cache buckets.
+    #[arg(long)]
+    pub all: bool,
+}
+
+#[derive(Debug, Args)]
 pub(crate) struct CommonArgs {
-    /// Entry JavaScript or TypeScript module.
+    /// Entry JavaScript/TypeScript module or package directory (defaults to config `entry`).
     #[arg(value_name = "entry.js")]
-    pub entry: PathBuf,
+    pub entry: Option<PathBuf>,
 
     /// Additional capability modules to include (comma-delimited, repeatable).
     #[arg(long, value_name = "module[,module...]", value_parser = parse_module_list)]
@@ -53,6 +98,14 @@ pub(crate) struct CommonArgs {
     /// Capability modules to exclude (comma-delimited, repeatable).
     #[arg(long, value_name = "module[,module...]", value_parser = parse_module_list)]
     pub without: Vec<ModuleList>,
+
+    /// Packages allowed to be missing during static analysis (comma-delimited, repeatable).
+    #[arg(
+        long,
+        value_name = "package[,package...]",
+        value_parser = parse_module_list
+    )]
+    pub allow_missing: Vec<ModuleList>,
 
     /// Custom package exports and imports conditions (comma-delimited, repeatable).
     #[arg(
@@ -74,6 +127,14 @@ pub(crate) struct CommonArgs {
     /// Project root directory (defaults to the entry's workspace or package root).
     #[arg(long, value_name = "path")]
     pub root: Option<PathBuf>,
+
+    /// Explicit path to a project configuration file (`thinpack.json` or `package.json`).
+    #[arg(long, value_name = "path", conflicts_with = "no_config")]
+    pub config: Option<PathBuf>,
+
+    /// Ignore `thinpack.json` and `package.json#thinpack` configuration files.
+    #[arg(long, conflicts_with = "config")]
+    pub no_config: bool,
 }
 
 #[derive(Debug, Args)]
@@ -93,19 +154,11 @@ pub(crate) struct PackArgs {
     #[arg(long = "asset", value_name = "key=path", value_parser = parse_asset)]
     pub assets: Vec<AssetInput>,
 
-    /// Packages allowed to be missing during static analysis (comma-delimited, repeatable).
-    #[arg(
-        long,
-        value_name = "package[,package...]",
-        value_parser = parse_module_list
-    )]
-    pub allow_missing: Vec<ModuleList>,
+    /// Payload compression level (`fast` reduces pack time; `balanced` is default; `max` uses solid Brotli).
+    #[arg(long, value_enum)]
+    pub compression: Option<CompressionLevel>,
 
-    /// Payload compression level (`fast` reduces pack time; `max` uses solid Brotli).
-    #[arg(long, value_enum, default_value_t = CompressionLevel::Balanced)]
-    pub compression: CompressionLevel,
-
-    /// Additional files or directories relative to the project root to pack and analyze.
+    /// Additional files, directories, or glob patterns relative to the project root to pack and analyze.
     #[arg(long, value_name = "path")]
     pub include: Vec<PathBuf>,
 
@@ -131,8 +184,16 @@ pub(crate) struct RunArgs {
     #[command(flatten)]
     pub common: CommonArgs,
 
-    /// Arguments forwarded to the executed script after `--`.
-    #[arg(last = true, value_name = "args")]
+    /// Link and run with only the entry's exact derived capability closure instead of the shared dev runtime.
+    #[arg(long)]
+    pub exact_capabilities: bool,
+
+    /// Arguments forwarded to the executed script.
+    #[arg(
+        trailing_var_arg = true,
+        allow_hyphen_values = true,
+        value_name = "args"
+    )]
     pub rest: Vec<String>,
 }
 
@@ -145,13 +206,16 @@ pub(crate) struct WarmCacheArgs {
 
 #[derive(Debug)]
 pub(crate) struct CommonOptions {
-    pub entry: PathBuf,
+    pub entry: Option<PathBuf>,
     pub with: Vec<String>,
     pub without: Vec<String>,
+    pub allow_missing: Vec<String>,
     pub conditions: Vec<String>,
     pub backend: Option<Backend>,
     pub strict: bool,
     pub root: Option<PathBuf>,
+    pub config: Option<PathBuf>,
+    pub no_config: bool,
 }
 
 #[derive(Debug)]
@@ -159,16 +223,30 @@ pub(crate) struct PackOptions {
     pub common: CommonOptions,
     pub output: Option<PathBuf>,
     pub assets: Vec<AssetInput>,
-    pub allow_missing: Vec<String>,
-    pub compression: CompressionLevel,
+    pub compression: Option<CompressionLevel>,
     pub include: Vec<PathBuf>,
     pub target: Option<Target>,
     pub link_kit: Option<PathBuf>,
     pub list_capabilities: bool,
     pub no_bytecode_cache: bool,
+    pub bytecode_cache: bool,
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, ValueEnum)]
+impl PackOptions {
+    pub(crate) fn compression(&self) -> CompressionLevel {
+        self.compression.unwrap_or_default()
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct RunOptions {
+    pub common: CommonOptions,
+    pub exact_capabilities: bool,
+    pub rest: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, ValueEnum)]
+#[serde(rename_all = "lowercase")]
 pub(crate) enum CompressionLevel {
     Fast,
     #[default]
@@ -194,34 +272,42 @@ impl CommonArgs {
             entry: self.entry,
             with: flatten_lists(self.with),
             without: flatten_lists(self.without),
+            allow_missing: flatten_lists(self.allow_missing),
             conditions,
             backend: self.backend,
             strict: self.strict,
             root: self.root,
+            config: self.config,
+            no_config: self.no_config,
         }
     }
 }
 
 impl PackArgs {
     pub(crate) fn into_options(self) -> PackOptions {
+        let bytecode_cache = !self.no_bytecode_cache;
         PackOptions {
             common: self.common.into_options(),
             output: self.output,
             assets: self.assets,
-            allow_missing: flatten_lists(self.allow_missing),
             compression: self.compression,
             include: self.include,
             target: self.target,
             link_kit: self.link_kit,
             list_capabilities: self.list_capabilities,
             no_bytecode_cache: self.no_bytecode_cache,
+            bytecode_cache,
         }
     }
 }
 
 impl RunArgs {
-    pub(crate) fn into_parts(self) -> (CommonOptions, Vec<String>) {
-        (self.common.into_options(), self.rest)
+    pub(crate) fn into_options(self) -> RunOptions {
+        RunOptions {
+            common: self.common.into_options(),
+            exact_capabilities: self.exact_capabilities,
+            rest: self.rest,
+        }
     }
 }
 
@@ -229,10 +315,7 @@ fn flatten_lists(lists: Vec<ModuleList>) -> Vec<String> {
     lists.into_iter().flat_map(|list| list.0).collect()
 }
 
-fn parse_asset(value: &str) -> Result<AssetInput, String> {
-    let (key, path) = value
-        .split_once('=')
-        .ok_or_else(|| format!("`--asset` expects <key>=<path>, got `{value}`"))?;
+pub(crate) fn validate_asset_key(key: &str) -> Result<(), String> {
     if key.is_empty() {
         return Err("asset key must not be empty".to_owned());
     }
@@ -242,6 +325,14 @@ fn parse_asset(value: &str) -> Result<AssetInput, String> {
             thinpack_pack::INTERNAL_ASSET_PREFIX
         ));
     }
+    Ok(())
+}
+
+fn parse_asset(value: &str) -> Result<AssetInput, String> {
+    let (key, path) = value
+        .split_once('=')
+        .ok_or_else(|| format!("`--asset` expects <key>=<path>, got `{value}`"))?;
+    validate_asset_key(key)?;
     Ok(AssetInput {
         key: key.to_owned(),
         path: PathBuf::from(path),
@@ -310,7 +401,7 @@ mod tests {
             panic!("expected pack subcommand");
         };
         let options = args.into_options();
-        assert_eq!(options.common.entry, PathBuf::from("app.js"));
+        assert_eq!(options.common.entry, Some(PathBuf::from("app.js")));
         assert_eq!(options.output, Some(PathBuf::from("out.bin")));
         assert_eq!(options.target, None);
         assert_eq!(options.link_kit, None);
@@ -324,10 +415,11 @@ mod tests {
         );
         assert_eq!(options.common.with, vec!["fs", "path", "os"]);
         assert_eq!(options.common.conditions, vec!["browser", "workerd"]);
-        assert_eq!(options.compression, CompressionLevel::Max);
+        assert_eq!(options.compression(), CompressionLevel::Max);
         assert_eq!(options.common.backend, Some(Backend::QuickJs));
         assert!(options.common.strict);
         assert!(!options.no_bytecode_cache);
+        assert!(options.bytecode_cache);
     }
 
     #[test]
@@ -337,10 +429,12 @@ mod tests {
         let Command::Pack(args) = cli.command else {
             panic!("expected pack subcommand");
         };
-        assert!(args.into_options().no_bytecode_cache);
+        let options = args.into_options();
+        assert!(options.no_bytecode_cache);
+        assert!(!options.bytecode_cache);
 
         for args in [
-            ["run", "app.js", "--no-bytecode-cache"],
+            ["run", "--no-bytecode-cache", "app.js"],
             ["warm-cache", "app", "--no-bytecode-cache"],
         ] {
             let err = parse(&args).expect_err(&format!("accepted {args:?}"));
@@ -367,10 +461,13 @@ mod tests {
         let Command::Run(args) = cli.command else {
             panic!("expected run subcommand");
         };
-        let (options, rest) = args.into_parts();
-        assert_eq!(options.entry, PathBuf::from("app.js"));
-        assert_eq!(options.conditions, vec!["alpha", "beta", "custom", "extra"]);
-        assert_eq!(rest, Vec::<String>::new());
+        let options = args.into_options();
+        assert_eq!(options.common.entry, Some(PathBuf::from("app.js")));
+        assert_eq!(
+            options.common.conditions,
+            vec!["alpha", "beta", "custom", "extra"]
+        );
+        assert_eq!(options.rest, Vec::<String>::new());
 
         let cli =
             parse(&["pack", "app.js", "-C", "custom", "-C", "custom"]).expect("parse pack -C");
@@ -412,18 +509,119 @@ mod tests {
     }
 
     #[test]
-    fn run_forwards_trailing_args_only_after_double_dash() {
+    fn run_forwards_trailing_args_with_or_without_double_dash() {
+        // Explicit `--` continues to work, including thinpack flags after entry before `--`.
         let cli = parse(&["run", "app.js", "--strict", "--", "--flag", "value"]).expect("parse");
         let Command::Run(args) = cli.command else {
             panic!("expected run subcommand");
         };
-        let (options, rest) = args.into_parts();
-        assert_eq!(options.entry, PathBuf::from("app.js"));
-        assert!(options.strict);
-        assert_eq!(rest, vec!["--flag", "value"]);
+        let options = args.into_options();
+        assert_eq!(options.common.entry, Some(PathBuf::from("app.js")));
+        assert!(options.common.strict);
+        assert_eq!(options.rest, vec!["--flag", "value"]);
 
-        let err = parse(&["run", "app.js", "unexpected"]).expect_err("must require `--`");
-        assert_eq!(err.kind(), ErrorKind::UnknownArgument);
+        // Trailing positional + hyphen script arguments work without `--`,
+        // including script flags that share names with thinpack flags once trailing args start.
+        let cli = parse(&["run", "app.js", "foo", "--bar", "--strict", "--baz=1"])
+            .expect("parse trailing");
+        let Command::Run(args) = cli.command else {
+            panic!("expected run subcommand");
+        };
+        let options = args.into_options();
+        assert_eq!(options.common.entry, Some(PathBuf::from("app.js")));
+        assert!(!options.common.strict);
+        assert_eq!(options.rest, vec!["foo", "--bar", "--strict", "--baz=1"]);
+
+        // Script-specific unknown flags immediately after `<entry>` forward without `--`.
+        let cli = parse(&["run", "app.js", "--port", "3000"]).expect("parse script flag");
+        let Command::Run(args) = cli.command else {
+            panic!("expected run subcommand");
+        };
+        let options = args.into_options();
+        assert_eq!(options.common.entry, Some(PathBuf::from("app.js")));
+        assert_eq!(options.rest, vec!["--port", "3000"]);
+
+        // Thinpack flags before entry + trailing args without `--`.
+        let cli = parse(&[
+            "run",
+            "--allow-missing",
+            "optional-dep",
+            "--exact-capabilities",
+            "app.js",
+            "serve",
+            "--port",
+            "8080",
+        ])
+        .expect("parse run flags + trailing args");
+        let Command::Run(args) = cli.command else {
+            panic!("expected run subcommand");
+        };
+        let options = args.into_options();
+        assert_eq!(options.common.entry, Some(PathBuf::from("app.js")));
+        assert_eq!(options.common.allow_missing, vec!["optional-dep"]);
+        assert!(options.exact_capabilities);
+        assert_eq!(options.rest, vec!["serve", "--port", "8080"]);
+
+        // Thinpack flags after entry remain parsed as thinpack flags.
+        let cli = parse(&["run", "app.js", "--with", "fs", "--conditions", "custom"])
+            .expect("parse run flags after entry");
+        let Command::Run(args) = cli.command else {
+            panic!("expected run subcommand");
+        };
+        let options = args.into_options();
+        assert_eq!(options.common.with, vec!["fs"]);
+        assert_eq!(options.common.conditions, vec!["custom"]);
+        assert_eq!(options.rest, Vec::<String>::new());
+    }
+
+    #[test]
+    fn config_and_cache_subcommands_parse_cleanly() {
+        let cli = parse(&["pack", "--config", "custom.json"]).expect("parse pack --config");
+        let Command::Pack(args) = cli.command else {
+            panic!("expected pack");
+        };
+        let options = args.into_options();
+        assert_eq!(options.common.entry, None);
+        assert_eq!(options.common.config, Some(PathBuf::from("custom.json")));
+        assert!(!options.common.no_config);
+
+        let err = parse(&["pack", "--config", "a.json", "--no-config"])
+            .expect_err("--config and --no-config must conflict");
+        assert_eq!(err.kind(), ErrorKind::ArgumentConflict);
+
+        assert!(matches!(
+            parse(&["cache", "dir"]).expect("cache dir").command,
+            Command::Cache(CacheArgs {
+                command: CacheCommand::Dir
+            })
+        ));
+        assert!(matches!(
+            parse(&["cache", "info"]).expect("cache info").command,
+            Command::Cache(CacheArgs {
+                command: CacheCommand::Info
+            })
+        ));
+        assert!(matches!(
+            parse(&["cache", "status"]).expect("cache status").command,
+            Command::Cache(CacheArgs {
+                command: CacheCommand::Info
+            })
+        ));
+        assert!(matches!(
+            parse(&["cache", "prune"]).expect("cache prune").command,
+            Command::Cache(CacheArgs {
+                command: CacheCommand::Prune
+            })
+        ));
+        let Command::Cache(CacheArgs {
+            command: CacheCommand::Clean(clean),
+        }) = parse(&["cache", "clean", "--templates", "--bytecode"])
+            .expect("cache clean")
+            .command
+        else {
+            panic!("expected cache clean");
+        };
+        assert!(clean.templates && clean.bytecode && !clean.wasm && !clean.all);
     }
 
     #[test]
@@ -475,9 +673,9 @@ mod tests {
         );
 
         for args in [
-            ["run", "main.js", "--link-kit", "unused"],
+            ["run", "--link-kit", "unused", "main.js"],
             ["warm-cache", "main.js", "--link-kit", "unused"],
-            ["run", "main.js", "--target", "unused"],
+            ["run", "--target", "unused", "main.js"],
             ["warm-cache", "main.js", "--target", "unused"],
         ] {
             let err = parse(&args).expect_err(&format!("accepted {args:?}"));

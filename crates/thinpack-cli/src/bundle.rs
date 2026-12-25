@@ -147,6 +147,14 @@ pub(crate) fn write(
         );
     }
 
+    if let Some(parent) = output
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("cannot create output directory {}", parent.display()))?;
+    }
+
     match runtime {
         Runtime::Template(template) => {
             let written = thinpack_pack::write_artifact(
@@ -243,7 +251,11 @@ pub(crate) fn check_output(entry: &Path, output: &Path) -> Result<()> {
             }
             Ok(_) => {}
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                bail!("output directory {} does not exist", parent.display());
+                check_existing_ancestors(parent)?;
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotADirectory => {
+                check_existing_ancestors(parent)?;
+                bail!("output parent {} is not a directory", parent.display());
             }
             Err(error) => {
                 return Err(error).with_context(|| {
@@ -267,6 +279,31 @@ pub(crate) fn check_output(entry: &Path, output: &Path) -> Result<()> {
             "output {} would overwrite the entry; choose a different -o path",
             output.display()
         );
+    }
+    Ok(())
+}
+
+fn check_existing_ancestors(parent: &Path) -> Result<()> {
+    for ancestor in parent.ancestors().skip(1) {
+        if ancestor.as_os_str().is_empty() {
+            break;
+        }
+        match fs::metadata(ancestor) {
+            Ok(metadata) if !metadata.is_dir() => {
+                bail!("output parent {} is not a directory", ancestor.display());
+            }
+            Ok(_) => break,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) => {}
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!("cannot access output directory {}", ancestor.display())
+                });
+            }
+        }
     }
     Ok(())
 }
@@ -676,5 +713,76 @@ mod tests {
             assert_eq!(fs::read(&runtime).unwrap(), expected);
         }
         assert_eq!(fs::read_link(&symbolic).unwrap(), runtime);
+    }
+
+    #[test]
+    fn check_output_allows_missing_parent_dirs_and_rejects_file_ancestors() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let entry = root.join("main.js");
+        fs::write(&entry, "console.log('hi');\n").unwrap();
+
+        // Missing single and nested parent directories are allowed.
+        check_output(&entry, &root.join("dist/app")).expect("missing parent dir allowed");
+        check_output(&entry, &root.join("dist/nested/deep/app"))
+            .expect("missing nested parent dirs allowed");
+
+        // Regular file as immediate parent or deeper ancestor is rejected.
+        let file_parent = root.join("not-a-dir");
+        fs::write(&file_parent, "file").unwrap();
+        let err = check_output(&entry, &file_parent.join("app"))
+            .expect_err("regular file parent must fail");
+        assert!(err.to_string().contains("is not a directory"), "{err}");
+
+        let nested_err = check_output(&entry, &file_parent.join("sub/app"))
+            .expect_err("regular file ancestor must fail");
+        assert!(
+            nested_err.to_string().contains("is not a directory"),
+            "{nested_err}"
+        );
+
+        // Overwriting entry is still rejected.
+        let overwrite = check_output(&entry, &entry).expect_err("overwrite entry must fail");
+        assert!(
+            overwrite.to_string().contains("would overwrite the entry"),
+            "{overwrite}"
+        );
+    }
+
+    #[test]
+    fn write_creates_missing_parent_directories_automatically() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let runtime_path = root.join("runtime");
+        fs::write(&runtime_path, b"runtime image").unwrap();
+        let info = test_info();
+        let manifest = Manifest {
+            entry: "/__thinpack__/main.cjs".to_owned(),
+            capabilities: Vec::new(),
+            conditions: Vec::new(),
+            template: thinpack_pack::Template {
+                version: info.version.clone(),
+                backend: info.backend,
+                capabilities_hash: info.capabilities_hash,
+            },
+            files: Vec::new(),
+            formats: Vec::new(),
+            assets: Vec::new(),
+            bytecode_cache: true,
+        };
+        let runtime = Runtime::Template(ResolvedTemplate {
+            path: runtime_path,
+            info,
+        });
+        let output = root.join("dist/nested/my-cli");
+        super::write(
+            &runtime,
+            &manifest,
+            b"payload",
+            CompressionLevel::default(),
+            &output,
+        )
+        .unwrap();
+        assert!(output.is_file());
     }
 }

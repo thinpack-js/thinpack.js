@@ -346,24 +346,26 @@ fn pack_and_run_report_missing_entry_and_missing_output_directory_clearly() {
     assert!(!dir_entry.status.success());
     let stderr = String::from_utf8_lossy(&dir_entry.stderr);
     assert!(
-        stderr.contains("entry src is a directory, not a file"),
+        stderr.contains("entry src is a directory and has no package.json"),
         "{stderr}"
     );
 
     fs::write(root.join("hello.js"), "console.log('hi');\n").expect("write entry");
-    let missing_out_dir = run_cli(cli, root, &["pack", "hello.js", "-o", "dist-out/hello"]);
-    assert!(!missing_out_dir.status.success());
-    let stderr = String::from_utf8_lossy(&missing_out_dir.stderr);
-    assert!(
-        stderr.contains("output directory dist-out does not exist"),
-        "{stderr}"
-    );
-    assert!(!stderr.contains("os error"), "{stderr}");
-
     fs::write(root.join("not-a-dir"), "file").expect("write file");
     let file_parent = run_cli(cli, root, &["pack", "hello.js", "-o", "not-a-dir/hello"]);
     assert!(!file_parent.status.success());
     let stderr = String::from_utf8_lossy(&file_parent.stderr);
+    assert!(
+        stderr.contains("output parent not-a-dir is not a directory"),
+        "{stderr}"
+    );
+    let nested_file_parent = run_cli(
+        cli,
+        root,
+        &["pack", "hello.js", "-o", "not-a-dir/sub/hello"],
+    );
+    assert!(!nested_file_parent.status.success());
+    let stderr = String::from_utf8_lossy(&nested_file_parent.stderr);
     assert!(
         stderr.contains("output parent not-a-dir is not a directory"),
         "{stderr}"

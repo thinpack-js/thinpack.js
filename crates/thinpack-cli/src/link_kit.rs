@@ -1,8 +1,10 @@
 use std::collections::BTreeSet;
 use std::fs;
-use std::io::{self, Write as _};
+use std::io::{self, IsTerminal as _, Write as _};
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::sync::mpsc;
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, anyhow, bail};
 use thinpack_caps::Module;
@@ -16,6 +18,8 @@ use crate::templates::{
 };
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
+const SPINNER_FRAMES: &[char] = &['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
+const SPINNER_INTERVAL: Duration = Duration::from_millis(120);
 
 struct HostTool {
     root: PathBuf,
@@ -169,6 +173,105 @@ impl Kit {
             info,
         })
     }
+
+    fn select_dev(self, required: &[&'static Module]) -> Result<Selection> {
+        self.manifest
+            .check_modules(required)
+            .map_err(anyhow::Error::msg)?;
+        let all: Vec<&'static Module> = thinpack_caps::MODULES.iter().collect();
+        let kit_modules = match self.manifest.check_modules(&all) {
+            Ok(()) => all,
+            Err(thinpack_link::Error::MissingCapabilities(missing)) => all
+                .into_iter()
+                .filter(|module| !missing.contains(&module.name))
+                .collect(),
+            Err(error) => return Err(anyhow::Error::msg(error)),
+        };
+        self.select(&kit_modules)
+    }
+}
+
+struct LinkProgress {
+    stop: Option<mpsc::Sender<()>>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl LinkProgress {
+    fn start(
+        is_tty: bool,
+        artifact: &'static str,
+        target: &'static str,
+        cache_miss_caps: Option<usize>,
+        started: Instant,
+    ) -> Self {
+        if !is_tty {
+            if let Some(count) = cache_miss_caps {
+                let _ = writeln!(
+                    io::stderr(),
+                    "thinpack: runtime cache miss for {count}-capability closure; linking {artifact} for {target}..."
+                );
+            } else {
+                let _ = writeln!(io::stderr(), "thinpack: linking {artifact} for {target}...");
+            }
+            return Self {
+                stop: None,
+                handle: None,
+            };
+        }
+
+        let (tx, rx) = mpsc::channel();
+        let handle = thread::spawn(move || {
+            let mut frame = 0usize;
+            loop {
+                let line =
+                    format_spinner_line(frame, artifact, target, started.elapsed().as_secs_f64());
+                frame = frame.wrapping_add(1);
+                {
+                    let mut stderr = io::stderr().lock();
+                    let _ = write!(stderr, "\r\x1b[2K{line}");
+                    let _ = stderr.flush();
+                }
+                match rx.recv_timeout(SPINNER_INTERVAL) {
+                    Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                }
+            }
+            let mut stderr = io::stderr().lock();
+            let _ = write!(stderr, "\r\x1b[2K");
+            let _ = stderr.flush();
+        });
+        Self {
+            stop: Some(tx),
+            handle: Some(handle),
+        }
+    }
+
+    fn finish(mut self) {
+        self.shutdown();
+    }
+
+    fn shutdown(&mut self) {
+        drop(self.stop.take());
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for LinkProgress {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+fn format_spinner_line(
+    frame_index: usize,
+    artifact: &str,
+    target: &str,
+    elapsed_secs: f64,
+) -> String {
+    let glyph = SPINNER_FRAMES[frame_index % SPINNER_FRAMES.len()];
+    format!("{glyph} thinpack: linking {artifact} for {target} ({elapsed_secs:.1}s)")
 }
 
 impl Selection {
@@ -197,27 +300,22 @@ impl Selection {
         } else {
             "runtime"
         };
-        if cache_miss {
-            let _ = writeln!(
-                io::stderr(),
-                "thinpack: runtime cache miss for {}-capability closure; linking {artifact} for {}...",
-                self.modules.len(),
-                self.target.triple
-            );
-        } else {
-            let _ = writeln!(
-                io::stderr(),
-                "thinpack: linking {artifact} for {}...",
-                self.target.triple
-            );
-        }
         let started = Instant::now();
+        let progress = LinkProgress::start(
+            io::stderr().is_terminal(),
+            artifact,
+            self.target.triple,
+            cache_miss.then_some(self.modules.len()),
+            started,
+        );
         let result = command.output().with_context(|| {
             format!(
                 "{}: cannot run host linker",
                 Path::new(command.get_program()).display()
             )
-        })?;
+        });
+        progress.finish();
+        let result = result?;
         if !result.status.success() {
             bail!(
                 "{}: host linker failed ({}): {}{}",
@@ -251,6 +349,17 @@ impl Selection {
         required: &[&'static Module],
     ) -> Result<Self> {
         Self::open(host_target()?, backend, None, required)
+    }
+
+    /// Open the host link kit selecting all capabilities supported by that kit
+    /// (while still verifying `required` are supported), so iterative `thinpack run`
+    /// sessions share a single cached dev runtime without relinking on import edits.
+    pub(crate) fn open_host_dev(
+        backend: Option<Backend>,
+        required: &[&'static Module],
+    ) -> Result<Self> {
+        let kit = Kit::load(host_target()?, backend, None)?;
+        kit.select_dev(required)
     }
 
     #[must_use]
@@ -393,6 +502,64 @@ impl Selection {
     }
 }
 
+pub(crate) fn has_host_link_kit() -> bool {
+    executable_dir().is_ok_and(|dir| dir.join("link-kit").is_dir())
+}
+
+/// Dev-build fallback for `thinpack run` when no host `link-kit` directory is
+/// installed next to the CLI (for example `cargo run` with a sibling `thinpack-rt`).
+pub(crate) fn find_sibling_dev_runtime(
+    backend: Option<Backend>,
+    required: &[&'static Module],
+) -> Option<ResolvedTemplate> {
+    let host = Target::current()?;
+    let path = executable_dir().ok()?.join(runtime_binary(host));
+    if !path.is_file() {
+        return None;
+    }
+    let info = inspect(&path).ok()?;
+    if info.version != VERSION {
+        return None;
+    }
+    if backend.is_some_and(|wanted| info.backend != wanted) {
+        return None;
+    }
+    if !required
+        .iter()
+        .all(|module| info.capabilities.iter().any(|name| name == module.name))
+    {
+        return None;
+    }
+    Some(ResolvedTemplate { path, info })
+}
+
+/// Collect kit IDs referenced by installed kits beside the CLI or under `<cache>/kits/<version>/`.
+pub(crate) fn installed_kit_ids(cache_dir: &Path) -> BTreeSet<String> {
+    let mut ids = BTreeSet::new();
+    let mut inspect_kit = |kit_dir: PathBuf| {
+        if let Ok(manifest) = KitManifest::load(&kit_dir.join("kit.json"))
+            && manifest.version == VERSION
+        {
+            ids.insert(manifest.id);
+        }
+    };
+    if let Ok(exe_dir) = executable_dir() {
+        inspect_kit(exe_dir.join("link-kit"));
+        for entry in fs::read_dir(exe_dir.join("link-kits"))
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            inspect_kit(entry.path());
+        }
+    }
+    let cached_kits = cache_dir.join("kits").join(VERSION);
+    for entry in fs::read_dir(cached_kits).into_iter().flatten().flatten() {
+        inspect_kit(entry.path());
+    }
+    ids
+}
+
 fn target_is_host(target: Target) -> bool {
     Target::current() == Some(target)
 }
@@ -487,4 +654,41 @@ fn cached_selections(root: &Path, hash: Option<u64>) -> impl Iterator<Item = Pat
                 })
                 .map(|entry| entry.path())
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spinner_line_formats_frame_target_and_elapsed_time() {
+        let line = format_spinner_line(0, "runtime", "x86_64-unknown-linux-gnu", 12.43);
+        assert_eq!(
+            line,
+            "⠋ thinpack: linking runtime for x86_64-unknown-linux-gnu (12.4s)"
+        );
+        let wrapped = format_spinner_line(
+            SPINNER_FRAMES.len() + 1,
+            "executable",
+            "aarch64-apple-darwin",
+            0.0,
+        );
+        assert_eq!(
+            wrapped,
+            "⠙ thinpack: linking executable for aarch64-apple-darwin (0.0s)"
+        );
+    }
+
+    #[test]
+    fn link_progress_non_tty_starts_and_finishes_without_spawning() {
+        let progress = LinkProgress::start(
+            false,
+            "runtime",
+            "x86_64-unknown-linux-gnu",
+            Some(7),
+            Instant::now(),
+        );
+        assert!(progress.handle.is_none());
+        progress.finish();
+    }
 }

@@ -28,10 +28,18 @@ fail() {
 command -v tar >/dev/null 2>&1 || fail "tar is required"
 if command -v curl >/dev/null 2>&1; then
     fetch() { curl -fsSL "$1"; }
-    download() { curl -fsSL -o "$2" "$1"; }
+    if [ -t 2 ]; then
+        download() { curl -fSL --progress-bar -o "$2" "$1"; }
+    else
+        download() { curl -fsSL -o "$2" "$1"; }
+    fi
 elif command -v wget >/dev/null 2>&1; then
     fetch() { wget -qO- "$1"; }
-    download() { wget -qO "$2" "$1"; }
+    if [ -t 2 ] && wget --help 2>&1 | grep -q -- '--show-progress'; then
+        download() { wget -q --show-progress -O "$2" "$1"; }
+    else
+        download() { wget -qO "$2" "$1"; }
+    fi
 else
     fail "curl or wget is required"
 fi
@@ -272,6 +280,13 @@ if [ ! -d "${INSTALL_DIR}/${installed}" ]; then
 fi
 ln -s "${installed}/thinpack" "${install_stage}/thinpack"
 mv -f "${install_stage}/thinpack" "${INSTALL_DIR}/thinpack"
+for old in "${INSTALL_DIR}"/.thinpack-*; do
+    [ -e "${old}" ] || [ -L "${old}" ] || continue
+    old_name=${old##*/}
+    if [ "${old_name}" != "${installed}" ] && [ -d "${old}" ] && [ ! -L "${old}" ]; then
+        rm -rf "${old}"
+    fi
+done
 say "installed thinpack ${version} in ${INSTALL_DIR}"
 
 case ":${PATH:-}:" in

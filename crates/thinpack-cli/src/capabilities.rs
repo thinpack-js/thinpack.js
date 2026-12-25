@@ -1,9 +1,11 @@
 use std::borrow::Cow;
 use std::collections::BTreeSet;
+use std::fmt::Write as _;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context as _, Result, anyhow, bail};
+use globset::GlobBuilder;
 use thinpack_analyze::{
     Analysis, AnalyzeOptions, DirectoryExpansion, StaticDir, StaticDirPolicy, TargetPlatform,
     Warning, WarningHint, analyze_with, discover_babel_config_packages,
@@ -13,6 +15,7 @@ use thinpack_link::Target;
 use thinpack_resolve::{HostFs, normalize};
 use walkdir::WalkDir;
 
+use crate::config;
 use crate::options::{CommonOptions, PackOptions};
 use crate::root::project_root;
 
@@ -28,30 +31,30 @@ pub(crate) fn analyze_entry(
     common: &CommonOptions,
     pack: Option<&PackOptions>,
 ) -> Result<Analyzed> {
+    let raw_entry = common.entry.as_deref().ok_or_else(|| {
+        anyhow!(
+            "missing entry file; pass `<entry>` or set `\"entry\"` in thinpack.json / package.json"
+        )
+    })?;
     // `absolute` keeps `..` components; a manifest record built from them would
     // never match the runtime's normalized lookup, so the whole pipeline works
     // on lexically clean paths.
-    let entry = normalize(&std::path::absolute(&common.entry)?);
+    let mut entry = normalize(&std::path::absolute(raw_entry)?);
     match std::fs::metadata(&entry) {
         Ok(metadata) if metadata.is_dir() => {
-            bail!(
-                "entry {} is a directory, not a file",
-                common.entry.display()
-            );
+            entry = config::resolve_directory_entry(&entry, raw_entry, common.no_config)?;
         }
         Ok(_) => {}
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            bail!("entry file not found: {}", common.entry.display());
+            bail!("entry file not found: {}", raw_entry.display());
         }
         Err(error) => {
             return Err(error)
-                .with_context(|| format!("cannot read entry file {}", common.entry.display()));
+                .with_context(|| format!("cannot read entry file {}", raw_entry.display()));
         }
     }
     let root = project_root(&entry, common.root.as_deref())?;
-    let allow_missing: BTreeSet<String> = pack
-        .map(|pack| pack.allow_missing.iter().cloned().collect())
-        .unwrap_or_default();
+    let allow_missing: BTreeSet<String> = common.allow_missing.iter().cloned().collect();
     let mut include_roots = pack.map(|pack| pack.include.clone()).unwrap_or_default();
     include_roots.extend(discover_babel_config_packages(&root));
     let included = expand_includes(&root, &include_roots)?;
@@ -252,6 +255,10 @@ fn expandable_scan(root: &Path, directory: &Path) -> bool {
     inside_node_modules || !directory.join("package.json").is_file()
 }
 
+fn has_glob_metachar(text: &str) -> bool {
+    text.contains(['*', '?', '[', '{'])
+}
+
 fn expand_includes(root: &Path, includes: &[PathBuf]) -> Result<Vec<PathBuf>> {
     let root = normalize(root);
     let mut files = Vec::new();
@@ -261,6 +268,24 @@ fn expand_includes(root: &Path, includes: &[PathBuf]) -> Result<Vec<PathBuf>> {
         } else {
             root.join(include)
         };
+        let is_glob = has_glob_metachar(&include.to_string_lossy());
+        if is_glob {
+            // If a literal file/directory with characters like `[id]` exists
+            // inside the project root, treat it as an exact path first.
+            let literal = normalize(&joined);
+            if literal.starts_with(&root)
+                && let Ok(metadata) = std::fs::metadata(&literal)
+            {
+                if metadata.is_dir() {
+                    collect_files(&literal, true, &mut files)?;
+                } else {
+                    files.push(literal);
+                }
+                continue;
+            }
+            expand_include_glob(&root, include, &joined, &mut files)?;
+            continue;
+        }
         let path = normalize(&joined);
         // A packed executable only sees the virtual `/__thinpack__` tree, so an include
         // outside the project root would ship as unreachable weight.
@@ -289,6 +314,119 @@ fn expand_includes(root: &Path, includes: &[PathBuf]) -> Result<Vec<PathBuf>> {
     files.sort();
     files.dedup();
     Ok(files)
+}
+
+fn expand_include_glob(
+    root: &Path,
+    include: &Path,
+    joined: &Path,
+    files: &mut Vec<PathBuf>,
+) -> Result<()> {
+    let mut prefix = PathBuf::new();
+    let mut glob_parts: Vec<String> = Vec::new();
+    let mut seen_glob = false;
+
+    for component in joined.components() {
+        if seen_glob {
+            match component {
+                Component::ParentDir => {
+                    bail!(
+                        "--include {} cannot use `..` after a glob pattern; \
+                         keep patterns confined to the project root {}",
+                        include.display(),
+                        root.display()
+                    );
+                }
+                Component::CurDir => {}
+                other => glob_parts.push(other.as_os_str().to_string_lossy().into_owned()),
+            }
+        } else {
+            let text = component.as_os_str().to_string_lossy();
+            if has_glob_metachar(&text) {
+                seen_glob = true;
+                glob_parts.push(text.into_owned());
+            } else {
+                prefix.push(component);
+            }
+        }
+    }
+
+    let prefix = normalize(&prefix);
+    if !prefix.starts_with(root) {
+        bail!(
+            "--include {} resolves to {}, outside the project root {}; \
+             copy the file into the project or pack it as a `node:sea` asset with `--asset <key>=<path>`",
+            include.display(),
+            prefix.display(),
+            root.display()
+        );
+    }
+
+    let rel_pattern = glob_parts.join("/");
+    let matcher = GlobBuilder::new(&rel_pattern)
+        .literal_separator(true)
+        .build()
+        .with_context(|| format!("invalid --include glob pattern `{}`", include.display()))?
+        .compile_matcher();
+
+    if !prefix.is_dir() {
+        bail!(
+            "--include pattern `{}` matched no files under project root {}",
+            include.display(),
+            root.display()
+        );
+    }
+
+    let allow_node_modules = thinpack_resolve::is_under_node_modules(&prefix)
+        || glob_parts.iter().any(|part| part == "node_modules");
+    let max_depth =
+        (!rel_pattern.contains("**") && !rel_pattern.contains('{')).then_some(glob_parts.len());
+
+    let mut walker = WalkDir::new(&prefix).follow_links(true);
+    if let Some(depth) = max_depth {
+        walker = walker.max_depth(depth);
+    }
+
+    let mut match_count = 0usize;
+    for entry in walker.into_iter().filter_entry(|entry| {
+        if entry.depth() == 0 {
+            return true;
+        }
+        if !entry.file_type().is_dir() {
+            return true;
+        }
+        let name = entry.file_name();
+        name != ".git" && (allow_node_modules || name != "node_modules")
+    }) {
+        let entry = entry.map_err(io::Error::from)?;
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let Ok(relative) = entry.path().strip_prefix(&prefix) else {
+            continue;
+        };
+        let relative_str = relative
+            .components()
+            .map(|component| component.as_os_str().to_string_lossy())
+            .collect::<Vec<_>>()
+            .join("/");
+        if matcher.is_match(&relative_str) {
+            let normalized = normalize(entry.path());
+            if normalized.starts_with(root) {
+                files.push(normalized);
+                match_count += 1;
+            }
+        }
+    }
+
+    if match_count == 0 {
+        bail!(
+            "--include pattern `{}` matched no files under project root {}",
+            include.display(),
+            root.display()
+        );
+    }
+    Ok(())
 }
 
 /// Collect every regular file under `directory`. An `--include` follows links; an
@@ -383,39 +521,130 @@ fn unknown_module(name: &str) -> anyhow::Error {
 pub(crate) fn print_capabilities(
     analysis: &Analysis,
     capabilities: &[&'static Module],
+    with_overrides: &[String],
     root: &Path,
 ) {
-    println!("{:<12} {:<28} required by", "module", "builtins");
-    for module in capabilities {
-        let mut files = BTreeSet::new();
-        for builtin in module.builtins {
-            if let Some(required_by) = analysis.builtins.get(*builtin) {
-                files.extend(required_by);
+    print!(
+        "{}",
+        format_capabilities_table(analysis, capabilities, with_overrides, root)
+    );
+}
+
+pub(crate) fn format_capabilities_table(
+    analysis: &Analysis,
+    capabilities: &[&'static Module],
+    with_overrides: &[String],
+    root: &Path,
+) -> String {
+    let mut rows: Vec<(&'static str, String, String)> = Vec::with_capacity(capabilities.len());
+    let mut module_width = "module".len();
+    let mut builtins_width = "builtins".len();
+
+    for &module in capabilities {
+        let builtins = module.builtins.join(", ");
+        let provenance = module_provenance(analysis, capabilities, with_overrides, root, module);
+        module_width = module_width.max(module.name.len());
+        builtins_width = builtins_width.max(builtins.len());
+        rows.push((module.name, builtins, provenance));
+    }
+
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "{:<module_width$}  {:<builtins_width$}  required by",
+        "module", "builtins"
+    );
+    for (name, builtins, provenance) in rows {
+        let _ = writeln!(
+            out,
+            "{name:<module_width$}  {builtins:<builtins_width$}  {provenance}"
+        );
+    }
+    out
+}
+
+fn module_provenance(
+    analysis: &Analysis,
+    capabilities: &[&'static Module],
+    with_overrides: &[String],
+    root: &Path,
+    module: &'static Module,
+) -> String {
+    let mut files = BTreeSet::new();
+    for builtin in module.builtins {
+        if let Some(required_by) = analysis.builtins.get(*builtin) {
+            files.extend(required_by);
+        }
+    }
+    let direct_files: Vec<String> = files
+        .iter()
+        .map(|file| {
+            file.strip_prefix(root)
+                .unwrap_or(file)
+                .display()
+                .to_string()
+        })
+        .collect();
+
+    let mut reasons = Vec::new();
+    let is_global = analysis.global_modules.contains(module.name);
+    if is_global {
+        match module.name {
+            "ts_strip" | "wasm" | "encoding" => {
+                reasons.push(format!("analyzer ({})", module.name));
+                reasons.extend(direct_files);
+            }
+            "fetch" => {
+                if direct_files.is_empty() {
+                    reasons.push("analyzer (fetch)".to_owned());
+                } else {
+                    reasons.push(format!("analyzer (fetch) ({})", direct_files.join(", ")));
+                }
+            }
+            _ => {
+                let global_label = if module.globals.len() == 1 {
+                    module.globals[0]
+                } else {
+                    module.name
+                };
+                if direct_files.is_empty() {
+                    reasons.push(format!("global {global_label}"));
+                } else {
+                    reasons.push(format!(
+                        "global {global_label} ({})",
+                        direct_files.join(", ")
+                    ));
+                }
             }
         }
-        let required_by: Vec<String> = files
+    } else {
+        reasons.extend(direct_files);
+    }
+
+    if with_overrides.iter().any(|name| name == module.name) {
+        reasons.push("(--with)".to_owned());
+    }
+
+    if module.ambient {
+        reasons.push("(ambient)".to_owned());
+    }
+
+    if reasons.is_empty() {
+        let parents: BTreeSet<&str> = capabilities
             .iter()
-            .map(|file| {
-                file.strip_prefix(root)
-                    .unwrap_or(file)
-                    .display()
-                    .to_string()
-            })
+            .filter(|other| other.name != module.name && other.deps.contains(&module.name))
+            .map(|other| other.name)
             .collect();
-        println!(
-            "{:<12} {:<28} {}",
-            module.name,
-            module.builtins.join(", "),
-            if required_by.is_empty() {
-                if module.ambient {
-                    "(ambient)".to_owned()
-                } else {
-                    "-".to_owned()
-                }
-            } else {
-                required_by.join(", ")
-            }
-        );
+        if !parents.is_empty() {
+            let joined = parents.into_iter().collect::<Vec<_>>().join(", ");
+            reasons.push(format!("via {joined}"));
+        }
+    }
+
+    if reasons.is_empty() {
+        "-".to_owned()
+    } else {
+        reasons.join(", ")
     }
 }
 
@@ -586,5 +815,177 @@ mod tests {
         let rendered = error.to_string();
         assert!(rendered.contains("outside the project root"), "{rendered}");
         assert!(rendered.contains("--asset <key>=<path>"), "{rendered}");
+    }
+
+    #[test]
+    fn expand_includes_supports_glob_patterns_and_enforces_root_confinement() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("project");
+        fs::create_dir_all(root.join("assets/nested")).unwrap();
+        fs::create_dir_all(root.join("pages")).unwrap();
+        fs::write(directory.path().join("outside.json"), "{}").unwrap();
+        fs::write(root.join("assets/a.json"), "{}").unwrap();
+        fs::write(root.join("assets/b.json"), "{}").unwrap();
+        fs::write(root.join("assets/c.txt"), "text").unwrap();
+        fs::write(root.join("assets/nested/deep.json"), "{}").unwrap();
+        fs::write(root.join("assets/item1.dat"), "1").unwrap();
+        fs::write(root.join("assets/item2.dat"), "2").unwrap();
+        fs::write(root.join("pages/[id].js"), "module.exports = 1;\n").unwrap();
+
+        // Single-level `*` glob matches only direct children.
+        let top_json = expand_includes(&root, &[PathBuf::from("assets/*.json")]).unwrap();
+        assert_eq!(
+            top_json,
+            vec![
+                normalize(&root.join("assets/a.json")),
+                normalize(&root.join("assets/b.json")),
+            ]
+        );
+
+        // Recursive `**` glob matches both direct and nested files.
+        let all_json = expand_includes(&root, &[PathBuf::from("assets/**/*.json")]).unwrap();
+        assert_eq!(
+            all_json,
+            vec![
+                normalize(&root.join("assets/a.json")),
+                normalize(&root.join("assets/b.json")),
+                normalize(&root.join("assets/nested/deep.json")),
+            ]
+        );
+
+        // `?`, `[...]`, and `{...}` metacharacters all work.
+        let brace_and_char = expand_includes(
+            &root,
+            &[
+                PathBuf::from("assets/item[12].dat"),
+                PathBuf::from("assets/*.{txt,dat}"),
+                PathBuf::from("assets/?.json"),
+            ],
+        )
+        .unwrap();
+        assert!(brace_and_char.contains(&normalize(&root.join("assets/a.json"))));
+        assert!(brace_and_char.contains(&normalize(&root.join("assets/b.json"))));
+        assert!(brace_and_char.contains(&normalize(&root.join("assets/c.txt"))));
+        assert!(brace_and_char.contains(&normalize(&root.join("assets/item1.dat"))));
+        assert!(brace_and_char.contains(&normalize(&root.join("assets/item2.dat"))));
+
+        // Existing literal path containing `[id]` matches literally.
+        let literal_bracket = expand_includes(&root, &[PathBuf::from("pages/[id].js")]).unwrap();
+        assert_eq!(
+            literal_bracket,
+            vec![normalize(&root.join("pages/[id].js"))]
+        );
+
+        // Zero-match glob returns a clear error.
+        let empty_err = expand_includes(&root, &[PathBuf::from("assets/*.yaml")])
+            .expect_err("zero-match glob must fail");
+        assert!(
+            empty_err.to_string().contains("matched no files"),
+            "{empty_err}"
+        );
+
+        // Root escape before glob (`..`) fails.
+        let escape_before = expand_includes(&root, &[PathBuf::from("../*.json")])
+            .expect_err("glob escaping root must fail");
+        assert!(
+            escape_before
+                .to_string()
+                .contains("outside the project root"),
+            "{escape_before}"
+        );
+
+        // Traversal `..` after glob fails.
+        let escape_after = expand_includes(&root, &[PathBuf::from("assets/*/../../outside.json")])
+            .expect_err("glob with `..` after wildcard must fail");
+        assert!(
+            escape_after.to_string().contains("cannot use `..`"),
+            "{escape_after}"
+        );
+    }
+
+    #[test]
+    fn capabilities_table_uses_dynamic_widths_and_full_provenance() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        fs::create_dir_all(root.join("src")).unwrap();
+        let entry = root.join("src/cli.js");
+        fs::write(
+            &entry,
+            "const fs = require('node:fs');\n\
+             console.log(typeof fs, typeof performance, typeof fetch, typeof WebAssembly);\n\
+             new TextDecoder('shift_jis');\n",
+        )
+        .unwrap();
+
+        let common = CommonOptions {
+            entry: Some(entry),
+            with: vec!["dns".to_owned()],
+            without: Vec::new(),
+            allow_missing: Vec::new(),
+            conditions: Vec::new(),
+            backend: None,
+            strict: false,
+            root: Some(root.to_path_buf()),
+            config: None,
+            no_config: true,
+        };
+        let analyzed = analyze_entry(&common, None).unwrap();
+        let table = format_capabilities_table(
+            &analyzed.analysis,
+            &analyzed.capabilities,
+            &common.with,
+            &analyzed.root,
+        );
+
+        let lines: Vec<&str> = table.lines().collect();
+        assert!(lines.len() > 5, "{table}");
+        // Header and every data row align the third column (`required by`) to the same offset.
+        let header_col = lines[0].find("required by").expect("required by header");
+        for line in &lines[1..] {
+            // No module in the closure should fall back to an unknown `-` provenance.
+            assert!(
+                !line.trim_end().ends_with("  -"),
+                "unexpected `-` provenance in row: {line}\n{table}"
+            );
+            assert!(
+                line.len() > header_col,
+                "row shorter than column start: {line}\n{table}"
+            );
+            assert_eq!(
+                &line[header_col - 2..header_col],
+                "  ",
+                "columns drifted in row: {line}\n{table}"
+            );
+        }
+
+        let row_for = |name: &str| {
+            lines
+                .iter()
+                .copied()
+                .find(|line| line.split_whitespace().next() == Some(name))
+                .unwrap_or_else(|| panic!("missing row for {name}\n{table}"))
+        };
+
+        let expected_cli = Path::new("src").join("cli.js").display().to_string();
+        assert!(row_for("fs").contains(&expected_cli), "{table}");
+        assert!(row_for("dns").contains("(--with)"), "{table}");
+        assert!(row_for("buffer").contains("(ambient)"), "{table}");
+        assert!(row_for("wasm").contains("analyzer (wasm)"), "{table}");
+        assert!(
+            row_for("encoding").contains("analyzer (encoding)"),
+            "{table}"
+        );
+        assert!(
+            row_for("fetch").contains("analyzer (fetch)")
+                && row_for("fetch").contains(&expected_cli),
+            "{table}"
+        );
+        assert!(
+            row_for("perf_hooks").contains("global performance")
+                && row_for("perf_hooks").contains(&expected_cli),
+            "{table}"
+        );
+        assert!(row_for("tls").contains("via fetch"), "{table}");
+        assert!(row_for("querystring").contains("via "), "{table}");
     }
 }

@@ -1,14 +1,23 @@
 //! On-disk and VM bytecode cache helpers for compiled `QuickJS` scripts.
 
-use std::ffi::c_int;
+use std::ffi::{OsStr, c_int};
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{PoisonError, RwLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rquickjs::{Ctx, qjs};
 #[cfg(unix)]
 use thinpack_secure_fs::effective_uid;
 use thinpack_secure_fs::prepare_private_directory;
+
+const DEFAULT_MAX_CACHE_BYTES: u64 = 64 * 1024 * 1024;
+const BYTES_PER_MIB: u64 = 1024 * 1024;
+const PRUNE_WRITE_INTERVAL: u64 = 32;
+const MTIME_REFRESH_INTERVAL: Duration = Duration::from_secs(3600);
+
+static CACHE_WRITE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 pub(super) fn random_suffix() -> Result<String, getrandom::Error> {
     const HEX: &[u8; 16] = b"0123456789abcdef";
@@ -32,6 +41,7 @@ enum EnvBytecodeCache {
 struct BytecodeCacheState {
     override_dir: Option<PathBuf>,
     resolved_env: Option<EnvBytecodeCache>,
+    max_bytes: Option<u64>,
 }
 
 impl BytecodeCacheState {
@@ -39,6 +49,7 @@ impl BytecodeCacheState {
         Self {
             override_dir: None,
             resolved_env: None,
+            max_bytes: None,
         }
     }
 }
@@ -56,6 +67,39 @@ pub fn set_bytecode_cache_dir(dir: Option<PathBuf>) {
         .unwrap_or_else(PoisonError::into_inner);
     guard.override_dir = dir;
     guard.resolved_env = None;
+    guard.max_bytes = None;
+}
+
+pub(super) fn parse_max_cache_bytes(value: Option<&OsStr>) -> u64 {
+    let Some(raw) = value.and_then(OsStr::to_str).map(str::trim) else {
+        return DEFAULT_MAX_CACHE_BYTES;
+    };
+    if raw.is_empty() {
+        return DEFAULT_MAX_CACHE_BYTES;
+    }
+    raw.parse::<u64>().map_or(DEFAULT_MAX_CACHE_BYTES, |mb| {
+        mb.saturating_mul(BYTES_PER_MIB)
+    })
+}
+
+fn bytecode_cache_max_bytes() -> u64 {
+    {
+        let guard = BYTECODE_CACHE_STATE
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(max_bytes) = guard.max_bytes {
+            return max_bytes;
+        }
+    }
+    let mut guard = BYTECODE_CACHE_STATE
+        .write()
+        .unwrap_or_else(PoisonError::into_inner);
+    if let Some(max_bytes) = guard.max_bytes {
+        return max_bytes;
+    }
+    let max_bytes = parse_max_cache_bytes(std::env::var_os("THINPACK_BC_CACHE_MAX_MB").as_deref());
+    guard.max_bytes = Some(max_bytes);
+    max_bytes
 }
 
 fn fnv1a_update(mut hash: u64, bytes: &[u8]) -> u64 {
@@ -267,13 +311,25 @@ pub(super) fn read_cached_bytecode(ctx: &Ctx<'_>, path: &Path) -> Option<qjs::JS
     }
     let mut bytes = Vec::new();
     bytes.try_reserve_exact(usize::try_from(len).ok()?).ok()?;
-    file.take(MAX_CACHED_BYTECODE_BYTES + 1)
+    (&file)
+        .take(MAX_CACHED_BYTECODE_BYTES + 1)
         .read_to_end(&mut bytes)
         .ok()?;
     if bytes.is_empty() || u64::try_from(bytes.len()).ok()? > MAX_CACHED_BYTECODE_BYTES {
         return None;
     }
-    deserialize_bytecode_function(ctx, &bytes)
+    let value = deserialize_bytecode_function(ctx, &bytes)?;
+    // Refresh mtime lazily (at most once per hour) so hot entries stay warm under LRU eviction.
+    let now = SystemTime::now();
+    if metadata
+        .modified()
+        .ok()
+        .and_then(|modified| now.duration_since(modified).ok())
+        .is_some_and(|age| age >= MTIME_REFRESH_INTERVAL)
+    {
+        let _ = file.set_modified(now);
+    }
+    Some(value)
 }
 
 pub(super) fn write_cached_bytecode(
@@ -281,16 +337,142 @@ pub(super) fn write_cached_bytecode(
     path: &Path,
     compiled: qjs::JSValue,
 ) {
+    let max_bytes = bytecode_cache_max_bytes();
+    if max_bytes == 0 {
+        return;
+    }
     let Some(bytes) = serialize_bytecode_function(ctx_ptr, compiled) else {
         return;
     };
+    let Ok(byte_len) = u64::try_from(bytes.len()) else {
+        return;
+    };
+    if byte_len > max_bytes {
+        return;
+    }
     let Some(directory) = path.parent() else {
         return;
     };
     if prepare_private_directory(directory, true).is_err() {
         return;
     }
-    let _ = write_private_cache_file(directory, path, &bytes);
+    if write_private_cache_file(directory, path, &bytes).is_ok() {
+        let count = CACHE_WRITE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        if count.is_multiple_of(PRUNE_WRITE_INTERVAL) || byte_len >= max_bytes / 4 {
+            let _ = prune_bytecode_cache(directory, max_bytes, Some(path));
+        }
+    }
+}
+
+#[cfg(unix)]
+fn is_private_cache_directory(directory: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let Ok(metadata) = std::fs::symlink_metadata(directory) else {
+        return false;
+    };
+    metadata.file_type().is_dir()
+        && metadata.uid() == effective_uid()
+        && metadata.mode() & 0o777 == 0o700
+}
+
+#[cfg(not(unix))]
+fn is_private_cache_directory(directory: &Path) -> bool {
+    let Ok(metadata) = std::fs::symlink_metadata(directory) else {
+        return false;
+    };
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return false;
+        }
+    }
+    true
+}
+
+#[cfg(unix)]
+fn is_owned_regular_cache_file(metadata: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+
+    metadata.file_type().is_file() && metadata.uid() == effective_uid()
+}
+
+#[cfg(not(unix))]
+fn is_owned_regular_cache_file(metadata: &std::fs::Metadata) -> bool {
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return false;
+        }
+    }
+    true
+}
+
+/// Evicts the oldest `.qbc` files (by mtime) in `directory` until total `.qbc`
+/// size is at or below `max_bytes`, respecting private-directory and symlink checks.
+pub(super) fn prune_bytecode_cache(
+    directory: &Path,
+    max_bytes: u64,
+    preserve: Option<&Path>,
+) -> usize {
+    if !is_private_cache_directory(directory) {
+        return 0;
+    }
+    let Ok(read_dir) = std::fs::read_dir(directory) else {
+        return 0;
+    };
+    let mut entries: Vec<(PathBuf, u64, SystemTime)> = Vec::new();
+    let mut total_bytes = 0u64;
+    for entry in read_dir.flatten() {
+        let path = entry.path();
+        if path.extension() != Some(OsStr::new("qbc")) {
+            continue;
+        }
+        let Ok(metadata) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !is_owned_regular_cache_file(&metadata) {
+            continue;
+        }
+        let len = metadata.len();
+        let modified = metadata.modified().unwrap_or(UNIX_EPOCH);
+        total_bytes = total_bytes.saturating_add(len);
+        entries.push((path, len, modified));
+    }
+    if total_bytes <= max_bytes {
+        return 0;
+    }
+    entries.sort_by(|left, right| left.2.cmp(&right.2).then_with(|| left.0.cmp(&right.0)));
+    let mut removed = 0usize;
+    for (path, len, _) in entries {
+        if total_bytes <= max_bytes {
+            break;
+        }
+        if preserve.is_some_and(|keep| keep == path) {
+            continue;
+        }
+        match std::fs::remove_file(&path) {
+            Ok(()) => {
+                total_bytes = total_bytes.saturating_sub(len);
+                removed += 1;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                total_bytes = total_bytes.saturating_sub(len);
+            }
+            Err(_) => {}
+        }
+    }
+    removed
 }
 
 #[cfg(unix)]
@@ -358,8 +540,33 @@ pub(super) fn write_private_cache_file(
 #[cfg(test)]
 mod tests {
     use std::ffi::OsStr;
+    use std::fs;
+    use std::path::PathBuf;
+    use std::time::{Duration, SystemTime};
 
-    use super::is_env_flag_enabled;
+    use thinpack_secure_fs::prepare_private_directory;
+
+    use super::{
+        BYTES_PER_MIB, DEFAULT_MAX_CACHE_BYTES, is_env_flag_enabled, parse_max_cache_bytes,
+        prune_bytecode_cache, random_suffix,
+    };
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            let suffix = random_suffix().expect("random suffix");
+            let path = std::env::temp_dir().join(format!("thinpack-bc-cache-{label}-{suffix}"));
+            prepare_private_directory(&path, true).expect("create private temp dir");
+            Self(path)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
 
     #[test]
     fn parses_no_bc_cache_env_flag_as_boolean() {
@@ -384,5 +591,108 @@ mod tests {
 
             assert!(is_env_flag_enabled(Some(OsStr::from_bytes(b"\xff"))));
         }
+    }
+
+    #[test]
+    fn parses_max_cache_mb_env_with_default_and_validation() {
+        assert_eq!(parse_max_cache_bytes(None), DEFAULT_MAX_CACHE_BYTES);
+        assert_eq!(
+            parse_max_cache_bytes(Some(OsStr::new(""))),
+            DEFAULT_MAX_CACHE_BYTES
+        );
+        assert_eq!(
+            parse_max_cache_bytes(Some(OsStr::new("  "))),
+            DEFAULT_MAX_CACHE_BYTES
+        );
+        assert_eq!(
+            parse_max_cache_bytes(Some(OsStr::new("not-a-number"))),
+            DEFAULT_MAX_CACHE_BYTES
+        );
+        assert_eq!(
+            parse_max_cache_bytes(Some(OsStr::new("-5"))),
+            DEFAULT_MAX_CACHE_BYTES
+        );
+        assert_eq!(parse_max_cache_bytes(Some(OsStr::new("0"))), 0);
+        assert_eq!(
+            parse_max_cache_bytes(Some(OsStr::new("16"))),
+            16 * BYTES_PER_MIB
+        );
+        assert_eq!(
+            parse_max_cache_bytes(Some(OsStr::new(" 128 "))),
+            128 * BYTES_PER_MIB
+        );
+    }
+
+    #[test]
+    fn prune_bytecode_cache_evicts_oldest_qbc_files_and_preserves_target_and_non_qbc() {
+        let dir = TempDir::new("lru");
+        let root = &dir.0;
+
+        let oldest = root.join("0001.qbc");
+        let middle = root.join("0002.qbc");
+        let newest = root.join("0003.qbc");
+        let keep_other = root.join("notes.txt");
+
+        let now = SystemTime::now();
+        for (path, age_secs) in [(&oldest, 300), (&middle, 150), (&newest, 10)] {
+            fs::write(path, vec![0xab; 400]).expect("write qbc");
+            fs::File::options()
+                .write(true)
+                .open(path)
+                .expect("open qbc")
+                .set_modified(now - Duration::from_secs(age_secs))
+                .expect("set mtime");
+        }
+        fs::write(&keep_other, b"non-qbc file").expect("write non-qbc");
+
+        // Cap at 850 bytes: total is 1200 -> only `oldest` (400) should be evicted, leaving 800.
+        let removed = prune_bytecode_cache(root, 850, Some(&newest));
+        assert_eq!(removed, 1);
+        assert!(!oldest.exists(), "oldest qbc should be evicted");
+        assert!(middle.exists(), "middle qbc should remain");
+        assert!(newest.exists(), "newest qbc should remain");
+        assert!(keep_other.exists(), "non-.qbc file must not be touched");
+
+        // Even when budget is smaller than `newest`, `preserve` keeps the just-written entry.
+        let removed = prune_bytecode_cache(root, 100, Some(&newest));
+        assert_eq!(removed, 1);
+        assert!(!middle.exists(), "middle qbc should be evicted");
+        assert!(newest.exists(), "preserved qbc must remain");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prune_bytecode_cache_respects_private_dir_and_ignores_symlinks() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+        let dir = TempDir::new("security");
+        let root = &dir.0;
+
+        // Symlinked `.qbc` inside a private dir must not be deleted or counted.
+        let outside = TempDir::new("outside");
+        let target = outside.0.join("secret.qbc");
+        fs::write(&target, vec![1; 1000]).expect("write outside target");
+        let link = root.join("link.qbc");
+        symlink(&target, &link).expect("create symlink");
+        let regular = root.join("real.qbc");
+        fs::write(&regular, vec![2; 400]).expect("write regular qbc");
+
+        let removed = prune_bytecode_cache(root, 100, None);
+        assert_eq!(removed, 1);
+        assert!(!regular.exists(), "regular qbc should be evicted");
+        assert!(
+            link.symlink_metadata().is_ok(),
+            "symlink should not be removed"
+        );
+        assert!(target.exists(), "symlink target must remain intact");
+
+        // Non-private directory (0o755) must be skipped completely.
+        let loose = root.join("loose");
+        fs::create_dir(&loose).expect("create loose dir");
+        fs::set_permissions(&loose, fs::Permissions::from_mode(0o755)).expect("loosen mode");
+        let loose_file = loose.join("entry.qbc");
+        fs::write(&loose_file, vec![3; 500]).expect("write loose qbc");
+        assert_eq!(prune_bytecode_cache(&loose, 100, None), 0);
+        assert!(loose_file.exists(), "loose directory must not be pruned");
     }
 }
