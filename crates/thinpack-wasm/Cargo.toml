@@ -11,6 +11,7 @@ libloading.workspace = true
 rustc-hash.workspace = true
 smallvec.workspace = true
 tempfile.workspace = true
+thinpack-secure-fs.workspace = true
 thiserror.workspace = true
 
 [target.'cfg(unix)'.dependencies]

@@ -11,6 +11,7 @@ members = [
     "crates/thinpack-glob",
     "crates/thinpack-analyze",
     "crates/thinpack-pack",
+    "crates/thinpack-secure-fs",
     "crates/thinpack-vfs",
     "crates/thinpack-cli",
     "crates/thinpack-link",
@@ -112,6 +113,7 @@ thinpack-node-builtins = { path = "crates/node/builtins", default-features = fal
 thinpack-node-internals = { path = "crates/thinpack-node-internals" }
 thinpack-child = { path = "crates/thinpack-child" }
 thinpack-pack = { path = "crates/thinpack-pack" }
+thinpack-secure-fs = { path = "crates/thinpack-secure-fs" }
 thinpack-engine = { path = "crates/thinpack-engine" }
 thinpack-napi = { path = "crates/thinpack-napi" }
 thinpack-ops = { path = "crates/thinpack-ops" }

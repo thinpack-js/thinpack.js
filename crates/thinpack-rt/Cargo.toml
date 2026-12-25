@@ -26,6 +26,7 @@ thinpack-caps.workspace = true
 thinpack-loader.workspace = true
 thinpack-resolve.workspace = true
 thinpack-pack.workspace = true
+thinpack-secure-fs.workspace = true
 thinpack-vfs.workspace = true
 jiff.workspace = true
 thinpack-node-internals.workspace = true

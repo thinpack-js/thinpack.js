@@ -1,5 +1,4 @@
 use std::borrow::Cow;
-use std::ffi::OsString;
 use std::fmt;
 use std::fs::File;
 #[cfg(feature = "encode")]
@@ -8,7 +7,7 @@ use std::fs::OpenOptions;
 use std::io::Write;
 use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::ops::Range;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use thinpack_resolve::Format;
 
@@ -926,37 +925,6 @@ pub fn trailer_payload_len(trailer: &[u8]) -> Option<u64> {
         .then_some(length)
 }
 
-/// # Errors
-///
-/// Returns [`Error::Invalid`] when none of `THINPACK_CACHE`, `XDG_CACHE_HOME` and
-/// `HOME` is set to a non-empty path.
-pub fn cache_root() -> Result<PathBuf, Error> {
-    cache_root_from(|name| std::env::var_os(name))
-}
-
-fn cache_root_from(lookup: impl Fn(&str) -> Option<OsString>) -> Result<PathBuf, Error> {
-    if let Some(root) = non_empty_path(lookup("THINPACK_CACHE")) {
-        return Ok(root);
-    }
-    if let Some(root) = non_empty_path(lookup("XDG_CACHE_HOME")) {
-        return Ok(root.join("thinpack"));
-    }
-    #[cfg(windows)]
-    if let Some(root) = non_empty_path(lookup("LOCALAPPDATA")) {
-        return Ok(root.join("thinpack").join("cache"));
-    }
-    let home = non_empty_path(lookup("HOME")).ok_or_else(|| {
-        Error::Invalid(
-            "none of THINPACK_CACHE, XDG_CACHE_HOME, HOME is set to a non-empty path".to_owned(),
-        )
-    })?;
-    Ok(home.join(".cache/thinpack"))
-}
-
-fn non_empty_path(value: Option<OsString>) -> Option<PathBuf> {
-    value.filter(|value| !value.is_empty()).map(PathBuf::from)
-}
-
 #[derive(Debug)]
 pub enum Error {
     Invalid(String),
@@ -1203,45 +1171,6 @@ mod tests {
         let mut legacy = trailer.to_vec();
         legacy[16..20].copy_from_slice(&LEGACY_FORMAT_VERSION.to_le_bytes());
         assert_eq!(trailer_payload_len(&legacy), Some(payload.len() as u64));
-    }
-
-    #[test]
-    fn cache_root_ignores_empty_environment_paths() {
-        fn cache_root_with(variables: &[(&str, &str)]) -> Result<PathBuf, Error> {
-            cache_root_from(|name| {
-                variables
-                    .iter()
-                    .find(|(key, _)| *key == name)
-                    .map(|(_, value)| OsString::from(value))
-            })
-        }
-
-        assert_eq!(
-            cache_root_with(&[
-                ("THINPACK_CACHE", ""),
-                ("XDG_CACHE_HOME", "/xdg"),
-                ("HOME", "/home"),
-            ])
-            .unwrap(),
-            PathBuf::from("/xdg/thinpack")
-        );
-        assert_eq!(
-            cache_root_with(&[
-                ("THINPACK_CACHE", ""),
-                ("XDG_CACHE_HOME", ""),
-                ("HOME", "/home"),
-            ])
-            .unwrap(),
-            PathBuf::from("/home/.cache/thinpack")
-        );
-        assert_eq!(
-            cache_root_with(&[("THINPACK_CACHE", "/cache"), ("HOME", "/home")]).unwrap(),
-            PathBuf::from("/cache")
-        );
-        assert!(
-            cache_root_with(&[("THINPACK_CACHE", ""), ("XDG_CACHE_HOME", ""), ("HOME", ""),])
-                .is_err()
-        );
     }
 
     #[cfg(feature = "encode")]

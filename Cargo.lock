@@ -3870,6 +3870,7 @@ dependencies = [
  "thinpack-link",
  "thinpack-pack",
  "thinpack-resolve",
+ "thinpack-secure-fs",
  "walkdir 3.1.1",
 ]
 
@@ -3903,6 +3904,7 @@ dependencies = [
  "smallvec",
  "thinpack-js",
  "thinpack-napi",
+ "thinpack-secure-fs",
  "thinpack-wasm",
  "thiserror",
  "tokio",
@@ -4353,9 +4355,17 @@ dependencies = [
  "thinpack-ops",
  "thinpack-pack",
  "thinpack-resolve",
+ "thinpack-secure-fs",
  "thinpack-vfs",
  "tokio",
  "toml",
+]
+
+[[package]]
+name = "thinpack-secure-fs"
+version = "0.8.10"
+dependencies = [
+ "libc",
 ]
 
 [[package]]
@@ -4387,6 +4397,7 @@ dependencies = [
  "rustc-hash",
  "smallvec",
  "tempfile",
+ "thinpack-secure-fs",
  "thiserror",
 ]
 

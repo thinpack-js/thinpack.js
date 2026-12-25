@@ -14,6 +14,7 @@ rustc-hash.workspace = true
 smallvec.workspace = true
 thinpack-js.workspace = true
 thinpack-napi.workspace = true
+thinpack-secure-fs.workspace = true
 thinpack-wasm = { path = "../thinpack-wasm" }
 thiserror.workspace = true
 tokio = { workspace = true }

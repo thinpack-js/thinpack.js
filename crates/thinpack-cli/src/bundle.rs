@@ -44,7 +44,7 @@ impl Runtime {
         if selected.packs_macho() {
             return Ok((Self::MachO(selected), wasm_library));
         }
-        let cache = thinpack_pack::cache_root()?;
+        let cache = thinpack_secure_fs::cache_root()?;
         Ok((selected.resolve(&cache).map(Self::Template)?, wasm_library))
     }
 

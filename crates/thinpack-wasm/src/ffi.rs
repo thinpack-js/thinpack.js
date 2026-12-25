@@ -12,6 +12,9 @@ use std::slice;
 use std::sync::OnceLock;
 
 use libloading::Library;
+#[cfg(unix)]
+use thinpack_secure_fs::effective_uid;
+use thinpack_secure_fs::prepare_private_directory;
 
 use crate::error::{Error, TrapFrame};
 
@@ -660,115 +663,6 @@ fn materialize_embedded_library(bytes: &[u8]) -> Result<PathBuf, String> {
     ))
 }
 
-/// Returns the effective user ID of the current process.
-#[cfg(unix)]
-#[must_use]
-pub fn effective_uid() -> u32 {
-    // SAFETY: `geteuid` takes no arguments, has no preconditions, and always succeeds.
-    unsafe { libc::geteuid() }
-}
-
-/// Ensures `directory` exists as a non-symlink directory private to the current user.
-///
-/// On Unix, existing directories owned by the current user with looser permissions
-/// are tightened to mode `0o700` only when `tighten_existing` is `true`.
-///
-/// # Errors
-///
-/// Returns an error if creating the directory fails, if the path is not a regular
-/// directory (or is a symlink/reparse point), or if Unix ownership or permissions
-/// are not private to the current user.
-#[cfg(unix)]
-pub fn prepare_private_directory(directory: &Path, tighten_existing: bool) -> io::Result<()> {
-    use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _};
-
-    create_parent_directories(directory)?;
-    let created = match fs::DirBuilder::new().mode(0o700).create(directory) {
-        Ok(()) => true,
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => false,
-        Err(error) => return Err(error),
-    };
-    let metadata = fs::symlink_metadata(directory)?;
-    if !metadata.file_type().is_dir() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "path is not a directory",
-        ));
-    }
-    if metadata.uid() != effective_uid() {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "directory is not owned by the current user",
-        ));
-    }
-    if metadata.mode() & 0o777 == 0o700 {
-        return Ok(());
-    }
-    if !created && !tighten_existing {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "directory permissions are not private",
-        ));
-    }
-    fs::set_permissions(directory, fs::Permissions::from_mode(0o700))?;
-    let metadata = fs::symlink_metadata(directory)?;
-    if !metadata.file_type().is_dir()
-        || metadata.uid() != effective_uid()
-        || metadata.mode() & 0o777 != 0o700
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "directory permissions are not private",
-        ));
-    }
-    Ok(())
-}
-
-/// Ensures `directory` exists as a non-symlink directory private to the current user.
-///
-/// # Errors
-///
-/// Returns an error if creating the directory fails or if the path is not a regular
-/// directory (or is a symlink/reparse point).
-#[cfg(not(unix))]
-pub fn prepare_private_directory(directory: &Path, _tighten_existing: bool) -> io::Result<()> {
-    create_parent_directories(directory)?;
-    match fs::create_dir(directory) {
-        Ok(()) => {}
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-        Err(error) => return Err(error),
-    }
-    let metadata = fs::symlink_metadata(directory)?;
-    if metadata.file_type().is_symlink() || !metadata.is_dir() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "path is not a directory",
-        ));
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt as _;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "directory is a reparse point",
-            ));
-        }
-    }
-    Ok(())
-}
-
-fn create_parent_directories(directory: &Path) -> io::Result<()> {
-    if let Some(parent) = directory
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-    {
-        fs::create_dir_all(parent)?;
-    }
-    Ok(())
-}
-
 fn cached_library_matches(path: &Path, expected_len: usize) -> bool {
     let Ok(expected_len) = u64::try_from(expected_len) else {
         return false;
@@ -1038,8 +932,6 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     #[cfg(unix)]
-    use super::prepare_private_directory;
-    #[cfg(unix)]
     use super::write_embedded_library;
     use super::{embedded_library_directories_from, fallback_library_directory_in};
 
@@ -1101,33 +993,6 @@ mod tests {
             embedded_library_directories_from(Some(OsString::new()), Some(PathBuf::new()), temp),
             vec![fallback_library_directory_in(temp)]
         );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn private_directories_reject_symlinks_and_loose_existing_permissions() {
-        use std::os::unix::fs::{PermissionsExt as _, symlink};
-
-        let root = TestDirectory::new("private-dir");
-        let target = root.path().join("target");
-        fs::create_dir(&target).expect("create target");
-        let link = root.path().join("link");
-        symlink(&target, &link).expect("create symlink");
-        assert!(prepare_private_directory(&link, false).is_err());
-        assert!(prepare_private_directory(&link, true).is_err());
-
-        let loose = root.path().join("loose");
-        fs::create_dir(&loose).expect("create loose directory");
-        fs::set_permissions(&loose, fs::Permissions::from_mode(0o755)).expect("set loose mode");
-        assert!(prepare_private_directory(&loose, false).is_err());
-        prepare_private_directory(&loose, true).expect("tighten owned cache directory");
-        let metadata = fs::symlink_metadata(&loose).expect("loose metadata");
-        assert_eq!(metadata.permissions().mode() & 0o777, 0o700);
-
-        let fresh = root.path().join("fresh");
-        prepare_private_directory(&fresh, false).expect("create fresh private directory");
-        let metadata = fs::symlink_metadata(&fresh).expect("fresh metadata");
-        assert_eq!(metadata.permissions().mode() & 0o777, 0o700);
     }
 
     #[cfg(unix)]

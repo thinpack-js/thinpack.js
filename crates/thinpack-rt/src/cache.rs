@@ -6,7 +6,7 @@ pub(crate) fn prepare_bytecode_cache() {
     {
         return;
     }
-    let Ok(root) = thinpack_pack::cache_root() else {
+    let Ok(root) = thinpack_secure_fs::cache_root() else {
         return;
     };
     thinpack_core::set_bytecode_cache_dir(Some(root.join("bytecode")));

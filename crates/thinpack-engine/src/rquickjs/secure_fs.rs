@@ -1,8 +1,8 @@
-//! Random filename suffix helper and re-exports of `thinpack-wasm`'s private-directory helpers.
+//! Random filename suffix helper and re-exports of `thinpack-secure-fs`'s private-directory helpers.
 
 #[cfg(unix)]
-pub(crate) use thinpack_wasm::effective_uid;
-pub(crate) use thinpack_wasm::prepare_private_directory;
+pub(crate) use thinpack_secure_fs::effective_uid;
+pub(crate) use thinpack_secure_fs::prepare_private_directory;
 
 pub(crate) fn random_suffix() -> Result<String, getrandom::Error> {
     const HEX: &[u8; 16] = b"0123456789abcdef";

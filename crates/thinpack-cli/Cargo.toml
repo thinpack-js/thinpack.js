@@ -23,6 +23,7 @@ thinpack-caps.workspace = true
 thinpack-link.workspace = true
 thinpack-pack = { workspace = true, features = ["encode"] }
 thinpack-resolve.workspace = true
+thinpack-secure-fs.workspace = true
 walkdir.workspace = true
 
 [target.'cfg(unix)'.dependencies]

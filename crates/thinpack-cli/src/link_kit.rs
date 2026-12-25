@@ -439,7 +439,7 @@ pub(crate) fn resolve_artifact(
             host.triple
         );
     }
-    let root = thinpack_pack::cache_root()?;
+    let root = thinpack_secure_fs::cache_root()?;
     for path in cached_runtimes(&root, Some(target.capabilities_hash)) {
         if let Ok(CachedTemplate { info, .. }) = inspect_cached(&path, None, Some(&host))
             && info.matches_target(target)
