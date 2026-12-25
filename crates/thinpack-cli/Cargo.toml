@@ -12,7 +12,7 @@ path = "src/main.rs"
 [dependencies]
 anyhow.workspace = true
 clap.workspace = true
-glob.workspace = true
+globset = "0.4"
 rayon.workspace = true
 same-file = "1"
 serde.workspace = true

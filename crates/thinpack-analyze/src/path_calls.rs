@@ -176,15 +176,8 @@ fn is_builtin_name(name: &str) -> bool {
 fn builtin_modules(name: &str) -> &'static [&'static str] {
     match name {
         "existsSync" => &["fs", "node:fs"],
-        "fileURLToPath" => &["url", "node:url"],
-        "join" | "resolve" | "dirname" | "basename" => &[
-            "path",
-            "node:path",
-            "path/posix",
-            "node:path/posix",
-            "path/win32",
-            "node:path/win32",
-        ],
+        "fileURLToPath" => static_path::URL_MODULES,
+        "join" | "resolve" | "dirname" | "basename" => static_path::PATH_MODULES,
         _ => &[],
     }
 }
@@ -330,19 +323,12 @@ impl<'a> Evaluator<'a, '_> {
         if self.step().is_none() {
             return Value::Unknown;
         }
+        if let Some(value) = ast_util::literal_string(expression) {
+            return Value::Text(value.to_owned());
+        }
         match expression.without_parentheses() {
-            Expression::StringLiteral(literal) => literal
-                .value
-                .as_str()
-                .map_or(Value::Unknown, |value| Value::Text(value.to_owned())),
             Expression::NumericLiteral(literal) => Value::Text(literal.value.to_string()),
             Expression::BooleanLiteral(literal) => Value::Bool(literal.value),
-            Expression::TemplateLiteral(template) if template.expressions.is_empty() => template
-                .quasis
-                .first()
-                .and_then(|quasi| quasi.value.cooked)
-                .and_then(oxc_str::JSStr::as_str)
-                .map_or(Value::Unknown, |value| Value::Text(value.to_owned())),
             Expression::TaggedTemplateExpression(_) => {
                 semantic_util::static_string(expression, self.semantic)
                     .map_or(Value::Unknown, Value::Text)

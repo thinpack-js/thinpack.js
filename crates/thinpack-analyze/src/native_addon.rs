@@ -5,11 +5,36 @@
 //! time, so packing rejects required addons and omits optional ones instead of
 //! letting `dlopen` abort the artifact.
 
-use object::{NameOrOrdinal, Object, ObjectSymbol};
+use std::fs::File;
+use std::io;
+use std::path::Path;
+
+use object::{NameOrOrdinal, Object, ObjectSymbol, ReadCache, ReadRef};
+use thinpack_resolve::FileSystem;
 
 const NODE_MODULE_REGISTER: u8 = 0;
 const NODE_MODULE_INIT: u8 = 1;
 const V8_NAN_IMPORT: u8 = 2;
+
+/// Returns a legacy V8/NAN symbol used by the native addon at `path`, if any.
+///
+/// When `is_host_fs` is true, reads only headers and symbol tables via
+/// [`ReadCache`] instead of buffering the entire `.node` binary in memory.
+pub(crate) fn legacy_marker_file(
+    path: &Path,
+    fs: &dyn FileSystem,
+    is_host_fs: bool,
+) -> io::Result<Option<String>> {
+    if is_host_fs {
+        let file = File::open(path)?;
+        let cached = ReadCache::new(file);
+        return Ok(object::File::parse(&cached)
+            .ok()
+            .and_then(|parsed| legacy_marker_from_object(&parsed)));
+    }
+    let bytes = fs.read(path)?;
+    Ok(legacy_marker(&bytes))
+}
 
 /// Returns a legacy V8/NAN symbol used by the native addon bytes, if any.
 ///
@@ -18,6 +43,10 @@ const V8_NAN_IMPORT: u8 = 2;
 /// tables all feed the same marker check.
 pub(crate) fn legacy_marker(bytes: &[u8]) -> Option<String> {
     let file = object::File::parse(bytes).ok()?;
+    legacy_marker_from_object(&file)
+}
+
+fn legacy_marker_from_object<'a, R: ReadRef<'a>>(file: &object::File<'a, R>) -> Option<String> {
     let mut marker: Option<(u8, String)> = None;
     let mut consider = |name: &[u8]| {
         let Some((priority, symbol)) = classify(name) else {

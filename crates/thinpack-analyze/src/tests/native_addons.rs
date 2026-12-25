@@ -3,9 +3,9 @@ use std::path::{Path, PathBuf};
 use object::write::{Object, StandardSection, Symbol, SymbolSection};
 use object::{Architecture, BinaryFormat, Endianness, SymbolFlags, SymbolKind, SymbolScope};
 
-use crate::{Error, analyze, analyze_roots};
+use crate::{Error, analyze};
 
-use super::MemoryFs;
+use super::{MemoryFs, analyze_roots};
 
 fn addon_object(
     format: BinaryFormat,

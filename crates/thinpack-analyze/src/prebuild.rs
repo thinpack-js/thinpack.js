@@ -191,6 +191,7 @@ pub(crate) fn select_build_addon(
     entries: &[PathBuf],
     target: TargetPlatform,
     fs: &dyn FileSystem,
+    is_host_fs: bool,
 ) -> Option<PathBuf> {
     let mut files: Vec<PathBuf> = entries
         .iter()
@@ -203,7 +204,7 @@ pub(crate) fn select_build_addon(
     files.sort();
     files
         .into_iter()
-        .find(|path| addon_matches_target(path, target, fs))
+        .find(|path| addon_matches_target(path, target, fs, is_host_fs))
 }
 
 /// Select the first existing addon from the `bindings` loader's search list
@@ -213,18 +214,9 @@ pub(crate) fn select_bindings_addon(
     binding: &str,
     target: TargetPlatform,
     fs: &dyn FileSystem,
+    is_host_fs: bool,
 ) -> Option<PathBuf> {
-    if binding.is_empty() || binding.contains(['/', '\\', '\0']) || matches!(binding, "." | "..") {
-        return None;
-    }
-    let binding = if Path::new(binding)
-        .extension()
-        .is_some_and(|extension| extension == "node")
-    {
-        binding.to_owned()
-    } else {
-        format!("{binding}.node")
-    };
+    let binding = binding_filename(binding)?;
     let node_pre_gyp = format!("node-v{NODE_MODULES_ABI}-{}-{}", target.os, target.arch);
     let candidates = [
         root.join("build").join(&binding),
@@ -247,7 +239,7 @@ pub(crate) fn select_bindings_addon(
     ];
     candidates
         .into_iter()
-        .find(|path| fs.is_file(path) && addon_matches_target(path, target, fs))
+        .find(|path| fs.is_file(path) && addon_matches_target(path, target, fs, is_host_fs))
 }
 
 /// Select a `node-pre-gyp` (`@mapbox/node-pre-gyp`) addon for a package from
@@ -259,6 +251,7 @@ pub(crate) fn select_node_pre_gyp_addon(
     binary: Option<&NodePreGypBinary>,
     target: TargetPlatform,
     fs: &dyn FileSystem,
+    is_host_fs: bool,
 ) -> Option<PathBuf> {
     let module_name = binary
         .and_then(|spec| spec.module_name.as_deref())
@@ -269,7 +262,9 @@ pub(crate) fn select_node_pre_gyp_addon(
     {
         for relative in expand_node_pre_gyp_paths(template, spec, target) {
             let dir = normalize_under_root(root, &relative)?;
-            if let Some(path) = pick_addon_in_dir(&dir, module_name.as_deref(), target, fs) {
+            if let Some(path) =
+                pick_addon_in_dir(&dir, module_name.as_deref(), target, fs, is_host_fs)
+            {
                 return Some(path);
             }
         }
@@ -286,7 +281,9 @@ pub(crate) fn select_node_pre_gyp_addon(
         scan_roots.push(default_binding);
     }
     for scan_root in scan_roots {
-        if let Some(path) = scan_node_pre_gyp_dir(&scan_root, module_name.as_deref(), target, fs) {
+        if let Some(path) =
+            scan_node_pre_gyp_dir(&scan_root, module_name.as_deref(), target, fs, is_host_fs)
+        {
             return Some(path);
         }
     }
@@ -393,18 +390,19 @@ fn pick_addon_in_dir(
     module_name: Option<&str>,
     target: TargetPlatform,
     fs: &dyn FileSystem,
+    is_host_fs: bool,
 ) -> Option<PathBuf> {
     if !fs.is_dir(dir) {
         return None;
     }
     if let Some(name) = module_name {
         let candidate = dir.join(name);
-        if fs.is_file(&candidate) && addon_matches_target(&candidate, target, fs) {
+        if fs.is_file(&candidate) && addon_matches_target(&candidate, target, fs, is_host_fs) {
             return Some(candidate);
         }
     }
     let entries = fs.read_dir(dir).ok()?;
-    select_build_addon(&entries, target, fs)
+    select_build_addon(&entries, target, fs, is_host_fs)
 }
 
 fn scan_node_pre_gyp_dir(
@@ -412,6 +410,7 @@ fn scan_node_pre_gyp_dir(
     module_name: Option<&str>,
     target: TargetPlatform,
     fs: &dyn FileSystem,
+    is_host_fs: bool,
 ) -> Option<PathBuf> {
     let entries = fs.read_dir(binding_root).ok()?;
     let mut candidates = Vec::new();
@@ -457,7 +456,7 @@ fn scan_node_pre_gyp_dir(
     );
     candidates
         .into_iter()
-        .find_map(|(_, _, _, dir)| pick_addon_in_dir(&dir, module_name, target, fs))
+        .find_map(|(_, _, _, dir)| pick_addon_in_dir(&dir, module_name, target, fs, is_host_fs))
 }
 
 fn node_pre_gyp_dir_rank(name: &str, target: TargetPlatform) -> Option<(u8, u32)> {
@@ -501,8 +500,16 @@ fn node_pre_gyp_dir_rank(name: &str, target: TargetPlatform) -> Option<(u8, u32)
     Some((libc_rank, napi_ver))
 }
 
-fn addon_matches_target(path: &Path, target: TargetPlatform, fs: &dyn FileSystem) -> bool {
-    if let Ok(file) = File::open(path) {
+fn addon_matches_target(
+    path: &Path,
+    target: TargetPlatform,
+    fs: &dyn FileSystem,
+    is_host_fs: bool,
+) -> bool {
+    if is_host_fs {
+        let Ok(file) = File::open(path) else {
+            return false;
+        };
         if !file.metadata().is_ok_and(|metadata| metadata.is_file()) {
             return false;
         }
@@ -622,7 +629,7 @@ mod tests {
             ),
         ]);
         assert_eq!(
-            select_bindings_addon(Path::new("/pkg"), "widget.node", LINUX_X64_GNU, &fs),
+            select_bindings_addon(Path::new("/pkg"), "widget.node", LINUX_X64_GNU, &fs, false),
             Some(PathBuf::from("/pkg/build/Debug/widget.node"))
         );
 
@@ -631,7 +638,7 @@ mod tests {
             "node-pre-gyp addon",
         )]);
         assert_eq!(
-            select_bindings_addon(Path::new("/pkg"), "widget", LINUX_X64_GNU, &pre_gyp),
+            select_bindings_addon(Path::new("/pkg"), "widget", LINUX_X64_GNU, &pre_gyp, false),
             Some(PathBuf::from(
                 "/pkg/lib/binding/node-v147-linux-x64/widget.node"
             ))
@@ -642,7 +649,13 @@ mod tests {
             "compiled addon",
         )]);
         assert_eq!(
-            select_bindings_addon(Path::new("/pkg"), "widget.node", LINUX_X64_GNU, &compiled),
+            select_bindings_addon(
+                Path::new("/pkg"),
+                "widget.node",
+                LINUX_X64_GNU,
+                &compiled,
+                false
+            ),
             Some(PathBuf::from("/pkg/compiled/26.13.1/linux/x64/widget.node"))
         );
     }
@@ -720,7 +733,13 @@ mod tests {
             version: Some("5.1.7".to_owned()),
         };
         assert_eq!(
-            select_node_pre_gyp_addon(Path::new("/pkg"), Some(&napi_spec), LINUX_X64_GNU, &fs),
+            select_node_pre_gyp_addon(
+                Path::new("/pkg"),
+                Some(&napi_spec),
+                LINUX_X64_GNU,
+                &fs,
+                false
+            ),
             Some(PathBuf::from(
                 "/pkg/lib/binding/napi-v6-linux-glibc-x64/node_sqlite3.node"
             ))
@@ -731,6 +750,7 @@ mod tests {
                 Some(&napi_spec),
                 TargetPlatform::new("linux", "x64", Some("musl")),
                 &fs,
+                false,
             ),
             Some(PathBuf::from(
                 "/pkg/lib/binding/napi-v6-linux-musl-x64/node_sqlite3.node"
@@ -742,6 +762,7 @@ mod tests {
                 Some(&napi_spec),
                 TargetPlatform::new("darwin", "arm64", None),
                 &fs,
+                false,
             ),
             Some(PathBuf::from(
                 "/pkg/lib/binding/napi-v6-darwin-unknown-arm64/node_sqlite3.node"
@@ -759,7 +780,13 @@ mod tests {
             version: None,
         };
         assert_eq!(
-            select_node_pre_gyp_addon(Path::new("/pkg"), Some(&config_spec), LINUX_X64_GNU, &fs),
+            select_node_pre_gyp_addon(
+                Path::new("/pkg"),
+                Some(&config_spec),
+                LINUX_X64_GNU,
+                &fs,
+                false
+            ),
             Some(PathBuf::from(
                 "/pkg/lib/binding/Release/node_sqlite3/node-v147-linux-x64/node_sqlite3.node"
             ))
@@ -784,7 +811,13 @@ mod tests {
             version: None,
         };
         assert_eq!(
-            select_node_pre_gyp_addon(Path::new("/pkg"), Some(&traversal), LINUX_X64_GNU, &fs),
+            select_node_pre_gyp_addon(
+                Path::new("/pkg"),
+                Some(&traversal),
+                LINUX_X64_GNU,
+                &fs,
+                false
+            ),
             None
         );
 
@@ -798,7 +831,13 @@ mod tests {
             version: None,
         };
         assert_eq!(
-            select_node_pre_gyp_addon(Path::new("/pkg"), Some(&no_versions), LINUX_X64_GNU, &fs),
+            select_node_pre_gyp_addon(
+                Path::new("/pkg"),
+                Some(&no_versions),
+                LINUX_X64_GNU,
+                &fs,
+                false
+            ),
             Some(PathBuf::from(
                 "/pkg/lib/binding/napi-v6-linux-glibc-x64/demo.node"
             ))
@@ -809,13 +848,14 @@ mod tests {
                 None,
                 TargetPlatform::new("linux", "x64", Some("musl")),
                 &fs,
+                false,
             ),
             Some(PathBuf::from(
                 "/pkg/lib/binding/napi-v6-linux-musl-x64/demo.node"
             ))
         );
         assert_eq!(
-            select_node_pre_gyp_addon(Path::new("/pkg"), None, LINUX_ARM64_MUSL, &fs),
+            select_node_pre_gyp_addon(Path::new("/pkg"), None, LINUX_ARM64_MUSL, &fs, false),
             None
         );
     }

@@ -3,8 +3,6 @@ mod cache;
 mod collector;
 mod constants;
 mod discovery;
-mod ecosystem;
-mod encoding_labels;
 mod manifest;
 mod native_addon;
 mod path_calls;
@@ -22,16 +20,17 @@ mod worker;
 #[cfg(test)]
 mod tests;
 
+use std::any::TypeId;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::io;
 use std::path::{Component, Path, PathBuf};
 
-pub use ecosystem::babel::discover_babel_config_packages;
+pub use manifest::discover_babel_config_packages;
 pub use payload::{PayloadFile, PayloadSource, virtual_path};
 
 use session::{AnalysisSession, NoStaticDirs};
-use thinpack_resolve::{FileSystem, Format};
+use thinpack_resolve::{FileSystem, Format, HostFs};
 
 /// The Node platform identity used when selecting target-specific native assets.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -523,49 +522,40 @@ pub struct Analysis {
     pub warnings: Vec<Warning>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, thiserror::Error)]
 pub enum Error {
-    Read {
-        path: PathBuf,
-        message: String,
-    },
-    Parse {
-        path: PathBuf,
-        message: String,
-    },
+    #[error("{}: {message}", path.display())]
+    Read { path: PathBuf, message: String },
+    #[error("{}: {message}", path.display())]
+    Parse { path: PathBuf, message: String },
     /// The format the loader will read the file in cannot be decided, or the
     /// source is written in the other format. Either way the file would fail
     /// only once the artifact runs.
-    Format {
-        path: PathBuf,
-        message: String,
-    },
+    #[error("{}: {message}", path.display())]
+    Format { path: PathBuf, message: String },
     /// The file cannot be packed: TypeScript that packing cannot turn into
     /// JavaScript (TypeScript under `node_modules`, `.tsx`, or syntax Node's
     /// strip-only mode rejects), or a legacy V8/NAN native addon whose symbols
     /// the runtime's Node-API bridge does not export.
-    Unsupported {
-        path: PathBuf,
-        message: String,
-    },
+    #[error("{}: {message}", path.display())]
+    Unsupported { path: PathBuf, message: String },
+    #[error("cannot resolve `{specifier}` from {}: {message}", from.display())]
     Resolve {
         specifier: String,
         from: PathBuf,
         message: String,
     },
-    UnknownBuiltin {
-        specifier: String,
-        from: PathBuf,
-    },
-    OutsideRoot {
-        path: PathBuf,
-        root: PathBuf,
-    },
+    #[error("unsupported Node.js builtin `{specifier}` in {}", from.display())]
+    UnknownBuiltin { specifier: String, from: PathBuf },
+    #[error(
+        "{} resolves outside the project root {}; the payload is rooted there, so the file would be unreachable at run time",
+        path.display(),
+        root.display()
+    )]
+    OutsideRoot { path: PathBuf, root: PathBuf },
     /// A static directory named by the graph could not be scanned.
-    Scan {
-        directory: PathBuf,
-        message: String,
-    },
+    #[error("{}: {message}", directory.display())]
+    Scan { directory: PathBuf, message: String },
 }
 
 impl Error {
@@ -583,44 +573,90 @@ impl Error {
     }
 }
 
-impl fmt::Display for Error {
+static EMPTY_ALLOW_MISSING: BTreeSet<String> = BTreeSet::new();
+static NO_STATIC_DIRS: NoStaticDirs = NoStaticDirs;
+
+/// Configuration for [`analyze_with`].
+#[derive(Clone, Copy)]
+pub struct AnalyzeOptions<'a> {
+    /// Additional explicit include roots analyzed as required alongside `entry`.
+    pub roots: &'a [PathBuf],
+    /// Package names whose missing dependencies are allowed with a warning.
+    pub allow_missing: &'a BTreeSet<String>,
+    /// Custom package `exports`/`imports` conditions.
+    pub custom_conditions: &'a [String],
+    /// Policy for expanding discovered static directories during the walk.
+    pub static_dirs: &'a dyn StaticDirPolicy,
+    /// Target platform identity used when selecting native addons and optional
+    /// platform packages.
+    pub target: TargetPlatform,
+}
+
+impl fmt::Debug for AnalyzeOptions<'_> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Read { path, message }
-            | Self::Parse { path, message }
-            | Self::Format { path, message }
-            | Self::Unsupported { path, message } => {
-                write!(formatter, "{}: {message}", path.display())
-            }
-            Self::Resolve {
-                specifier,
-                from,
-                message,
-            } => write!(
-                formatter,
-                "cannot resolve `{specifier}` from {}: {message}",
-                from.display()
-            ),
-            Self::UnknownBuiltin { specifier, from } => write!(
-                formatter,
-                "unsupported Node.js builtin `{specifier}` in {}",
-                from.display()
-            ),
-            Self::OutsideRoot { path, root } => write!(
-                formatter,
-                "{} resolves outside the project root {}; the payload is rooted there, so the file would be unreachable at run time",
-                path.display(),
-                root.display(),
-            ),
-            Self::Scan { directory, message } => {
-                write!(formatter, "{}: {message}", directory.display())
-            }
-        }
+        formatter
+            .debug_struct("AnalyzeOptions")
+            .field("roots", &self.roots)
+            .field("allow_missing", &self.allow_missing)
+            .field("custom_conditions", &self.custom_conditions)
+            .field("target", &self.target)
+            .finish_non_exhaustive()
     }
 }
 
-impl std::error::Error for Error {}
+impl Default for AnalyzeOptions<'_> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
+impl<'a> AnalyzeOptions<'a> {
+    /// Default analysis options for the host platform with no extra roots or
+    /// directory expansion.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            roots: &[],
+            allow_missing: &EMPTY_ALLOW_MISSING,
+            custom_conditions: &[],
+            static_dirs: &NO_STATIC_DIRS,
+            target: TargetPlatform::host(),
+        }
+    }
+
+    #[must_use]
+    pub const fn with_roots(mut self, roots: &'a [PathBuf]) -> Self {
+        self.roots = roots;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_allow_missing(mut self, allow_missing: &'a BTreeSet<String>) -> Self {
+        self.allow_missing = allow_missing;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_conditions(mut self, custom_conditions: &'a [String]) -> Self {
+        self.custom_conditions = custom_conditions;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_static_dirs(mut self, static_dirs: &'a dyn StaticDirPolicy) -> Self {
+        self.static_dirs = static_dirs;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_target(mut self, target: TargetPlatform) -> Self {
+        self.target = target;
+        self
+    }
+}
+
+/// Analyze `entry` with default options for the host platform.
+///
 /// # Errors
 ///
 /// Returns [`Error::Read`] for unreadable or non-UTF-8 modules, [`Error::Parse`]
@@ -629,141 +665,23 @@ impl std::error::Error for Error {}
 /// for TypeScript that cannot be stripped or a required legacy V8/NAN native
 /// addon, [`Error::Resolve`] for unresolvable non-optional specifiers and
 /// [`Error::UnknownBuiltin`] for Node.js builtins that thinpack does not ship.
-pub fn analyze(entry: &Path, fs: &impl FileSystem) -> Result<Analysis, Error> {
-    analyze_roots(entry, &[], fs)
+pub fn analyze(entry: &Path, fs: &(impl FileSystem + 'static)) -> Result<Analysis, Error> {
+    analyze_with(entry, fs, &AnalyzeOptions::new())
 }
 
-/// [`analyze`], with package names whose missing dependencies the caller has
-/// explicitly excluded via `allow_missing`.
-///
-/// # Errors
-///
-/// Returns the same errors as [`analyze`].
-pub fn analyze_with(
-    entry: &Path,
-    fs: &impl FileSystem,
-    allow_missing: &BTreeSet<String>,
-    custom_conditions: &[String],
-) -> Result<Analysis, Error> {
-    analyze_roots_with(entry, &[], fs, allow_missing, custom_conditions)
-}
-
-/// Analyze the entry and explicit include roots as one graph.
-///
-/// Every root is required. A JavaScript root is parsed and its dependencies join
-/// the same traversal; any other root is recorded as a required payload file. A
-/// module shared by several roots is read and parsed once.
-///
-/// # Errors
-///
-/// Returns the same errors as [`analyze`].
-pub fn analyze_roots(
-    entry: &Path,
-    roots: &[PathBuf],
-    fs: &impl FileSystem,
-) -> Result<Analysis, Error> {
-    analyze_roots_with(entry, roots, fs, &BTreeSet::new(), &[])
-}
-
-/// [`analyze_roots`], with package names whose missing dependencies the caller has
-/// explicitly excluded via `allow_missing` and custom package conditions.
-///
-/// # Errors
-///
-/// Returns the same errors as [`analyze`].
-pub fn analyze_roots_with(
-    entry: &Path,
-    roots: &[PathBuf],
-    fs: &impl FileSystem,
-    allow_missing: &BTreeSet<String>,
-    custom_conditions: &[String],
-) -> Result<Analysis, Error> {
-    analyze_roots_with_directories(
-        entry,
-        roots,
-        fs,
-        allow_missing,
-        custom_conditions,
-        &NoStaticDirs,
-    )
-}
-
-/// Analyze the entry and explicit include roots while expanding static
-/// directories through `policy` in the same walk.
-///
-/// A data directory contributes payload files. A directory selected by a
-/// computed load contributes modules with the reach of the selecting module.
-/// Expansion continues as those modules discover more directories.
+/// Analyze `entry` and any explicit include roots with [`AnalyzeOptions`].
 ///
 /// # Errors
 ///
 /// Returns the same errors as [`analyze`], plus [`Error::Scan`] when a static
 /// directory cannot be read.
-pub fn analyze_roots_with_directories(
+pub fn analyze_with<F: FileSystem + 'static>(
     entry: &Path,
-    roots: &[PathBuf],
-    fs: &impl FileSystem,
-    allow_missing: &BTreeSet<String>,
-    custom_conditions: &[String],
-    policy: &impl StaticDirPolicy,
+    fs: &F,
+    options: &AnalyzeOptions<'_>,
 ) -> Result<Analysis, Error> {
-    analyze_roots_with_directories_for_target(
-        entry,
-        roots,
-        fs,
-        allow_missing,
-        custom_conditions,
-        policy,
-        TargetPlatform::host(),
-    )
-}
-
-/// Analyze for an explicit target platform, selecting target-specific native
-/// build/prebuild inputs with that platform identity.
-///
-/// # Errors
-///
-/// Returns the same errors as [`analyze_roots_with_directories`].
-pub fn analyze_roots_with_directories_for_target(
-    entry: &Path,
-    roots: &[PathBuf],
-    fs: &impl FileSystem,
-    allow_missing: &BTreeSet<String>,
-    custom_conditions: &[String],
-    policy: &impl StaticDirPolicy,
-    target: TargetPlatform,
-) -> Result<Analysis, Error> {
-    AnalysisSession::new(
-        entry,
-        roots,
-        fs,
-        allow_missing,
-        custom_conditions,
-        policy,
-        target,
-    )
-    .analyze()
-}
-
-/// Analyze the entry for an explicit target platform.
-///
-/// # Errors
-///
-/// Returns the same errors as [`analyze`].
-pub fn analyze_for_target(
-    entry: &Path,
-    fs: &impl FileSystem,
-    target: TargetPlatform,
-) -> Result<Analysis, Error> {
-    analyze_roots_with_directories_for_target(
-        entry,
-        &[],
-        fs,
-        &BTreeSet::new(),
-        &[],
-        &NoStaticDirs,
-        target,
-    )
+    let is_host_fs = TypeId::of::<F>() == TypeId::of::<HostFs>();
+    AnalysisSession::new(entry, fs, is_host_fs, options).analyze()
 }
 
 /// How the module graph uses a specifier.

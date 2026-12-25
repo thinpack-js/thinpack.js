@@ -403,12 +403,11 @@ fn cache_root(root: &Path) -> PathBuf {
 
 pub(crate) fn cached_runtimes(root: &Path, hash: Option<u64>) -> impl Iterator<Item = PathBuf> {
     let owned_root = root.to_path_buf();
+    let names: BTreeSet<_> = Target::ALL.into_iter().map(runtime_binary).collect();
     cached_selections(root, hash).flat_map(move |selection| {
-        let root = owned_root.clone();
         let mut runtimes = Vec::new();
-        if secure_cache::is_private_cache_descendant(&root, &selection) {
-            let names: BTreeSet<_> = Target::ALL.into_iter().map(runtime_binary).collect();
-            for name in names {
+        if secure_cache::is_private_cache_descendant(&owned_root, &selection) {
+            for name in &names {
                 let runtime = selection.join(name);
                 if secure_cache::is_private_cache_file(&runtime) {
                     runtimes.push(runtime);

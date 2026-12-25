@@ -6,9 +6,12 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-swc_common.workspace = true
-swc_ecma_parser.workspace = true
-swc_ts_fast_strip.workspace = true
+oxc_allocator = "0.163"
+oxc_ast = "0.163"
+oxc_ast_visit = "0.163"
+oxc_parser = "0.163"
+oxc_span = "0.163"
+oxc_syntax = "0.163"
 
 [lints]
 workspace = true

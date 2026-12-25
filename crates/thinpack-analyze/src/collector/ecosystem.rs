@@ -11,7 +11,7 @@ use thinpack_resolve::{Conditions, Resolver};
 use super::assets::directory_options;
 use super::{SpecifierCollector, path_specifier};
 use crate::{
-    StaticDir, Warning, ast_util, discovery, manifest, path_matches_extensions, prebuild,
+    StaticDir, Warning, ast_util, discovery, path_matches_extensions, pkg_util, prebuild,
     record_static_dir, require, semantic_util, static_path,
 };
 
@@ -19,19 +19,14 @@ use crate::{
 /// of the calling file with a `package.json` or `node_modules` entry, matching
 /// the package's `getRoot` walk.
 fn bindings_package_root(file: &Path, resolver: &Resolver<'_>) -> Option<PathBuf> {
-    let mut directory = file.parent()?;
-    loop {
-        if resolver.is_file(&directory.join("package.json"))
-            || resolver.is_dir(&directory.join("node_modules"))
-        {
-            return Some(directory.to_path_buf());
-        }
-        let parent = directory.parent()?;
-        if parent == directory {
-            return None;
-        }
-        directory = parent;
-    }
+    pkg_util::find_ancestor_dir(
+        file,
+        |dir| {
+            resolver.is_file(&dir.join("package.json"))
+                || resolver.is_dir(&dir.join("node_modules"))
+        },
+        |_| false,
+    )
 }
 
 /// The package directory a `require-addon` call resolves a relative specifier
@@ -39,13 +34,9 @@ fn bindings_package_root(file: &Path, resolver: &Resolver<'_>) -> Option<PathBuf
 fn require_addon_directory(specifier: &str, parent: &Path) -> Option<PathBuf> {
     let directory = parent.parent()?;
     let relative = specifier.trim_end_matches('/');
-    if !matches!(relative, "." | "..")
-        && !relative.starts_with("./")
-        && !relative.starts_with("../")
+    if !thinpack_resolve::is_relative_specifier(relative)
+        || relative.contains(['\\', '%', '?', '#'])
     {
-        return None;
-    }
-    if relative.contains(['\\', '%', '?', '#']) {
         return None;
     }
     Some(thinpack_resolve::normalize(&directory.join(relative)))
@@ -116,10 +107,9 @@ impl<'a> SpecifierCollector<'a, '_> {
         let Some(argument) = call.arguments.first().and_then(Argument::as_expression) else {
             return;
         };
-        let base = self.path.parent().unwrap_or_else(|| Path::new("/"));
         let Some(directory) = static_path::evaluate_from_base(
             argument,
-            base,
+            self.base,
             self.semantic,
             self.importer_url_is_stable(),
             self.path_context(),
@@ -142,7 +132,7 @@ impl<'a> SpecifierCollector<'a, '_> {
         if !discovery::is_require_directory_call(call, self.semantic) {
             return;
         }
-        let base = self.path.parent().unwrap_or_else(|| Path::new("/"));
+        let base = self.base;
         let module_argument = call
             .arguments
             .first()
@@ -254,9 +244,8 @@ impl<'a> SpecifierCollector<'a, '_> {
         let Some(argument) = call.arguments.first().and_then(Argument::as_expression) else {
             return;
         };
-        let base = self.path.parent().unwrap_or_else(|| Path::new("/"));
         let Some(root) =
-            static_path::evaluate_rooted(argument, base, self.semantic, self.path_context())
+            static_path::evaluate_rooted(argument, self.base, self.semantic, self.path_context())
         else {
             return;
         };
@@ -278,7 +267,8 @@ impl<'a> SpecifierCollector<'a, '_> {
         let mut selected = None;
         for directory in [root.join("build/Release"), root.join("build/Debug")] {
             if let Ok(entries) = self.fs.read_dir(&directory)
-                && let Some(path) = prebuild::select_build_addon(&entries, self.target, self.fs)
+                && let Some(path) =
+                    prebuild::select_build_addon(&entries, self.target, self.fs, self.is_host_fs)
             {
                 selected = Some(path);
                 break;
@@ -319,9 +309,8 @@ impl<'a> SpecifierCollector<'a, '_> {
         let Some(argument) = call.arguments.first().and_then(Argument::as_expression) else {
             return;
         };
-        let base = self.path.parent().unwrap_or_else(|| Path::new("/"));
         let Some(target_path) =
-            static_path::evaluate_rooted(argument, base, self.semantic, self.path_context())
+            static_path::evaluate_rooted(argument, self.base, self.semantic, self.path_context())
         else {
             return;
         };
@@ -337,16 +326,17 @@ impl<'a> SpecifierCollector<'a, '_> {
             let manifest_path = target_path.join("package.json");
             (target_path, manifest_path)
         };
-        let Ok(Some(bytes)) = self.resolver.manifest_bytes(&manifest_path) else {
-            return;
-        };
-        let Some(parsed) = manifest::parse(&bytes) else {
+        let Some(parsed) = self.modules.package_manifest(&manifest_path, self.resolver) else {
             return;
         };
         let optional = self.try_depth > 0;
-        if let Some(path) =
-            prebuild::select_node_pre_gyp_addon(&root, parsed.binary.as_ref(), self.target, self.fs)
-        {
+        if let Some(path) = prebuild::select_node_pre_gyp_addon(
+            &root,
+            parsed.binary.as_ref(),
+            self.target,
+            self.fs,
+            self.is_host_fs,
+        ) {
             self.add(path_specifier(&path), false, optional, false);
         } else if self.try_depth == 0 && self.conditional_depth == 0 {
             let (platform, arch) = (self.target.os, self.target.arch);
@@ -381,7 +371,9 @@ impl<'a> SpecifierCollector<'a, '_> {
             return;
         };
         let optional = self.try_depth > 0;
-        if let Some(path) = prebuild::select_bindings_addon(&root, &binding, self.target, self.fs) {
+        if let Some(path) =
+            prebuild::select_bindings_addon(&root, &binding, self.target, self.fs, self.is_host_fs)
+        {
             self.add(path_specifier(&path), false, optional, false);
         } else if self.try_depth == 0 && self.conditional_depth == 0 {
             let (platform, arch) = (self.target.os, self.target.arch);
@@ -415,10 +407,9 @@ impl<'a> SpecifierCollector<'a, '_> {
         let Some(parent) = call.arguments.get(1).and_then(Argument::as_expression) else {
             return;
         };
-        let base = self.path.parent().unwrap_or_else(|| Path::new("/"));
         let Some(parent) = static_path::evaluate(
             parent,
-            base,
+            self.base,
             self.semantic,
             self.importer_url_is_stable(),
             self.path_context(),
@@ -433,20 +424,16 @@ impl<'a> SpecifierCollector<'a, '_> {
         if !self.resolver.is_file(&manifest_path) {
             return;
         }
-        let Ok(Some(bytes)) = self.resolver.manifest_bytes(&manifest_path) else {
+        let Some(parsed) = self.modules.package_manifest(&manifest_path, self.resolver) else {
             return;
         };
-        let Some((package, version)) = manifest::package_identity(&bytes) else {
+        let Some((package, version)) = parsed.identity() else {
             return;
         };
         let optional = self.try_depth > 0;
-        if let Some(path) = prebuild::select_require_addon_prebuild(
-            &root,
-            &package,
-            version.as_deref(),
-            self.target,
-            self.fs,
-        ) {
+        if let Some(path) =
+            prebuild::select_require_addon_prebuild(&root, package, version, self.target, self.fs)
+        {
             self.add(path_specifier(&path), false, optional, false);
         } else if self.try_depth == 0 && self.conditional_depth == 0 {
             let (platform, arch) = (self.target.os, self.target.arch);

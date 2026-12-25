@@ -1,8 +1,6 @@
 //! `require(...)`, `import(...)`, `createRequire`, late/lazy import factories,
 //! wrapper requires, package manifest bindings, and `Function` load checks.
 
-use std::path::Path;
-
 use oxc_ast::AstKind;
 use oxc_ast::ast::{
     Argument, AssignmentOperator, AssignmentTarget, CallExpression, Expression,
@@ -15,7 +13,7 @@ use super::{
     ModuleLoadTarget, SpecifierCollector, global_name, literal_module_argument, path_specifier,
 };
 use crate::{
-    Reach, Warning, WarningHint, ast_util, constants, js_string, pkg_util, require, semantic_util,
+    Reach, Warning, WarningHint, ast_util, constants, js_string, require, semantic_util,
     static_path,
 };
 
@@ -51,7 +49,7 @@ pub(super) fn factory_relative_argument<'a>(
         return None;
     };
     let specifier = literal.value.as_str()?;
-    (specifier.starts_with("./") || specifier.starts_with("../")).then_some(literal)
+    thinpack_resolve::is_relative_specifier(specifier).then_some(literal)
 }
 
 /// The path expression a module load names, unwrapping `pathToFileURL(...)`.
@@ -430,13 +428,12 @@ impl<'a> SpecifierCollector<'a, '_> {
         let Some(specifier) = literal.value.as_str() else {
             return;
         };
-        let Some(root) = pkg_util::package_fallback_root(self.path, self.resolver) else {
+        let Some(root) = self.package_fallback_root() else {
             return;
         };
-        let base = self.path.parent().unwrap_or_else(|| Path::new("/"));
-        let path = thinpack_resolve::normalize(&base.join(specifier));
+        let path = thinpack_resolve::normalize(&self.base.join(specifier));
         if path == root
-            || !path.starts_with(&root)
+            || !path.starts_with(root)
             || !self.resolver.is_file(&path)
             || !thinpack_resolve::is_javascript(&path)
         {

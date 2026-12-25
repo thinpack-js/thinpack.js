@@ -1,25 +1,43 @@
-//! Package manifest fields that select runtime files outside the static module
-//! graph: legacy `pkg.assets` globs and oclif command, hook, help, and plugin
-//! declarations.
+//! Package manifest fields and Babel config files that select runtime files
+//! outside the static module graph: legacy `pkg.assets` globs, oclif command /
+//! hook / help / plugin declarations, `node-pre-gyp` binaries, platform
+//! constraints, and Babel preset/plugin configs.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::path::{Component, Path, PathBuf};
 
-use glob::{MatchOptions, Pattern};
+use globset::{GlobBuilder, GlobSetBuilder};
 use rustc_hash::FxHashSet;
-use serde_json::Value;
-use thinpack_resolve::{EntryKind, FileSystem, is_declaration, is_javascript};
+use serde::Deserialize;
+use serde::de::{self, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use thinpack_resolve::{EntryKind, FileSystem, HostFs, Resolver, is_declaration, is_javascript};
 
-use crate::{StaticDir, TargetPlatform};
+use crate::{StaticDir, TargetPlatform, pkg_util};
 
 /// The manifest fields discovery understands for one installed package.
 #[derive(Debug, Default)]
 pub(crate) struct PackageManifest {
+    pub(crate) name: Option<String>,
+    pub(crate) version: Option<String>,
+    pub(crate) os: Vec<String>,
+    pub(crate) cpu: Vec<String>,
+    pub(crate) libc: Vec<String>,
     pub(crate) pkg_assets: Vec<String>,
     pub(crate) dependencies: BTreeSet<String>,
     pub(crate) optional_dependencies: BTreeSet<String>,
     pub(crate) oclif: Option<OclifConfig>,
     pub(crate) binary: Option<NodePreGypBinary>,
+}
+
+impl PackageManifest {
+    pub(crate) fn matches_target(&self, target: TargetPlatform) -> bool {
+        target.matches_constraints(&self.os, &self.cpu, &self.libc)
+    }
+
+    pub(crate) fn identity(&self) -> Option<(&str, Option<&str>)> {
+        Some((self.name.as_deref()?, self.version.as_deref()))
+    }
 }
 
 /// The `node-pre-gyp` (`@mapbox/node-pre-gyp`) `"binary"` configuration in
@@ -43,101 +61,97 @@ pub(crate) struct OclifConfig {
     pub(crate) plugins: Vec<String>,
 }
 
-/// Parses the runtime asset declarations of a package manifest. Other fields,
-/// including malformed non-object values, are ignored.
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct RawPackageManifest {
+    #[serde(deserialize_with = "lossy_non_empty_string")]
+    name: Option<String>,
+    #[serde(deserialize_with = "lossy_non_empty_string")]
+    version: Option<String>,
+    #[serde(deserialize_with = "lossy_string_list")]
+    os: Vec<String>,
+    #[serde(deserialize_with = "lossy_string_list")]
+    cpu: Vec<String>,
+    #[serde(deserialize_with = "lossy_string_list")]
+    libc: Vec<String>,
+    #[serde(deserialize_with = "lossy_map_option")]
+    pkg: Option<RawPkgConfig>,
+    #[serde(deserialize_with = "lossy_key_set")]
+    dependencies: BTreeSet<String>,
+    #[serde(rename = "optionalDependencies", deserialize_with = "lossy_key_set")]
+    optional_dependencies: BTreeSet<String>,
+    #[serde(rename = "peerDependencies", deserialize_with = "lossy_key_set")]
+    peer_dependencies: BTreeSet<String>,
+    #[serde(deserialize_with = "lossy_map_option")]
+    oclif: Option<RawOclifConfig>,
+    #[serde(deserialize_with = "lossy_map_option")]
+    binary: Option<RawBinaryConfig>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct RawPkgConfig {
+    #[serde(deserialize_with = "lossy_string_or_list")]
+    assets: Vec<String>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct RawOclifConfig {
+    #[serde(deserialize_with = "lossy_string_or_target")]
+    commands: Option<String>,
+    #[serde(rename = "helpClass", deserialize_with = "lossy_string")]
+    help_class: Option<String>,
+    #[serde(deserialize_with = "lossy_hooks")]
+    hooks: Vec<String>,
+    #[serde(deserialize_with = "lossy_string_list")]
+    plugins: Vec<String>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct RawBinaryConfig {
+    #[serde(deserialize_with = "lossy_non_empty_string")]
+    module_name: Option<String>,
+    #[serde(deserialize_with = "lossy_non_empty_string")]
+    module_path: Option<String>,
+    #[serde(deserialize_with = "lossy_u32_list")]
+    napi_versions: Vec<u32>,
+}
+
+/// Parses the runtime asset, dependency, platform, and binary declarations of a
+/// package manifest directly into typed fields without constructing a generic
+/// JSON DOM. Malformed field values are ignored.
 pub(crate) fn parse(bytes: &[u8]) -> Option<PackageManifest> {
-    let value: Value = serde_json::from_slice(bytes).ok()?;
-    let object = value.as_object()?;
-    let pkg_assets = object
-        .get("pkg")
-        .and_then(Value::as_object)
-        .and_then(|pkg| pkg.get("assets"))
-        .map_or_default(asset_patterns);
-    let dependencies = dependency_names(object);
-    let optional_dependencies = dependency_names_of(object, "optionalDependencies");
-    let oclif = object
-        .get("oclif")
-        .and_then(Value::as_object)
-        .map(oclif_config);
-    let binary = object
-        .get("binary")
-        .and_then(Value::as_object)
-        .map(|binary| node_pre_gyp_binary(object, binary));
+    let raw: RawPackageManifest = serde_json::from_slice(bytes).ok()?;
+    let mut dependencies = raw.dependencies;
+    dependencies.extend(raw.optional_dependencies.iter().cloned());
+    dependencies.extend(raw.peer_dependencies);
+    let binary = raw.binary.map(|binary| NodePreGypBinary {
+        module_name: binary.module_name,
+        module_path: binary.module_path,
+        napi_versions: binary.napi_versions,
+        package_name: raw.name.clone(),
+        version: raw.version.clone(),
+    });
+    let oclif = raw.oclif.map(|oclif| OclifConfig {
+        commands: oclif.commands,
+        help_class: oclif.help_class,
+        hooks: oclif.hooks,
+        plugins: oclif.plugins,
+    });
     Some(PackageManifest {
-        pkg_assets,
+        name: raw.name,
+        version: raw.version,
+        os: raw.os,
+        cpu: raw.cpu,
+        libc: raw.libc,
+        pkg_assets: raw.pkg.map_or_default(|pkg| pkg.assets),
         dependencies,
-        optional_dependencies,
+        optional_dependencies: raw.optional_dependencies,
         oclif,
         binary,
     })
-}
-
-/// Whether the `os`, `cpu`, and `libc` fields in raw `package.json` bytes accept
-/// `target`. Missing, malformed, or unconstrained manifests return `true`.
-pub(crate) fn matches_target_bytes(bytes: &[u8], target: TargetPlatform) -> bool {
-    let Ok(value) = serde_json::from_slice::<Value>(bytes) else {
-        return true;
-    };
-    let Some(object) = value.as_object() else {
-        return true;
-    };
-    target.matches_constraints(
-        &string_list(object, "os"),
-        &string_list(object, "cpu"),
-        &string_list(object, "libc"),
-    )
-}
-
-fn string_list(object: &serde_json::Map<String, Value>, field: &str) -> Vec<String> {
-    object
-        .get(field)
-        .and_then(Value::as_array)
-        .map_or_default(|items| {
-            items
-                .iter()
-                .filter_map(Value::as_str)
-                .map(str::to_owned)
-                .collect()
-        })
-}
-
-fn node_pre_gyp_binary(
-    manifest: &serde_json::Map<String, Value>,
-    binary: &serde_json::Map<String, Value>,
-) -> NodePreGypBinary {
-    let non_empty = |map: &serde_json::Map<String, Value>, key: &str| {
-        map.get(key)
-            .and_then(Value::as_str)
-            .filter(|value| !value.is_empty())
-            .map(str::to_owned)
-    };
-    let napi_versions = binary
-        .get("napi_versions")
-        .and_then(Value::as_array)
-        .map_or_default(|items| {
-            items
-                .iter()
-                .filter_map(|item| {
-                    item.as_u64()
-                        .and_then(|value| u32::try_from(value).ok())
-                        .or_else(|| item.as_str().and_then(|value| value.parse().ok()))
-                })
-                .collect()
-        });
-    NodePreGypBinary {
-        module_name: non_empty(binary, "module_name"),
-        module_path: non_empty(binary, "module_path"),
-        napi_versions,
-        package_name: non_empty(manifest, "name"),
-        version: non_empty(manifest, "version"),
-    }
-}
-
-fn dependency_names_of(object: &serde_json::Map<String, Value>, field: &str) -> BTreeSet<String> {
-    object
-        .get(field)
-        .and_then(Value::as_object)
-        .map_or_default(|dependencies| dependencies.keys().cloned().collect())
 }
 
 const KNOWN_OS_TOKENS: &[&str] = &[
@@ -192,107 +206,19 @@ pub(crate) fn optional_dependency_targets_other_platform(
     names_platform && !optional_dependency_matches_target(name, target)
 }
 
-/// The package name and optional version a native addon resolver reads from an
-/// installed manifest.
-pub(crate) fn package_identity(bytes: &[u8]) -> Option<(String, Option<String>)> {
-    let value: Value = serde_json::from_slice(bytes).ok()?;
-    let object = value.as_object()?;
-    let name = object
-        .get("name")?
-        .as_str()
-        .filter(|name| !name.is_empty())?;
-    let version = object
-        .get("version")
-        .and_then(Value::as_str)
-        .filter(|version| !version.is_empty())
-        .map(str::to_owned);
-    Some((name.to_owned(), version))
-}
-
-fn asset_patterns(value: &Value) -> Vec<String> {
-    match value {
-        Value::String(pattern) => vec![pattern.clone()],
-        Value::Array(patterns) => patterns
-            .iter()
-            .filter_map(Value::as_str)
-            .map(str::to_owned)
-            .collect(),
-        _ => Vec::new(),
-    }
-}
-
-fn dependency_names(object: &serde_json::Map<String, Value>) -> BTreeSet<String> {
-    ["dependencies", "optionalDependencies", "peerDependencies"]
-        .into_iter()
-        .filter_map(|field| object.get(field).and_then(Value::as_object))
-        .flat_map(serde_json::Map::keys)
-        .cloned()
-        .collect()
-}
-
-fn oclif_config(object: &serde_json::Map<String, Value>) -> OclifConfig {
-    let commands = object.get("commands").and_then(|value| {
-        value.as_str().map(str::to_owned).or_else(|| {
-            value
-                .as_object()
-                .and_then(|commands| commands.get("target"))
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-        })
-    });
-    let help_class = object
-        .get("helpClass")
-        .and_then(Value::as_str)
-        .map(str::to_owned);
-    let hooks = object
-        .get("hooks")
-        .and_then(Value::as_object)
-        .map_or_default(|hooks| hooks.values().flat_map(hook_targets).collect());
-    let plugins = object
-        .get("plugins")
-        .and_then(Value::as_array)
-        .map_or_default(|plugins| {
-            plugins
-                .iter()
-                .filter_map(Value::as_str)
-                .map(str::to_owned)
-                .collect()
-        });
-    OclifConfig {
-        commands,
-        help_class,
-        hooks,
-        plugins,
-    }
-}
-
-fn hook_targets(value: &Value) -> Vec<String> {
-    match value {
-        Value::String(target) => vec![target.clone()],
-        Value::Array(targets) => targets.iter().flat_map(hook_targets).collect(),
-        Value::Object(target) => target
-            .get("target")
-            .and_then(Value::as_str)
-            .map_or_else(Vec::new, |target| vec![target.to_owned()]),
-        _ => Vec::new(),
-    }
-}
-
 /// The plugin package names a declared oclif plugin pattern selects from the
 /// package's declared dependency names.
 pub(crate) fn matching_plugin_names(pattern: &str, dependencies: &BTreeSet<String>) -> Vec<String> {
-    if !pattern
-        .chars()
-        .any(|character| matches!(character, '*' | '?' | '[' | '{'))
-    {
+    if !has_glob_meta(pattern) {
         return vec![pattern.to_owned()];
     }
-    let Ok(matcher) = Pattern::new(pattern) else {
+    let Ok(glob) = GlobBuilder::new(pattern).literal_separator(false).build() else {
         return Vec::new();
     };
+    let matcher = glob.compile_matcher();
     dependencies
         .iter()
-        .filter(|dependency| matcher.matches(dependency))
+        .filter(|dependency| matcher.is_match(dependency.as_str()))
         .cloned()
         .collect()
 }
@@ -304,12 +230,8 @@ pub(crate) fn pkg_asset_files(
     package_root: &Path,
     patterns: &[String],
 ) -> Vec<PathBuf> {
-    let options = MatchOptions {
-        case_sensitive: true,
-        require_literal_separator: true,
-        require_literal_leading_dot: false,
-    };
     let mut files = BTreeSet::new();
+    let mut glob_groups: BTreeMap<PathBuf, Vec<globset::Glob>> = BTreeMap::new();
     for raw in patterns {
         let Some(pattern) = normalize_pattern(raw) else {
             continue;
@@ -328,18 +250,29 @@ pub(crate) fn pkg_asset_files(
             }
             continue;
         }
-        let Ok(matcher) = Pattern::new(&pattern) else {
+        let Ok(glob) = GlobBuilder::new(&pattern).literal_separator(true).build() else {
             continue;
         };
         let start = pattern_start(package_root, &pattern);
+        glob_groups.entry(start).or_default().push(glob);
+    }
+
+    for (start, globs) in glob_groups {
         if !fs.is_dir(&start) || fs.is_symlink(&start) {
             continue;
         }
+        let mut builder = GlobSetBuilder::new();
+        for glob in globs {
+            builder.add(glob);
+        }
+        let Ok(matcher) = builder.build() else {
+            continue;
+        };
         let mut walked = Vec::new();
         walk_files(fs, &start, &mut walked);
         for file in walked {
             if let Some(relative) = relative_posix(package_root, &file)
-                && matcher.matches_with(&relative, options)
+                && matcher.is_match(&relative)
             {
                 files.insert(file);
             }
@@ -395,6 +328,100 @@ pub(crate) fn runtime_package_files(fs: &dyn FileSystem, root: &Path) -> Vec<Pat
     files
 }
 
+/// Discover preset and plugin packages named in a Babel JSON config.
+///
+/// Babel resolves those package names relative to the config directory, so a
+/// standalone pack has to carry them even though no JavaScript module imports
+/// them statically.
+#[must_use]
+pub fn discover_babel_config_packages(root: &Path) -> Vec<PathBuf> {
+    let fs = HostFs;
+    let resolver = Resolver::new(&fs);
+    discover_babel_config_packages_with(root, &fs, &resolver)
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct BabelConfig {
+    #[serde(deserialize_with = "lossy_babel_entries")]
+    presets: Vec<String>,
+    #[serde(deserialize_with = "lossy_babel_entries")]
+    plugins: Vec<String>,
+}
+
+fn discover_babel_config_packages_with(
+    root: &Path,
+    fs: &dyn FileSystem,
+    resolver: &Resolver<'_>,
+) -> Vec<PathBuf> {
+    let config_path = [".babelrc", ".babelrc.json", "babel.config.json"]
+        .into_iter()
+        .map(|name| root.join(name))
+        .find(|path| fs.is_file(path));
+    let Some(config_path) = config_path else {
+        return Vec::new();
+    };
+    let Ok(bytes) = fs.read(&config_path) else {
+        return Vec::new();
+    };
+    let Ok(config) = serde_json::from_slice::<BabelConfig>(&bytes) else {
+        return Vec::new();
+    };
+    let mut packages = Vec::new();
+    for (entries, kind) in [(&config.presets, "preset"), (&config.plugins, "plugin")] {
+        for name in entries {
+            if name.starts_with('.') || name.starts_with('/') {
+                continue;
+            }
+            let specifier = standardize_babel_package(kind, name);
+            let Ok(entry_path) = resolver.resolve_path(&specifier, &config_path) else {
+                continue;
+            };
+            let package_name = thinpack_resolve::package_name(&specifier);
+            let package_path = Path::new(package_name);
+            let Some(directory) = pkg_util::find_ancestor_dir(
+                &entry_path,
+                |ancestor| {
+                    ancestor.ends_with(package_path) && fs.is_file(&ancestor.join("package.json"))
+                },
+                |_| false,
+            ) else {
+                continue;
+            };
+            if !packages.contains(&directory) {
+                packages.push(directory);
+            }
+        }
+    }
+    packages
+}
+
+fn standardize_babel_package(kind: &str, name: &str) -> String {
+    let name = name.strip_prefix("module:").unwrap_or(name);
+    if let Some(rest) = name.strip_prefix("@babel/") {
+        if rest.starts_with(&format!("{kind}-")) {
+            return name.to_owned();
+        }
+        return format!("@babel/{kind}-{rest}");
+    }
+    if name.starts_with('@') {
+        let Some((scope, package)) = name.split_once('/') else {
+            return format!("{name}/babel-{kind}");
+        };
+        let marker = format!("babel-{kind}");
+        if package.starts_with(&format!("{kind}-")) || package.contains(&marker) {
+            return name.to_owned();
+        }
+        return format!("{scope}/babel-{kind}-{package}");
+    }
+    let prefix = format!("babel-{kind}-");
+    if name.starts_with(&prefix) {
+        name.to_owned()
+    } else {
+        format!("{prefix}{name}")
+    }
+}
+
 fn normalize_pattern(pattern: &str) -> Option<String> {
     let pattern = pattern.trim();
     if pattern.is_empty() || pattern.starts_with('!') {
@@ -427,10 +454,7 @@ fn has_glob_meta(pattern: &str) -> bool {
 fn pattern_start(package_root: &Path, pattern: &str) -> PathBuf {
     let mut start = package_root.to_path_buf();
     for part in pattern.split('/') {
-        if part
-            .chars()
-            .any(|character| matches!(character, '*' | '?' | '[' | '{'))
-        {
+        if has_glob_meta(part) {
             break;
         }
         if !part.is_empty() {
@@ -491,4 +515,429 @@ fn walk_files_filtered(
             }
         }
     }
+}
+
+// --- Tolerant streaming deserializers for untrusted package.json / Babel JSON ---
+
+macro_rules! ignore_other_json_values {
+    ($default:expr) => {
+        fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+            Ok($default)
+        }
+        fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+            Ok($default)
+        }
+        fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+            Ok($default)
+        }
+        fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+            Ok($default)
+        }
+        fn visit_unit<E>(self) -> Result<Self::Value, E> {
+            Ok($default)
+        }
+        fn visit_none<E>(self) -> Result<Self::Value, E> {
+            Ok($default)
+        }
+        fn visit_some<D: Deserializer<'de>>(
+            self,
+            deserializer: D,
+        ) -> Result<Self::Value, D::Error> {
+            deserializer.deserialize_any(self)
+        }
+    };
+}
+
+fn drain_seq<'de, A: SeqAccess<'de>>(mut seq: A) -> Result<(), A::Error> {
+    while seq.next_element::<IgnoredAny>()?.is_some() {}
+    Ok(())
+}
+
+fn drain_map<'de, A: MapAccess<'de>>(mut map: A) -> Result<(), A::Error> {
+    while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+    Ok(())
+}
+
+fn lossy_string<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D::Error> {
+    struct StringVisitor;
+    impl<'de> Visitor<'de> for StringVisitor {
+        type Value = Option<String>;
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("any JSON value")
+        }
+        ignore_other_json_values!(None);
+        fn visit_str<E>(self, value: &str) -> Result<Self::Value, E> {
+            Ok(Some(value.to_owned()))
+        }
+        fn visit_string<E>(self, value: String) -> Result<Self::Value, E> {
+            Ok(Some(value))
+        }
+        fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
+            drain_seq(seq)?;
+            Ok(None)
+        }
+        fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+            drain_map(map)?;
+            Ok(None)
+        }
+    }
+    deserializer.deserialize_any(StringVisitor)
+}
+
+fn lossy_non_empty_string<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    Ok(lossy_string(deserializer)?.filter(|value| !value.is_empty()))
+}
+
+struct LossyStringItem(Option<String>);
+
+impl<'de> Deserialize<'de> for LossyStringItem {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        lossy_string(deserializer).map(Self)
+    }
+}
+
+fn lossy_string_list<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<String>, D::Error> {
+    struct ListVisitor;
+    impl<'de> Visitor<'de> for ListVisitor {
+        type Value = Vec<String>;
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("any JSON value")
+        }
+        ignore_other_json_values!(Vec::new());
+        fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+            Ok(Vec::new())
+        }
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            let mut items = Vec::new();
+            while let Some(LossyStringItem(item)) = seq.next_element()? {
+                if let Some(item) = item {
+                    items.push(item);
+                }
+            }
+            Ok(items)
+        }
+        fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+            drain_map(map)?;
+            Ok(Vec::new())
+        }
+    }
+    deserializer.deserialize_any(ListVisitor)
+}
+
+fn lossy_string_or_list<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<String>, D::Error> {
+    struct StringOrListVisitor;
+    impl<'de> Visitor<'de> for StringOrListVisitor {
+        type Value = Vec<String>;
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("any JSON value")
+        }
+        ignore_other_json_values!(Vec::new());
+        fn visit_str<E>(self, value: &str) -> Result<Self::Value, E> {
+            Ok(vec![value.to_owned()])
+        }
+        fn visit_string<E>(self, value: String) -> Result<Self::Value, E> {
+            Ok(vec![value])
+        }
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            let mut items = Vec::new();
+            while let Some(LossyStringItem(item)) = seq.next_element()? {
+                if let Some(item) = item {
+                    items.push(item);
+                }
+            }
+            Ok(items)
+        }
+        fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+            drain_map(map)?;
+            Ok(Vec::new())
+        }
+    }
+    deserializer.deserialize_any(StringOrListVisitor)
+}
+
+fn lossy_key_set<'de, D: Deserializer<'de>>(deserializer: D) -> Result<BTreeSet<String>, D::Error> {
+    struct KeySetVisitor;
+    impl<'de> Visitor<'de> for KeySetVisitor {
+        type Value = BTreeSet<String>;
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("any JSON value")
+        }
+        ignore_other_json_values!(BTreeSet::new());
+        fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+            Ok(BTreeSet::new())
+        }
+        fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
+            drain_seq(seq)?;
+            Ok(BTreeSet::new())
+        }
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            let mut keys = BTreeSet::new();
+            while let Some((key, _)) = map.next_entry::<String, IgnoredAny>()? {
+                keys.insert(key);
+            }
+            Ok(keys)
+        }
+    }
+    deserializer.deserialize_any(KeySetVisitor)
+}
+
+fn lossy_map_option<'de, T, D>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: Deserializer<'de>,
+{
+    struct MapOptionVisitor<T>(std::marker::PhantomData<T>);
+    impl<'de, T: Deserialize<'de>> Visitor<'de> for MapOptionVisitor<T> {
+        type Value = Option<T>;
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("any JSON value")
+        }
+        ignore_other_json_values!(None);
+        fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
+            drain_seq(seq)?;
+            Ok(None)
+        }
+        fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+            T::deserialize(de::value::MapAccessDeserializer::new(map)).map(Some)
+        }
+    }
+    deserializer.deserialize_any(MapOptionVisitor(std::marker::PhantomData))
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct TargetObject {
+    #[serde(deserialize_with = "lossy_string")]
+    target: Option<String>,
+}
+
+fn lossy_string_or_target<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    struct TargetVisitor;
+    impl<'de> Visitor<'de> for TargetVisitor {
+        type Value = Option<String>;
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("any JSON value")
+        }
+        ignore_other_json_values!(None);
+        fn visit_str<E>(self, value: &str) -> Result<Self::Value, E> {
+            Ok(Some(value.to_owned()))
+        }
+        fn visit_string<E>(self, value: String) -> Result<Self::Value, E> {
+            Ok(Some(value))
+        }
+        fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
+            drain_seq(seq)?;
+            Ok(None)
+        }
+        fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+            TargetObject::deserialize(de::value::MapAccessDeserializer::new(map))
+                .map(|obj| obj.target)
+        }
+    }
+    deserializer.deserialize_any(TargetVisitor)
+}
+
+struct HookTargets(Vec<String>);
+
+impl<'de> Deserialize<'de> for HookTargets {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct HookVisitor;
+        impl<'de> Visitor<'de> for HookVisitor {
+            type Value = Vec<String>;
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("any JSON value")
+            }
+            ignore_other_json_values!(Vec::new());
+            fn visit_str<E>(self, value: &str) -> Result<Self::Value, E> {
+                Ok(vec![value.to_owned()])
+            }
+            fn visit_string<E>(self, value: String) -> Result<Self::Value, E> {
+                Ok(vec![value])
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut targets = Vec::new();
+                while let Some(HookTargets(mut nested)) = seq.next_element()? {
+                    targets.append(&mut nested);
+                }
+                Ok(targets)
+            }
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+                let obj = TargetObject::deserialize(de::value::MapAccessDeserializer::new(map))?;
+                Ok(obj.target.into_iter().collect())
+            }
+        }
+        deserializer.deserialize_any(HookVisitor).map(Self)
+    }
+}
+
+fn lossy_hooks<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<String>, D::Error> {
+    struct HooksMapVisitor;
+    impl<'de> Visitor<'de> for HooksMapVisitor {
+        type Value = Vec<String>;
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("any JSON value")
+        }
+        ignore_other_json_values!(Vec::new());
+        fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+            Ok(Vec::new())
+        }
+        fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
+            drain_seq(seq)?;
+            Ok(Vec::new())
+        }
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            let mut hooks = Vec::new();
+            while let Some((_, HookTargets(mut targets))) =
+                map.next_entry::<IgnoredAny, HookTargets>()?
+            {
+                hooks.append(&mut targets);
+            }
+            Ok(hooks)
+        }
+    }
+    deserializer.deserialize_any(HooksMapVisitor)
+}
+
+struct LossyU32Item(Option<u32>);
+
+impl<'de> Deserialize<'de> for LossyU32Item {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct U32Visitor;
+        impl<'de> Visitor<'de> for U32Visitor {
+            type Value = Option<u32>;
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("any JSON value")
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_i64<E>(self, value: i64) -> Result<Self::Value, E> {
+                Ok(u32::try_from(value).ok())
+            }
+            fn visit_u64<E>(self, value: u64) -> Result<Self::Value, E> {
+                Ok(u32::try_from(value).ok())
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_str<E>(self, value: &str) -> Result<Self::Value, E> {
+                Ok(value.parse().ok())
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
+                drain_seq(seq)?;
+                Ok(None)
+            }
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+                drain_map(map)?;
+                Ok(None)
+            }
+        }
+        deserializer.deserialize_any(U32Visitor).map(Self)
+    }
+}
+
+fn lossy_u32_list<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<u32>, D::Error> {
+    struct U32ListVisitor;
+    impl<'de> Visitor<'de> for U32ListVisitor {
+        type Value = Vec<u32>;
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("any JSON value")
+        }
+        ignore_other_json_values!(Vec::new());
+        fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+            Ok(Vec::new())
+        }
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            let mut items = Vec::new();
+            while let Some(LossyU32Item(item)) = seq.next_element()? {
+                if let Some(item) = item {
+                    items.push(item);
+                }
+            }
+            Ok(items)
+        }
+        fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+            drain_map(map)?;
+            Ok(Vec::new())
+        }
+    }
+    deserializer.deserialize_any(U32ListVisitor)
+}
+
+struct BabelEntry(Option<String>);
+
+impl<'de> Deserialize<'de> for BabelEntry {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct EntryVisitor;
+        impl<'de> Visitor<'de> for EntryVisitor {
+            type Value = Option<String>;
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("any JSON value")
+            }
+            ignore_other_json_values!(None);
+            fn visit_str<E>(self, value: &str) -> Result<Self::Value, E> {
+                Ok(Some(value.to_owned()))
+            }
+            fn visit_string<E>(self, value: String) -> Result<Self::Value, E> {
+                Ok(Some(value))
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let first = seq
+                    .next_element::<LossyStringItem>()?
+                    .and_then(|item| item.0);
+                drain_seq(seq)?;
+                Ok(first)
+            }
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+                drain_map(map)?;
+                Ok(None)
+            }
+        }
+        deserializer.deserialize_any(EntryVisitor).map(Self)
+    }
+}
+
+fn lossy_babel_entries<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<String>, D::Error> {
+    struct EntriesVisitor;
+    impl<'de> Visitor<'de> for EntriesVisitor {
+        type Value = Vec<String>;
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("any JSON value")
+        }
+        ignore_other_json_values!(Vec::new());
+        fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+            Ok(Vec::new())
+        }
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            let mut entries = Vec::new();
+            while let Some(BabelEntry(entry)) = seq.next_element()? {
+                if let Some(entry) = entry {
+                    entries.push(entry);
+                }
+            }
+            Ok(entries)
+        }
+        fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+            drain_map(map)?;
+            Ok(Vec::new())
+        }
+    }
+    deserializer.deserialize_any(EntriesVisitor)
 }

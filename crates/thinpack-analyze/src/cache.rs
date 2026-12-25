@@ -15,8 +15,8 @@ use thinpack_resolve::{FileSystem, Format, Resolver};
 use crate::collector::{CollectContext, collect_specifiers_isolated};
 use crate::path_util::PathValue;
 use crate::{
-    Error, FileOutcome, TargetPlatform, WalkOutput, Warning, constants, path_calls, require,
-    typescript,
+    Error, FileOutcome, TargetPlatform, WalkOutput, Warning, constants, manifest, path_calls,
+    require, typescript,
 };
 
 #[derive(Clone)]
@@ -71,6 +71,7 @@ pub(crate) fn may_export_require_wrapper(source: &str) -> bool {
 #[derive(Default)]
 pub(crate) struct ModuleCache {
     entries: RwLock<FxHashMap<PathBuf, Arc<CachedModule>>>,
+    manifests: RwLock<FxHashMap<PathBuf, Option<Arc<manifest::PackageManifest>>>>,
 }
 
 #[derive(Default)]
@@ -96,10 +97,37 @@ impl ModuleCache {
         )
     }
 
+    pub(crate) fn package_manifest(
+        &self,
+        manifest_path: &Path,
+        resolver: &Resolver<'_>,
+    ) -> Option<Arc<manifest::PackageManifest>> {
+        if let Some(cached) = self.manifests.read().unwrap().get(manifest_path) {
+            return cached.clone();
+        }
+        let parsed = resolver
+            .manifest_bytes(manifest_path)
+            .ok()
+            .flatten()
+            .and_then(|bytes| manifest::parse(&bytes))
+            .map(Arc::new);
+        self.manifests
+            .write()
+            .unwrap()
+            .entry(manifest_path.to_path_buf())
+            .or_insert_with(|| parsed)
+            .clone()
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "carries the parse arena, host-fs flag, and target context explicitly"
+    )]
     pub(crate) fn analyze_file(
         &self,
         path: &Path,
         fs: &dyn FileSystem,
+        is_host_fs: bool,
         resolver: &Resolver<'_>,
         custom_conditions: &[String],
         target: TargetPlatform,
@@ -109,6 +137,7 @@ impl ModuleCache {
         let result = self.analyze_file_with(
             path,
             fs,
+            is_host_fs,
             resolver,
             custom_conditions,
             target,
@@ -121,12 +150,13 @@ impl ModuleCache {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "carries the parse arena and target context explicitly"
+        reason = "carries the parse arena, host-fs flag, and target context explicitly"
     )]
     fn analyze_file_with(
         &self,
         path: &Path,
         fs: &dyn FileSystem,
+        is_host_fs: bool,
         resolver: &Resolver<'_>,
         custom_conditions: &[String],
         target: TargetPlatform,
@@ -152,19 +182,12 @@ impl ModuleCache {
                 false,
             ));
         }
-        if module.constants.get().is_none() {
-            let values = if may_have_constants(source.text()) {
-                constants::read(&syntax.0)
-            } else {
-                constants::Properties::default()
-            };
-            let _ = module.constants.set(Arc::new(values));
-        }
         let (parsed, require_exports) = collect_specifiers_isolated(
             syntax,
             path,
             CollectContext {
                 fs,
+                is_host_fs,
                 resolver,
                 custom_conditions,
                 modules: self,
@@ -173,9 +196,7 @@ impl ModuleCache {
             scratch,
             &mut output,
         );
-        if let Some(exports) = require_exports {
-            let _ = module.require_exports.set(exports);
-        }
+        let _ = module.require_exports.set(require_exports);
         Ok(FileOutcome { parsed, output })
     }
 

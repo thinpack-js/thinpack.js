@@ -1,7 +1,5 @@
 //! `worker_threads` and `threads` worker entry discovery.
 
-use std::path::Path;
-
 use oxc_ast::AstKind;
 use oxc_ast::ast::{Argument, Expression, NewExpression, ObjectProperty};
 use oxc_semantic::NodeId;
@@ -39,9 +37,8 @@ impl<'a> SpecifierCollector<'a, '_> {
     }
 
     fn record_worker_path(&mut self, expression: &Expression<'_>, node: NodeId) {
-        let base = self.path.parent().unwrap_or_else(|| Path::new("/"));
         let path =
-            static_path::evaluate_rooted(expression, base, self.semantic, self.path_context())
+            static_path::evaluate_rooted(expression, self.base, self.semantic, self.path_context())
                 .or_else(|| {
                     let returned = worker::method_return(expression, self.semantic)?;
                     static_path::evaluate_module_url(
@@ -64,8 +61,7 @@ impl<'a> SpecifierCollector<'a, '_> {
     }
 
     /// Add the worker candidates after the module's builtin references are known.
-    pub(super) fn record_worker_modules(&mut self, escaped: bool) {
-        let check_threads = escaped || self.program.source_text.contains("threads");
+    pub(super) fn record_worker_modules(&mut self, check_threads: bool) {
         if self.worker_threads || check_threads {
             for node in self.semantic.nodes().iter() {
                 match node.kind() {
@@ -119,7 +115,7 @@ impl<'a> SpecifierCollector<'a, '_> {
             let Some(specifier) = literal.value.as_str() else {
                 return;
             };
-            if !(specifier.starts_with("./") || specifier.starts_with("../")) {
+            if !thinpack_resolve::is_relative_specifier(specifier) {
                 return;
             }
             let conditions = Conditions::with_custom(false, self.custom_conditions);
@@ -142,8 +138,7 @@ impl<'a> SpecifierCollector<'a, '_> {
                 Err(_) => None,
             }
         } else {
-            let base = self.path.parent().unwrap_or_else(|| Path::new("/"));
-            static_path::evaluate_rooted(argument, base, self.semantic, self.path_context())
+            static_path::evaluate_rooted(argument, self.base, self.semantic, self.path_context())
         };
         let Some(path) = resolved else {
             return;

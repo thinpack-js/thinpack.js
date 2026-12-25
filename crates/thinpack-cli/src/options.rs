@@ -140,22 +140,27 @@ pub(crate) struct WarmCacheArgs {
 }
 
 #[derive(Debug)]
-pub(crate) struct Options {
+pub(crate) struct CommonOptions {
     pub entry: PathBuf,
-    pub output: Option<PathBuf>,
-    pub assets: Vec<AssetInput>,
     pub with: Vec<String>,
     pub without: Vec<String>,
+    pub conditions: Vec<String>,
     pub backend: Option<Backend>,
     pub strict: bool,
     pub root: Option<PathBuf>,
-    pub include: Vec<PathBuf>,
+}
+
+#[derive(Debug)]
+pub(crate) struct PackOptions {
+    pub common: CommonOptions,
+    pub output: Option<PathBuf>,
+    pub assets: Vec<AssetInput>,
     pub allow_missing: Vec<String>,
-    pub conditions: Vec<String>,
-    pub list_capabilities: bool,
     pub compression: CompressionLevel,
+    pub include: Vec<PathBuf>,
     pub target: Option<Target>,
     pub link_kit: Option<PathBuf>,
+    pub list_capabilities: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, ValueEnum)]
@@ -176,47 +181,40 @@ pub(crate) struct AssetInput {
 pub(crate) struct ModuleList(Vec<String>);
 
 impl CommonArgs {
-    fn into_options(self) -> Options {
+    fn into_options(self) -> CommonOptions {
         let mut conditions = flatten_lists(self.conditions);
         conditions.sort_unstable();
         conditions.dedup();
-        Options {
+        CommonOptions {
             entry: self.entry,
-            output: None,
-            assets: Vec::new(),
             with: flatten_lists(self.with),
             without: flatten_lists(self.without),
+            conditions,
             backend: self.backend,
             strict: self.strict,
             root: self.root,
-            include: Vec::new(),
-            allow_missing: Vec::new(),
-            conditions,
-            list_capabilities: false,
-            compression: CompressionLevel::Balanced,
-            target: None,
-            link_kit: None,
         }
     }
 }
 
 impl PackArgs {
-    pub(crate) fn into_options(self) -> Options {
-        let mut options = self.common.into_options();
-        options.output = self.output;
-        options.assets = self.assets;
-        options.allow_missing = flatten_lists(self.allow_missing);
-        options.compression = self.compression;
-        options.include = self.include;
-        options.list_capabilities = self.list_capabilities;
-        options.target = self.target;
-        options.link_kit = self.link_kit;
-        options
+    pub(crate) fn into_options(self) -> PackOptions {
+        PackOptions {
+            common: self.common.into_options(),
+            output: self.output,
+            assets: self.assets,
+            allow_missing: flatten_lists(self.allow_missing),
+            compression: self.compression,
+            include: self.include,
+            target: self.target,
+            link_kit: self.link_kit,
+            list_capabilities: self.list_capabilities,
+        }
     }
 }
 
 impl RunArgs {
-    pub(crate) fn into_parts(self) -> (Options, Vec<String>) {
+    pub(crate) fn into_parts(self) -> (CommonOptions, Vec<String>) {
         (self.common.into_options(), self.rest)
     }
 }
@@ -306,11 +304,11 @@ mod tests {
             panic!("expected pack subcommand");
         };
         let options = args.into_options();
-        assert_eq!(options.entry, PathBuf::from("app.js"));
+        assert_eq!(options.common.entry, PathBuf::from("app.js"));
         assert_eq!(options.output, Some(PathBuf::from("out.bin")));
         assert_eq!(options.target, None);
         assert_eq!(options.link_kit, None);
-        assert_eq!(options.root, Some(PathBuf::from("packages/app")));
+        assert_eq!(options.common.root, Some(PathBuf::from("packages/app")));
         assert_eq!(
             options.assets,
             vec![AssetInput {
@@ -318,11 +316,11 @@ mod tests {
                 path: PathBuf::from("config.json"),
             }]
         );
-        assert_eq!(options.with, vec!["fs", "path", "os"]);
-        assert_eq!(options.conditions, vec!["browser", "workerd"]);
+        assert_eq!(options.common.with, vec!["fs", "path", "os"]);
+        assert_eq!(options.common.conditions, vec!["browser", "workerd"]);
         assert_eq!(options.compression, CompressionLevel::Max);
-        assert_eq!(options.backend, Some(Backend::QuickJs));
-        assert!(options.strict);
+        assert_eq!(options.common.backend, Some(Backend::QuickJs));
+        assert!(options.common.strict);
     }
 
     #[test]
@@ -351,7 +349,7 @@ mod tests {
         let Command::Pack(args) = cli.command else {
             panic!("expected pack subcommand");
         };
-        assert_eq!(args.into_options().conditions, vec!["custom"]);
+        assert_eq!(args.into_options().common.conditions, vec!["custom"]);
     }
 
     #[test]

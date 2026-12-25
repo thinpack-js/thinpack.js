@@ -7,12 +7,12 @@ mod fs_probes;
 mod require_calls;
 mod workers;
 
-use std::cell::Cell;
+use std::cell::{Cell, OnceCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
-use aho_corasick::AhoCorasick;
+use aho_corasick::{AhoCorasick, AhoCorasickBuilder, AhoCorasickKind};
 use oxc_ast::ast::{
     Argument, ArrowFunctionExpression, AssignmentExpression, AssignmentOperator, AssignmentTarget,
     BindingPattern, CallExpression, ComputedMemberExpression, ConditionalExpression,
@@ -29,64 +29,138 @@ use thinpack_resolve::{FileSystem, Format, Resolver};
 
 use crate::cache::{ModuleCache, ModuleSyntax, ScratchAllocator};
 use crate::{
-    ParsedModule, Reach, Specifiers, StaticDir, Usage, WalkOutput, Warning, ast_util, cache,
-    constants, discovery, encoding_labels, js_string, manifest, pkg_util, record_static_dir,
-    require, semantic_util, static_path,
+    ParsedModule, Reach, Specifiers, StaticDir, Usage, WalkOutput, Warning, ast_util, constants,
+    discovery, js_string, manifest, pkg_util, record_static_dir, require, semantic_util,
+    static_path,
 };
 
-static MODULE_LOAD_MATCHER: LazyLock<AhoCorasick> = LazyLock::new(|| {
-    AhoCorasick::new(["require", "import", "getBuiltinModule"])
-        .expect("static module-load matcher builds")
-});
+const FLAG_MODULE_LOADS: u16 = 1 << 0;
+const FLAG_HAS_IMPORT: u16 = 1 << 1;
+const FLAG_HAS_REQUIRE: u16 = 1 << 2;
+const FLAG_ASSET_CALLS: u16 = 1 << 3;
+const FLAG_MODULE_PATHS: u16 = 1 << 4;
+const FLAG_DISCOVERY: u16 = 1 << 5;
+const FLAG_CAPABILITY_GLOBAL: u16 = 1 << 6;
+const FLAG_FULL_NODES: u16 = 1 << 7;
+const FLAG_FUNCTION: u16 = 1 << 8;
+const FLAG_IMPORT_LAZY: u16 = 1 << 9;
+const FLAG_REQUIRE_ADDON: u16 = 1 << 10;
+const FLAG_CREATE_REQUIRE: u16 = 1 << 11;
+const FLAG_TYPEOF: u16 = 1 << 12;
+const FLAG_THREADS: u16 = 1 << 13;
+const FLAG_ALL: u16 = (1 << 14) - 1;
 
-static DISCOVERY_MATCHER: LazyLock<AhoCorasick> = LazyLock::new(|| {
-    AhoCorasick::new([
-        "commandDir",
-        "require-directory",
-        "node-gyp-build",
-        "node-pre-gyp",
-        "require-addon",
-        "'bindings'",
-        "\"bindings\"",
-    ])
-    .expect("static package-discovery matcher builds")
-});
+struct SourceScanner {
+    matcher: AhoCorasick,
+    flags: Vec<u16>,
+}
 
-static ASSET_CALL_MATCHER: LazyLock<AhoCorasick> = LazyLock::new(|| {
-    AhoCorasick::new(["readFile", "createReadStream", "readdir"])
-        .expect("static asset-call matcher builds")
-});
+static SOURCE_SCANNER: LazyLock<SourceScanner> = LazyLock::new(|| {
+    let mut table: BTreeMap<&str, u16> = BTreeMap::new();
+    let mut register = |patterns: &[&'static str], flag: u16| {
+        for &pattern in patterns {
+            *table.entry(pattern).or_default() |= flag;
+        }
+    };
 
-static CAPABILITY_GLOBAL_MATCHER: LazyLock<AhoCorasick> = LazyLock::new(|| {
-    let patterns: Vec<&str> = thinpack_caps::MODULES
-        .iter()
-        .flat_map(|module| module.globals.iter().copied())
-        .chain(["globalThis", "TextDecoder"])
-        .collect();
-    AhoCorasick::new(patterns).expect("static capability-global matcher builds")
-});
-
-static FULL_NODES_MATCHER: LazyLock<AhoCorasick> = LazyLock::new(|| {
+    register(&["require"], FLAG_MODULE_LOADS | FLAG_HAS_REQUIRE);
+    register(&["import"], FLAG_MODULE_LOADS | FLAG_HAS_IMPORT);
+    register(&["getBuiltinModule"], FLAG_MODULE_LOADS);
+    register(
+        &["readFile", "createReadStream", "readdir"],
+        FLAG_ASSET_CALLS,
+    );
+    register(&["__dirname"], FLAG_MODULE_PATHS);
+    register(&["import.meta"], FLAG_MODULE_PATHS | FLAG_FULL_NODES);
+    register(
+        &[
+            "commandDir",
+            "require-directory",
+            "node-gyp-build",
+            "node-pre-gyp",
+            "'bindings'",
+            "\"bindings\"",
+        ],
+        FLAG_DISCOVERY,
+    );
+    register(&["require-addon"], FLAG_DISCOVERY | FLAG_REQUIRE_ADDON);
+    for module in thinpack_caps::MODULES {
+        register(module.globals, FLAG_CAPABILITY_GLOBAL);
+    }
+    register(&["globalThis", "TextDecoder"], FLAG_CAPABILITY_GLOBAL);
     // BroadcastChannel, MessageChannel and MessagePort select worker_threads as globals.
-    AhoCorasick::new([
-        "worker_threads",
-        "Worker",
-        "BroadcastChannel",
-        "MessageChannel",
-        "MessagePort",
-        "Function",
-        "createRequire",
-        ".resolve",
-        "import.meta",
-        "eval",
-    ])
-    .expect("static full-nodes matcher builds")
+    register(
+        &[
+            "worker_threads",
+            "Worker",
+            "BroadcastChannel",
+            "MessageChannel",
+            "MessagePort",
+            ".resolve",
+            "eval",
+        ],
+        FLAG_FULL_NODES,
+    );
+    register(&["Function"], FLAG_FULL_NODES | FLAG_FUNCTION);
+    register(&["createRequire"], FLAG_FULL_NODES | FLAG_CREATE_REQUIRE);
+    register(&["import-lazy"], FLAG_FULL_NODES | FLAG_IMPORT_LAZY);
+    register(&["typeof"], FLAG_TYPEOF);
+    register(&["threads"], FLAG_THREADS);
+
+    let (patterns, flags): (Vec<&str>, Vec<u16>) = table.into_iter().unzip();
+    let matcher = AhoCorasickBuilder::new()
+        .kind(Some(AhoCorasickKind::DFA))
+        .build(patterns)
+        .expect("static source pre-scanner builds");
+    SourceScanner { matcher, flags }
 });
+
+#[derive(Clone, Copy)]
+struct SourceScan {
+    bits: u16,
+}
+
+impl SourceScan {
+    fn scan(source: &str) -> Self {
+        // Escaped identifiers and string literals can hide any trigger name.
+        if has_ident_or_string_escape(source) {
+            return Self { bits: FLAG_ALL };
+        }
+        let scanner = &*SOURCE_SCANNER;
+        let mut bits = 0u16;
+        for matched in scanner.matcher.find_overlapping_iter(source) {
+            bits |= scanner.flags[matched.pattern().as_usize()];
+            if bits == FLAG_ALL {
+                break;
+            }
+        }
+        Self { bits }
+    }
+
+    const fn has(self, flag: u16) -> bool {
+        (self.bits & flag) != 0
+    }
+
+    const fn may_export_require_wrapper(self) -> bool {
+        self.has(FLAG_CREATE_REQUIRE) || (self.has(FLAG_TYPEOF) && self.has(FLAG_HAS_REQUIRE))
+    }
+
+    const fn needs_specifier_collection(self) -> bool {
+        self.has(
+            FLAG_MODULE_LOADS
+                | FLAG_ASSET_CALLS
+                | FLAG_MODULE_PATHS
+                | FLAG_DISCOVERY
+                | FLAG_CAPABILITY_GLOBAL,
+        )
+    }
+}
 
 /// Per-pass shared lookup resources passed into single-module collection.
 #[derive(Clone, Copy)]
 pub(crate) struct CollectContext<'a> {
     pub(crate) fs: &'a dyn FileSystem,
+    pub(crate) is_host_fs: bool,
     pub(crate) resolver: &'a Resolver<'a>,
     pub(crate) custom_conditions: &'a [String],
     pub(crate) modules: &'a ModuleCache,
@@ -100,27 +174,19 @@ struct CallTriggers {
     module_paths: bool,
 }
 
-fn needs_specifier_collection(module_loads: bool, triggers: CallTriggers, source: &str) -> bool {
-    module_loads
-        || triggers.assets
-        || triggers.module_paths
-        || triggers.discovery
-        || CAPABILITY_GLOBAL_MATCHER.is_match(source)
-}
-
-const fn has_ident_or_string_escape(source: &str) -> bool {
+fn has_ident_or_string_escape(source: &str) -> bool {
     let bytes = source.as_bytes();
     let mut index = 0;
-    while index + 1 < bytes.len() {
-        if bytes[index] == b'\\' {
-            match bytes[index + 1] {
-                b'u' | b'x' | b'\n' | b'\r' | b'0'..=b'7' => return true,
-                // Skip escaped backslashes so `\\u` does not look like `\u`.
-                b'\\' => index += 2,
-                _ => index += 1,
-            }
-        } else {
-            index += 1;
+    while let Some(offset) = bytes[index..].iter().position(|&byte| byte == b'\\') {
+        let backslash = index + offset;
+        let Some(&next) = bytes.get(backslash + 1) else {
+            break;
+        };
+        match next {
+            b'u' | b'x' | b'\n' | b'\r' | b'0'..=b'7' => return true,
+            // Skip escaped backslashes so `\\u` does not look like `\u`.
+            b'\\' => index = backslash + 2,
+            _ => index = backslash + 1,
         }
     }
     false
@@ -136,36 +202,38 @@ pub(crate) fn collect_specifiers_isolated(
     context: CollectContext<'_>,
     scratch: &ScratchAllocator,
     output: &mut WalkOutput,
-) -> (ParsedModule, Option<FxHashSet<String>>) {
+) -> (ParsedModule, FxHashSet<String>) {
     let CollectContext {
         fs,
+        is_host_fs,
         resolver,
         custom_conditions,
         modules,
         target,
     } = context;
-    let source = program.source_text;
-    // Escaped identifiers and string literals can hide any of the trigger names.
-    let escaped = has_ident_or_string_escape(source);
-    let module_loads = escaped || MODULE_LOAD_MATCHER.is_match(source);
-    let asset_calls = escaped || ASSET_CALL_MATCHER.is_match(source);
-    let module_paths = escaped || source.contains("__dirname") || source.contains("import.meta");
-    let discovery_calls = escaped || DISCOVERY_MATCHER.is_match(source);
+    let scan = SourceScan::scan(program.source_text);
+    let module_loads = scan.has(FLAG_MODULE_LOADS);
+    let asset_calls = scan.has(FLAG_ASSET_CALLS);
+    let module_paths = scan.has(FLAG_MODULE_PATHS);
+    let discovery_calls = scan.has(FLAG_DISCOVERY);
     let call_triggers = CallTriggers {
         discovery: discovery_calls,
         assets: asset_calls,
         module_paths,
     };
 
-    if !needs_specifier_collection(module_loads, call_triggers, source) {
+    if !scan.needs_specifier_collection() {
         return (
             StaticSpecifiers::collect(&program, detected, path, resolver, &mut output.data_files),
-            Some(FxHashSet::default()),
+            FxHashSet::default(),
         );
     }
 
-    let full_nodes =
-        discovery_calls || needs_full_nodes(&program, escaped, asset_calls || module_paths);
+    let full_nodes = discovery_calls
+        || asset_calls
+        || module_paths
+        || scan.has(FLAG_FULL_NODES)
+        || needs_full_nodes(&program);
     let builder = SemanticBuilder::new();
     let builder = if full_nodes {
         builder.with_build_nodes(true)
@@ -173,17 +241,16 @@ pub(crate) fn collect_specifiers_isolated(
         builder
     };
     let semantic = builder.build(&program).semantic;
-    let require_exports = if full_nodes && (escaped || cache::may_export_require_wrapper(source)) {
-        Some(require::exported_require_wrappers(&program, &semantic))
+    let require_exports = if full_nodes && scan.may_export_require_wrapper() {
+        require::exported_require_wrappers(&program, &semantic)
     } else {
-        Some(FxHashSet::default())
+        FxHashSet::default()
     };
-    let late_import_bindings =
-        if full_nodes && module_loads && (escaped || source.contains("Function")) {
-            require::late_import_bindings(&semantic)
-        } else {
-            FxHashMap::default()
-        };
+    let late_import_bindings = if full_nodes && module_loads && scan.has(FLAG_FUNCTION) {
+        require::late_import_bindings(&semantic)
+    } else {
+        FxHashMap::default()
+    };
     let late_import_factories = late_import_bindings
         .values()
         .map(|late_import| late_import.span)
@@ -203,34 +270,20 @@ pub(crate) fn collect_specifiers_isolated(
             FxHashMap::default(),
         )
     };
-    let lazy_require_bindings = if full_loads && (escaped || source.contains("import-lazy")) {
+    let lazy_require_bindings = if full_loads && scan.has(FLAG_IMPORT_LAZY) {
         require::lazy_require_bindings(&semantic)
     } else {
         FxHashSet::default()
     };
     let require_addon = discovery_calls
-        && (escaped || source.contains("require-addon"))
+        && scan.has(FLAG_REQUIRE_ADDON)
         && discovery::assigns_require_addon(&semantic);
-    let path_properties = if module_paths {
-        let context = static_path::PathContext {
-            resolver: Some(resolver),
-            fs: Some(fs),
-            module: Some(path),
-            modules: Some(modules),
-            scratch: Some(scratch),
-            custom_conditions,
-        };
-        assets::collect_path_properties(
-            &program,
-            path.parent().unwrap_or_else(|| Path::new("/")),
-            &semantic,
-            context,
-        )
-    } else {
-        FxHashMap::default()
-    };
+    let base = path.parent().unwrap_or_else(|| Path::new("/"));
     let mut collector = SpecifierCollector {
         path,
+        base,
+        package_fallback_root: OnceCell::new(),
+        package_boundary: OnceCell::new(),
         program: &program,
         specifiers: BTreeMap::new(),
         try_depth: 0,
@@ -247,7 +300,7 @@ pub(crate) fn collect_specifiers_isolated(
         late_import_factories,
         manifest_bindings: FxHashMap::default(),
         importer_url_stable: Cell::new(
-            (!module_loads || !source.contains("import")).then_some(true),
+            (!module_loads || !scan.has(FLAG_HAS_IMPORT)).then_some(true),
         ),
         full_nodes,
         module_loads: match (module_loads, full_nodes) {
@@ -261,7 +314,7 @@ pub(crate) fn collect_specifiers_isolated(
         parameter_specifiers,
         constants: None,
         constant_dependencies: None,
-        path_properties,
+        path_properties: None,
         mutated_paths: FxHashSet::default(),
         mutated_symbols: FxHashSet::default(),
         pending_missing_assets: Vec::new(),
@@ -276,6 +329,7 @@ pub(crate) fn collect_specifiers_isolated(
         guarded_dirs: BTreeMap::new(),
         bin_selections: BTreeMap::new(),
         fs,
+        is_host_fs,
         resolver,
         custom_conditions,
         target,
@@ -283,7 +337,7 @@ pub(crate) fn collect_specifiers_isolated(
     collector.visit_program(&program);
     collector.finalize_asset_warnings();
     if full_nodes {
-        collector.record_worker_modules(escaped);
+        collector.record_worker_modules(scan.has(FLAG_THREADS));
     }
     (
         ParsedModule {
@@ -366,14 +420,7 @@ impl<'a> VisitJs<'a> for StaticSpecifiers<'_> {
     }
 }
 
-fn needs_full_nodes(program: &Program<'_>, escaped: bool, asset_calls: bool) -> bool {
-    if escaped
-        || asset_calls
-        || FULL_NODES_MATCHER.is_match(program.source_text)
-        || program.source_text.contains("import-lazy")
-    {
-        return true;
-    }
+fn needs_full_nodes(program: &Program<'_>) -> bool {
     let mut check = NodeRequirements::default();
     check.visit_program(program);
     check.full_nodes
@@ -523,16 +570,6 @@ fn text_decoder_callee(
     }
 }
 
-fn is_undefined_expr(expression: &Expression<'_>, semantic: &Semantic<'_>) -> bool {
-    match expression.without_parentheses() {
-        Expression::Identifier(identifier) => {
-            identifier.name == "undefined" && identifier.is_global_reference(semantic.scoping())
-        }
-        Expression::UnaryExpression(unary) => unary.operator == UnaryOperator::Void,
-        _ => false,
-    }
-}
-
 enum ModuleLoads {
     None,
     Literal,
@@ -565,8 +602,15 @@ impl<'a> ModuleLoadTarget<'a> {
     }
 }
 
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent per-module collector flags"
+)]
 struct SpecifierCollector<'a, 's> {
     path: &'s Path,
+    base: &'s Path,
+    package_fallback_root: OnceCell<Option<PathBuf>>,
+    package_boundary: OnceCell<PathBuf>,
     program: &'s Program<'a>,
     specifiers: Specifiers,
     try_depth: usize,
@@ -607,8 +651,8 @@ struct SpecifierCollector<'a, 's> {
     constants: Option<constants::Constants>,
     constant_dependencies: Option<FxHashSet<PathBuf>>,
     /// Rooted paths assigned to static member properties such as
-    /// `this.path_app = path.join(__dirname, '..')`.
-    path_properties: FxHashMap<String, Vec<PathBuf>>,
+    /// `this.path_app = path.join(__dirname, '..')`, collected lazily on demand.
+    path_properties: Option<FxHashMap<String, Vec<PathBuf>>>,
     /// Paths written, created, or deleted by `fs` calls in this module.
     mutated_paths: FxHashSet<assets::MutatedPath>,
     /// Stable local bindings passed to mutating `fs` calls in this module.
@@ -625,13 +669,30 @@ struct SpecifierCollector<'a, 's> {
     guarded_dirs: BTreeMap<PathBuf, StaticDir>,
     bin_selections: BTreeMap<String, BTreeSet<String>>,
     fs: &'s dyn FileSystem,
+    is_host_fs: bool,
     resolver: &'s Resolver<'s>,
     custom_conditions: &'s [String],
     target: crate::TargetPlatform,
 }
 
-impl SpecifierCollector<'_, '_> {
-    fn path_context(&self) -> static_path::PathContext<'_> {
+impl<'s> SpecifierCollector<'_, 's> {
+    fn package_fallback_root(&self) -> Option<&Path> {
+        self.package_fallback_root
+            .get_or_init(|| pkg_util::package_fallback_root(self.path, self.resolver))
+            .as_deref()
+    }
+
+    fn package_boundary(&self) -> &Path {
+        self.package_boundary
+            .get_or_init(|| pkg_util::package_boundary(self.path, self.resolver))
+            .as_path()
+    }
+
+    fn package_or_base_root(&self) -> &Path {
+        self.package_fallback_root().unwrap_or(self.base)
+    }
+
+    fn path_context(&self) -> static_path::PathContext<'s> {
         static_path::PathContext {
             resolver: Some(self.resolver),
             fs: Some(self.fs),
@@ -651,26 +712,22 @@ impl SpecifierCollector<'_, '_> {
             return Vec::new();
         };
         let manifest_path = root.join("package.json");
-        let Ok(Some(bytes)) = self.resolver.manifest_bytes(&manifest_path) else {
-            return Vec::new();
-        };
-        let Some(parsed) = manifest::parse(&bytes) else {
+        let Some(parsed) = self.modules.package_manifest(&manifest_path, self.resolver) else {
             return Vec::new();
         };
         let mut included = Vec::new();
-        for name in parsed.optional_dependencies {
-            if !manifest::optional_dependency_matches_target(&name, self.target) {
+        for name in &parsed.optional_dependencies {
+            if !manifest::optional_dependency_matches_target(name, self.target) {
                 continue;
             }
-            let Some(package_root) =
-                pkg_util::resolve_package_root(&name, self.path, self.resolver)
+            let Some(package_root) = pkg_util::resolve_package_root(name, self.path, self.resolver)
             else {
                 continue;
             };
-            if let Ok(Some(dep_bytes)) = self
-                .resolver
-                .manifest_bytes(&package_root.join("package.json"))
-                && !manifest::matches_target_bytes(&dep_bytes, self.target)
+            if let Some(dep_manifest) = self
+                .modules
+                .package_manifest(&package_root.join("package.json"), self.resolver)
+                && !dep_manifest.matches_target(self.target)
             {
                 continue;
             }
@@ -679,13 +736,13 @@ impl SpecifierCollector<'_, '_> {
                 package_root,
                 StaticDir::runtime_package(),
             );
-            included.push(name);
+            included.push(name.clone());
         }
         included
     }
 
     fn record_package_fallback(&mut self) -> Option<PathBuf> {
-        let root = pkg_util::package_fallback_root(self.path, self.resolver)?;
+        let root = self.package_fallback_root()?.to_path_buf();
         // Fallback files are included for completeness, not because this
         // package definitely loads them. Treat their dependency graph as
         // optional so a dead file in a third-party package cannot fail packing.
@@ -790,7 +847,7 @@ impl SpecifierCollector<'_, '_> {
         let Some(arg) = first.as_expression() else {
             return false;
         };
-        if is_undefined_expr(arg, self.semantic) {
+        if semantic_util::is_undefined(arg, self.semantic) {
             return true;
         }
         let label = if self.full_nodes {
@@ -798,8 +855,20 @@ impl SpecifierCollector<'_, '_> {
         } else {
             ast_util::literal_string(arg).map(str::to_owned)
         };
-        label.is_some_and(|label| encoding_labels::is_builtin_text_encoding(&label))
+        label.is_some_and(|label| is_builtin_text_encoding(&label))
     }
+}
+
+/// Whether `label` names a built-in `TextDecoder` encoding (`utf-8`,
+/// `utf-16le`, `utf-16be`, or `windows-1252`) that needs no legacy
+/// `encoding_rs` capability.
+fn is_builtin_text_encoding(label: &str) -> bool {
+    encoding_rs::Encoding::for_label(label.as_bytes()).is_some_and(|encoding| {
+        encoding == encoding_rs::UTF_8
+            || encoding == encoding_rs::UTF_16LE
+            || encoding == encoding_rs::UTF_16BE
+            || encoding == encoding_rs::WINDOWS_1252
+    })
 }
 
 impl<'a> VisitJs<'a> for SpecifierCollector<'a, '_> {

@@ -39,7 +39,7 @@ impl<'a> SpecifierCollector<'a, '_> {
             return;
         }
         let calls = self.call_path_bindings(call.node_id.get(), 4);
-        let base = self.path.parent().unwrap_or_else(|| Path::new("/"));
+        let base = self.base;
         let context = self.path_context();
         let importer_url_stable = self.importer_url_is_stable();
         let bases: BTreeSet<PathBuf> = calls
@@ -99,7 +99,7 @@ impl<'a> SpecifierCollector<'a, '_> {
             let Some(candidates) = self.static_candidate_array(&statement.right) else {
                 continue;
             };
-            let base = self.path.parent().unwrap_or_else(|| Path::new("/"));
+            let base = self.base;
             let importer_url_stable = self.importer_url_is_stable();
             let mut probes = Vec::new();
             {
@@ -183,8 +183,8 @@ impl<'a> SpecifierCollector<'a, '_> {
     }
 
     fn record_candidate_probe(&mut self, candidate: &Path, probe: &Path) {
-        let boundary = pkg_util::package_boundary(self.path, self.resolver);
-        if !candidate.starts_with(&boundary) || !probe.starts_with(&boundary) {
+        let boundary = self.package_boundary();
+        if !candidate.starts_with(boundary) || !probe.starts_with(boundary) {
             return;
         }
         if !self.resolver.is_dir(probe) && !self.resolver.is_file(probe) {
@@ -199,20 +199,19 @@ impl<'a> SpecifierCollector<'a, '_> {
         if !self.resolver.is_file(candidate) {
             return;
         }
+        let parent_dir = (!thinpack_resolve::is_javascript(candidate))
+            .then(|| candidate.parent())
+            .flatten()
+            .filter(|parent| *parent != boundary && parent.starts_with(boundary))
+            .map(Path::to_path_buf);
         self.data_files.insert(candidate.to_path_buf());
-        if thinpack_resolve::is_javascript(candidate) {
-            return;
-        }
-        let Some(parent) = candidate.parent() else {
-            return;
-        };
-        if parent != boundary && parent.starts_with(&boundary) {
-            self.record_directory(parent.to_path_buf());
+        if let Some(parent) = parent_dir {
+            self.record_directory(parent);
         }
     }
 
     fn record_probed_tail(&mut self, base: &Path, suffix: &Path) {
-        let boundary = pkg_util::package_boundary(self.path, self.resolver);
+        let boundary = self.package_boundary().to_path_buf();
         if !base.starts_with(&boundary) {
             return;
         }
@@ -250,8 +249,7 @@ impl<'a> SpecifierCollector<'a, '_> {
         if !self.is_module_path_expression(expression, 0) {
             return;
         }
-        let base = self.path.parent().unwrap_or_else(|| Path::new("/"));
-        let root = pkg_util::package_boundary(self.path, self.resolver);
+        let base = self.base;
         let static_path::PathEvaluation::Rooted(path) = static_path::evaluate(
             expression,
             base,
@@ -261,7 +259,8 @@ impl<'a> SpecifierCollector<'a, '_> {
         ) else {
             return;
         };
-        if path == base || path == root || !path.starts_with(&root) {
+        let root = self.package_boundary();
+        if path == base || path == root || !path.starts_with(root) {
             return;
         }
         if self.resolver.is_file(&path) {
@@ -308,8 +307,14 @@ impl<'a> SpecifierCollector<'a, '_> {
                 self.is_module_path_expression(&logical.left, depth + 1)
                     || self.is_module_path_expression(&logical.right, depth + 1)
             }
+            Expression::StaticMemberExpression(_)
+                if ast_util::is_import_meta_dirname(expression)
+                    || ast_util::is_import_meta_url(expression) =>
+            {
+                true
+            }
             Expression::Identifier(identifier) => {
-                if identifier.name == "__dirname" || identifier.name == "import.meta" {
+                if identifier.name == "__dirname" {
                     return true;
                 }
                 let Some(symbol) =
@@ -448,7 +453,7 @@ impl<'a> SpecifierCollector<'a, '_> {
         let expression = call.arguments.first().and_then(Argument::as_expression)?;
         let evaluation = static_path::evaluate(
             expression,
-            self.path.parent().unwrap_or_else(|| Path::new("/")),
+            self.base,
             self.semantic,
             self.importer_url_is_stable(),
             self.path_context(),

@@ -5,15 +5,15 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result, anyhow, bail};
 use thinpack_analyze::{
-    Analysis, DirectoryExpansion, StaticDir, StaticDirPolicy, TargetPlatform, Warning, WarningHint,
-    analyze_roots_with_directories_for_target, discover_babel_config_packages,
+    Analysis, AnalyzeOptions, DirectoryExpansion, StaticDir, StaticDirPolicy, TargetPlatform,
+    Warning, WarningHint, analyze_with, discover_babel_config_packages,
 };
 use thinpack_caps::Module;
 use thinpack_link::Target;
 use thinpack_resolve::{HostFs, normalize};
 use walkdir::WalkDir;
 
-use crate::options::Options;
+use crate::options::{CommonOptions, PackOptions};
 use crate::root::project_root;
 
 pub(crate) struct Analyzed {
@@ -24,35 +24,40 @@ pub(crate) struct Analyzed {
     pub capabilities: Vec<&'static Module>,
 }
 
-pub(crate) fn analyze_entry(options: &Options, pack: bool) -> Result<Analyzed> {
+pub(crate) fn analyze_entry(
+    common: &CommonOptions,
+    pack: Option<&PackOptions>,
+) -> Result<Analyzed> {
     // `absolute` keeps `..` components; a manifest record built from them would
     // never match the runtime's normalized lookup, so the whole pipeline works
     // on lexically clean paths.
-    let entry = normalize(&std::path::absolute(&options.entry)?);
+    let entry = normalize(&std::path::absolute(&common.entry)?);
     match std::fs::metadata(&entry) {
         Ok(metadata) if metadata.is_dir() => {
             bail!(
                 "entry {} is a directory, not a file",
-                options.entry.display()
+                common.entry.display()
             );
         }
         Ok(_) => {}
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            bail!("entry file not found: {}", options.entry.display());
+            bail!("entry file not found: {}", common.entry.display());
         }
         Err(error) => {
             return Err(error)
-                .with_context(|| format!("cannot read entry file {}", options.entry.display()));
+                .with_context(|| format!("cannot read entry file {}", common.entry.display()));
         }
     }
-    let root = project_root(&entry, options.root.as_deref())?;
-    let allow_missing: BTreeSet<String> = options.allow_missing.iter().cloned().collect();
-    let mut include_roots = options.include.clone();
+    let root = project_root(&entry, common.root.as_deref())?;
+    let allow_missing: BTreeSet<String> = pack
+        .map(|pack| pack.allow_missing.iter().cloned().collect())
+        .unwrap_or_default();
+    let mut include_roots = pack.map(|pack| pack.include.clone()).unwrap_or_default();
     include_roots.extend(discover_babel_config_packages(&root));
     let included = expand_includes(&root, &include_roots)?;
     let directories = ProjectDirectories { root: &root };
-    let (target, platform) = if pack {
-        let target = crate::link_kit::resolve_target(options.target, options.link_kit.as_deref())?;
+    let (target, platform) = if let Some(pack) = pack {
+        let target = crate::link_kit::resolve_target(pack.target, pack.link_kit.as_deref())?;
         let platform = TargetPlatform::new(
             target.node_platform(),
             target.node_arch(),
@@ -62,17 +67,15 @@ pub(crate) fn analyze_entry(options: &Options, pack: bool) -> Result<Analyzed> {
     } else {
         (None, TargetPlatform::host())
     };
-    let mut analysis = analyze_roots_with_directories_for_target(
-        &entry,
-        &included,
-        &HostFs,
-        &allow_missing,
-        &options.conditions,
-        &directories,
-        platform,
-    )
-    .map_err(|error| anyhow!(format_analysis_error(&error)))?;
-    if pack {
+    let analyze_options = AnalyzeOptions::new()
+        .with_roots(&included)
+        .with_allow_missing(&allow_missing)
+        .with_conditions(&common.conditions)
+        .with_static_dirs(&directories)
+        .with_target(platform);
+    let mut analysis = analyze_with(&entry, &HostFs, &analyze_options)
+        .map_err(|error| anyhow!(format_analysis_error(&error)))?;
+    if pack.is_some() {
         // A module outside the root cannot be reached from the payload. Pack leaves
         // optional ones out; the warning belongs with the other optional warnings so
         // `--strict` and `--list-capabilities` treat it like the rest.
@@ -92,9 +95,9 @@ pub(crate) fn analyze_entry(options: &Options, pack: bool) -> Result<Analyzed> {
     }
     for warning in &analysis.warnings {
         let message = format_warning(warning);
-        report_warning(&message, options.strict && warning.strict)?;
+        report_warning(&message, common.strict && warning.strict)?;
     }
-    let capabilities = apply_overrides(&analysis, options)?;
+    let capabilities = apply_overrides(&analysis, common)?;
     Ok(Analyzed {
         entry,
         root,
@@ -196,18 +199,20 @@ impl StaticDirPolicy for ProjectDirectories<'_> {
             ));
         }
         let mut expansion = DirectoryExpansion::default();
-        if data {
-            let data_filter = filter.is_runtime_package().then_some(filter);
-            collect_files(&directory, false, data_filter, false, &mut expansion.data)?;
-        }
-        if modules {
-            collect_files(
-                &directory,
-                false,
-                Some(filter),
-                true,
-                &mut expansion.modules,
-            )?;
+        if data || modules {
+            let entry_filter = filter.is_runtime_package().then_some(filter);
+            walk_files(&directory, false, entry_filter, |path| {
+                if data && modules {
+                    if filter.accepts(&path) {
+                        expansion.modules.push(path.clone());
+                    }
+                    expansion.data.push(path);
+                } else if data {
+                    expansion.data.push(path);
+                } else if filter.accepts(&path) {
+                    expansion.modules.push(path);
+                }
+            })?;
         }
         Ok(expansion)
     }
@@ -271,7 +276,7 @@ fn expand_includes(root: &Path, includes: &[PathBuf]) -> Result<Vec<PathBuf>> {
             )
         })?;
         if metadata.is_dir() {
-            collect_files(&path, true, None, false, &mut files)?;
+            collect_files(&path, true, &mut files)?;
         } else {
             files.push(path);
         }
@@ -283,15 +288,19 @@ fn expand_includes(root: &Path, includes: &[PathBuf]) -> Result<Vec<PathBuf>> {
 
 /// Collect every regular file under `directory`. An `--include` follows links; an
 /// implicitly scanned directory does not, so a link cannot carry host files into
-/// the payload. `modules` selects only the filter's module candidates; otherwise
-/// every accepted file is data. Package fallback scans also skip tests, docs,
-/// declarations, and source maps.
-fn collect_files(
+/// the payload.
+fn collect_files(directory: &Path, follow_links: bool, files: &mut Vec<PathBuf>) -> io::Result<()> {
+    walk_files(directory, follow_links, None, |path| files.push(path))
+}
+
+/// Walk every regular file under `directory`, pruning `.git`, implicit
+/// `node_modules`, and non-runtime package entries (tests, docs, declarations,
+/// source maps) in a single traversal.
+fn walk_files(
     directory: &Path,
     follow_links: bool,
     filter: Option<&StaticDir>,
-    modules: bool,
-    files: &mut Vec<PathBuf>,
+    mut visit: impl FnMut(PathBuf),
 ) -> io::Result<()> {
     let walker = WalkDir::new(directory)
         .follow_links(follow_links)
@@ -314,16 +323,14 @@ fn collect_files(
         });
     for entry in walker {
         let entry = entry.map_err(io::Error::from)?;
-        if entry.file_type().is_file()
-            && (!modules || filter.is_none_or(|filter| filter.accepts(entry.path())))
-        {
-            files.push(entry.into_path());
+        if entry.file_type().is_file() {
+            visit(entry.into_path());
         }
     }
     Ok(())
 }
 
-fn apply_overrides(analysis: &Analysis, options: &Options) -> Result<Vec<&'static Module>> {
+fn apply_overrides(analysis: &Analysis, options: &CommonOptions) -> Result<Vec<&'static Module>> {
     let mut roots: Vec<String> = analysis
         .builtins
         .keys()
@@ -415,11 +422,11 @@ mod tests {
         fs::write(root.join("sub/data.txt"), "hello").unwrap();
 
         let mut implicit = Vec::new();
-        collect_files(root, false, None, false, &mut implicit).unwrap();
+        collect_files(root, false, &mut implicit).unwrap();
         assert_eq!(implicit, vec![root.join("sub/data.txt")]);
 
         let mut explicit = Vec::new();
-        collect_files(root, true, None, false, &mut explicit).unwrap();
+        collect_files(root, true, &mut explicit).unwrap();
         explicit.sort();
         assert_eq!(
             explicit,
@@ -442,8 +449,7 @@ mod tests {
         symlink(root, sub.join("loop")).unwrap();
 
         let mut files = Vec::new();
-        let error =
-            collect_files(root, true, None, false, &mut files).expect_err("loop must error");
+        let error = collect_files(root, true, &mut files).expect_err("loop must error");
         assert!(error.to_string().contains("loop"), "{error}");
     }
 

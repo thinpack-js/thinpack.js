@@ -930,3 +930,71 @@ fn member_is_write_target(member_id: NodeId, semantic: &Semantic<'_>) -> bool {
         _ => false,
     }
 }
+
+/// Whether `expression` evaluates to `undefined` (global `undefined` or `void ...`).
+pub(crate) fn is_undefined(expression: &Expression<'_>, semantic: &Semantic<'_>) -> bool {
+    match expression.without_parentheses() {
+        Expression::Identifier(identifier) => {
+            identifier.name == "undefined" && identifier.is_global_reference(semantic.scoping())
+        }
+        Expression::UnaryExpression(unary) => unary.operator == UnaryOperator::Void,
+        _ => false,
+    }
+}
+
+/// Whether `expression` evaluates to `null` or `undefined`.
+pub(crate) fn is_nullish(expression: &Expression<'_>, semantic: &Semantic<'_>) -> bool {
+    matches!(expression.without_parentheses(), Expression::NullLiteral(_))
+        || is_undefined(expression, semantic)
+}
+
+/// Statically known truthiness for simple literals and absent properties of
+/// plain object literals, used to pick provable conditional branches.
+pub(crate) fn static_truthiness(
+    expression: &Expression<'_>,
+    semantic: &Semantic<'_>,
+) -> Option<bool> {
+    match expression.without_parentheses() {
+        Expression::BooleanLiteral(literal) => Some(literal.value),
+        Expression::NullLiteral(_) => Some(false),
+        Expression::NumericLiteral(literal) => {
+            Some(literal.value != 0.0 && !literal.value.is_nan())
+        }
+        Expression::StringLiteral(literal) => Some(
+            literal
+                .value
+                .as_str()
+                .is_some_and(|value| !value.is_empty()),
+        ),
+        Expression::ObjectExpression(_)
+        | Expression::ArrayExpression(_)
+        | Expression::FunctionExpression(_)
+        | Expression::ArrowFunctionExpression(_) => Some(true),
+        Expression::Identifier(identifier)
+            if identifier.name == "undefined"
+                && referenced_symbol(identifier, semantic.scoping()).is_none() =>
+        {
+            Some(false)
+        }
+        Expression::UnaryExpression(unary) if unary.operator == UnaryOperator::LogicalNot => {
+            static_truthiness(&unary.argument, semantic).map(|value| !value)
+        }
+        Expression::StaticMemberExpression(member) => {
+            let Expression::ObjectExpression(object) = member.object.without_parentheses() else {
+                return None;
+            };
+            if !ast_util::plain_object_expression(object) {
+                return None;
+            }
+            let property = object.properties.iter().find_map(|entry| {
+                let ObjectPropertyKind::ObjectProperty(property) = entry else {
+                    return None;
+                };
+                (ast_util::property_key(&property.key)? == member.property.name.as_str())
+                    .then_some(&property.value)
+            });
+            property.map_or(Some(false), |value| static_truthiness(value, semantic))
+        }
+        _ => None,
+    }
+}

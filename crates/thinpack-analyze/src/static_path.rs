@@ -6,7 +6,7 @@ use std::path::{Component, Path, PathBuf};
 use oxc_ast::AstKind;
 use oxc_ast::ast::{
     Argument, BinaryExpression, BinaryOperator, CallExpression, Expression, LogicalOperator,
-    NewExpression, ObjectPropertyKind, UnaryOperator,
+    NewExpression,
 };
 use oxc_ast_visit::{VisitJs, walk_js};
 use oxc_semantic::{Semantic, SymbolId};
@@ -53,7 +53,7 @@ pub(crate) enum PathEvaluation {
     Unknown,
 }
 
-const PATH_MODULES: &[&str] = &[
+pub(crate) const PATH_MODULES: &[&str] = &[
     "node:path",
     "path",
     "node:path/posix",
@@ -61,6 +61,23 @@ const PATH_MODULES: &[&str] = &[
     "node:path/win32",
     "path/win32",
 ];
+
+pub(crate) const URL_MODULES: &[&str] = &["node:url", "url"];
+
+/// The single argument of a proven `fileURLToPath(...)` call.
+pub(crate) fn file_url_to_path_arg<'a, 'b>(
+    call: &'b CallExpression<'a>,
+    semantic: &Semantic<'_>,
+) -> Option<&'b Expression<'a>> {
+    let callee = ast_util::call_callee(&call.callee);
+    if !semantic_util::named_import(callee, semantic, "fileURLToPath", URL_MODULES) {
+        return None;
+    }
+    let [argument] = call.arguments.as_slice() else {
+        return None;
+    };
+    argument.as_expression()
+}
 
 impl PathEvaluation {
     pub(crate) fn rooted(self) -> Option<PathBuf> {
@@ -474,7 +491,7 @@ fn concat_directory<'a>(
 /// A relative literal prefix that names a directory other than the module's own
 /// directory or one of its ancestors.
 fn relative_directory(prefix: &str, base: &Path) -> Option<PathBuf> {
-    if !(prefix.starts_with("./") || prefix.starts_with("../")) || !prefix.ends_with('/') {
+    if !thinpack_resolve::is_relative_specifier(prefix) || !prefix.ends_with('/') {
         return None;
     }
     let directory = normalize(&base.join(prefix));
@@ -750,13 +767,16 @@ impl<'a, 's> PathEval<'a, 's> {
                     .or_else(|| self.path_value(&logical.right, importer_url_stable))
             }
             Expression::ConditionalExpression(conditional) => {
-                match self.static_truthiness(&conditional.test) {
+                match semantic_util::static_truthiness(&conditional.test, self.semantic) {
                     Some(true) => self.path_value(&conditional.consequent, importer_url_stable),
                     Some(false) => self.path_value(&conditional.alternate, importer_url_stable),
                     None => None,
                 }
             }
             Expression::StaticMemberExpression(member_expression) => {
+                if ast_util::is_import_meta_dirname(expression) {
+                    return importer_url_stable.then(|| PathValue::Rooted(self.base.to_path_buf()));
+                }
                 if member_expression.property.name == "href"
                     && let Expression::NewExpression(url) =
                         member_expression.object.without_parentheses()
@@ -820,57 +840,6 @@ impl<'a, 's> PathEval<'a, 's> {
                     return text.ends_with('/').then(|| normalize(&path));
                 }
                 self.directory_prefix(&binary.left, importer_url_stable)
-            }
-            _ => None,
-        }
-    }
-
-    /// Statically known truthiness for simple literals and absent properties of
-    /// plain object literals, used only to pick a conditional branch whose path
-    /// is provable.
-    fn static_truthiness(&self, expression: &Expression<'a>) -> Option<bool> {
-        match expression.without_parentheses() {
-            Expression::BooleanLiteral(literal) => Some(literal.value),
-            Expression::NullLiteral(_) => Some(false),
-            Expression::NumericLiteral(literal) => {
-                Some(literal.value != 0.0 && !literal.value.is_nan())
-            }
-            Expression::StringLiteral(literal) => Some(
-                literal
-                    .value
-                    .as_str()
-                    .is_some_and(|value| !value.is_empty()),
-            ),
-            Expression::ObjectExpression(_)
-            | Expression::ArrayExpression(_)
-            | Expression::FunctionExpression(_)
-            | Expression::ArrowFunctionExpression(_) => Some(true),
-            Expression::Identifier(identifier)
-                if identifier.name == "undefined"
-                    && semantic_util::referenced_symbol(identifier, self.semantic.scoping())
-                        .is_none() =>
-            {
-                Some(false)
-            }
-            Expression::UnaryExpression(unary) if unary.operator == UnaryOperator::LogicalNot => {
-                self.static_truthiness(&unary.argument).map(|value| !value)
-            }
-            Expression::StaticMemberExpression(member) => {
-                let Expression::ObjectExpression(object) = member.object.without_parentheses()
-                else {
-                    return None;
-                };
-                if !ast_util::plain_object_expression(object) {
-                    return None;
-                }
-                let property = object.properties.iter().find_map(|entry| {
-                    let ObjectPropertyKind::ObjectProperty(property) = entry else {
-                        return None;
-                    };
-                    (ast_util::property_key(&property.key)? == member.property.name.as_str())
-                        .then_some(&property.value)
-                });
-                property.map_or(Some(false), |value| self.static_truthiness(value))
             }
             _ => None,
         }
@@ -968,16 +937,7 @@ impl<'a, 's> PathEval<'a, 's> {
         if is_local_function_callee(callee_expression, self.semantic) {
             return None;
         }
-        if semantic_util::named_import(
-            callee_expression,
-            self.semantic,
-            "fileURLToPath",
-            &["node:url", "url"],
-        ) {
-            let [argument] = call.arguments.as_slice() else {
-                return None;
-            };
-            let argument = argument.as_expression()?;
+        if let Some(argument) = file_url_to_path_arg(call, self.semantic) {
             if !importer_url_stable {
                 return None;
             }
@@ -1128,16 +1088,7 @@ impl<'a, 's> PathEval<'a, 's> {
                 self.url_path(url, importer_url_stable)
             }
             Expression::CallExpression(call) => {
-                if semantic_util::named_import(
-                    &call.callee,
-                    self.semantic,
-                    "fileURLToPath",
-                    &["node:url", "url"],
-                ) {
-                    let [argument] = call.arguments.as_slice() else {
-                        return None;
-                    };
-                    let argument = argument.as_expression()?;
+                if let Some(argument) = file_url_to_path_arg(call, self.semantic) {
                     if !importer_url_stable {
                         return None;
                     }

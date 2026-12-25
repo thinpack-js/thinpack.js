@@ -1,19 +1,21 @@
-//! Node's TypeScript strip-only pass (the engine behind `amaro`).
+//! Node's TypeScript strip-only pass (matching `amaro` semantics on OXC).
 //!
 //! Packing uses this pass so `.ts` sources become JavaScript before they enter
 //! the payload, and `node:module`'s `stripTypeScriptTypes` uses it at run time.
 //! The pass erases type syntax in place instead of regenerating the source, so
 //! line breaks and `Function#toString` output keep their shape.
 
-use std::fmt;
-use std::sync::{Arc, Mutex};
+mod edit;
+mod erase;
+mod token_cursor;
 
-use swc_common::Span;
-use swc_common::errors::{DiagnosticBuilder, Emitter, HANDLER, Handler};
-use swc_common::source_map::SourceMap;
-use swc_common::sync::Lrc;
-use swc_ecma_parser::TsSyntax;
-use swc_ts_fast_strip::{ErrorCode, Mode, Options, operate};
+use std::borrow::Cow;
+use std::fmt;
+
+use oxc_allocator::Allocator;
+use oxc_parser::config::TokensParserConfig;
+use oxc_parser::{ParseOptions, Parser};
+use oxc_span::SourceType;
 
 /// How the strip pass classified a failure.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -61,94 +63,96 @@ impl std::error::Error for Error {}
 ///
 /// # Errors
 ///
-/// Returns a [`Error`] when the source contains transform-only TypeScript
+/// Returns an [`Error`] when the source contains transform-only TypeScript
 /// syntax or cannot be parsed.
-pub fn strip(source: String, filename: Option<&str>) -> Result<String, Error> {
-    let source_map = Lrc::new(SourceMap::default());
-    let diagnostics = Diagnostics::default();
-    let seen = diagnostics.clone();
-    let handler = Handler::with_emitter(true, false, Box::new(diagnostics));
-    let options = Options {
-        filename: filename.map(str::to_owned),
-        // Node's `amaro` passes the same parser defaults: legacy decorators are
-        // valid TypeScript, and `.tsx` stays off.
-        parser: TsSyntax {
-            decorators: true,
-            ..TsSyntax::default()
-        },
-        mode: Mode::StripOnly,
-        ..Options::default()
+pub fn strip(source: String, _filename: Option<&str>) -> Result<String, Error> {
+    let allocator = Allocator::default();
+    let options = ParseOptions {
+        preserve_parens: true,
+        enable_ident_hashes: false,
+        ..ParseOptions::default()
     };
-    let result = HANDLER.set(&handler, || operate(&source_map, &handler, source, options));
-    match result {
-        Ok(output) => Ok(output.code),
-        Err(error) => {
-            let diagnostics = seen
-                .0
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let message = if diagnostics.is_empty() {
-                error.to_string()
+    let parsed = Parser::new(&allocator, &source, SourceType::ts())
+        .with_options(options)
+        .with_config(TokensParserConfig)
+        .parse();
+
+    if parsed.fatal_error || parsed.diagnostics.has_errors() {
+        let message = parsed
+            .diagnostics
+            .errors()
+            .map(|diagnostic| {
+                let offset = diagnostic
+                    .labels
+                    .first()
+                    .map(|label| label.offset() as usize);
+                render_diagnostic(&source, offset, &diagnostic.message)
+            })
+            .collect::<Vec<_>>()
+            .join("; ");
+        return Err(Error {
+            kind: ErrorKind::Parse,
+            message: if message.is_empty() {
+                "Syntax error".to_owned()
             } else {
-                diagnostics
-                    .iter()
-                    .map(|diagnostic| diagnostic.render(&source_map))
-                    .collect::<Vec<_>>()
-                    .join("; ")
-            };
+                message
+            },
+        });
+    }
+
+    match erase::erase(&parsed.program, &source, &parsed.tokens) {
+        Ok(Cow::Borrowed(_)) => Ok(source),
+        Ok(Cow::Owned(stripped)) => Ok(stripped),
+        Err(diagnostics) => {
+            let message = diagnostics
+                .into_iter()
+                .map(|diagnostic| {
+                    render_diagnostic(
+                        &source,
+                        Some(diagnostic.span.start as usize),
+                        diagnostic.kind.message(),
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("; ");
             Err(Error {
-                kind: if matches!(error.code, ErrorCode::UnsupportedSyntax) {
-                    ErrorKind::UnsupportedSyntax
-                } else {
-                    ErrorKind::Parse
-                },
+                kind: ErrorKind::UnsupportedSyntax,
                 message,
             })
         }
     }
 }
 
-#[derive(Clone, Debug)]
-struct Diagnostic {
-    span: Option<Span>,
-    message: String,
-}
-
-impl Diagnostic {
-    fn render(&self, source_map: &SourceMap) -> String {
-        let Some(span) = self.span else {
-            return self.message.clone();
-        };
-        let location = source_map.lookup_char_pos(span.lo());
-        format!(
-            "{}:{}: {}",
-            location.line,
-            location.col_display + 1,
-            self.message
-        )
+fn render_diagnostic(source: &str, offset: Option<usize>, message: &str) -> String {
+    let Some(offset) = offset else {
+        return message.to_owned();
+    };
+    let clamped = offset.min(source.len());
+    let prefix = &source[..clamped];
+    let mut line = 1usize;
+    let mut line_start = 0usize;
+    let bytes = prefix.as_bytes();
+    let mut index = 0usize;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'\n' => {
+                line += 1;
+                index += 1;
+                line_start = index;
+            }
+            b'\r' => {
+                line += 1;
+                index += 1;
+                if bytes.get(index) == Some(&b'\n') {
+                    index += 1;
+                }
+                line_start = index;
+            }
+            _ => index += 1,
+        }
     }
-}
-
-/// SWC emits through a sink; keep the messages so callers can report the
-/// position of the construct they refuse.
-#[derive(Clone, Default)]
-struct Diagnostics(Arc<Mutex<Vec<Diagnostic>>>);
-
-impl Emitter for Diagnostics {
-    fn emit(&mut self, builder: &mut DiagnosticBuilder<'_>) {
-        let message = builder
-            .message
-            .iter()
-            .map(|message| message.0.as_str())
-            .collect::<String>();
-        self.0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push(Diagnostic {
-                span: builder.span.primary_span(),
-                message,
-            });
-    }
+    let column = prefix[line_start..].chars().count() + 1;
+    format!("{line}:{column}: {message}")
 }
 
 #[cfg(test)]
@@ -162,10 +166,151 @@ mod tests {
     }
 
     #[test]
+    fn returns_plain_javascript_unchanged() {
+        let source = "const answer = 42;\nexport default answer;\n".to_owned();
+        let output = strip(source.clone(), None).unwrap();
+        assert_eq!(output, source);
+    }
+
+    #[test]
     fn rejects_transform_only_syntax() {
-        let error = strip("enum Choice { A }".to_owned(), None).unwrap_err();
-        assert_eq!(error.kind(), ErrorKind::UnsupportedSyntax);
-        assert!(error.message().contains("enum"), "{}", error.message());
+        let cases = [
+            ("enum Choice { A }", "enum"),
+            ("const enum Choice { A }", "enum"),
+            ("export enum Choice { A }", "enum"),
+            ("namespace Foo { export const x = 1; }", "namespace"),
+            ("import foo = require('./foo');", "import equals"),
+            ("export = 42;", "export assignment"),
+            (
+                "class C { constructor(public x: number) {} }",
+                "parameter property",
+            ),
+            ("const x = <number>value;", "angle-bracket"),
+            ("const x = <const>value;", "angle-bracket"),
+        ];
+        for (source, expected) in cases {
+            let error = strip(source.to_owned(), None).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::UnsupportedSyntax, "{source}");
+            assert!(
+                error.message().contains(expected),
+                "{source}: {}",
+                error.message()
+            );
+        }
+    }
+
+    #[test]
+    fn allows_erasable_declarations_and_parenthesized_exponentiation() {
+        let cases = [
+            (
+                "declare enum Choice { A }\nconst x = 1;",
+                ";                        \nconst x = 1;",
+            ),
+            (
+                "namespace Types { export interface Foo { a: number } }\nconst x = 1;",
+                ";                                                     \nconst x = 1;",
+            ),
+            (
+                "import type foo = require('./foo');\nconst x = 1;",
+                ";                                  \nconst x = 1;",
+            ),
+            ("const x = (-1 as any) ** 2;", "const x = (-1       ) ** 2;"),
+            ("const x = value as const;", "const x = value         ;"),
+        ];
+        for (source, expected) in cases {
+            let output = strip(source.to_owned(), None).unwrap();
+            assert_eq!(output, expected, "{source}");
+        }
+    }
+
+    #[test]
+    fn preserves_asi_and_directive_boundaries() {
+        assert_eq!(
+            strip("type T = number;\n'use strict';".to_owned(), None).unwrap(),
+            ";               \n'use strict';"
+        );
+        assert_eq!(
+            strip("if (ok) function f(): void;".to_owned(), None).unwrap(),
+            "if (ok) ;                  "
+        );
+        assert_eq!(
+            strip("const x = a as number\n(1)".to_owned(), None).unwrap(),
+            "const x = a;         \n(1)"
+        );
+        assert_eq!(
+            strip("const x = a satisfies T\n[0]".to_owned(), None).unwrap(),
+            "const x = a;           \n[0]"
+        );
+        assert_eq!(
+            strip(
+                "class C {\n  a = 1\n  public [b]: number = 2\n}".to_owned(),
+                None
+            )
+            .unwrap(),
+            "class C {\n  a = 1\n  ;      [b]         = 2\n}"
+        );
+        assert_eq!(
+            strip(
+                "class C {\n  static: number\n  foo() {}\n}".to_owned(),
+                None
+            )
+            .unwrap(),
+            "class C {\n  static;       \n  foo() {}\n}"
+        );
+    }
+
+    #[test]
+    fn erases_imports_exports_classes_functions_and_multiline_arrows() {
+        assert_eq!(
+            strip("import { type A, B, type C } from './m';".to_owned(), None).unwrap(),
+            "import {         B,        } from './m';"
+        );
+        assert_eq!(
+            strip("export { type A, B } from './m';".to_owned(), None).unwrap(),
+            "export {         B } from './m';"
+        );
+        assert_eq!(
+            strip(
+                "export type * from './m';\nexport const x = 1;".to_owned(),
+                None
+            )
+            .unwrap(),
+            ";                        \nexport const x = 1;"
+        );
+        assert_eq!(
+            strip(
+                "function f<T>(this: Foo, x?: T, ...rest: T[]): T { return x!; }".to_owned(),
+                None
+            )
+            .unwrap(),
+            "function f   (           x    , ...rest     )    { return x ; }"
+        );
+        assert_eq!(
+            strip("let x!: number;".to_owned(), None).unwrap(),
+            "let x         ;"
+        );
+        assert_eq!(
+            strip(
+                "abstract class C<T> extends Base<T> implements I<T> {\n  public readonly x?: number;\n  abstract m(): void;\n  override n?(): void {}\n}".to_owned(),
+                None,
+            ).unwrap(),
+            "         class C    extends Base                    {\n                  x         ;\n                     \n           n ()       {}\n}"
+        );
+        assert_eq!(
+            strip(
+                "const f = async <T>\n(x: T): {\n  a: T;\n} => ({ a: x });".to_owned(),
+                None
+            )
+            .unwrap(),
+            "const f = async (  \n x       \n       \n) => ({ a: x });"
+        );
+    }
+
+    #[test]
+    fn preserves_utf16_columns_across_non_ascii_types() {
+        // Astral character U+1F600 occupies 2 UTF-16 code units.
+        let output = strip("let x: '😀' = 1;".to_owned(), None).unwrap();
+        assert_eq!(output, "let x       = 1;");
     }
 
     #[test]

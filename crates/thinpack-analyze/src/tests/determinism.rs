@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use thinpack_resolve::Format;
 
-use crate::{Analysis, Error, analyze, analyze_with};
+use crate::{Analysis, AnalyzeOptions, Error, analyze, analyze_with};
 
 use super::{MemoryFs, capabilities};
 
@@ -177,7 +177,8 @@ fn parallel_multi_wave_analysis_is_deterministic() {
     let fs = multi_wave_fixture();
     let entry = Path::new("/app/main.mjs");
     let allow_missing = BTreeSet::new();
-    let expected = analyze_with(entry, &fs, &allow_missing, &[]).unwrap();
+    let options = AnalyzeOptions::new().with_allow_missing(&allow_missing);
+    let expected = analyze_with(entry, &fs, &options).unwrap();
 
     assert!(
         expected.files.len() >= 40,
@@ -272,7 +273,7 @@ fn parallel_multi_wave_analysis_is_deterministic() {
     }));
 
     for _ in 1..5 {
-        let actual = analyze_with(entry, &fs, &allow_missing, &[]).unwrap();
+        let actual = analyze_with(entry, &fs, &options).unwrap();
         assert_same_analysis(&expected, &actual);
     }
 }

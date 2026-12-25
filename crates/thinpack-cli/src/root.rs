@@ -10,11 +10,14 @@
 //   `collect_string_seq` for the pnpm `packages` list semantics.
 
 use std::borrow::Cow;
+use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result, anyhow, bail};
-use serde_json::Value;
+use globset::{GlobBuilder, GlobSetBuilder};
+use serde::Deserialize;
+use serde::de::{self, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use thinpack_resolve::normalize;
 
 /// Resolve the payload's project root, honoring an explicit `--root` or
@@ -103,34 +106,221 @@ fn workspace_root(package_root: &Path) -> Result<Option<PathBuf>> {
     Ok(None)
 }
 
+macro_rules! ignore_json_scalars {
+    ($value:expr) => {
+        fn visit_bool<E: de::Error>(self, _: bool) -> std::result::Result<Self::Value, E> {
+            Ok($value)
+        }
+        fn visit_i64<E: de::Error>(self, _: i64) -> std::result::Result<Self::Value, E> {
+            Ok($value)
+        }
+        fn visit_u64<E: de::Error>(self, _: u64) -> std::result::Result<Self::Value, E> {
+            Ok($value)
+        }
+        fn visit_f64<E: de::Error>(self, _: f64) -> std::result::Result<Self::Value, E> {
+            Ok($value)
+        }
+        fn visit_str<E: de::Error>(self, _: &str) -> std::result::Result<Self::Value, E> {
+            Ok($value)
+        }
+        fn visit_unit<E: de::Error>(self) -> std::result::Result<Self::Value, E> {
+            Ok($value)
+        }
+    };
+}
+
+struct WorkspaceManifest {
+    workspaces: Option<Vec<String>>,
+}
+
+impl<'de> Deserialize<'de> for WorkspaceManifest {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        struct ManifestVisitor;
+        impl<'de> Visitor<'de> for ManifestVisitor {
+            type Value = WorkspaceManifest;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("package manifest JSON")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                let mut workspaces = None;
+                while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                    if key == "workspaces" {
+                        workspaces = map.next_value::<WorkspacesField>()?.0;
+                    } else {
+                        let _ = map.next_value::<IgnoredAny>()?;
+                    }
+                }
+                Ok(WorkspaceManifest { workspaces })
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(WorkspaceManifest { workspaces: None })
+            }
+
+            ignore_json_scalars!(WorkspaceManifest { workspaces: None });
+        }
+        deserializer.deserialize_any(ManifestVisitor)
+    }
+}
+
+struct WorkspacesField(Option<Vec<String>>);
+
+impl<'de> Deserialize<'de> for WorkspacesField {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        struct FieldVisitor;
+        impl<'de> Visitor<'de> for FieldVisitor {
+            type Value = WorkspacesField;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("workspaces array or object")
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(
+                self,
+                seq: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                Ok(WorkspacesField(Some(read_pattern_seq(seq)?)))
+            }
+
+            fn visit_map<A: MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                let mut packages = None;
+                while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                    if key == "packages" {
+                        packages = map.next_value::<PatternListField>()?.0;
+                    } else {
+                        let _ = map.next_value::<IgnoredAny>()?;
+                    }
+                }
+                Ok(WorkspacesField(packages))
+            }
+
+            ignore_json_scalars!(WorkspacesField(None));
+        }
+        deserializer.deserialize_any(FieldVisitor)
+    }
+}
+
+struct PatternListField(Option<Vec<String>>);
+
+impl<'de> Deserialize<'de> for PatternListField {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        struct ListVisitor;
+        impl<'de> Visitor<'de> for ListVisitor {
+            type Value = PatternListField;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("workspace packages array")
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(
+                self,
+                seq: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                Ok(PatternListField(Some(read_pattern_seq(seq)?)))
+            }
+
+            fn visit_map<A: MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(PatternListField(None))
+            }
+
+            ignore_json_scalars!(PatternListField(None));
+        }
+        deserializer.deserialize_any(ListVisitor)
+    }
+}
+
+struct PatternEntry(Option<String>);
+
+impl<'de> Deserialize<'de> for PatternEntry {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        struct EntryVisitor;
+        impl<'de> Visitor<'de> for EntryVisitor {
+            type Value = PatternEntry;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("workspace pattern string or number")
+            }
+
+            fn visit_str<E: de::Error>(self, value: &str) -> std::result::Result<Self::Value, E> {
+                Ok(PatternEntry(Some(value.to_owned())))
+            }
+            fn visit_string<E: de::Error>(
+                self,
+                value: String,
+            ) -> std::result::Result<Self::Value, E> {
+                Ok(PatternEntry(Some(value)))
+            }
+            fn visit_i64<E: de::Error>(self, value: i64) -> std::result::Result<Self::Value, E> {
+                Ok(PatternEntry(Some(value.to_string())))
+            }
+            fn visit_u64<E: de::Error>(self, value: u64) -> std::result::Result<Self::Value, E> {
+                Ok(PatternEntry(Some(value.to_string())))
+            }
+            fn visit_f64<E: de::Error>(self, value: f64) -> std::result::Result<Self::Value, E> {
+                Ok(PatternEntry(Some(value.to_string())))
+            }
+            fn visit_bool<E: de::Error>(self, _: bool) -> std::result::Result<Self::Value, E> {
+                Ok(PatternEntry(None))
+            }
+            fn visit_unit<E: de::Error>(self) -> std::result::Result<Self::Value, E> {
+                Ok(PatternEntry(None))
+            }
+            fn visit_seq<A: SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(PatternEntry(None))
+            }
+            fn visit_map<A: MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(PatternEntry(None))
+            }
+        }
+        deserializer.deserialize_any(EntryVisitor)
+    }
+}
+
+fn read_pattern_seq<'de, A: SeqAccess<'de>>(
+    mut seq: A,
+) -> std::result::Result<Vec<String>, A::Error> {
+    let mut patterns = Vec::with_capacity(seq.size_hint().unwrap_or(0));
+    while let Some(entry) = seq.next_element::<PatternEntry>()? {
+        if let Some(pattern) = entry.0 {
+            patterns.push(pattern);
+        }
+    }
+    Ok(patterns)
+}
+
 /// Extract workspace member patterns from `package.json`, following Deno's
 /// `PackageJson::load_from_value`: `workspaces` may be an array of globs or an
 /// object with a `packages` array, and unknown shapes are ignored.
 fn read_workspaces(manifest: &Path) -> Result<Option<Vec<String>>> {
     let bytes = fs::read(manifest)
         .with_context(|| format!("{}: cannot read package manifest", manifest.display()))?;
-    let value: Value = serde_json::from_slice(&bytes)
+    let parsed: WorkspaceManifest = serde_json::from_slice(&bytes)
         .with_context(|| format!("{}: invalid package manifest", manifest.display()))?;
-    let Some(workspaces) = value.get("workspaces") else {
-        return Ok(None);
-    };
-    let entries = match workspaces {
-        Value::Array(entries) => entries,
-        Value::Object(object) => match object.get("packages") {
-            Some(Value::Array(entries)) => entries,
-            _ => return Ok(None),
-        },
-        _ => return Ok(None),
-    };
-    let mut patterns = Vec::with_capacity(entries.len());
-    for entry in entries {
-        match entry {
-            Value::String(pattern) => patterns.push(pattern.clone()),
-            Value::Number(pattern) => patterns.push(pattern.to_string()),
-            _ => {}
-        }
-    }
-    Ok(Some(patterns))
+    Ok(parsed.workspaces)
 }
 
 fn read_pnpm_workspaces(path: &Path) -> Result<Vec<String>> {
@@ -349,47 +539,117 @@ fn parse_plain_scalar(scalar: &str) -> Result<String> {
     Ok(scalar.to_owned())
 }
 
+struct LiteralRule {
+    order: usize,
+    negated: bool,
+    path: PathBuf,
+}
+
+struct GlobRule {
+    order: usize,
+    negated: bool,
+    allows_leading_dot: bool,
+}
+
+struct CompiledGlobs {
+    set: globset::GlobSet,
+    rules: Vec<GlobRule>,
+}
+
 /// Workspace member matching mirrors Deno's `PathOrPattern::from_relative` and
 /// `GlobPattern` from `libs/config/glob/mod.rs`. Literal members resolve to a
-/// normalized path; glob members compile with the same `glob` crate and match
-/// options Deno uses, with `[` and `]` treated literally.
-struct MemberPattern {
-    negated: bool,
-    matcher: MemberMatcher,
+/// normalized path; glob members compile together into a `globset::GlobSet`
+/// matched against workspace-relative paths with `[` and `]` treated literally.
+struct WorkspaceMatchers {
+    literals: Vec<LiteralRule>,
+    globs: Option<CompiledGlobs>,
 }
 
-enum MemberMatcher {
-    Path(PathBuf),
-    Glob(glob::Pattern),
-}
+impl WorkspaceMatchers {
+    fn compile(root: &Path, patterns: &[String]) -> Result<Self> {
+        let mut literals = Vec::new();
+        let mut glob_builder = GlobSetBuilder::new();
+        let mut glob_rules = Vec::new();
 
-impl MemberPattern {
-    fn from_relative(root: &Path, raw_member: &str) -> Result<Self> {
-        let separator = if raw_member.ends_with('/') { "" } else { "/" };
-        let member_manifest = format!("{raw_member}{separator}package.json");
-        let (negated, pattern) = member_manifest
-            .strip_prefix('!')
-            .map_or((false, member_manifest.as_str()), |rest| (true, rest));
-        let matcher = if is_glob_pattern(pattern) {
-            let base = root.to_string_lossy().replace('\\', "/");
-            let pattern = pattern.strip_prefix("./").unwrap_or(pattern);
-            let pattern = pattern.strip_suffix('/').unwrap_or(pattern);
-            let separator = if base.ends_with('/') { "" } else { "/" };
-            let text = escape_brackets(&format!("{base}{separator}{pattern}")).replace('\\', "/");
-            let pattern = glob::Pattern::new(&text)
-                .with_context(|| format!("invalid workspace member pattern `{raw_member}`"))?;
-            MemberMatcher::Glob(pattern)
+        for (order, raw_member) in patterns.iter().enumerate() {
+            if raw_member.trim().is_empty() {
+                continue;
+            }
+            let separator = if raw_member.ends_with('/') { "" } else { "/" };
+            let member_manifest = format!("{raw_member}{separator}package.json");
+            let (negated, pattern) = member_manifest
+                .strip_prefix('!')
+                .map_or((false, member_manifest.as_str()), |rest| (true, rest));
+            if is_glob_pattern(pattern) {
+                let pattern = pattern.strip_prefix("./").unwrap_or(pattern);
+                let pattern = pattern.strip_suffix('/').unwrap_or(pattern);
+                let normalized = pattern.replace('\\', "/");
+                let allows_leading_dot = normalized
+                    .split('/')
+                    .any(|segment| segment.starts_with('.') && segment != "." && segment != "..");
+                let text = escape_brackets(&normalized);
+                let glob = GlobBuilder::new(&text)
+                    .case_insensitive(true)
+                    .literal_separator(true)
+                    .backslash_escape(false)
+                    .build()
+                    .with_context(|| format!("invalid workspace member pattern `{raw_member}`"))?;
+                glob_builder.add(glob);
+                glob_rules.push(GlobRule {
+                    order,
+                    negated,
+                    allows_leading_dot,
+                });
+            } else {
+                literals.push(LiteralRule {
+                    order,
+                    negated,
+                    path: normalize(&root.join(pattern)),
+                });
+            }
+        }
+
+        let globs = if glob_rules.is_empty() {
+            None
         } else {
-            MemberMatcher::Path(normalize(&root.join(pattern)))
+            let set = glob_builder
+                .build()
+                .context("failed to build workspace member glob set")?;
+            Some(CompiledGlobs {
+                set,
+                rules: glob_rules,
+            })
         };
-        Ok(Self { negated, matcher })
+        Ok(Self { literals, globs })
     }
 
-    fn matches(&self, path: &Path) -> bool {
-        match &self.matcher {
-            MemberMatcher::Path(pattern) => path.starts_with(pattern),
-            MemberMatcher::Glob(pattern) => pattern.matches_path_with(path, match_options()),
+    fn matches(
+        &self,
+        member_manifest: &Path,
+        relative_manifest: &str,
+        has_leading_dot: bool,
+    ) -> bool {
+        // Deno's `PathOrPatternSet::matches_path_detail` checks members in reverse
+        // order, so the last matching include or negation wins.
+        let mut best: Option<(usize, bool)> = None;
+        for rule in &self.literals {
+            if member_manifest.starts_with(&rule.path)
+                && best.is_none_or(|(prev, _)| rule.order > prev)
+            {
+                best = Some((rule.order, rule.negated));
+            }
         }
+        if let Some(globs) = &self.globs {
+            for index in globs.set.matches(relative_manifest) {
+                let rule = &globs.rules[index];
+                if (!has_leading_dot || rule.allows_leading_dot)
+                    && best.is_none_or(|(prev, _)| rule.order > prev)
+                {
+                    best = Some((rule.order, rule.negated));
+                }
+            }
+        }
+        best.is_some_and(|(_, negated)| !negated)
     }
 }
 
@@ -404,25 +664,23 @@ fn workspace_matches(root: &Path, package_root: &Path, patterns: &[String]) -> R
     {
         return Ok(false);
     }
+    let has_leading_dot = relative
+        .components()
+        .any(|component| component.as_os_str().to_string_lossy().starts_with('.'));
+    let relative_manifest = relative
+        .components()
+        .map(|component| component.as_os_str().to_string_lossy())
+        .chain(std::iter::once(Cow::Borrowed("package.json")))
+        .collect::<Vec<_>>()
+        .join("/");
     let member_manifest = package_root.join("package.json");
-    // Deno's `PathOrPatternSet::matches_path_detail` checks members in reverse
-    // order, so the last matching include or negation wins.
-    for raw_member in patterns.iter().rev() {
-        if raw_member.trim().is_empty() {
-            continue;
-        }
-        let pattern = MemberPattern::from_relative(root, raw_member)?;
-        if pattern.matches(&member_manifest) {
-            return Ok(!pattern.negated);
-        }
-    }
-    Ok(false)
+    let matchers = WorkspaceMatchers::compile(root, patterns)?;
+    Ok(matchers.matches(&member_manifest, &relative_manifest, has_leading_dot))
 }
 
-/// Deno's `is_glob_pattern`: only `*` and `?` are glob metacharacters; URLs are
-/// never treated as path globs.
+/// Only `*`, `?`, and `{` trigger glob matching; URLs are never treated as path globs.
 fn is_glob_pattern(pattern: &str) -> bool {
-    !has_url_prefix(pattern) && pattern.chars().any(|ch| matches!(ch, '*' | '?'))
+    !has_url_prefix(pattern) && pattern.chars().any(|ch| matches!(ch, '*' | '?' | '{'))
 }
 
 fn has_url_prefix(pattern: &str) -> bool {
@@ -434,20 +692,18 @@ fn has_url_prefix(pattern: &str) -> bool {
 /// Deno escapes brackets because wrappers such as `pages/[id].ts` should stay
 /// literal rather than becoming a character class.
 fn escape_brackets(pattern: &str) -> Cow<'_, str> {
-    if pattern.contains(['[', ']']) {
-        Cow::Owned(pattern.replace('[', "[[]").replace(']', "[]]"))
-    } else {
-        Cow::Borrowed(pattern)
+    if !pattern.contains(['[', ']']) {
+        return Cow::Borrowed(pattern);
     }
-}
-
-/// Deno's `match_options` for workspace member globs.
-const fn match_options() -> glob::MatchOptions {
-    glob::MatchOptions {
-        case_sensitive: false,
-        require_literal_separator: true,
-        require_literal_leading_dot: true,
+    let mut escaped = String::with_capacity(pattern.len() + 4);
+    for ch in pattern.chars() {
+        match ch {
+            '[' => escaped.push_str("[[]"),
+            ']' => escaped.push_str("[]]"),
+            _ => escaped.push(ch),
+        }
     }
+    Cow::Owned(escaped)
 }
 
 #[cfg(test)]
@@ -653,5 +909,12 @@ mod tests {
 
         let patterns = vec!["**/*".to_owned()];
         assert!(workspace_matches(root, &root.join("packages/app"), &patterns).unwrap());
+        assert!(!workspace_matches(root, &root.join(".hidden/app"), &patterns).unwrap());
+
+        let patterns = vec!["packages/{app,lib}".to_owned(), "pages/[id]/*".to_owned()];
+        assert!(workspace_matches(root, &root.join("packages/app"), &patterns).unwrap());
+        assert!(workspace_matches(root, &root.join("packages/lib"), &patterns).unwrap());
+        assert!(!workspace_matches(root, &root.join("packages/other"), &patterns).unwrap());
+        assert!(workspace_matches(root, &root.join("pages/[id]/demo"), &patterns).unwrap());
     }
 }

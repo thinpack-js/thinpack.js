@@ -1,9 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use crate::{Error, PayloadSource, StaticDir, analyze, analyze_roots, analyze_with};
+use crate::{AnalyzeOptions, Error, PayloadSource, StaticDir, analyze, analyze_with};
 
-use super::{MemoryFs, analyze_with_dirs};
+use super::{MemoryFs, analyze_roots, analyze_with_dirs};
 
 #[test]
 fn records_static_dirname_assets_and_ignores_dynamic_paths() {
@@ -1825,11 +1825,11 @@ fn imported_path_helper_and_require_resolve_respect_dual_exports_and_custom_cond
     )));
 
     // Custom condition: imported path helper follows "custom" before "import".
+    let conditions = ["custom".to_owned()];
     let custom = analyze_with(
         Path::new("/app/main.mjs"),
         &fs,
-        &BTreeSet::new(),
-        &["custom".to_owned()],
+        &AnalyzeOptions::new().with_conditions(&conditions),
     )
     .unwrap();
     assert!(custom.data_files.contains(Path::new(
@@ -2943,4 +2943,27 @@ fn runtime_mutated_fs_paths_do_not_warn_while_readonly_relative_paths_still_warn
             "unexpected warning for {suppressed}: {messages:?}"
         );
     }
+}
+
+#[test]
+fn import_meta_dirname_binding_passed_to_helper_records_static_directory() {
+    let fs = MemoryFs::new(&[
+        (
+            "/app/main.mjs",
+            "import { loadHelp } from './helper.mjs';\n\
+             const dir = import.meta.dirname;\n\
+             loadHelp({ dir: import.meta.dirname });\n\
+             loadHelp({ help: dir + '/help' });\n",
+        ),
+        ("/app/helper.mjs", "export function loadHelp() {}\n"),
+        ("/app/help/usage.txt", "usage\n"),
+    ]);
+    let analysis = analyze_with_dirs(Path::new("/app/main.mjs"), &fs).unwrap();
+    assert!(
+        analysis
+            .data_files
+            .contains(Path::new("/app/help/usage.txt")),
+        "{:?}",
+        analysis.data_files
+    );
 }

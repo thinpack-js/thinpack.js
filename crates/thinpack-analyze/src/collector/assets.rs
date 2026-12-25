@@ -293,7 +293,7 @@ impl<'a> SpecifierCollector<'a, '_> {
         if let Some(symbol) = self.stable_identifier_symbol(expression) {
             self.mutated_symbols.insert(symbol);
         }
-        let base = self.path.parent().unwrap_or_else(|| Path::new("/"));
+        let base = self.base;
         let importer_url_stable = self.importer_url_is_stable();
         match static_path::evaluate(
             expression,
@@ -419,7 +419,7 @@ impl<'a> SpecifierCollector<'a, '_> {
         let Some(argument) = call.arguments.first().and_then(Argument::as_expression) else {
             return false;
         };
-        let base = self.path.parent().unwrap_or_else(|| Path::new("/"));
+        let base = self.base;
         let properties = static_path::unresolved_member_properties(argument, base, self.semantic);
         let mut found = false;
         let mut unrooted = Vec::new();
@@ -463,8 +463,16 @@ impl<'a> SpecifierCollector<'a, '_> {
         found
     }
 
-    fn path_property_values(&self, property: &str) -> Vec<PathBuf> {
+    fn path_property_values(&mut self, property: &str) -> Vec<PathBuf> {
+        if !self.call_triggers.module_paths {
+            return Vec::new();
+        }
+        let context = self.path_context();
+        let program = self.program;
+        let base = self.base;
+        let semantic = self.semantic;
         self.path_properties
+            .get_or_insert_with(|| collect_path_properties(program, base, semantic, context))
             .get(property)
             .cloned()
             .unwrap_or_default()
@@ -528,7 +536,7 @@ impl<'a> SpecifierCollector<'a, '_> {
         if calls.is_empty() {
             return Vec::new();
         }
-        let base = self.path.parent().unwrap_or_else(|| Path::new("/"));
+        let base = self.base;
         let context = self.path_context();
         let importer_url_stable = self.importer_url_is_stable();
         let mut unrooted = Vec::new();
@@ -579,7 +587,7 @@ impl<'a> SpecifierCollector<'a, '_> {
         argument: &Expression<'a>,
         bindings: Option<&FxHashMap<SymbolId, &'a Expression<'a>>>,
     ) -> Option<PathBuf> {
-        let base = self.path.parent().unwrap_or_else(|| Path::new("/"));
+        let base = self.base;
         let context = self.path_context();
         let importer_url_stable = self.importer_url_is_stable();
         bindings.map_or_else(
@@ -713,7 +721,7 @@ impl<'a> SpecifierCollector<'a, '_> {
     /// Only a stable binding or a literal object property value is evaluated, so
     /// a reassigned binding or an unproved URL constructor stays unknown.
     pub(super) fn record_module_url_asset(&mut self, expression: &Expression<'a>) {
-        let base = self.path.parent().unwrap_or_else(|| Path::new("/"));
+        let base = self.base;
         let Some(path) = static_path::module_url_path(
             expression,
             base,
@@ -811,7 +819,7 @@ impl<'a> SpecifierCollector<'a, '_> {
         optional: bool,
         resolve_only: bool,
     ) -> bool {
-        let base = self.path.parent().unwrap_or_else(|| Path::new("/"));
+        let base = self.base;
         let target = module_target(expression);
         if let Some(path) = static_path::module_url_path(
             target,
@@ -853,7 +861,7 @@ impl<'a> SpecifierCollector<'a, '_> {
         resolve_only: bool,
         resolved: &mut Vec<String>,
     ) -> bool {
-        let base = self.path.parent().unwrap_or_else(|| Path::new("/"));
+        let base = self.base;
         let properties = static_path::unresolved_member_properties(argument, base, self.semantic);
         let semantic = self.semantic;
         let path = self.path;
@@ -970,7 +978,7 @@ impl<'a> SpecifierCollector<'a, '_> {
             }
             _ => vec![expression],
         };
-        let base = self.path.parent().unwrap_or_else(|| Path::new("/"));
+        let base = self.base;
         let mut found = false;
         for value in values {
             let Some((directory, extension)) =
@@ -1052,13 +1060,11 @@ impl<'a> SpecifierCollector<'a, '_> {
     /// dependency path that lands on the package root itself carries the whole
     /// runtime payload, matching an unanalyzed load in that package.
     fn record_computed_directory(&mut self, directory: PathBuf) -> bool {
-        let base = self.path.parent().unwrap_or_else(|| Path::new("/"));
-        let package_root = pkg_util::package_fallback_root(self.path, self.resolver);
-        if package_root.as_deref() == Some(directory.as_path()) {
-            let root = package_root.expect("the path was compared to the package root");
+        let base = self.base;
+        if self.package_fallback_root() == Some(directory.as_path()) {
             record_static_dir(
                 &mut self.guarded_dirs,
-                root.clone(),
+                directory.clone(),
                 StaticDir::runtime_assets(),
             );
             self.warnings.push(Warning::new(
@@ -1066,13 +1072,13 @@ impl<'a> SpecifierCollector<'a, '_> {
                     "{}: computed asset directory {} cannot be analyzed; including the runtime files of package {} automatically",
                     self.path.display(),
                     directory.display(),
-                    root.display()
+                    directory.display()
                 ),
                 true,
             ));
             return true;
         }
-        let boundary = package_root.as_deref().unwrap_or(base);
+        let boundary = self.package_or_base_root();
         if directory == base || !directory.starts_with(boundary) {
             return false;
         }
@@ -1110,16 +1116,11 @@ impl<'a> SpecifierCollector<'a, '_> {
             // method with the same name is not evidence about the payload.
             return;
         }
-        let base = self
-            .path
-            .parent()
-            .unwrap_or_else(|| Path::new("/"))
-            .to_path_buf();
-        let root = pkg_util::package_fallback_root(self.path, self.resolver)
-            .unwrap_or_else(|| base.clone());
+        let base = self.base;
+        let root = self.package_or_base_root().to_path_buf();
         for argument in &call.arguments {
             if let Some(expression) = argument.as_expression() {
-                self.record_static_argument_path(expression, &base, &root, 0);
+                self.record_static_argument_path(expression, base, &root, 0);
             }
         }
     }
@@ -1157,6 +1158,7 @@ impl<'a> SpecifierCollector<'a, '_> {
             Expression::CallExpression(_)
             | Expression::BinaryExpression(_)
             | Expression::LogicalExpression(_)
+            | Expression::StaticMemberExpression(_)
             | Expression::Identifier(_) => {}
             _ => return,
         }
@@ -1223,28 +1225,12 @@ impl<'a> SpecifierCollector<'a, '_> {
     /// the resulting path to an imported linter. Include an existing non-module
     /// file unless it is the module itself (`fileURLToPath(import.meta.url)`).
     pub(super) fn static_file_url_asset(&mut self, call: &CallExpression<'_>) {
-        if !semantic_util::named_import(
-            &call.callee,
-            self.semantic,
-            "fileURLToPath",
-            &["node:url", "url"],
-        ) || call.arguments.len() != 1
-        {
-            return;
-        }
-        let Some(argument) = call.arguments.first().and_then(Argument::as_expression) else {
+        let Some(argument) = static_path::file_url_to_path_arg(call, self.semantic) else {
             return;
         };
-        let base = self
-            .path
-            .parent()
-            .unwrap_or_else(|| Path::new("/"))
-            .to_path_buf();
-        let root = pkg_util::package_fallback_root(self.path, self.resolver)
-            .unwrap_or_else(|| base.clone());
         let path = match static_path::evaluate(
             argument,
-            &base,
+            self.base,
             self.semantic,
             self.importer_url_is_stable(),
             self.path_context(),
@@ -1256,9 +1242,10 @@ impl<'a> SpecifierCollector<'a, '_> {
             }
             static_path::PathEvaluation::Unknown => return,
         };
+        let root = self.package_or_base_root();
         if path == self.path
             || path == root
-            || !path.starts_with(&root)
+            || !path.starts_with(root)
             || !self.resolver.is_file(&path)
             || thinpack_resolve::is_javascript(&path)
         {

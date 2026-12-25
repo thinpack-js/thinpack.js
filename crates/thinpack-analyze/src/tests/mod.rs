@@ -13,8 +13,8 @@ use std::sync::Mutex;
 use thinpack_resolve::{FileSystem, Format};
 
 use crate::{
-    Analysis, DirectoryExpansion, Error, StaticDir, StaticDirPolicy, TargetPlatform, analyze,
-    analyze_roots_with_directories, analyze_roots_with_directories_for_target,
+    Analysis, AnalyzeOptions, DirectoryExpansion, Error, StaticDir, StaticDirPolicy,
+    TargetPlatform, analyze, analyze_with,
 };
 
 pub(super) struct MemoryFs {
@@ -134,13 +134,11 @@ impl StaticDirPolicy for MemoryDirectories<'_> {
 }
 
 pub(super) fn analyze_with_dirs(entry: &Path, fs: &MemoryFs) -> Result<Analysis, Error> {
-    analyze_roots_with_directories(
+    let directories = MemoryDirectories { fs };
+    analyze_with(
         entry,
-        &[],
         fs,
-        &BTreeSet::new(),
-        &[],
-        &MemoryDirectories { fs },
+        &AnalyzeOptions::new().with_static_dirs(&directories),
     )
 }
 
@@ -149,15 +147,30 @@ pub(super) fn analyze_target_with_dirs(
     fs: &MemoryFs,
     target: TargetPlatform,
 ) -> Result<Analysis, Error> {
-    analyze_roots_with_directories_for_target(
+    let directories = MemoryDirectories { fs };
+    analyze_with(
         entry,
-        &[],
         fs,
-        &BTreeSet::new(),
-        &[],
-        &MemoryDirectories { fs },
-        target,
+        &AnalyzeOptions::new()
+            .with_static_dirs(&directories)
+            .with_target(target),
     )
+}
+
+pub(super) fn analyze_roots(
+    entry: &Path,
+    roots: &[PathBuf],
+    fs: &MemoryFs,
+) -> Result<Analysis, Error> {
+    analyze_with(entry, fs, &AnalyzeOptions::new().with_roots(roots))
+}
+
+pub(super) fn analyze_for_target(
+    entry: &Path,
+    fs: &MemoryFs,
+    target: TargetPlatform,
+) -> Result<Analysis, Error> {
+    analyze_with(entry, fs, &AnalyzeOptions::new().with_target(target))
 }
 
 pub(super) fn capabilities(analysis: &Analysis) -> Vec<String> {

@@ -6,11 +6,11 @@ use anyhow::{Context as _, Result, anyhow};
 use crate::bundle;
 use crate::capabilities::{analyze_entry, print_capabilities, with_analysis_error_hint};
 use crate::link_kit::{self, Selection};
-use crate::options::Options;
+use crate::options::{CommonOptions, PackOptions};
 use crate::templates;
 
-pub(crate) fn pack_command(mut options: Options) -> Result<()> {
-    let analyzed = analyze_entry(&options, true)?;
+pub(crate) fn pack_command(mut options: PackOptions) -> Result<()> {
+    let analyzed = analyze_entry(&options.common, Some(&options))?;
 
     if options.list_capabilities {
         print_capabilities(&analyzed.analysis, &analyzed.capabilities, &analyzed.root);
@@ -41,15 +41,17 @@ pub(crate) fn pack_command(mut options: Options) -> Result<()> {
             path: library,
         });
     }
+    // Consume `analyzed.analysis` by value so its `contents` and `stripped`
+    // buffers drop before Brotli compression runs in `bundle::write`.
     let bundle = bundle::build(
         &analyzed.root,
         &analyzed.entry,
         &analyzed.capabilities,
         runtime.info(),
-        &analyzed.analysis,
+        analyzed.analysis,
         &options.assets,
-        &options.conditions,
-        options.strict,
+        &options.common.conditions,
+        options.common.strict,
         options.compression,
     )
     .map_err(with_analysis_error_hint)?;
@@ -84,8 +86,8 @@ pub(crate) fn warm_cache_command(packed: &Path) -> Result<i32> {
     Ok(exit_code(status))
 }
 
-pub(crate) fn run_command(options: &Options, rest: &[String]) -> Result<i32> {
-    let analyzed = analyze_entry(options, false)?;
+pub(crate) fn run_command(options: &CommonOptions, rest: &[String]) -> Result<i32> {
+    let analyzed = analyze_entry(options, None)?;
     let selection = Selection::open_host(options.backend, &analyzed.capabilities)?;
     let wasm_library = uses_wasm(&analyzed.capabilities)
         .then(|| selection.wasm_library())

@@ -17,6 +17,30 @@ pub(crate) fn is_package_specifier(specifier: &str) -> bool {
         && !Path::new(specifier).is_absolute()
 }
 
+/// Returns the nearest ancestor directory of `path` (starting at its parent)
+/// matching `predicate`, stopping without matching if `stop` holds for an
+/// ancestor.
+pub(crate) fn find_ancestor_dir(
+    path: &Path,
+    predicate: impl Fn(&Path) -> bool,
+    stop: impl Fn(&Path) -> bool,
+) -> Option<PathBuf> {
+    let mut current = path.parent()?;
+    loop {
+        if predicate(current) {
+            return Some(current.to_path_buf());
+        }
+        if stop(current) {
+            return None;
+        }
+        let parent = current.parent()?;
+        if parent == current {
+            return None;
+        }
+        current = parent;
+    }
+}
+
 /// The installed package directory containing `path`, when `path` lives under
 /// `node_modules`.
 pub(crate) fn installed_package_root(path: &Path) -> Option<PathBuf> {
@@ -66,17 +90,11 @@ pub(crate) fn module_package_root(path: &Path, resolver: &Resolver<'_>) -> Optio
     if let Some(root) = package_fallback_root(path, resolver) {
         return Some(root);
     }
-    let mut current = path.parent()?;
-    loop {
-        if resolver.is_file(&current.join("package.json")) {
-            return Some(current.to_path_buf());
-        }
-        let parent = current.parent()?;
-        if parent == current {
-            return None;
-        }
-        current = parent;
-    }
+    find_ancestor_dir(
+        path,
+        |dir| resolver.is_file(&dir.join("package.json")),
+        |_| false,
+    )
 }
 
 /// The nearest package root containing `path`, falling back to its parent

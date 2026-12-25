@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -13,8 +13,8 @@ use thinpack_resolve::{Conditions, FileSystem, Format, Resolver};
 
 use crate::cache::{ModuleCache, ModuleSource, ParseArenas};
 use crate::{
-    Analysis, DirectoryExpansion, Error, FileOutcome, ParsedModule, Reach, StaticDir,
-    StaticDirPolicy, TargetPlatform, Usage, WalkOutput, Warning, WarningHint, manifest,
+    Analysis, AnalyzeOptions, DirectoryExpansion, Error, FileOutcome, ParsedModule, Reach,
+    StaticDir, StaticDirPolicy, TargetPlatform, Usage, WalkOutput, Warning, WarningHint, manifest,
     native_addon, pkg_util, record_static_dir,
 };
 
@@ -49,15 +49,16 @@ struct ExpandedExtensions {
 /// One graph walk. It owns the frontier, reachability, diagnostics, and static
 /// directory expansion, so a directory discovered late joins the same walk
 /// instead of restarting analysis over the whole graph.
-pub(crate) struct AnalysisSession<'a, P: StaticDirPolicy> {
+pub(crate) struct AnalysisSession<'a> {
     fs: &'a dyn FileSystem,
+    is_host_fs: bool,
     resolver: Resolver<'a>,
     modules: ModuleCache,
     entry: PathBuf,
     explicit_roots: Vec<PathBuf>,
     allow_missing: &'a BTreeSet<String>,
     custom_conditions: &'a [String],
-    policy: &'a P,
+    policy: &'a dyn StaticDirPolicy,
     target: TargetPlatform,
     pending_required: VecDeque<PathBuf>,
     pending_optional: VecDeque<PathBuf>,
@@ -94,22 +95,50 @@ pub(crate) struct AnalysisSession<'a, P: StaticDirPolicy> {
     output: WalkOutput,
 }
 
-impl<'a, P: StaticDirPolicy> AnalysisSession<'a, P> {
+/// Borrows a [`ParseArenas`] from a scoped pool and returns it when dropped,
+/// letting parallel waves reuse OXC bump arenas without leaking thread-local
+/// memory after analysis finishes.
+struct PooledArenas<'p> {
+    pool: &'p Mutex<Vec<ParseArenas>>,
+    arenas: Option<ParseArenas>,
+}
+
+impl<'p> PooledArenas<'p> {
+    fn acquire(pool: &'p Mutex<Vec<ParseArenas>>) -> Self {
+        let arenas = pool.lock().unwrap().pop().unwrap_or_default();
+        Self {
+            pool,
+            arenas: Some(arenas),
+        }
+    }
+
+    const fn get_mut(&mut self) -> &mut ParseArenas {
+        self.arenas.as_mut().expect("pooled arenas held until drop")
+    }
+}
+
+impl Drop for PooledArenas<'_> {
+    fn drop(&mut self) {
+        if let Some(arenas) = self.arenas.take() {
+            self.pool.lock().unwrap().push(arenas);
+        }
+    }
+}
+
+impl<'a> AnalysisSession<'a> {
     pub(crate) fn new(
         entry: &Path,
-        roots: &[PathBuf],
         fs: &'a dyn FileSystem,
-        allow_missing: &'a BTreeSet<String>,
-        custom_conditions: &'a [String],
-        policy: &'a P,
-        target: TargetPlatform,
+        is_host_fs: bool,
+        options: &AnalyzeOptions<'a>,
     ) -> Self {
         let normalized_entry = thinpack_resolve::normalize(entry);
-        let explicit_roots: Vec<PathBuf> = roots
+        let explicit_roots: Vec<PathBuf> = options
+            .roots
             .iter()
             .map(|root| thinpack_resolve::normalize(root))
             .collect();
-        let roots: BTreeSet<PathBuf> = roots.iter().cloned().collect();
+        let roots: BTreeSet<PathBuf> = options.roots.iter().cloned().collect();
         let mut data_roots = FxHashMap::default();
         let mut module_roots = Vec::new();
         for root in roots {
@@ -124,14 +153,15 @@ impl<'a, P: StaticDirPolicy> AnalysisSession<'a, P> {
         pending_required.extend(module_roots);
         Self {
             fs,
+            is_host_fs,
             resolver: Resolver::new(fs),
             modules: ModuleCache::default(),
             entry: normalized_entry,
             explicit_roots,
-            allow_missing,
-            custom_conditions,
-            policy,
-            target,
+            allow_missing: options.allow_missing,
+            custom_conditions: options.custom_conditions,
+            policy: options.static_dirs,
+            target: options.target,
             pending_required,
             pending_optional: VecDeque::new(),
             visited: FxHashMap::default(),
@@ -157,12 +187,18 @@ impl<'a, P: StaticDirPolicy> AnalysisSession<'a, P> {
 
     fn walk_graph(&mut self) -> Result<(), Error> {
         let mut arenas = ParseArenas::default();
+        let arena_pool = Mutex::new(Vec::new());
         let mut outcomes = FxHashMap::default();
         let mut ready_required = VecDeque::new();
         let mut ready_optional = VecDeque::new();
         loop {
             if !self.pending_required.is_empty() {
-                self.prepare_wave(&self.pending_required, &mut outcomes, &mut arenas);
+                self.prepare_wave(
+                    &self.pending_required,
+                    &mut outcomes,
+                    &mut arenas,
+                    &arena_pool,
+                );
                 // New required edges go ahead of earlier siblings even when
                 // the siblings have already finished parsing.
                 for path in self.pending_required.drain(..).rev() {
@@ -177,7 +213,12 @@ impl<'a, P: StaticDirPolicy> AnalysisSession<'a, P> {
                 if self.pending_optional.is_empty() {
                     break;
                 }
-                self.prepare_wave(&self.pending_optional, &mut outcomes, &mut arenas);
+                self.prepare_wave(
+                    &self.pending_optional,
+                    &mut outcomes,
+                    &mut arenas,
+                    &arena_pool,
+                );
                 std::mem::swap(&mut ready_optional, &mut self.pending_optional);
             }
             if let Some(path) = ready_optional.pop_front() {
@@ -219,6 +260,7 @@ impl<'a, P: StaticDirPolicy> AnalysisSession<'a, P> {
         );
         Self::check_native_addons(
             self.fs,
+            self.is_host_fs,
             &mut files,
             &mut data_files,
             &required_addons,
@@ -258,7 +300,9 @@ impl<'a, P: StaticDirPolicy> AnalysisSession<'a, P> {
         for (path, source) in self.modules.into_sources() {
             match Arc::unwrap_or_clone(source) {
                 ModuleSource::JavaScript(source) => {
-                    contents.insert(path, source.into_bytes());
+                    if files.contains(&path) || data_files.contains(&path) {
+                        contents.insert(path, source.into_bytes());
+                    }
                 }
                 ModuleSource::Stripped(source) => {
                     if files.contains(&path) {
@@ -284,6 +328,7 @@ impl<'a, P: StaticDirPolicy> AnalysisSession<'a, P> {
 
     fn check_native_addons(
         fs: &dyn FileSystem,
+        is_host_fs: bool,
         files: &mut BTreeSet<PathBuf>,
         data_files: &mut BTreeSet<PathBuf>,
         required: &BTreeSet<PathBuf>,
@@ -297,11 +342,14 @@ impl<'a, P: StaticDirPolicy> AnalysisSession<'a, P> {
             .collect();
         let mut omitted = BTreeSet::new();
         for path in native_addons {
-            let bytes = fs.read(&path).map_err(|error| Error::Read {
-                path: path.clone(),
-                message: error.to_string(),
-            })?;
-            let Some(symbol) = native_addon::legacy_marker(&bytes) else {
+            let marker =
+                native_addon::legacy_marker_file(&path, fs, is_host_fs).map_err(|error| {
+                    Error::Read {
+                        path: path.clone(),
+                        message: error.to_string(),
+                    }
+                })?;
+            let Some(symbol) = marker else {
                 continue;
             };
             let message = native_addon::diagnostic_message(&symbol);
@@ -329,6 +377,7 @@ impl<'a, P: StaticDirPolicy> AnalysisSession<'a, P> {
         pending: &VecDeque<PathBuf>,
         outcomes: &mut FxHashMap<PathBuf, Result<FileOutcome, Error>>,
         arenas: &mut ParseArenas,
+        arena_pool: &Mutex<Vec<ParseArenas>>,
     ) {
         let mut seen = FxHashSet::default();
         let batch: Vec<_> = pending
@@ -342,7 +391,7 @@ impl<'a, P: StaticDirPolicy> AnalysisSession<'a, P> {
             })
             .map(PathBuf::as_path)
             .collect();
-        let results = self.analyze_batch(&batch, arenas);
+        let results = self.analyze_batch(&batch, arenas, arena_pool);
         outcomes.extend(batch.into_iter().map(Path::to_path_buf).zip(results));
     }
 
@@ -350,13 +399,15 @@ impl<'a, P: StaticDirPolicy> AnalysisSession<'a, P> {
         &self,
         batch: &[&Path],
         arenas: &mut ParseArenas,
+        arena_pool: &Mutex<Vec<ParseArenas>>,
     ) -> Vec<Result<FileOutcome, Error>> {
         if batch.is_empty() {
             return Vec::new();
         }
-        let (modules, fs, resolver, custom_conditions, target) = (
+        let (modules, fs, is_host_fs, resolver, custom_conditions, target) = (
             &self.modules,
             self.fs,
+            self.is_host_fs,
             &self.resolver,
             self.custom_conditions,
             self.target,
@@ -365,6 +416,7 @@ impl<'a, P: StaticDirPolicy> AnalysisSession<'a, P> {
             return vec![modules.analyze_file(
                 path,
                 fs,
+                is_host_fs,
                 resolver,
                 custom_conditions,
                 target,
@@ -373,9 +425,20 @@ impl<'a, P: StaticDirPolicy> AnalysisSession<'a, P> {
         }
         batch
             .par_iter()
-            .map_init(ParseArenas::default, |worker_arenas, &path| {
-                modules.analyze_file(path, fs, resolver, custom_conditions, target, worker_arenas)
-            })
+            .map_init(
+                || PooledArenas::acquire(arena_pool),
+                |worker_arenas, &path| {
+                    modules.analyze_file(
+                        path,
+                        fs,
+                        is_host_fs,
+                        resolver,
+                        custom_conditions,
+                        target,
+                        worker_arenas.get_mut(),
+                    )
+                },
+            )
             .collect()
     }
 
@@ -467,11 +530,9 @@ impl<'a, P: StaticDirPolicy> AnalysisSession<'a, P> {
             return !matches;
         }
         let matches = self
-            .resolver
-            .manifest_bytes(&manifest_path)
-            .ok()
-            .flatten()
-            .is_none_or(|bytes| manifest::matches_target_bytes(&bytes, self.target));
+            .modules
+            .package_manifest(&manifest_path, &self.resolver)
+            .is_none_or(|parsed| parsed.matches_target(self.target));
         self.platform_matches.insert(manifest_path, matches);
         !matches
     }
@@ -677,10 +738,10 @@ impl<'a, P: StaticDirPolicy> AnalysisSession<'a, P> {
         if !self.discovered_packages.insert(manifest_path.clone()) {
             return;
         }
-        let Ok(Some(bytes)) = self.resolver.manifest_bytes(&manifest_path) else {
-            return;
-        };
-        let Some(parsed) = manifest::parse(&bytes) else {
+        let Some(parsed) = self
+            .modules
+            .package_manifest(&manifest_path, &self.resolver)
+        else {
             return;
         };
         let Some(package_root) = manifest_path.parent() else {
@@ -693,12 +754,12 @@ impl<'a, P: StaticDirPolicy> AnalysisSession<'a, P> {
                 &parsed.pkg_assets,
             ));
         }
-        if let Some(oclif) = parsed.oclif {
+        if let Some(oclif) = &parsed.oclif {
             let package_root = package_root.to_path_buf();
             self.discover_oclif(
                 &package_root,
                 &manifest_path,
-                &oclif,
+                oclif,
                 &parsed.dependencies,
                 reach,
             );
@@ -714,24 +775,12 @@ impl<'a, P: StaticDirPolicy> AnalysisSession<'a, P> {
         if let Some(cached) = self.manifest_roots.get(directory) {
             return cached.clone();
         }
-        let mut current = directory.to_path_buf();
-        let mut found = None;
-        loop {
-            let manifest = current.join("package.json");
-            if self.resolver.is_file(&manifest) {
-                found = Some(manifest);
-                break;
-            }
-            if current
-                .file_name()
-                .is_some_and(|name| name == "node_modules")
-            {
-                break;
-            }
-            if !current.pop() {
-                break;
-            }
-        }
+        let found = pkg_util::find_ancestor_dir(
+            path,
+            |dir| self.resolver.is_file(&dir.join("package.json")),
+            |dir| dir.file_name().is_some_and(|name| name == "node_modules"),
+        )
+        .map(|dir| dir.join("package.json"));
         self.manifest_roots
             .insert(directory.to_path_buf(), found.clone());
         found
@@ -1150,8 +1199,21 @@ impl IncludedPayload<'_> {
         missing_assets: Vec<(PathBuf, PathBuf)>,
         warnings: &mut Vec<Warning>,
     ) {
+        if missing_assets.is_empty() {
+            return;
+        }
+        let common_root = self.common_valid_root();
+        let included: FxHashSet<PathBuf> = self
+            .files
+            .iter()
+            .chain(self.data_files)
+            .chain(self.manifests)
+            .map(PathBuf::as_path)
+            .chain(self.root_manifest)
+            .map(thinpack_resolve::normalize)
+            .collect();
         for (from, asset) in missing_assets {
-            if !self.contains_virtual(&asset) {
+            if !Self::contains_virtual(&common_root, &included, &asset) {
                 warnings.push(Warning::with_hint(
                     format!(
                         "{}: static asset {} is missing",
@@ -1165,47 +1227,41 @@ impl IncludedPayload<'_> {
         }
     }
 
+    /// The deepest path that is a prefix of the entry, every explicit include
+    /// root, and the entry's package root. Any valid project root is an
+    /// ancestor of this path.
+    fn common_valid_root(&self) -> PathBuf {
+        let mut common = self.entry.to_path_buf();
+        for root in self
+            .explicit_roots
+            .iter()
+            .map(PathBuf::as_path)
+            .chain(self.package_root)
+        {
+            common = common_path_prefix(&common, root);
+        }
+        common
+    }
+
     /// Whether `asset` names a virtual `/app/<rel>` path that is already carried
     /// by the payload under a valid project root for this analysis.
-    fn contains_virtual(&self, asset: &Path) -> bool {
+    fn contains_virtual(common_root: &Path, included: &FxHashSet<PathBuf>, asset: &Path) -> bool {
         let Some(relative) = crate::payload::strip_virtual_root(asset) else {
             return false;
         };
-        self.files
-            .iter()
-            .chain(self.data_files)
-            .chain(self.manifests)
-            .map(PathBuf::as_path)
-            .chain(self.root_manifest)
-            .filter_map(|included| {
-                let normalized = thinpack_resolve::normalize(included);
-                strip_path_suffix(&normalized, &relative)
-            })
-            .any(|candidate_root| {
-                self.entry.starts_with(&candidate_root)
-                    && self
-                        .explicit_roots
-                        .iter()
-                        .all(|root| root.starts_with(&candidate_root))
-                    && self
-                        .package_root
-                        .is_none_or(|pkg_root| pkg_root.starts_with(&candidate_root))
-            })
+        common_root.ancestors().any(|candidate_root| {
+            !candidate_root.as_os_str().is_empty()
+                && included.contains(&thinpack_resolve::normalize(
+                    &candidate_root.join(&relative),
+                ))
+        })
     }
 }
 
-/// If `path` ends with all components of `suffix`, return the non-empty prefix
-/// before `suffix`.
-fn strip_path_suffix(path: &Path, suffix: &Path) -> Option<PathBuf> {
-    let mut path_components: Vec<_> = path.components().collect();
-    let suffix_components: Vec<_> = suffix.components().collect();
-    if suffix_components.is_empty() || path_components.len() <= suffix_components.len() {
-        return None;
-    }
-    let split = path_components.len() - suffix_components.len();
-    if path_components[split..] != suffix_components[..] {
-        return None;
-    }
-    path_components.truncate(split);
-    Some(path_components.into_iter().collect())
+fn common_path_prefix(left: &Path, right: &Path) -> PathBuf {
+    left.components()
+        .zip(right.components())
+        .take_while(|(left, right)| left == right)
+        .map(|(component, _)| component)
+        .collect()
 }

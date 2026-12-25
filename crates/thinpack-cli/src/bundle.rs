@@ -1,6 +1,7 @@
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::fs;
-use std::io::{self, Write as _};
+use std::io::{self, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -12,16 +13,9 @@ use thinpack_pack::{AssetRecord, Compression, FileRecord, FormatRecord, Manifest
 use thinpack_resolve::HostFs;
 
 use crate::link_kit::Selection;
-use crate::options::{AssetInput, CompressionLevel, Options};
+use crate::options::{AssetInput, CompressionLevel, PackOptions};
 use crate::templates::{ResolvedTemplate, TemplateInfo};
 use thinpack_link::Target;
-
-/// Host files at or above this threshold stream directly into the payload blob
-/// rather than buffering in a temporary `Vec<u8>`.
-const STREAM_THRESHOLD: u64 = 1024 * 1024;
-
-/// Maximum files processed per parallel read batch to bound transient memory.
-const READ_BATCH: usize = 64;
 
 pub(crate) enum Runtime {
     Template(ResolvedTemplate),
@@ -30,13 +24,13 @@ pub(crate) enum Runtime {
 
 impl Runtime {
     pub(crate) fn resolve(
-        options: &Options,
+        options: &PackOptions,
         target: Target,
         required: &[&'static Module],
     ) -> Result<(Self, Option<PathBuf>)> {
         let selected = Selection::open(
             target,
-            options.backend,
+            options.common.backend,
             options.link_kit.as_deref(),
             required,
         )?;
@@ -65,12 +59,16 @@ pub(crate) struct Bundle {
     clippy::too_many_arguments,
     reason = "internal bundle builder keeps all pack inputs explicit without an extra wrapper struct"
 )]
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "consumes Analysis so cached source bytes drop before compression"
+)]
 pub(crate) fn build(
     root: &Path,
     entry: &Path,
     capabilities: &[&'static Module],
     info: &TemplateInfo,
-    analysis: &Analysis,
+    analysis: Analysis,
     assets: &[AssetInput],
     conditions: &[String],
     strict: bool,
@@ -87,7 +85,7 @@ pub(crate) fn build(
         capabilities,
         info,
         files,
-        analysis,
+        &analysis,
         assets,
         conditions,
         level,
@@ -283,17 +281,25 @@ fn record_length(len: usize) -> Result<u32> {
     u32::try_from(len).context("payload entry exceeds 4 GiB")
 }
 
-fn append_streamed_file(blob: &mut Vec<u8>, path: &Path) -> Result<u32> {
-    let mut file = fs::File::open(path).with_context(|| path.display().to_string())?;
-    let written = io::copy(&mut file, blob).with_context(|| path.display().to_string())?;
-    u32::try_from(written).with_context(|| format!("{}: file exceeds 4 GiB", path.display()))
+fn host_file_len(path: &Path) -> Result<usize> {
+    let len = fs::metadata(path)
+        .with_context(|| path.display().to_string())?
+        .len();
+    Ok(usize::try_from(len).unwrap_or(usize::MAX))
 }
 
-fn read_small_host_files(paths: &[&Path]) -> Vec<io::Result<Vec<u8>>> {
-    if paths.len() < 4 {
-        paths.iter().map(fs::read).collect()
-    } else {
-        paths.par_iter().map(fs::read).collect()
+fn read_into_slot(path: &Path, slot: &mut [u8]) -> Result<()> {
+    let mut file = fs::File::open(path).with_context(|| path.display().to_string())?;
+    file.read_exact(slot)
+        .with_context(|| path.display().to_string())?;
+    let mut extra = [0u8; 1];
+    loop {
+        match file.read(&mut extra) {
+            Ok(0) => return Ok(()),
+            Ok(_) => bail!("{}: file grew while packing", path.display()),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error).with_context(|| path.display().to_string()),
+        }
     }
 }
 
@@ -303,15 +309,15 @@ fn pack_blob(
     level: CompressionLevel,
 ) -> Result<(Vec<FileRecord>, Vec<AssetRecord>, Vec<u8>)> {
     let mut seen_assets = HashSet::with_capacity(assets.len());
+    let mut sized_assets = Vec::with_capacity(assets.len());
     let mut total_len: usize = 0;
     for asset in assets {
         if !seen_assets.insert(asset.key.as_str()) {
             bail!("duplicate asset key `{}`", asset.key);
         }
-        let len = fs::metadata(&asset.path)
-            .with_context(|| asset.path.display().to_string())?
-            .len();
-        total_len = total_len.saturating_add(usize::try_from(len).unwrap_or(usize::MAX));
+        let len = host_file_len(&asset.path)?;
+        total_len = total_len.saturating_add(len);
+        sized_assets.push((asset, len));
     }
     // Check after the asset loop and again after sizing files below, before
     // reading files or allocating the payload buffer.
@@ -319,82 +325,65 @@ fn pack_blob(
 
     let mut sized_files = Vec::with_capacity(files.len());
     for file in files {
-        let stream = match &file.source {
-            PayloadSource::Host(path) => {
-                let len = fs::metadata(path.as_ref())
-                    .with_context(|| path.display().to_string())?
-                    .len();
-                total_len = total_len.saturating_add(usize::try_from(len).unwrap_or(usize::MAX));
-                len >= STREAM_THRESHOLD
-            }
+        let len = match &file.source {
+            PayloadSource::Host(path) => host_file_len(path.as_ref())?,
             PayloadSource::JavaScript(source) => {
-                total_len = total_len.saturating_add(source.len());
-                false
+                record_length(source.len())?;
+                source.len()
             }
             PayloadSource::Bytes(bytes) => {
-                total_len = total_len.saturating_add(bytes.len());
-                false
+                record_length(bytes.len())?;
+                bytes.len()
             }
         };
-        sized_files.push((file, stream));
+        total_len = total_len.saturating_add(len);
+        sized_files.push((file, len));
     }
     check_blob_len_for_level(total_len, level)?;
 
-    let mut blob = Vec::with_capacity(total_len);
+    let mut blob = vec![0u8; total_len];
+    let mut rest = blob.as_mut_slice();
+    let mut offset: u64 = 0;
     let mut records = Vec::with_capacity(sized_files.len());
-    let mut pending = sized_files.into_iter().peekable();
-    while pending.peek().is_some() {
-        let batch: Vec<_> = pending.by_ref().take(READ_BATCH).collect();
-        let small_paths: Vec<&Path> = batch
-            .iter()
-            .filter_map(|(file, stream)| match (&file.source, *stream) {
-                (PayloadSource::Host(path), false) => Some(path.as_ref()),
-                _ => None,
-            })
-            .collect();
-        let mut prefetched = read_small_host_files(&small_paths).into_iter();
-        for (file, stream) in batch {
-            let offset = blob.len() as u64;
-            let length = match file.source {
-                PayloadSource::Host(path) if stream => append_streamed_file(&mut blob, &path)?,
-                PayloadSource::Host(path) => {
-                    let contents = prefetched
-                        .next()
-                        .expect("read host file")
-                        .with_context(|| path.display().to_string())?;
-                    let length = record_length(contents.len())?;
-                    blob.extend_from_slice(&contents);
-                    length
-                }
-                PayloadSource::JavaScript(source) => {
-                    let bytes = source.as_bytes();
-                    let length = record_length(bytes.len())?;
-                    blob.extend_from_slice(bytes);
-                    length
-                }
-                PayloadSource::Bytes(bytes) => {
-                    let length = record_length(bytes.len())?;
-                    blob.extend_from_slice(bytes);
-                    length
-                }
-            };
-            records.push(FileRecord {
-                path: file.path,
-                offset,
-                length,
-            });
+    let mut host_reads: Vec<(Cow<'_, Path>, &mut [u8])> = Vec::new();
+
+    for (file, len) in sized_files {
+        let (slot, tail) = rest.split_at_mut(len);
+        rest = tail;
+        match file.source {
+            PayloadSource::Host(path) => host_reads.push((path, slot)),
+            PayloadSource::JavaScript(source) => slot.copy_from_slice(source.as_bytes()),
+            PayloadSource::Bytes(bytes) => slot.copy_from_slice(bytes),
         }
+        records.push(FileRecord {
+            path: file.path,
+            offset,
+            length: record_length(len)?,
+        });
+        offset += len as u64;
     }
 
-    let mut asset_records = Vec::with_capacity(assets.len());
-    for asset in assets {
-        let offset = blob.len() as u64;
-        let length = append_streamed_file(&mut blob, &asset.path)?;
+    let mut asset_records = Vec::with_capacity(sized_assets.len());
+    for (asset, len) in sized_assets {
+        let (slot, tail) = rest.split_at_mut(len);
+        rest = tail;
+        host_reads.push((Cow::Borrowed(asset.path.as_path()), slot));
         asset_records.push(AssetRecord {
             key: asset.key.clone(),
             offset,
-            length,
+            length: record_length(len)?,
         });
+        offset += len as u64;
+    }
+
+    if host_reads.len() < 4 {
+        for (path, slot) in host_reads {
+            read_into_slot(&path, slot)?;
+        }
+    } else {
+        host_reads
+            .into_par_iter()
+            .try_for_each(|(path, slot)| read_into_slot(&path, slot))?;
     }
 
     Ok((records, asset_records, blob))
@@ -451,8 +440,6 @@ fn build_manifest(
 
 #[cfg(test)]
 mod tests {
-    use std::borrow::Cow;
-
     use super::*;
 
     fn test_info() -> TemplateInfo {
