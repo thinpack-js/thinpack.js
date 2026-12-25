@@ -24,12 +24,15 @@ function writeFixture(directory, name, source) {
   return file;
 }
 
-test('virtual /app paths round-trip through file URLs', () => {
+test('virtual /__thinpack__ paths round-trip through file URLs', () => {
   const { pathToFileURL, fileURLToPath } = require('node:url');
-  const url = pathToFileURL('/app/child.cjs');
-  assert.strictEqual(url.href, 'file:///app/child.cjs');
-  assert.strictEqual(fileURLToPath(url), '/app/child.cjs');
-  assert.strictEqual(pathToFileURL('/app/foo/../child.cjs').href, 'file:///app/child.cjs');
+  const url = pathToFileURL('/__thinpack__/child.cjs');
+  assert.strictEqual(url.href, 'file:///__thinpack__/child.cjs');
+  assert.strictEqual(fileURLToPath(url), '/__thinpack__/child.cjs');
+  assert.strictEqual(
+    pathToFileURL('/__thinpack__/foo/../child.cjs').href,
+    'file:///__thinpack__/child.cjs',
+  );
 });
 
 test('test context exposes assertions, plan, waitFor and setTimeout', async (t) => {
