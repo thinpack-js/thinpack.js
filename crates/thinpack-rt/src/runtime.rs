@@ -635,7 +635,7 @@ mod tests {
     fn parses_no_bc_cache_env_flag_as_boolean() {
         assert!(!is_env_flag_enabled(None));
         for falsy in [
-            "", "   ", "0", " 0 ", "false", "FALSE", "False", "no", "NO", "off", "OFF",
+            "", "   ", "0", " 0 ", "false", " false ", "FALSE", "False", "no", "NO", "off", "OFF",
         ] {
             assert!(
                 !is_env_flag_enabled(Some(OsStr::new(falsy))),
@@ -647,6 +647,12 @@ mod tests {
                 is_env_flag_enabled(Some(OsStr::new(truthy))),
                 "{truthy:?} must disable bytecode cache"
             );
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt as _;
+
+            assert!(is_env_flag_enabled(Some(OsStr::from_bytes(b"\xff"))));
         }
     }
 }

@@ -568,37 +568,105 @@ fn run_bytecode_cache_manifest_test(
         );
     }
 
-    // 2. Explicit THINPACK_BC_CACHE_DIR overrides manifest bytecode_cache=false.
-    let explicit_dir = directory.join("explicit-bc");
-    if let Err(error) = fs::create_dir(&explicit_dir) {
-        return super::Outcome::Failed(format!("cannot create explicit-bc dir: {error}"));
-    }
-    let mut command = Command::new(&disabled_binary);
-    command
-        .current_dir(directory)
-        .env("THINPACK_CACHE", &cache_root)
-        .env("THINPACK_BC_CACHE_DIR", &explicit_dir)
-        .env_remove("THINPACK_NO_BC_CACHE")
-        .stdin(Stdio::null());
     if let super::Outcome::Failed(report) =
-        run_command(command, None, Some("manifest cache test ok"), None)
+        check_disabled_manifest_overrides(&disabled_binary, &cache_root, directory)
     {
-        return super::Outcome::Failed(format!("explicit override run failed:\n{report}"));
+        return super::Outcome::Failed(report);
     }
-    match cache_stamps(&explicit_dir) {
-        Ok(stamps) if !stamps.is_empty() => {}
-        Ok(_) => {
-            return super::Outcome::Failed(
-                "THINPACK_BC_CACHE_DIR did not write cache files when overriding manifest=false"
-                    .to_owned(),
-            );
-        }
-        Err(error) => {
-            return super::Outcome::Failed(format!("cannot read explicit-bc dir: {error}"));
-        }
+    if let super::Outcome::Failed(report) =
+        check_no_bc_cache_default_cache_root(enabled_binary, directory)
+    {
+        return super::Outcome::Failed(report);
     }
-
     check_no_bc_cache_env_flags(enabled_binary, directory)
+}
+
+fn check_disabled_manifest_overrides(
+    disabled_binary: &Path,
+    cache_root: &Path,
+    directory: &Path,
+) -> super::Outcome {
+    // 2. Explicit THINPACK_BC_CACHE_DIR overrides manifest bytecode_cache=false,
+    //    while THINPACK_NO_BC_CACHE=1 still overrides explicit THINPACK_BC_CACHE_DIR.
+    for (dir_name, no_bc_cache, expect_files) in [
+        ("explicit-bc", None, true),
+        ("disabled-explicit-no-bc", Some("1"), false),
+    ] {
+        let dir = directory.join(dir_name);
+        if let Err(error) = fs::create_dir(&dir) {
+            return super::Outcome::Failed(format!("cannot create {dir_name} dir: {error}"));
+        }
+        let mut command = Command::new(disabled_binary);
+        command
+            .current_dir(directory)
+            .env("THINPACK_CACHE", cache_root)
+            .env("THINPACK_BC_CACHE_DIR", &dir)
+            .stdin(Stdio::null());
+        match no_bc_cache {
+            Some(value) => {
+                command.env("THINPACK_NO_BC_CACHE", value);
+            }
+            None => {
+                command.env_remove("THINPACK_NO_BC_CACHE");
+            }
+        }
+        if let super::Outcome::Failed(report) =
+            run_command(command, None, Some("manifest cache test ok"), None)
+        {
+            return super::Outcome::Failed(format!("{dir_name} run failed:\n{report}"));
+        }
+        let populated = match cache_stamps(&dir) {
+            Ok(stamps) => !stamps.is_empty(),
+            Err(error) => {
+                return super::Outcome::Failed(format!("cannot read {dir_name} dir: {error}"));
+            }
+        };
+        if populated != expect_files {
+            return super::Outcome::Failed(format!(
+                "{dir_name}: expected cache populated={expect_files}, got {populated}"
+            ));
+        }
+    }
+    super::Outcome::Passed
+}
+
+fn check_no_bc_cache_default_cache_root(enabled_binary: &Path, directory: &Path) -> super::Outcome {
+    // Exercise runtime.rs's THINPACK_NO_BC_CACHE check when THINPACK_BC_CACHE_DIR is unset
+    // and caching goes through THINPACK_CACHE/bytecode.
+    for (label, value, expect_files) in [("zero", "0", true), ("one", "1", false)] {
+        let cache_root = directory.join(format!("default-root-{label}"));
+        let mut command = Command::new(enabled_binary);
+        command
+            .current_dir(directory)
+            .env("THINPACK_CACHE", &cache_root)
+            .env_remove("THINPACK_BC_CACHE_DIR")
+            .env("THINPACK_NO_BC_CACHE", value)
+            .stdin(Stdio::null());
+        if let super::Outcome::Failed(report) =
+            run_command(command, None, Some("manifest cache test ok"), None)
+        {
+            return super::Outcome::Failed(format!(
+                "THINPACK_CACHE + THINPACK_NO_BC_CACHE={value:?} run failed:\n{report}"
+            ));
+        }
+        let bytecode_dir = cache_root.join("bytecode");
+        let populated = bytecode_dir.is_dir()
+            && match cache_stamps(&bytecode_dir) {
+                Ok(stamps) => !stamps.is_empty(),
+                Err(error) => {
+                    return super::Outcome::Failed(format!(
+                        "cannot read {}: {error}",
+                        bytecode_dir.display()
+                    ));
+                }
+            };
+        if populated != expect_files {
+            return super::Outcome::Failed(format!(
+                "THINPACK_CACHE + THINPACK_NO_BC_CACHE={value:?}: expected populated={expect_files}, got {populated}"
+            ));
+        }
+    }
+    super::Outcome::Passed
 }
 
 fn check_no_bc_cache_env_flags(enabled_binary: &Path, directory: &Path) -> super::Outcome {
