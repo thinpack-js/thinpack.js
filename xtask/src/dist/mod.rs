@@ -10,6 +10,7 @@
 //! instead of taking the archive layout and the glibc floor apart a second time.
 
 mod elf;
+mod kit;
 #[cfg(test)]
 mod tests;
 
@@ -146,26 +147,30 @@ fn dist(config: &Config) -> Result<()> {
                 config.backend
             )
         })?;
-    let stage = config.out.join(config.stem());
-    let mut kit_builder = kit_builder(config, target.platform, &stage)?;
+    let xtask = env::current_exe().context("locate xtask")?;
+    kit::preflight(target)?;
 
+    let stage = config.out.join(config.stem());
     println!("staging {}", stage.display());
-    if target.platform != Platform::GnuPe {
-        let built = build_cli(config)?;
-        stage_files(config, &stage, &built)?;
-    }
-    build::run_status(&mut kit_builder, "building the release link kit")?;
+    let built = if target.platform == Platform::GnuPe {
+        xtask
+            .parent()
+            .ok_or_else(|| anyhow!("cannot locate thinpack.exe beside {}", xtask.display()))?
+            .to_path_buf()
+    } else {
+        build_cli(config)?
+    };
+    stage_files(config, &stage, &built)?;
+
+    let built_kit = kit::build(target, config.backend, &stage, &xtask)?;
     let files = distribution_files(&stage)?;
     let glibc = elf::glibc_floor(config, &stage, &files)?;
     let windows_seed_size = if target.platform == Platform::GnuPe {
-        let seed = stage.join("thinpack-rt.exe");
-        let size = fs::metadata(&seed)
-            .and_then(|metadata| {
-                fs::remove_file(&seed)?;
-                Ok(metadata.len())
-            })
-            .with_context(|| seed.display().to_string())?;
-        (!config.skip_verify).then_some(size)
+        (!config.skip_verify).then_some(
+            built_kit
+                .windows_seed_size
+                .ok_or_else(|| anyhow!("Windows link kit build did not report seed size"))?,
+        )
     } else {
         if !config.skip_verify {
             verify(config, &stage)?;
@@ -185,7 +190,7 @@ fn dist(config: &Config) -> Result<()> {
     println!("metadata {}", release.display());
     if let Some(seed_size) = windows_seed_size {
         build::run_status(
-            Command::new("python.exe")
+            Command::new(crate::kit::python_executable())
                 .args(["-B", "-u"])
                 .arg(crate::repo_root().join("scripts/link-kit/verify-release.py"))
                 .arg(archive.path)
@@ -195,45 +200,6 @@ fn dist(config: &Config) -> Result<()> {
         )?;
     }
     Ok(())
-}
-
-fn kit_builder(config: &Config, platform: Platform, stage: &Path) -> Result<Command> {
-    let xtask = env::current_exe().context("locate xtask")?;
-    let scripts = crate::repo_root().join("scripts/link-kit");
-    let command = match platform {
-        Platform::Gnu | Platform::Musl => {
-            let mut command = Command::new("bash");
-            command
-                .arg(scripts.join("build.sh"))
-                .env("THINPACK_KIT_XTASK", &xtask)
-                .arg(stage)
-                .args([&config.target, config.backend.name()]);
-            command
-        }
-        Platform::Darwin => {
-            let mut command = Command::new("python3");
-            command
-                .arg(scripts.join("native.py"))
-                .arg(stage)
-                .args([&config.target, config.backend.name()])
-                .arg(xtask);
-            command
-        }
-        Platform::GnuPe if cfg!(all(target_os = "windows", target_abi = "llvm")) => {
-            let mut command = Command::new("python.exe");
-            command
-                .args(["-B", "-u"])
-                .arg(scripts.join("probe-windows-gnullvm.py"))
-                .arg("build")
-                .arg(stage)
-                .arg(xtask);
-            command
-        }
-        Platform::GnuPe => {
-            bail!("build the Windows x64 release with scripts/link-kit/dist-windows.ps1");
-        }
-    };
-    Ok(command)
 }
 
 fn build_cli(config: &Config) -> Result<PathBuf> {

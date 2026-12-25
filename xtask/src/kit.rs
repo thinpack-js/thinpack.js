@@ -9,13 +9,51 @@ use object::read::macho::MachOFile64;
 use object::read::pe::PeFile64;
 use object::{Object, ObjectSymbol, SymbolFlags};
 
+/// Environment variable naming the Python linker-capture driver invoked when `rustc` runs
+/// `xtask` via `-C linker=<xtask>`.
+pub(crate) const ENV_CAPTURE: &str = "THINPACK_KIT_CAPTURE";
+
+/// Environment variable selecting the Python interpreter used by link-kit helper scripts.
+pub(crate) const ENV_PYTHON: &str = "THINPACK_KIT_PYTHON";
+
+/// Default Python executable for the current host OS.
+#[must_use]
+pub(crate) const fn default_python() -> &'static str {
+    if cfg!(windows) {
+        "python.exe"
+    } else {
+        "python3"
+    }
+}
+
+/// Python executable to invoke for link-kit scripts, honoring `THINPACK_KIT_PYTHON`.
+#[must_use]
+pub(crate) fn python_executable() -> String {
+    env::var(ENV_PYTHON)
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| default_python().to_owned())
+}
+
+/// Uniform `rustc -C linker=<xtask>` capture trampoline shared across Linux, macOS, and Windows.
+///
+/// `rustc -C linker=<exe>` invokes a single executable directly without a shell: Windows cannot
+/// run `.py` scripts directly (no shebang support), and routing all platforms through `xtask`
+/// keeps one explicit protocol without shebang/PATH ambiguities.
+///
+/// When `THINPACK_KIT_CAPTURE` is set, `xtask` forwards all linker arguments to
+/// `<python> -B -u <driver> capture <args...>` with `THINPACK_KIT_CAPTURE` cleared from the child
+/// environment so driver callbacks into `xtask` (`link-selection`, `macho-imports`, `pe-imports`,
+/// `napi-exports`) execute normal subcommands instead of recursing into capture mode.
 pub(crate) fn capture() -> Option<ExitCode> {
-    let driver = env::var_os("THINPACK_KIT_CAPTURE")?;
-    let python = env::var_os("THINPACK_KIT_PYTHON").unwrap_or_else(|| "python3".into());
+    let driver = env::var_os(ENV_CAPTURE)?;
+    let python = python_executable();
     let status = Command::new(python)
+        .args(["-B", "-u"])
         .arg(driver)
         .arg("capture")
         .args(env::args_os().skip(1))
+        .env_remove(ENV_CAPTURE)
         .status();
     Some(match status {
         Ok(status) if status.success() => ExitCode::SUCCESS,

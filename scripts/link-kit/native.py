@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Produce a relocatable kit using the native Darwin toolchain."""
+"""Build-time rustc linker-capture driver for the Darwin link kits."""
 
 from collections import defaultdict
 import json
@@ -9,7 +9,6 @@ import shlex
 import shutil
 import subprocess as sp
 import sys
-import tempfile
 import tomllib
 
 from manifest import finish
@@ -18,52 +17,10 @@ from wamr import build as build_wamr
 
 
 ROOT = Path(__file__).resolve().parents[2]
-TOOLCHAIN = tomllib.loads((ROOT / "rust-toolchain.toml").read_text(encoding="utf-8"))["toolchain"]["channel"]
 
 
 def run(*args, **kwargs):
     sp.run(args, check=True, **kwargs)
-
-
-def cargo(*args, **kwargs):
-    run("rustup", "run", TOOLCHAIN, "cargo", *args, cwd=ROOT, **kwargs)
-
-
-def build(output, target, backend, xtask):
-    target_root = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target")).resolve()
-    sysroot = Path(sp.check_output(
-        ["rustup", "run", TOOLCHAIN, "rustc", "--print", "sysroot"], text=True,
-    ).strip())
-    cflags = "-g0 -fno-asynchronous-unwind-tables -fno-unwind-tables"
-    existing_cflags = os.environ.get("CFLAGS", "").strip()
-    existing_cxxflags = os.environ.get("CXXFLAGS", "").strip()
-    env = {
-        **os.environ,
-        "THINPACK_KIT_TARGET": target,
-        "THINPACK_KIT_BACKEND": backend,
-        "THINPACK_KIT_XTASK": str(xtask),
-        "THINPACK_KIT_SYSROOT": str(sysroot),
-        "THINPACK_KIT_PYTHON": sys.executable,
-        "THINPACK_KIT_CAPTURE": str(Path(__file__).resolve()),
-        "CARGO_TARGET_DIR": str(target_root / "link-kit"),
-        "RUSTFLAGS": "-C force-unwind-tables=no",
-        "CFLAGS": f"{existing_cflags} {cflags}".strip(),
-        "CXXFLAGS": f"{existing_cxxflags} {cflags} -fno-exceptions".strip(),
-        "SDKROOT": sp.check_output(
-            ["/usr/bin/xcrun", "--sdk", "macosx", "--show-sdk-path"], text=True,
-        ).strip(),
-    }
-    with tempfile.TemporaryDirectory(dir=output, prefix=".build.") as scratch:
-        env["THINPACK_KIT_STAGE"] = scratch
-        # Cargo must invoke the capture driver for each clean staging directory.
-        cargo(
-            "rustc", "--locked", "-j4", "--release", "--target", target, "-p", "thinpack-rt",
-            "--no-default-features", "--features", f"link-kit,backend-{backend}", "--",
-            "-C", f"linker={xtask}", "-C", "linker-flavor=ld64.lld",
-            "-C", f"link-arg=--thinpack-kit-stage={scratch}", env=env,
-        )
-        shutil.move(Path(scratch) / "kit", output / "link-kit")
-        shutil.move(Path(scratch) / "host", output / "host")
 
 
 def arguments(args):
@@ -235,7 +192,6 @@ def darwin_interfaces(interfaces, target, kit):
 
 
 if __name__ == "__main__":
-    if sys.argv[1] == "capture":
-        capture(sys.argv[2:])
-    else:
-        build(Path(sys.argv[1]).resolve(), sys.argv[2], sys.argv[3], Path(sys.argv[4]).resolve())
+    if len(sys.argv) < 2 or sys.argv[1] != "capture":
+        raise SystemExit("usage: native.py capture <linker-args...>")
+    capture(sys.argv[2:])

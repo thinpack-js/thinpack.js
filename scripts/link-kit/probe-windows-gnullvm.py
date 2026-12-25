@@ -1,4 +1,4 @@
-"""Capture, replay, and build a native QuickJS GNU PE link kit."""
+"""Capture, replay, and package a native QuickJS GNU PE link kit."""
 
 import hashlib
 import json
@@ -8,7 +8,6 @@ import re
 import shutil
 import subprocess as sp
 import sys
-import tempfile
 
 from symbols import check_napi_exports, napi_symbols
 
@@ -262,96 +261,65 @@ def replay(record, kit):
     print(f"PASS relocated GNU PE link opened exactly {len(expected)} staged inputs")
 
 
-def build(output, xtask):
+def package(record, scratch, selection, xtask, channel):
     if os.name != "nt":
         raise ValueError("the GNU PE release requires native Windows x64")
     import tomllib
 
     from accept_windows_gnullvm import check_pe
     from manifest import finish
+    from wamr import build as build_wamr
     from windows_gnullvm_notice import Notice
 
-    with (ROOT / "rust-toolchain.toml").open("rb") as config:
-        channel = tomllib.load(config)["toolchain"]["channel"]
-    output.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix=".gnu-pe-", dir=output.parent) as staging:
-        scratch = Path(staging)
-        env = {**os.environ, "RUST_TARGET": RUST_TARGET}
-        rustup = ["rustup", "run", f"{channel}-{RUST_TARGET}"]
-        env["THINPACK_PROBE_RUST_LIB"] = sp.check_output(
-            [*rustup, "rustc", "--print", "target-libdir", "--target", RUST_TARGET],
-            cwd=ROOT, env=env, text=True).strip()
-        winpthreads = Path(sp.check_output(
-            [env["CC"], "--print-file-name=libwinpthread.a"], env=env, text=True).strip())
-        llvm_bin = Path(env["LLVM_MINGW_BIN"]).resolve(strict=True)
-        if not winpthreads.is_absolute() or not winpthreads.resolve(strict=True).is_relative_to(llvm_bin.parent):
-            raise ValueError(f"expected the pinned LLVM-MinGW winpthreads archive, got {winpthreads}")
-        symbols = sp.check_output([llvm_bin / "llvm-nm.exe", "--defined-only", winpthreads],
-                                  env=env, text=True)
-        if not re.search(r"\sT clock_gettime64$", symbols, re.M):
-            raise ValueError(f"{winpthreads} does not define clock_gettime64")
-
-        cargo_args = ["--locked", "-j4", "--release", "--target", RUST_TARGET]
-        selection = scratch / "seed.o"
-        sp.run([xtask, "link-selection", RUST_TARGET, selection], env=env, check=True)
-        record = scratch / "record"
-        record.mkdir()
-        capture_env = {
-            **env,
-            "THINPACK_PROBE_RECORD": str(record),
-            "THINPACK_KIT_CAPTURE": str(Path(__file__).resolve()),
-            "THINPACK_KIT_PYTHON": sys.executable,
-        }
-        sp.run([*rustup, "cargo", "rustc", *cargo_args, "-p", "thinpack-rt", "--bin", "thinpack-rt",
-                "--no-default-features", "--features", "link-kit,backend-quickjs", "--",
-                "-C", f"link-arg={winpthreads.as_posix()}", "-C", f"link-arg={selection.as_posix()}",
-                "-C", f"linker={xtask.as_posix()}", "-C", "save-temps"],
-               cwd=ROOT, env=capture_env, check=True)
-
-        distribution = scratch / "distribution"
-        distribution.mkdir()
-        kit = distribution / "link-kit"
-        host = distribution / "host"
-        notice = Notice()
-        tool, args, expected = stage_link(record, kit, host, env, selection.resolve(strict=True), notice.add)
-        expected_host = (LINKER_FILES - {"ld.lld.exe"}) | {HOST_LINKER}
-        if {path.name.lower() for path in tool.parent.iterdir()} != expected_host:
-            raise ValueError(f"unexpected LLVM-MinGW linker host closure in {tool.parent}")
-        if any("\n" in arg or "\r" in arg for arg in args):
-            raise ValueError("link kit arguments cannot contain newlines")
-        (kit / "link.args").write_text("\n".join(args) + "\n", encoding="utf-8", newline="\n")
-        seed = distribution / OUTPUT
-        trace = scratch / "seed.rsp"
-        clean = detached_env(scratch / "tmp")
-        sp.run([tool, "-flavor", "gnu", selection, *args, "-o", seed, f"{TRACE}{trace.as_posix()}"],
-               cwd=kit, env=clean, check=True)
-        check_trace(trace, expected | {selection.resolve(strict=True)})
-        check_napi_exports(xtask, seed)
-        print(f"PASS GNU PE seed opened exactly {len(expected)} staged inputs plus its selection")
-        modules = tomllib.loads((ROOT / "capabilities.toml").read_text(encoding="utf-8"))["modules"]
-        manifest_env = {**clean, "THINPACK_KIT_TARGET": RUST_TARGET, "THINPACK_KIT_BACKEND": "quickjs"}
-        libraries = json.loads(sp.check_output([xtask, "pe-imports", seed], env=env, text=True))
-        readobj = llvm_bin / "llvm-readobj.exe"
-        system = Path(os.environ["SystemRoot"]) / "System32"
-        if check_pe(readobj, seed, system) != {dll.lower() for dll in libraries}:
-            raise ValueError("seed imports differ from the kit manifest")
-        from wamr import build as build_wamr
-
-        build_wamr(kit, RUST_TARGET)
-        notice.write(kit, ROOT, env, channel)
-        finish(kit, modules, seed, "gnu-pe-ucrt", "lld", libraries, env=manifest_env)
-        shutil.copyfile(xtask.with_name("thinpack.exe"), distribution / "thinpack.exe")
-        for document in ("LICENSE", "README.md"):
-            shutil.copyfile(ROOT / document, distribution / document)
-        if output.exists():
-            shutil.rmtree(output)
-        distribution.rename(output)
+    env = {**os.environ, "RUST_TARGET": RUST_TARGET}
+    llvm_bin = Path(env["LLVM_MINGW_BIN"]).resolve(strict=True)
+    kit = scratch / "kit"
+    host = scratch / "host"
+    notice = Notice()
+    tool, args, expected = stage_link(
+        record, kit, host, env, selection.resolve(strict=True), notice.add,
+    )
+    expected_host = (LINKER_FILES - {"ld.lld.exe"}) | {HOST_LINKER}
+    if {path.name.lower() for path in tool.parent.iterdir()} != expected_host:
+        raise ValueError(f"unexpected LLVM-MinGW linker host closure in {tool.parent}")
+    if any("\n" in arg or "\r" in arg for arg in args):
+        raise ValueError("link kit arguments cannot contain newlines")
+    (kit / "link.args").write_text("\n".join(args) + "\n", encoding="utf-8", newline="\n")
+    seed = scratch / OUTPUT
+    trace = scratch / "seed.rsp"
+    clean = detached_env(scratch / "tmp")
+    sp.run([tool, "-flavor", "gnu", selection, *args, "-o", seed, f"{TRACE}{trace.as_posix()}"],
+           cwd=kit, env=clean, check=True)
+    check_trace(trace, expected | {selection.resolve(strict=True)})
+    check_napi_exports(xtask, seed)
+    print(f"PASS GNU PE seed opened exactly {len(expected)} staged inputs plus its selection")
+    modules = tomllib.loads((ROOT / "capabilities.toml").read_text(encoding="utf-8"))["modules"]
+    manifest_env = {
+        **clean,
+        "THINPACK_KIT_TARGET": RUST_TARGET,
+        "THINPACK_KIT_BACKEND": os.environ.get("THINPACK_KIT_BACKEND", "quickjs"),
+    }
+    libraries = json.loads(sp.check_output([xtask, "pe-imports", seed], env=env, text=True))
+    readobj = llvm_bin / "llvm-readobj.exe"
+    system = Path(os.environ["SystemRoot"]) / "System32"
+    if check_pe(readobj, seed, system) != {dll.lower() for dll in libraries}:
+        raise ValueError("seed imports differ from the kit manifest")
+    build_wamr(kit, RUST_TARGET)
+    notice.write(kit, ROOT, env, channel)
+    finish(kit, modules, seed, "gnu-pe-ucrt", "lld", libraries, env=manifest_env)
 
 
 if __name__ == "__main__":
     if sys.argv[1] == "capture":
         capture(sys.argv[2:])
-    elif sys.argv[1] == "build":
-        build(*(Path(arg).resolve() for arg in sys.argv[2:]))
+    elif sys.argv[1] == "package":
+        record, scratch, selection, xtask, channel = sys.argv[2:]
+        package(
+            Path(record).resolve(),
+            Path(scratch).resolve(),
+            Path(selection).resolve(),
+            Path(xtask).resolve(),
+            channel,
+        )
     else:
         replay(*(Path(arg).resolve() for arg in sys.argv[1:]))

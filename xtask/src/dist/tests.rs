@@ -110,6 +110,349 @@ fn distribution_files_lists_sorted_regular_files_and_rejects_symlinks() {
     }
 }
 
+mod kit_plan {
+    use std::fs;
+    use std::path::PathBuf;
+
+    use sha2::{Digest as _, Sha256};
+    use thinpack_link::Target;
+    use thinpack_pack::Backend;
+
+    use crate::build;
+
+    use super::super::kit::{
+        HostContext, KitBuildPlan, has_defined_symbol, read_toolchain_channel, verify_kit_checksums,
+    };
+
+    fn unix_host() -> HostContext {
+        HostContext {
+            repo_root: PathBuf::from("/repo"),
+            target_root: PathBuf::from("/work/target"),
+            xtask: PathBuf::from("/work/target/release/xtask"),
+            scratch: PathBuf::from("/dist/stage/.build.1-0"),
+            toolchain_channel: "1.99.1".to_owned(),
+            python: "python3".to_owned(),
+            existing_cflags: None,
+            existing_cxxflags: None,
+            sysroot: Some(PathBuf::from("/rust/sysroot")),
+            sdkroot: Some(PathBuf::from("/sdk/MacOSX.sdk")),
+            target_libdir: None,
+            winpthreads: None,
+        }
+    }
+
+    fn windows_host() -> HostContext {
+        HostContext {
+            repo_root: PathBuf::from(r"C:\repo"),
+            target_root: PathBuf::from(r"C:\work\target"),
+            xtask: PathBuf::from(r"C:\work\target\x86_64-pc-windows-gnullvm\release\xtask.exe"),
+            scratch: PathBuf::from(r"C:\dist\stage\.build.1-0"),
+            toolchain_channel: "1.99.1".to_owned(),
+            python: "python.exe".to_owned(),
+            existing_cflags: None,
+            existing_cxxflags: None,
+            sysroot: None,
+            sdkroot: None,
+            target_libdir: Some(PathBuf::from(
+                r"C:\rust\lib\rustlib\x86_64-pc-windows-gnullvm\lib",
+            )),
+            winpthreads: Some(PathBuf::from(
+                r"C:\llvm-mingw\x86_64-w64-mingw32\lib\libwinpthread.a",
+            )),
+        }
+    }
+
+    #[test]
+    fn linux_x64_gnu_plan_matches_release_contract() {
+        let host = unix_host();
+        let target = Target::parse("x86_64-unknown-linux-gnu").unwrap();
+        let plan = KitBuildPlan::for_target(target, Backend::QuickJs, &host).unwrap();
+        let expected_driver = host.repo_root.join("scripts/link-kit").join("link.py");
+
+        assert_eq!(plan.rustup_toolchain, "1.99.1");
+        assert_eq!(
+            plan.cargo_target_dir,
+            Some(host.target_root.join("link-kit"))
+        );
+        assert_eq!(plan.cargo_extra_args, Vec::<String>::new());
+        assert_eq!(plan.capture_driver, expected_driver);
+        assert!(plan.windows_package.is_none());
+        assert_eq!(
+            plan.env.get("RUSTFLAGS").map(String::as_str),
+            Some("-C linker-plugin-lto -C embed-bitcode=yes -C force-unwind-tables=no")
+        );
+        assert_eq!(
+            plan.env
+                .get("CARGO_PROFILE_RELEASE_LTO")
+                .map(String::as_str),
+            Some("off")
+        );
+        assert_eq!(
+            plan.env.get("CFLAGS").map(String::as_str),
+            Some("-Os -g0 -fno-asynchronous-unwind-tables -fno-unwind-tables")
+        );
+        assert_eq!(
+            plan.env.get("CXXFLAGS").map(String::as_str),
+            Some("-Os -g0 -fno-asynchronous-unwind-tables -fno-unwind-tables -fno-exceptions")
+        );
+        assert_eq!(
+            plan.env
+                .get("CFLAGS_x86_64_unknown_linux_gnu")
+                .map(String::as_str),
+            Some("")
+        );
+        assert_eq!(
+            plan.env.get("THINPACK_KIT_CAPTURE").map(String::as_str),
+            Some(expected_driver.to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            plan.env.get("THINPACK_KIT_SYSROOT").map(String::as_str),
+            Some("/rust/sysroot")
+        );
+        assert_eq!(
+            plan.rustc_args,
+            vec![
+                "-C",
+                "linker-flavor=ld.lld",
+                "-C",
+                "linker=/work/target/release/xtask",
+                "-C",
+                "link-arg=--thinpack-kit-stage=/dist/stage/.build.1-0",
+            ]
+        );
+    }
+
+    #[test]
+    fn linux_arm64_gnu_plan_inlines_atomics_in_isolated_target_dir() {
+        let host = unix_host();
+        let target = Target::parse("aarch64-unknown-linux-gnu").unwrap();
+        let plan = KitBuildPlan::for_target(target, Backend::QuickJs, &host).unwrap();
+
+        assert_eq!(
+            plan.cargo_target_dir,
+            Some(host.target_root.join("link-kit").join("inline-atomics"))
+        );
+        assert_eq!(
+            plan.env.get("CFLAGS").map(String::as_str),
+            Some("-Os -g0 -fno-asynchronous-unwind-tables -fno-unwind-tables -mno-outline-atomics")
+        );
+        assert_eq!(
+            plan.env.get("CXXFLAGS").map(String::as_str),
+            Some("-Os -g0 -fno-asynchronous-unwind-tables -fno-unwind-tables -fno-exceptions")
+        );
+        assert!(!plan.env.contains_key("CFLAGS_x86_64_unknown_linux_gnu"));
+    }
+
+    #[test]
+    fn linux_musl_plans_pass_lgcc_and_keep_release_lto() {
+        let host = unix_host();
+        for triple in ["x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl"] {
+            let target = Target::parse(triple).unwrap();
+            let plan = KitBuildPlan::for_target(target, Backend::QuickJs, &host).unwrap();
+
+            assert_eq!(plan.rustup_toolchain, "1.99.1");
+            assert_eq!(
+                plan.cargo_target_dir,
+                Some(host.target_root.join("link-kit"))
+            );
+            assert_eq!(
+                plan.env.get("RUSTFLAGS").map(String::as_str),
+                Some("-C force-unwind-tables=no")
+            );
+            assert!(!plan.env.contains_key("CARGO_PROFILE_RELEASE_LTO"));
+            assert!(!plan.env.contains_key("CFLAGS_x86_64_unknown_linux_gnu"));
+            assert_eq!(
+                plan.env.get("THINPACK_KIT_TARGET").map(String::as_str),
+                Some(triple)
+            );
+            assert_eq!(
+                plan.rustc_args,
+                vec![
+                    "-C",
+                    "linker-flavor=ld.lld",
+                    "-C",
+                    "linker=/work/target/release/xtask",
+                    "-C",
+                    "link-arg=--thinpack-kit-stage=/dist/stage/.build.1-0",
+                    "-C",
+                    "link-arg=-lgcc",
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn darwin_plans_append_c_flags_and_use_ld64_capture() {
+        let mut host = unix_host();
+        host.existing_cflags = Some("-mmacosx-version-min=13.0".to_owned());
+        host.existing_cxxflags = Some("-stdlib=libc++".to_owned());
+
+        let expected_driver = host.repo_root.join("scripts/link-kit").join("native.py");
+        for triple in ["aarch64-apple-darwin", "x86_64-apple-darwin"] {
+            let target = Target::parse(triple).unwrap();
+            let plan = KitBuildPlan::for_target(target, Backend::QuickJs, &host).unwrap();
+
+            assert_eq!(plan.rustup_toolchain, "1.99.1");
+            assert_eq!(
+                plan.cargo_target_dir,
+                Some(host.target_root.join("link-kit"))
+            );
+            assert_eq!(plan.capture_driver, expected_driver);
+            assert_eq!(
+                plan.env.get("THINPACK_KIT_CAPTURE").map(String::as_str),
+                Some(expected_driver.to_string_lossy().as_ref())
+            );
+            assert_eq!(
+                plan.env.get("RUSTFLAGS").map(String::as_str),
+                Some("-C force-unwind-tables=no")
+            );
+            assert_eq!(
+                plan.env.get("CFLAGS").map(String::as_str),
+                Some(
+                    "-mmacosx-version-min=13.0 -g0 -fno-asynchronous-unwind-tables -fno-unwind-tables"
+                )
+            );
+            assert_eq!(
+                plan.env.get("CXXFLAGS").map(String::as_str),
+                Some(
+                    "-stdlib=libc++ -g0 -fno-asynchronous-unwind-tables -fno-unwind-tables -fno-exceptions"
+                )
+            );
+            assert_eq!(
+                plan.env.get("SDKROOT").map(String::as_str),
+                Some("/sdk/MacOSX.sdk")
+            );
+            assert_eq!(
+                plan.rustc_args,
+                vec![
+                    "-C",
+                    "linker-flavor=ld64.lld",
+                    "-C",
+                    "linker=/work/target/release/xtask",
+                    "-C",
+                    "link-arg=--thinpack-kit-stage=/dist/stage/.build.1-0",
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn windows_gnullvm_plan_inherits_toolchain_flags_and_schedules_packaging() {
+        let target = Target::parse("x86_64-pc-windows-gnullvm").unwrap();
+        let host = windows_host();
+        let plan = KitBuildPlan::for_target(target, Backend::QuickJs, &host).unwrap();
+        let expected_driver = host
+            .repo_root
+            .join("scripts/link-kit")
+            .join("probe-windows-gnullvm.py");
+
+        assert_eq!(plan.rustup_toolchain, "1.99.1-x86_64-pc-windows-gnullvm");
+        assert_eq!(plan.cargo_target_dir, None);
+        assert_eq!(plan.cargo_extra_args, vec!["--bin", "thinpack-rt"]);
+        assert_eq!(plan.capture_driver, expected_driver);
+        assert_eq!(
+            plan.env.get("THINPACK_KIT_CAPTURE").map(String::as_str),
+            Some(expected_driver.to_string_lossy().as_ref())
+        );
+        assert!(!plan.env.contains_key("RUSTFLAGS"));
+        assert!(!plan.env.contains_key("CFLAGS"));
+        assert!(!plan.env.contains_key("CXXFLAGS"));
+        assert_eq!(
+            plan.env.get("RUST_TARGET").map(String::as_str),
+            Some("x86_64-pc-windows-gnullvm")
+        );
+        assert_eq!(
+            plan.env.get("THINPACK_PROBE_RUST_LIB").map(String::as_str),
+            Some(r"C:\rust\lib\rustlib\x86_64-pc-windows-gnullvm\lib")
+        );
+        assert_eq!(
+            plan.env.get("THINPACK_KIT_PYTHON").map(String::as_str),
+            Some("python.exe")
+        );
+        assert_eq!(
+            plan.rustc_args,
+            vec![
+                "-C",
+                "link-arg=C:/llvm-mingw/x86_64-w64-mingw32/lib/libwinpthread.a",
+                "-C",
+                "link-arg=C:/dist/stage/.build.1-0/seed.o",
+                "-C",
+                "linker=C:/work/target/x86_64-pc-windows-gnullvm/release/xtask.exe",
+                "-C",
+                "save-temps",
+            ]
+        );
+        let package = plan.windows_package.expect("Windows package plan");
+        assert_eq!(package.python, "python.exe");
+        assert_eq!(package.channel, "1.99.1");
+        assert_eq!(package.record, host.scratch.join("record"));
+        assert_eq!(package.selection, host.scratch.join("seed.o"));
+        assert_eq!(
+            package.env.get("THINPACK_KIT_BACKEND").map(String::as_str),
+            Some("quickjs")
+        );
+    }
+
+    #[test]
+    fn reads_pinned_toolchain_channel_from_workspace() {
+        let channel = read_toolchain_channel(&crate::repo_root()).unwrap();
+        assert_ne!(channel, "");
+        assert!(
+            channel
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
+        );
+    }
+
+    #[test]
+    fn verifies_kit_checksums_and_rejects_tampering() {
+        let dir = tempfile::tempdir().unwrap();
+        let kit = dir.path();
+        fs::create_dir_all(kit.join("inputs")).unwrap();
+        fs::write(kit.join("inputs/a.o"), b"object bytes").unwrap();
+        fs::write(kit.join("link.args"), b"-pie\n").unwrap();
+
+        let a_hash = build::sha256_file(&kit.join("inputs/a.o")).unwrap();
+        let args_hash = build::sha256_file(&kit.join("link.args")).unwrap();
+        let sums = format!("{a_hash}  inputs/a.o\n{args_hash}  link.args\n");
+        let id = build::format_sha256(&Sha256::digest(sums.as_bytes()));
+        fs::write(kit.join("SHA256SUMS"), &sums).unwrap();
+        fs::write(kit.join("kit.json"), format!("{{\"id\": \"{id}\"}}\n")).unwrap();
+
+        verify_kit_checksums(kit).unwrap();
+
+        // Tampering with a kit file must fail verification.
+        fs::write(kit.join("inputs/a.o"), b"tampered").unwrap();
+        let error = verify_kit_checksums(kit).unwrap_err().to_string();
+        assert!(error.contains("SHA256SUMS mismatch"), "{error}");
+
+        // Restoring the file but mismatching kit.json's id must fail.
+        fs::write(kit.join("inputs/a.o"), b"object bytes").unwrap();
+        fs::write(kit.join("kit.json"), "{\"id\": \"deadbeef\"}\n").unwrap();
+        let error = verify_kit_checksums(kit).unwrap_err().to_string();
+        assert!(error.contains("does not match SHA256SUMS"), "{error}");
+
+        // Path traversal entries in SHA256SUMS must be rejected.
+        fs::write(kit.join("SHA256SUMS"), format!("{a_hash}  ../escape\n")).unwrap();
+        let error = verify_kit_checksums(kit).unwrap_err().to_string();
+        assert!(error.contains("invalid relative path"), "{error}");
+    }
+
+    #[test]
+    fn detects_defined_clock_gettime64_symbol() {
+        let nm = "0000000000000000 T pthread_create\r\n0000000000000040 T clock_gettime64\r\n";
+        assert!(has_defined_symbol(nm, "clock_gettime64"));
+        assert!(!has_defined_symbol(
+            "                 U clock_gettime64\n",
+            "clock_gettime64"
+        ));
+        assert!(!has_defined_symbol(
+            "0000000000000040 T clock_gettime64_extra\n",
+            "clock_gettime64"
+        ));
+    }
+}
+
 /// `install.sh` against a release directory served over `file://`. The stubbed `uname` and
 /// `ldd` put the host's libc to the test instead of whatever built the suite.
 #[cfg(unix)]

@@ -1,18 +1,14 @@
 //! Cargo build locations, subprocess helpers, and fingerprints shared by the xtask commands.
 
 use std::fmt::Write as _;
-#[cfg(test)]
 use std::fs::File;
-#[cfg(test)]
 use std::io::Read as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anyhow::{Context as _, Result, anyhow, bail};
-#[cfg(test)]
 use sha2::{Digest as _, Sha256};
 
-#[cfg(test)]
 const HASH_CHUNK_LEN: usize = 64 * 1024;
 
 /// Cargo's target directory for this workspace. `CARGO_TARGET_DIR` wins because it is
@@ -58,8 +54,7 @@ pub(crate) fn run_output(command: &mut Command, label: &str) -> Result<String> {
     String::from_utf8(output.stdout).with_context(|| format!("{label}: output is not UTF-8"))
 }
 
-#[cfg(test)]
-pub(crate) fn sha256_file(path: &std::path::Path) -> Result<String> {
+pub(crate) fn sha256_file(path: &Path) -> Result<String> {
     let mut file = File::open(path).with_context(|| path.display().to_string())?;
     let mut hasher = Sha256::new();
     let mut buffer = vec![0u8; HASH_CHUNK_LEN];

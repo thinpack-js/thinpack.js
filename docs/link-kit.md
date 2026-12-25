@@ -52,6 +52,14 @@ producing each kit. The full
 install, `run`, `pack`, `warm-cache`, native fixture pack and execution) remains available
 for local and native acceptance runs.
 
+`cargo xtask dist` is the single orchestrator for all target link-kit builds: it reads the
+pinned Rust channel from `rust-toolchain.toml`, configures the target compiler/linker flags,
+routes `rustc -C linker=<xtask>` uniformly through its `THINPACK_KIT_CAPTURE` trampoline to
+the platform capture driver (`scripts/link-kit/{link,native,probe-windows-gnullvm}.py`),
+verifies `link-kit/SHA256SUMS`, and archives the distribution. `scripts/link-kit/dist.sh`
+and `scripts/link-kit/dist-windows.ps1` only bootstrap the Debian 12 glibc 2.36 container
+and Windows LLVM-MinGW toolchain before invoking `cargo xtask dist`.
+
 For the GNU builds, use the Debian 12 builder on the target architecture:
 
 ```sh
@@ -61,8 +69,7 @@ python3 scripts/link-kit/verify-release.py dist/*.tar.gz
 
 On the matching macOS or musl build host, use
 `cargo xtask dist --target <triple> --backend quickjs --out dist`. The musl jobs use the
-checksum-pinned toolchain from Release. Link kit builds read the Rust channel
-from `rust-toolchain.toml`. The macOS kit builder derives dylib interfaces from
+checksum-pinned toolchain from Release. The macOS kit builder derives dylib interfaces from
 the native seed and keeps Apple SDK files out of the archive.
 
 CI and Release use the same producer on Windows x64.

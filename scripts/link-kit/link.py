@@ -13,9 +13,6 @@ from manifest import finish
 from symbols import check_napi_exports, napi_symbols
 from wamr import build as build_wamr
 
-TARGET = os.environ["THINPACK_KIT_TARGET"]
-MUSL = TARGET.endswith("-musl")
-X64 = TARGET.startswith("x86_64-")
 CRT_OBJECTS = {
     "crt1.o", "crt1S.o", "rcrt1.o", "Scrt1.o", "crti.o", "crtn.o",
     "crtbegin.o", "crtbeginS.o", "crtend.o", "crtendS.o",
@@ -32,16 +29,18 @@ SHARED = {
     "util": "libutil.so.1",
 }
 
-FLAGS = [
-    "-m", "elf_x86_64" if X64 else "aarch64linux", "-pie",
-    "--dynamic-linker=" + ("/lib64/ld-linux-x86-64.so.2" if X64 else "/lib/ld-linux-aarch64.so.1"),
-    "--as-needed", "--gc-sections", "--icf=safe", "--eh-frame-hdr", "--strip-all",
-    "-z", "noexecstack", "-z", "relro", "-z", "now", "-z", "pack-relative-relocs",
-    "--lto-O2", "-mllvm", "-enable-merge-functions",
-    # Node-API native addons resolve these entry points from the host executable
-    # when dlopen loads the .node shared library.
-    *[f"--export-dynamic-symbol={symbol}" for symbol in napi_symbols()],
-]
+
+def gnu_flags(x64):
+    return [
+        "-m", "elf_x86_64" if x64 else "aarch64linux", "-pie",
+        "--dynamic-linker=" + ("/lib64/ld-linux-x86-64.so.2" if x64 else "/lib/ld-linux-aarch64.so.1"),
+        "--as-needed", "--gc-sections", "--icf=safe", "--eh-frame-hdr", "--strip-all",
+        "-z", "noexecstack", "-z", "relro", "-z", "now", "-z", "pack-relative-relocs",
+        "--lto-O2", "-mllvm", "-enable-merge-functions",
+        # Node-API native addons resolve these entry points from the host executable
+        # when dlopen loads the .node shared library.
+        *[f"--export-dynamic-symbol={symbol}" for symbol in napi_symbols()],
+    ]
 
 
 def compiler_file(name):
@@ -77,9 +76,9 @@ def rust_inputs(args):
     return inputs, libraries, output
 
 
-def compile_seed(stage):
+def compile_seed(stage, target):
     seed = stage / "seed.o"
-    sp.run([os.environ["THINPACK_KIT_XTASK"], "link-selection", TARGET, seed], check=True)
+    sp.run([os.environ["THINPACK_KIT_XTASK"], "link-selection", target, seed], check=True)
     return seed
 
 
@@ -196,14 +195,14 @@ def strip_eh_frame(path):
     sp.run(["objcopy", "--remove-section=.eh_frame", path], check=True)
 
 
-def collect_native(inputs, stage, kit):
+def collect_native(inputs, stage, kit, x64):
     archive_members = []
     explicit_objects = []
     for index, path in enumerate(inputs):
         if path.suffix == ".o":
             if is_elf(path):
                 name = f"inputs/{path.name}"
-                if X64 and path.name == "symbols.o":
+                if x64 and path.name == "symbols.o":
                     # Replace rustc's synthetic descriptor references with the
                     # per-app selection's relocations at the final link.
                     sp.run(["objcopy", "--wildcard",
@@ -294,9 +293,11 @@ def build_musl(args, stage, kit, seed, modules):
     shutil.copy2(probe, output)
 
 
-def build_gnu(args, stage, kit, seed, modules):
+def build_gnu(args, stage, kit, seed, modules, target):
+    x64 = target.startswith("x86_64-")
+    flags = gnu_flags(x64)
     rust = Path(os.environ["THINPACK_KIT_SYSROOT"])
-    lld = rust / f"lib/rustlib/{TARGET}/bin/rust-lld"
+    lld = rust / f"lib/rustlib/{target}/bin/rust-lld"
     llvm = next((rust / "lib").glob("libLLVM.so.*"))
     inputs, libraries, output = rust_inputs(args)
     for directory in ("inputs", "sysroot"):
@@ -308,7 +309,7 @@ def build_gnu(args, stage, kit, seed, modules):
 
     crt_start = ["Scrt1.o", "crti.o", "crtbeginS.o"]
     crt_end = ["crtendS.o", "crtn.o"]
-    loader = "ld-linux-x86-64.so.2" if X64 else "ld-linux-aarch64.so.1"
+    loader = "ld-linux-x86-64.so.2" if x64 else "ld-linux-aarch64.so.1"
     syslibs = [*libraries, "libc_nonshared.a", loader]
     for name in dict.fromkeys(crt_start + crt_end + syslibs):
         shutil.copyfile(compiler_file(name), kit / "sysroot" / name)
@@ -326,33 +327,38 @@ def build_gnu(args, stage, kit, seed, modules):
         copied.append(name)
     probe = stage / "seed"
     sp.run(
-        [lld, "-flavor", "gnu", *FLAGS, "--save-temps=preopt", "-o", probe,
+        [lld, "-flavor", "gnu", *flags, "--save-temps=preopt", "-o", probe,
          *start, seed, *copied, *dynamic, *end],
         cwd=kit, check=True,
     )
     runtime_bc = "inputs/runtime.bc"
     bitcode = sorted(seed_inputs.glob("*.0.preopt.bc")) + sorted(stage.glob("*.0.preopt.bc"))
     premerge(llvm, bitcode, stage / "runtime.ll", kit / runtime_bc)
-    explicit_objects = collect_native(inputs, stage, kit)
-    link_args = [*FLAGS, *start, *explicit_objects, runtime_bc, "inputs/native.a", *dynamic, *end]
+    explicit_objects = collect_native(inputs, stage, kit, x64)
+    link_args = [*flags, *start, *explicit_objects, runtime_bc, "inputs/native.a", *dynamic, *end]
     (kit / "link.args").write_text("\n".join(link_args) + "\n")
-    build_wamr(kit, TARGET)
+    build_wamr(kit, target)
 
     check_napi_exports(os.environ["THINPACK_KIT_XTASK"], probe)
     finish(kit, modules, probe, "glibc-2.36", "lld", syslibs)
     shutil.copy2(probe, output)
 
 
-def build(args):
+def capture(args):
+    target = os.environ["THINPACK_KIT_TARGET"]
     source = Path(__file__).resolve().parents[2]
     stage = Path(os.environ["THINPACK_KIT_STAGE"])
     modules = tomllib.loads((source / "capabilities.toml").read_text())["modules"]
-    seed = compile_seed(stage)
+    seed = compile_seed(stage, target)
     kit = stage / "kit"
     kit.mkdir()
-    builder = build_musl if MUSL else build_gnu
-    builder(args, stage, kit, seed, modules)
+    if target.endswith("-musl"):
+        build_musl(args, stage, kit, seed, modules)
+    else:
+        build_gnu(args, stage, kit, seed, modules, target)
 
 
 if __name__ == "__main__":
-    build(sys.argv[1:])
+    if len(sys.argv) < 2 or sys.argv[1] != "capture":
+        raise SystemExit("usage: link.py capture <linker-args...>")
+    capture(sys.argv[2:])

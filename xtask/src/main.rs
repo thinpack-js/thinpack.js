@@ -96,7 +96,7 @@ fn main() -> ExitCode {
     }
 }
 
-fn write_selection(triple: &str, output: &Path, names: &[String]) -> Result<()> {
+pub(crate) fn write_selection(triple: &str, output: &Path, names: &[String]) -> Result<()> {
     let target =
         thinpack_link::Target::parse(triple).ok_or_else(|| anyhow!("unknown link kit target"))?;
     let modules = if names.is_empty() {
