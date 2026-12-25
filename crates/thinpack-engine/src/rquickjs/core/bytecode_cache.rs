@@ -327,9 +327,30 @@ pub(super) fn read_cached_bytecode(ctx: &Ctx<'_>, path: &Path) -> Option<qjs::JS
         .and_then(|modified| now.duration_since(modified).ok())
         .is_some_and(|age| age >= MTIME_REFRESH_INTERVAL)
     {
-        let _ = file.set_modified(now);
+        refresh_cached_mtime(&file, path, now);
     }
     Some(value)
+}
+
+#[cfg(not(windows))]
+fn refresh_cached_mtime(file: &std::fs::File, _path: &Path, now: SystemTime) {
+    let _ = file.set_modified(now);
+}
+
+#[cfg(windows)]
+fn refresh_cached_mtime(_file: &std::fs::File, path: &Path, now: SystemTime) {
+    use std::os::windows::fs::OpenOptionsExt as _;
+
+    const FILE_WRITE_ATTRIBUTES: u32 = 0x0100;
+    if let Ok(attr_file) = std::fs::OpenOptions::new()
+        .access_mode(FILE_WRITE_ATTRIBUTES)
+        .open(path)
+        && attr_file
+            .metadata()
+            .is_ok_and(|meta| is_owned_regular_cache_file(&meta))
+    {
+        let _ = attr_file.set_modified(now);
+    }
 }
 
 pub(super) fn write_cached_bytecode(

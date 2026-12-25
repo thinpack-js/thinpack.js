@@ -626,14 +626,14 @@ fn run_passes_custom_conditions_to_host_runtime() {
         command
             .current_dir(root)
             .env("THINPACK_CACHE", root.join("cache"))
-            .arg("run")
-            .arg(entry);
+            .arg("run");
         for module in all_capability_names() {
             command.args(["--with", module]);
         }
         if let Some(conditions) = conditions {
             command.args(["--conditions", conditions]);
         }
+        command.arg(entry);
         run_with_timeout(&mut command)
     };
 
@@ -763,12 +763,11 @@ fn run_conditions_align_with_node_short_flag_imports_fork_and_workers() {
         command
             .current_dir(root)
             .env("THINPACK_CACHE", root.join("cache"))
-            .arg("run")
-            .arg(entry);
+            .arg("run");
         for module in all_capability_names() {
             command.args(["--with", module]);
         }
-        command.args(extra_args);
+        command.args(extra_args).arg(entry);
         if let Some(value) = ambient_conditions {
             command.env("THINPACK_INTERNAL_CONDITIONS", value);
         }

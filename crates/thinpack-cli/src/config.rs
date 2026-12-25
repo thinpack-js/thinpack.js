@@ -219,10 +219,27 @@ fn discovery_directories(
                 push_unique(detected);
             }
         } else if let Some(parent) = abs_entry.parent() {
-            if parent.join("thinpack.json").is_file() {
+            // If the entry is within cwd, check ancestors from `parent` up to
+            // `cwd` (inclusive) first so a local `thinpack.json` at `cwd` wins
+            // over any unrelated `package.json` above `cwd`.
+            if abs_entry.starts_with(cwd) {
+                for ancestor in parent.ancestors() {
+                    if !ancestor.starts_with(cwd) {
+                        break;
+                    }
+                    if ancestor.join("thinpack.json").is_file()
+                        || (ancestor.join("package.json").is_file()
+                            && !thinpack_resolve::is_under_node_modules(ancestor))
+                    {
+                        push_unique(ancestor.to_path_buf());
+                    }
+                }
+                push_unique(cwd.to_path_buf());
+            } else if parent.join("thinpack.json").is_file() {
                 push_unique(parent.to_path_buf());
             }
-            // Nearest package.json directory outside node_modules.
+            // Nearest package.json directory outside node_modules (covers
+            // monorepos and entries located outside cwd).
             for ancestor in parent.ancestors() {
                 if ancestor.join("package.json").is_file()
                     && !thinpack_resolve::is_under_node_modules(ancestor)
@@ -233,11 +250,6 @@ fn discovery_directories(
             }
             if let Ok(detected) = root::project_root(&abs_entry, None) {
                 push_unique(detected);
-            }
-            // If the entry is within cwd (e.g. `thinpack pack src/cli.js` in a
-            // project with `thinpack.json` and no `package.json`), check cwd too.
-            if abs_entry.starts_with(cwd) {
-                push_unique(cwd.to_path_buf());
             }
         }
     } else {
@@ -369,15 +381,30 @@ fn dedup_preserve_order(items: Vec<String>) -> Vec<String> {
 
 /// Resolve an entry point from a package directory (`thinpack pack .` or `thinpack pack <dir>`).
 ///
-/// Resolution order inside `<dir>/package.json`:
-/// 1. `"thinpack".entry` (unless `no_config` is set)
-/// 2. `"bin"` (string, or single-key object; multi-key object fails listing all available bins)
-/// 3. `"main"`
+/// Resolution order:
+/// 1. `<dir>/thinpack.json` `"entry"` (unless `no_config` is set)
+/// 2. `<dir>/package.json` `"thinpack".entry` (unless `no_config` is set)
+/// 3. `<dir>/package.json` `"bin"` (string, or single-key object; multi-key object fails listing all available bins)
+/// 4. `<dir>/package.json` `"main"`
 pub(crate) fn resolve_directory_entry(
     directory: &Path,
     display_entry: &Path,
     no_config: bool,
 ) -> Result<PathBuf> {
+    if !no_config {
+        let thinpack_json = directory.join("thinpack.json");
+        if thinpack_json.is_file() {
+            let loaded = load_thinpack_json(&thinpack_json)?;
+            if let Some(entry_path) = loaded.raw.entry.as_deref() {
+                let raw = entry_path.to_string_lossy();
+                let trimmed = raw.trim();
+                if !trimmed.is_empty() {
+                    return resolve_manifest_entry_file(directory, trimmed, &thinpack_json);
+                }
+            }
+        }
+    }
+
     let manifest_path = directory.join("package.json");
     if !manifest_path.is_file() {
         bail!(
@@ -571,6 +598,52 @@ mod tests {
             resolve_directory_entry(root, Path::new("."), false).unwrap(),
             normalize(&root.join("index.js"))
         );
+
+        // 5. `thinpack.json` `"entry"` takes precedence over `package.json` (including multi-bin and missing `package.json`).
+        write(
+            &root.join("package.json"),
+            r#"{ "bin": { "zebra": "./bin/z.js", "alpha": "./bin/a.js" }, "thinpack": { "entry": "index.js" } }"#,
+        );
+        write(&root.join("thinpack.json"), r#"{ "entry": "src/tp.js" }"#);
+        assert_eq!(
+            resolve_directory_entry(root, Path::new("."), false).unwrap(),
+            normalize(&root.join("src/tp.js"))
+        );
+        // Works even without any `package.json`.
+        fs::remove_file(root.join("package.json")).unwrap();
+        assert_eq!(
+            resolve_directory_entry(root, Path::new("."), false).unwrap(),
+            normalize(&root.join("src/tp.js"))
+        );
+        // With `--no-config`, `thinpack.json` is ignored and missing `package.json` fails.
+        let err = resolve_directory_entry(root, Path::new("."), true)
+            .expect_err("--no-config must skip thinpack.json");
+        assert!(err.to_string().contains("has no package.json"), "{err}");
+    }
+
+    #[test]
+    fn discovery_prefers_cwd_thinpack_json_over_parent_package_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let outer = dir.path();
+        let inner = outer.join("project");
+        write(
+            &outer.join("package.json"),
+            r#"{ "name": "outer", "thinpack": { "entry": "outer.js" } }"#,
+        );
+        write(&inner.join("thinpack.json"), r#"{ "entry": "src/cli.js" }"#);
+        write(&inner.join("src/cli.js"), "console.log('inner');\n");
+
+        let dirs = discovery_directories(Some(&inner.join("src/cli.js")), None, &inner).unwrap();
+        let inner_pos = dirs
+            .iter()
+            .position(|d| *d == normalize(&inner))
+            .expect("inner cwd present");
+        if let Some(outer_pos) = dirs.iter().position(|d| *d == normalize(outer)) {
+            assert!(
+                inner_pos < outer_pos,
+                "cwd thinpack.json dir must precede parent package.json dir: {dirs:?}"
+            );
+        }
     }
 
     #[test]

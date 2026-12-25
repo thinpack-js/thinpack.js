@@ -10,7 +10,7 @@ use rayon::prelude::*;
 use thinpack_analyze::{Analysis, PayloadFile, PayloadSource, virtual_path};
 use thinpack_caps::Module;
 use thinpack_pack::{AssetRecord, Compression, FileRecord, FormatRecord, Manifest};
-use thinpack_resolve::HostFs;
+use thinpack_resolve::{HostFs, normalize};
 
 use crate::link_kit::Selection;
 use crate::options::{AssetInput, CompressionLevel, PackOptions};
@@ -251,6 +251,7 @@ pub(crate) fn check_output(entry: &Path, output: &Path) -> Result<()> {
             }
             Ok(_) => {}
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                check_not_broken_symlink(parent)?;
                 check_existing_ancestors(parent)?;
             }
             Err(error) if error.kind() == io::ErrorKind::NotADirectory => {
@@ -264,21 +265,45 @@ pub(crate) fn check_output(entry: &Path, output: &Path) -> Result<()> {
             }
         }
     }
-    if fs::metadata(output).is_ok_and(|metadata| metadata.is_dir()) {
+    let normalized_entry = normalize(&std::path::absolute(entry)?);
+    let normalized_output = normalize(&std::path::absolute(output)?);
+    if fs::metadata(output).is_ok_and(|metadata| metadata.is_dir())
+        || fs::metadata(&normalized_output).is_ok_and(|metadata| metadata.is_dir())
+    {
         bail!("output {} is a directory", output.display());
     }
     let output_handle = match same_file::Handle::from_path(output) {
-        Ok(handle) => handle,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Ok(handle) => Some(handle),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            match same_file::Handle::from_path(&normalized_output) {
+                Ok(handle) => Some(handle),
+                Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+                Err(err) => {
+                    return Err(err)
+                        .with_context(|| format!("cannot open output {}", output.display()));
+                }
+            }
+        }
         Err(error) => {
             return Err(error).with_context(|| format!("cannot open output {}", output.display()));
         }
     };
-    if same_file::Handle::from_path(entry)? == output_handle {
+    if normalized_output == normalized_entry
+        || output_handle.is_some_and(|handle| {
+            same_file::Handle::from_path(&normalized_entry).is_ok_and(|entry_h| entry_h == handle)
+        })
+    {
         bail!(
             "output {} would overwrite the entry; choose a different -o path",
             output.display()
         );
+    }
+    Ok(())
+}
+
+fn check_not_broken_symlink(path: &Path) -> Result<()> {
+    if fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        bail!("output parent {} is a broken symlink", path.display());
     }
     Ok(())
 }
@@ -293,11 +318,10 @@ fn check_existing_ancestors(parent: &Path) -> Result<()> {
                 bail!("output parent {} is not a directory", ancestor.display());
             }
             Ok(_) => break,
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
-                ) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                check_not_broken_symlink(ancestor)?;
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotADirectory => {}
             Err(error) => {
                 return Err(error).with_context(|| {
                     format!("cannot access output directory {}", ancestor.display())
@@ -741,12 +765,49 @@ mod tests {
             "{nested_err}"
         );
 
-        // Overwriting entry is still rejected.
+        // Overwriting entry is still rejected, even through a non-existent `..` parent.
         let overwrite = check_output(&entry, &entry).expect_err("overwrite entry must fail");
         assert!(
             overwrite.to_string().contains("would overwrite the entry"),
             "{overwrite}"
         );
+        let dotdot_overwrite = check_output(&entry, &root.join("nonexistent/../main.js"))
+            .expect_err("overwrite via nonexistent/.. must fail");
+        assert!(
+            dotdot_overwrite
+                .to_string()
+                .contains("would overwrite the entry"),
+            "{dotdot_overwrite}"
+        );
+
+        // Existing directory reached via non-existent `..` parent is rejected.
+        let existing_dir = root.join("existing-dir");
+        fs::create_dir(&existing_dir).unwrap();
+        let dir_overwrite = check_output(&entry, &root.join("nonexistent/../existing-dir"))
+            .expect_err("existing directory via nonexistent/.. must fail");
+        assert!(
+            dir_overwrite.to_string().contains("is a directory"),
+            "{dir_overwrite}"
+        );
+
+        // Broken symlink parent or ancestor is rejected up front.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            let broken = root.join("broken-link");
+            symlink(root.join("does-not-exist"), &broken).unwrap();
+            let err = check_output(&entry, &broken.join("app"))
+                .expect_err("broken symlink parent must fail");
+            assert!(err.to_string().contains("broken symlink"), "{err}");
+
+            let nested_err = check_output(&entry, &broken.join("sub/app"))
+                .expect_err("broken symlink ancestor must fail");
+            assert!(
+                nested_err.to_string().contains("broken symlink"),
+                "{nested_err}"
+            );
+        }
     }
 
     #[test]

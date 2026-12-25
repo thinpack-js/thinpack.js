@@ -43,6 +43,24 @@ fn pack_auto_creates_missing_output_parent_directories() {
         .expect("read packed artifact")
         .expect("packed payload");
     assert_eq!(pack.manifest.entry, "/__thinpack__/main.js");
+
+    // Non-existent `..` parent pointing back at entry must not overwrite entry.
+    let dotdot = run_pack_raw(
+        Path::new(env!("CARGO_BIN_EXE_thinpack")),
+        root,
+        &entry,
+        &["-o", "nonexistent/../main.js"],
+    );
+    assert!(!dotdot.status.success());
+    assert!(
+        String::from_utf8_lossy(&dotdot.stderr).contains("would overwrite the entry"),
+        "{}",
+        String::from_utf8_lossy(&dotdot.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(&entry).expect("entry preserved"),
+        "console.log('nested-ok');\n"
+    );
 }
 
 #[test]
@@ -240,6 +258,48 @@ fn pack_directory_entry_resolves_bin_main_and_multi_bin_errors() {
         res.status.success(),
         "pack . with main failed:\n{}",
         String::from_utf8_lossy(&res.stderr)
+    );
+
+    // 4. `thinpack.json` `entry` works with `thinpack pack .` even without `package.json` or with multi-bin `package.json`.
+    let tp_only = root.join("tp-only");
+    fs::create_dir_all(tp_only.join("src")).expect("create tp-only src");
+    fake_link_kit(&tp_only.join("link-kit"), env!("CARGO_PKG_VERSION"));
+    fs::write(tp_only.join("thinpack.json"), r#"{ "entry": "src/a.js" }"#)
+        .expect("write thinpack.json");
+    fs::write(tp_only.join("src/a.js"), "console.log('tp-only');\n").expect("write a.js");
+    let tp_out = root.join("out-tp-only");
+    let res = run_pack(
+        &cli,
+        &tp_only,
+        Path::new("."),
+        &["-o", tp_out.to_str().expect("UTF-8")],
+    );
+    assert!(
+        res.status.success(),
+        "pack . with thinpack.json only failed:\n{}",
+        String::from_utf8_lossy(&res.stderr)
+    );
+    let pack = thinpack_pack::read_from_executable(&tp_out)
+        .expect("read tp-only pack")
+        .expect("payload");
+    assert_eq!(pack.manifest.entry, "/__thinpack__/src/a.js");
+
+    // Multi-bin package.json is disambiguated when thinpack.json sets `entry`.
+    fs::write(
+        multi_bin.join("bin/a.js"),
+        "console.log('disambiguated');\n",
+    )
+    .expect("write bin/a.js");
+    fs::write(
+        multi_bin.join("thinpack.json"),
+        r#"{ "entry": "bin/a.js" }"#,
+    )
+    .expect("write multi-bin thinpack.json");
+    let disamb = run_pack_raw(&cli, &multi_bin, Path::new("."), &["--list-capabilities"]);
+    assert!(
+        disamb.status.success(),
+        "pack . with multi-bin + thinpack.json entry failed:\n{}",
+        String::from_utf8_lossy(&disamb.stderr)
     );
 }
 
@@ -520,9 +580,9 @@ fn run_falls_back_to_sibling_dev_runtime_without_link_kit() {
         .env("THINPACK_TEST_RUNTIME_LOG", &log)
         .args([
             "run",
-            "main.js",
             "--allow-missing",
             "unused-pkg",
+            "main.js",
             "--",
             "arg1",
         ]);
@@ -537,6 +597,25 @@ fn run_falls_back_to_sibling_dev_runtime_without_link_kit() {
             .expect("read sibling log")
             .contains("arg1")
     );
+
+    // Flags matching thinpack options after `<entry>` forward directly to the script!
+    let flags_log = no_kit_root.join("script-flags.log");
+    let mut cmd = Command::new(&no_kit_cli);
+    cmd.current_dir(no_kit_root)
+        .env("THINPACK_CACHE", no_kit_root.join("cache"))
+        .env("THINPACK_TEST_RUNTIME_LOG", &flags_log)
+        .args([
+            "run", "main.js", "--help", "--config", "app.yml", "--strict",
+        ]);
+    let forwarded = run_with_timeout(&mut cmd);
+    assert!(
+        forwarded.status.success(),
+        "run forwarding script flags matching thinpack flags failed:\n{}",
+        String::from_utf8_lossy(&forwarded.stderr)
+    );
+    let logged = fs::read_to_string(&flags_log).expect("read script flags log");
+    let lines: Vec<&str> = logged.lines().collect();
+    assert_eq!(&lines[1..], ["--help", "--config", "app.yml", "--strict"]);
 }
 
 #[test]

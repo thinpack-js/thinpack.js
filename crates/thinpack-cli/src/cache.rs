@@ -161,8 +161,12 @@ fn measure_bytecode_bucket(path: &Path) -> BucketStats {
     let mut items = 0usize;
     let mut bytes = 0u64;
     if is_real_dir(path) {
-        for entry in WalkDir::new(path).follow_links(false).into_iter().flatten() {
-            if entry.file_type().is_file() {
+        for entry in walk_real_entries(path) {
+            if entry
+                .path()
+                .symlink_metadata()
+                .is_ok_and(|meta| is_real_file(&meta))
+            {
                 let len = entry.metadata().map_or(0, |meta| meta.len());
                 bytes = bytes.saturating_add(len);
                 if entry.path().extension() == Some(OsStr::new("qbc")) {
@@ -209,8 +213,12 @@ fn measure_flat_bucket(name: &'static str, path: &Path) -> BucketStats {
     let mut items = 0usize;
     let mut bytes = 0u64;
     if is_real_dir(path) {
-        for entry in WalkDir::new(path).follow_links(false).into_iter().flatten() {
-            if entry.file_type().is_file() {
+        for entry in walk_real_entries(path) {
+            if entry
+                .path()
+                .symlink_metadata()
+                .is_ok_and(|meta| is_real_file(&meta))
+            {
                 items += 1;
                 bytes = bytes.saturating_add(entry.metadata().map_or(0, |meta| meta.len()));
             }
@@ -229,16 +237,67 @@ fn directory_bytes(path: &Path) -> u64 {
         return 0;
     }
     let mut total = 0u64;
-    for entry in WalkDir::new(path).follow_links(false).into_iter().flatten() {
-        if entry.file_type().is_file() {
+    for entry in walk_real_entries(path) {
+        if entry
+            .path()
+            .symlink_metadata()
+            .is_ok_and(|meta| is_real_file(&meta))
+        {
             total = total.saturating_add(entry.metadata().map_or(0, |meta| meta.len()));
         }
     }
     total
 }
 
+fn walk_real_entries(path: &Path) -> impl Iterator<Item = walkdir::DirEntry> {
+    WalkDir::new(path)
+        .follow_links(false)
+        .into_iter()
+        .filter_entry(|entry| {
+            entry.depth() == 0
+                || entry
+                    .path()
+                    .symlink_metadata()
+                    .is_ok_and(|meta| !is_symlink_or_reparse_point(&meta))
+        })
+        .flatten()
+}
+
+fn is_symlink_or_reparse_point(metadata: &fs::Metadata) -> bool {
+    if metadata.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return true;
+        }
+    }
+    false
+}
+
 fn is_real_dir(path: &Path) -> bool {
-    fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_dir())
+    fs::symlink_metadata(path)
+        .is_ok_and(|meta| !is_symlink_or_reparse_point(&meta) && meta.file_type().is_dir())
+}
+
+fn is_real_file(metadata: &fs::Metadata) -> bool {
+    !is_symlink_or_reparse_point(metadata) && metadata.file_type().is_file()
+}
+
+fn current_exe_canonical() -> Option<PathBuf> {
+    std::env::current_exe()
+        .ok()
+        .and_then(|path| path.canonicalize().ok())
+}
+
+fn contains_active_exe(dir: &Path, current_exe: Option<&Path>) -> bool {
+    current_exe.is_some_and(|exe| {
+        dir.canonicalize()
+            .is_ok_and(|canonical_dir| exe.starts_with(&canonical_dir))
+    })
 }
 
 #[derive(Debug, Deserialize)]
@@ -252,7 +311,7 @@ fn is_stale_template_dir(dir: &Path) -> bool {
     let Ok(meta_stat) = fs::symlink_metadata(&meta_path) else {
         return false;
     };
-    if !meta_stat.file_type().is_file() {
+    if !is_real_file(&meta_stat) {
         return false;
     }
     let Ok(bytes) = fs::read(&meta_path) else {
@@ -274,6 +333,7 @@ pub(crate) fn prune_cache(
     max_bytecode_bytes: u64,
 ) -> Result<PruneReport> {
     let mut report = PruneReport::default();
+    let current_exe = current_exe_canonical();
 
     // 1. Prune stale runtime templates in `<cache>/link-kits/<kit_id>/<cap_hash>/`.
     let link_kits = root.join("link-kits");
@@ -283,7 +343,7 @@ pub(crate) fn prune_cache(
         {
             let kit_entry = kit_entry?;
             let kit_path = kit_entry.path();
-            if !is_real_dir(&kit_path) {
+            if !is_real_dir(&kit_path) || contains_active_exe(&kit_path, current_exe.as_deref()) {
                 continue;
             }
             let kit_id = kit_entry.file_name().to_string_lossy().into_owned();
@@ -302,7 +362,9 @@ pub(crate) fn prune_cache(
             {
                 let hash_entry = hash_entry?;
                 let hash_path = hash_entry.path();
-                if !is_real_dir(&hash_path) {
+                if !is_real_dir(&hash_path)
+                    || contains_active_exe(&hash_path, current_exe.as_deref())
+                {
                     remaining += 1;
                     continue;
                 }
@@ -328,7 +390,9 @@ pub(crate) fn prune_cache(
         {
             let version_entry = version_entry?;
             let version_path = version_entry.path();
-            if !is_real_dir(&version_path) {
+            if !is_real_dir(&version_path)
+                || contains_active_exe(&version_path, current_exe.as_deref())
+            {
                 continue;
             }
             let version_name = version_entry.file_name().to_string_lossy().into_owned();
@@ -376,7 +440,7 @@ fn prune_bytecode_dir(directory: &Path, max_bytes: u64) -> Result<(usize, u64)> 
         let Ok(meta) = fs::symlink_metadata(&path) else {
             continue;
         };
-        if !meta.file_type().is_file() {
+        if !is_real_file(&meta) {
             continue;
         }
         let name = entry.file_name();
@@ -431,9 +495,7 @@ fn prune_bytecode_dir(directory: &Path, max_bytes: u64) -> Result<(usize, u64)> 
 pub(crate) fn clean_cache(root: &Path, args: &CacheCleanArgs) -> Result<CleanReport> {
     let clean_all = args.all || (!args.templates && !args.bytecode && !args.wasm);
     let mut report = CleanReport::default();
-    let current_exe = std::env::current_exe()
-        .ok()
-        .and_then(|path| path.canonicalize().ok());
+    let current_exe = current_exe_canonical();
 
     let targets: &[(&'static str, &str, bool)] = &[
         ("templates", "link-kits", clean_all || args.templates),
@@ -455,7 +517,7 @@ pub(crate) fn clean_cache(root: &Path, args: &CacheCleanArgs) -> Result<CleanRep
                 return Err(error).with_context(|| format!("cannot access {}", bucket.display()));
             }
         };
-        if meta.file_type().is_symlink() {
+        if is_symlink_or_reparse_point(&meta) {
             bail!(
                 "refusing to remove symlinked cache path {}",
                 bucket.display()
@@ -467,10 +529,7 @@ pub(crate) fn clean_cache(root: &Path, args: &CacheCleanArgs) -> Result<CleanRep
                 bucket.display()
             );
         }
-        if let Some(exe) = current_exe.as_deref()
-            && let Ok(canonical_bucket) = bucket.canonicalize()
-            && exe.starts_with(&canonical_bucket)
-        {
+        if contains_active_exe(&bucket, current_exe.as_deref()) {
             eprintln!(
                 "thinpack: skipping active {label} cache directory {} (current executable lives here)",
                 bucket.display()
@@ -488,7 +547,7 @@ pub(crate) fn clean_cache(root: &Path, args: &CacheCleanArgs) -> Result<CleanRep
 fn remove_real_dir_all(dir: &Path) -> Result<u64> {
     let meta =
         fs::symlink_metadata(dir).with_context(|| format!("cannot inspect {}", dir.display()))?;
-    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+    if is_symlink_or_reparse_point(&meta) || !meta.file_type().is_dir() {
         bail!("refusing to remove non-directory {}", dir.display());
     }
     let bytes = directory_bytes(dir);

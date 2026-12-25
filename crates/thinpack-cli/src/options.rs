@@ -87,10 +87,6 @@ pub(crate) struct CacheCleanArgs {
 
 #[derive(Debug, Args)]
 pub(crate) struct CommonArgs {
-    /// Entry JavaScript/TypeScript module or package directory (defaults to config `entry`).
-    #[arg(value_name = "entry.js")]
-    pub entry: Option<PathBuf>,
-
     /// Additional capability modules to include (comma-delimited, repeatable).
     #[arg(long, value_name = "module[,module...]", value_parser = parse_module_list)]
     pub with: Vec<ModuleList>,
@@ -143,6 +139,10 @@ pub(crate) struct CommonArgs {
                        directory's matching files; other computed paths need `--include`."
 )]
 pub(crate) struct PackArgs {
+    /// Entry JavaScript/TypeScript module or package directory (defaults to config `entry`).
+    #[arg(value_name = "entry.js")]
+    pub entry: Option<PathBuf>,
+
     #[command(flatten)]
     pub common: CommonArgs,
 
@@ -188,13 +188,9 @@ pub(crate) struct RunArgs {
     #[arg(long)]
     pub exact_capabilities: bool,
 
-    /// Arguments forwarded to the executed script.
-    #[arg(
-        trailing_var_arg = true,
-        allow_hyphen_values = true,
-        value_name = "args"
-    )]
-    pub rest: Vec<String>,
+    /// Entry JavaScript/TypeScript module followed by arguments forwarded to the script.
+    #[arg(trailing_var_arg = true, value_name = "entry.js [args...]")]
+    pub command: Vec<String>,
 }
 
 #[derive(Debug, Args)]
@@ -264,12 +260,12 @@ pub(crate) struct AssetInput {
 pub(crate) struct ModuleList(Vec<String>);
 
 impl CommonArgs {
-    fn into_options(self) -> CommonOptions {
+    fn into_options(self, entry: Option<PathBuf>) -> CommonOptions {
         let mut conditions = flatten_lists(self.conditions);
         conditions.sort_unstable();
         conditions.dedup();
         CommonOptions {
-            entry: self.entry,
+            entry,
             with: flatten_lists(self.with),
             without: flatten_lists(self.without),
             allow_missing: flatten_lists(self.allow_missing),
@@ -287,7 +283,7 @@ impl PackArgs {
     pub(crate) fn into_options(self) -> PackOptions {
         let bytecode_cache = !self.no_bytecode_cache;
         PackOptions {
-            common: self.common.into_options(),
+            common: self.common.into_options(self.entry),
             output: self.output,
             assets: self.assets,
             compression: self.compression,
@@ -303,10 +299,16 @@ impl PackArgs {
 
 impl RunArgs {
     pub(crate) fn into_options(self) -> RunOptions {
+        let mut iter = self.command.into_iter();
+        let entry = iter.next().map(PathBuf::from);
+        let mut rest: Vec<String> = iter.collect();
+        if rest.first().is_some_and(|arg| arg == "--") {
+            rest.remove(0);
+        }
         RunOptions {
-            common: self.common.into_options(),
+            common: self.common.into_options(entry),
             exact_capabilities: self.exact_capabilities,
-            rest: self.rest,
+            rest,
         }
     }
 }
@@ -510,8 +512,8 @@ mod tests {
 
     #[test]
     fn run_forwards_trailing_args_with_or_without_double_dash() {
-        // Explicit `--` continues to work, including thinpack flags after entry before `--`.
-        let cli = parse(&["run", "app.js", "--strict", "--", "--flag", "value"]).expect("parse");
+        // Thinpack flags go before `<entry>`; explicit `--` right after `<entry>` is stripped.
+        let cli = parse(&["run", "--strict", "app.js", "--", "--flag", "value"]).expect("parse");
         let Command::Run(args) = cli.command else {
             panic!("expected run subcommand");
         };
@@ -521,7 +523,7 @@ mod tests {
         assert_eq!(options.rest, vec!["--flag", "value"]);
 
         // Trailing positional + hyphen script arguments work without `--`,
-        // including script flags that share names with thinpack flags once trailing args start.
+        // including flags that share names with thinpack flags.
         let cli = parse(&["run", "app.js", "foo", "--bar", "--strict", "--baz=1"])
             .expect("parse trailing");
         let Command::Run(args) = cli.command else {
@@ -532,21 +534,39 @@ mod tests {
         assert!(!options.common.strict);
         assert_eq!(options.rest, vec!["foo", "--bar", "--strict", "--baz=1"]);
 
-        // Script-specific unknown flags immediately after `<entry>` forward without `--`.
-        let cli = parse(&["run", "app.js", "--port", "3000"]).expect("parse script flag");
+        // EVERY flag after `<entry>` — including `--help`, `--strict`, `--root`, `--config`,
+        // `-C`, and `--allow-missing` — forwards verbatim to the script.
+        let cli = parse(&[
+            "run", "app.js", "--help", "--config", "foo.yml", "--root", "/tmp", "--strict", "-C",
+            "/dir",
+        ])
+        .expect("parse script flags matching thinpack flags");
         let Command::Run(args) = cli.command else {
             panic!("expected run subcommand");
         };
         let options = args.into_options();
         assert_eq!(options.common.entry, Some(PathBuf::from("app.js")));
-        assert_eq!(options.rest, vec!["--port", "3000"]);
+        assert!(!options.common.strict);
+        assert_eq!(options.common.config, None);
+        assert_eq!(options.common.root, None);
+        assert_eq!(options.common.conditions, Vec::<String>::new());
+        assert_eq!(
+            options.rest,
+            vec![
+                "--help", "--config", "foo.yml", "--root", "/tmp", "--strict", "-C", "/dir"
+            ]
+        );
 
-        // Thinpack flags before entry + trailing args without `--`.
+        // Thinpack flags before `<entry>` + trailing args without `--`.
         let cli = parse(&[
             "run",
             "--allow-missing",
             "optional-dep",
             "--exact-capabilities",
+            "--with",
+            "fs",
+            "--conditions",
+            "custom",
             "app.js",
             "serve",
             "--port",
@@ -559,19 +579,16 @@ mod tests {
         let options = args.into_options();
         assert_eq!(options.common.entry, Some(PathBuf::from("app.js")));
         assert_eq!(options.common.allow_missing, vec!["optional-dep"]);
+        assert_eq!(options.common.with, vec!["fs"]);
+        assert_eq!(options.common.conditions, vec!["custom"]);
         assert!(options.exact_capabilities);
         assert_eq!(options.rest, vec!["serve", "--port", "8080"]);
 
-        // Thinpack flags after entry remain parsed as thinpack flags.
-        let cli = parse(&["run", "app.js", "--with", "fs", "--conditions", "custom"])
-            .expect("parse run flags after entry");
-        let Command::Run(args) = cli.command else {
-            panic!("expected run subcommand");
-        };
-        let options = args.into_options();
-        assert_eq!(options.common.with, vec!["fs"]);
-        assert_eq!(options.common.conditions, vec!["custom"]);
-        assert_eq!(options.rest, Vec::<String>::new());
+        // `thinpack run --help` before `<entry>` still displays thinpack help.
+        assert_eq!(
+            parse(&["run", "--help"]).expect_err("run help").kind(),
+            ErrorKind::DisplayHelp
+        );
     }
 
     #[test]

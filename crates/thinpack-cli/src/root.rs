@@ -53,14 +53,18 @@ fn detected_root(entry: &Path) -> Result<PathBuf> {
     let mut node_modules_root = None;
     let mut package_root = None;
     for ancestor in directory.ancestors() {
-        if ancestor.join("package.json").is_file() {
+        let has_package_json = ancestor.join("package.json").is_file();
+        let has_thinpack_json = ancestor.join("thinpack.json").is_file();
+        if has_package_json || has_thinpack_json {
             if !thinpack_resolve::is_under_node_modules(ancestor) {
                 package_root = Some(ancestor.to_path_buf());
                 break;
             }
-            // Keep the nearest package manifest under node_modules as a fallback
-            // for packing an installed package bin without an outer project manifest.
-            node_modules_root.get_or_insert_with(|| ancestor.to_path_buf());
+            if has_package_json {
+                // Keep the nearest package manifest under node_modules as a fallback
+                // for packing an installed package bin without an outer project manifest.
+                node_modules_root.get_or_insert_with(|| ancestor.to_path_buf());
+            }
         }
     }
     let Some(package_root) = package_root else {

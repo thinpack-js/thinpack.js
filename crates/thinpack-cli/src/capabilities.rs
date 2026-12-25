@@ -261,21 +261,42 @@ fn has_glob_metachar(text: &str) -> bool {
 
 fn expand_includes(root: &Path, includes: &[PathBuf]) -> Result<Vec<PathBuf>> {
     let root = normalize(root);
+    let canonical_root = std::fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
     let mut files = Vec::new();
     for include in includes {
-        let joined = if include.is_absolute() {
-            include.clone()
+        // Isolate the root-relative portion before inspecting glob metacharacters so
+        // directory names in `root` containing `[` or `{` (e.g. `/tmp/proj[1]`)
+        // are never misinterpreted as glob syntax.
+        let (rel_to_root, joined) = if include.is_absolute() {
+            (
+                include.strip_prefix(&root).ok().map(Path::to_path_buf),
+                include.clone(),
+            )
         } else {
-            root.join(include)
+            (Some(include.clone()), root.join(include))
         };
-        let is_glob = has_glob_metachar(&include.to_string_lossy());
+        let glob_probe = rel_to_root.as_deref().unwrap_or(include.as_path());
+        let is_glob = has_glob_metachar(&glob_probe.to_string_lossy());
         if is_glob {
             // If a literal file/directory with characters like `[id]` exists
-            // inside the project root, treat it as an exact path first.
+            // inside the project root (without escaping via symlink), treat it
+            // as an exact path first.
             let literal = normalize(&joined);
             if literal.starts_with(&root)
                 && let Ok(metadata) = std::fs::metadata(&literal)
             {
+                let canonical = std::fs::canonicalize(&literal).with_context(|| {
+                    format!("cannot resolve --include path {}", literal.display())
+                })?;
+                if !canonical.starts_with(&canonical_root) {
+                    bail!(
+                        "--include {} resolves to {}, outside the project root {}; \
+                         copy the file into the project or pack it as a `node:sea` asset with `--asset <key>=<path>`",
+                        include.display(),
+                        canonical.display(),
+                        root.display()
+                    );
+                }
                 if metadata.is_dir() {
                     collect_files(&literal, true, &mut files)?;
                 } else {
@@ -283,7 +304,14 @@ fn expand_includes(root: &Path, includes: &[PathBuf]) -> Result<Vec<PathBuf>> {
                 }
                 continue;
             }
-            expand_include_glob(&root, include, &joined, &mut files)?;
+            expand_include_glob(
+                &root,
+                &canonical_root,
+                include,
+                rel_to_root.as_deref(),
+                &joined,
+                &mut files,
+            )?;
             continue;
         }
         let path = normalize(&joined);
@@ -316,17 +344,18 @@ fn expand_includes(root: &Path, includes: &[PathBuf]) -> Result<Vec<PathBuf>> {
     Ok(files)
 }
 
-fn expand_include_glob(
+fn split_include_glob(
     root: &Path,
     include: &Path,
+    rel_to_root: Option<&Path>,
     joined: &Path,
-    files: &mut Vec<PathBuf>,
-) -> Result<()> {
-    let mut prefix = PathBuf::new();
+) -> Result<(PathBuf, Vec<String>)> {
+    let (mut prefix, iter_source) =
+        rel_to_root.map_or_else(|| (PathBuf::new(), joined), |rel| (root.to_path_buf(), rel));
     let mut glob_parts: Vec<String> = Vec::new();
     let mut seen_glob = false;
 
-    for component in joined.components() {
+    for component in iter_source.components() {
         if seen_glob {
             match component {
                 Component::ParentDir => {
@@ -361,7 +390,18 @@ fn expand_include_glob(
             root.display()
         );
     }
+    Ok((prefix, glob_parts))
+}
 
+fn expand_include_glob(
+    root: &Path,
+    canonical_root: &Path,
+    include: &Path,
+    rel_to_root: Option<&Path>,
+    joined: &Path,
+    files: &mut Vec<PathBuf>,
+) -> Result<()> {
+    let (prefix, glob_parts) = split_include_glob(root, include, rel_to_root, joined)?;
     let rel_pattern = glob_parts.join("/");
     let matcher = GlobBuilder::new(&rel_pattern)
         .literal_separator(true)
@@ -373,6 +413,18 @@ fn expand_include_glob(
         bail!(
             "--include pattern `{}` matched no files under project root {}",
             include.display(),
+            root.display()
+        );
+    }
+
+    let canonical_prefix = std::fs::canonicalize(&prefix)
+        .with_context(|| format!("cannot resolve --include directory {}", prefix.display()))?;
+    if !canonical_prefix.starts_with(canonical_root) {
+        bail!(
+            "--include {} resolves to {}, outside the project root {}; \
+             copy the file into the project or pack it as a `node:sea` asset with `--asset <key>=<path>`",
+            include.display(),
+            canonical_prefix.display(),
             root.display()
         );
     }
@@ -392,13 +444,27 @@ fn expand_include_glob(
         if entry.depth() == 0 {
             return true;
         }
+        if entry.path_is_symlink() {
+            // Skip broken symlinks and refuse symlinks escaping the project root
+            // before WalkDir can descend into them.
+            let Ok(target) = std::fs::canonicalize(entry.path()) else {
+                return false;
+            };
+            if !target.starts_with(canonical_root) {
+                return false;
+            }
+        }
         if !entry.file_type().is_dir() {
             return true;
         }
         let name = entry.file_name();
         name != ".git" && (allow_node_modules || name != "node_modules")
     }) {
-        let entry = entry.map_err(io::Error::from)?;
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) if is_dangling_symlink_walk_error(&error) => continue,
+            Err(error) => return Err(io::Error::from(error).into()),
+        };
         if !entry.file_type().is_file() {
             continue;
         }
@@ -412,7 +478,10 @@ fn expand_include_glob(
             .join("/");
         if matcher.is_match(&relative_str) {
             let normalized = normalize(entry.path());
-            if normalized.starts_with(root) {
+            let Ok(canonical) = std::fs::canonicalize(&normalized) else {
+                continue;
+            };
+            if normalized.starts_with(root) && canonical.starts_with(canonical_root) {
                 files.push(normalized);
                 match_count += 1;
             }
@@ -427,6 +496,17 @@ fn expand_include_glob(
         );
     }
     Ok(())
+}
+
+fn is_dangling_symlink_walk_error(error: &walkdir::Error) -> bool {
+    error.path().is_some_and(|path| {
+        std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink())
+    }) && error.io_error().is_some_and(|io_err| {
+        matches!(
+            io_err.kind(),
+            io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+        )
+    })
 }
 
 /// Collect every regular file under `directory`. An `--include` follows links; an
@@ -900,6 +980,76 @@ mod tests {
         assert!(
             escape_after.to_string().contains("cannot use `..`"),
             "{escape_after}"
+        );
+    }
+
+    #[test]
+    fn expand_includes_works_when_project_root_contains_glob_metachars() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("proj[1]");
+        fs::create_dir_all(root.join("assets")).unwrap();
+        fs::write(root.join("assets/a.json"), "{}").unwrap();
+        fs::write(root.join("assets/b.txt"), "hi").unwrap();
+
+        let rel_matches = expand_includes(&root, &[PathBuf::from("assets/*.json")]).unwrap();
+        assert_eq!(rel_matches, vec![normalize(&root.join("assets/a.json"))]);
+
+        // Also handles absolute paths under `root` (as produced by `config.rs`).
+        let abs_matches = expand_includes(&root, &[root.join("assets/*.json")]).unwrap();
+        assert_eq!(abs_matches, vec![normalize(&root.join("assets/a.json"))]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn expand_includes_glob_blocks_symlink_escapes_and_skips_broken_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let directory = tempfile::tempdir().unwrap();
+        let outside = directory.path().join("outside");
+        let root = directory.path().join("project");
+        fs::create_dir_all(&outside).unwrap();
+        fs::create_dir_all(root.join("assets")).unwrap();
+        fs::write(outside.join("secret.json"), r#"{"secret":true}"#).unwrap();
+        fs::write(root.join("assets/ok.json"), r#"{"ok":true}"#).unwrap();
+
+        // Symlinked file & dir escaping root + unrelated broken symlink.
+        symlink(outside.join("secret.json"), root.join("assets/leak.json")).unwrap();
+        symlink(&outside, root.join("assets/escape-dir")).unwrap();
+        symlink(
+            root.join("assets/does-not-exist"),
+            root.join("assets/broken-link"),
+        )
+        .unwrap();
+        // In-root symlink stays allowed.
+        symlink(root.join("assets/ok.json"), root.join("assets/alias.json")).unwrap();
+
+        let matched = expand_includes(&root, &[PathBuf::from("assets/**/*.json")]).unwrap();
+        assert!(matched.contains(&normalize(&root.join("assets/ok.json"))));
+        assert!(matched.contains(&normalize(&root.join("assets/alias.json"))));
+        assert!(
+            !matched.iter().any(|p| p.to_string_lossy().contains("leak")
+                || p.to_string_lossy().contains("escape-dir")
+                || p.to_string_lossy().contains("secret")),
+            "escaped symlink was included: {matched:?}"
+        );
+
+        // Escaping prefix symlink itself is rejected.
+        symlink(&outside, root.join("linked-out")).unwrap();
+        let err = expand_includes(&root, &[PathBuf::from("linked-out/*.json")])
+            .expect_err("symlinked prefix outside root must fail");
+        assert!(
+            err.to_string().contains("outside the project root"),
+            "{err}"
+        );
+
+        // Escaping literal `[id]` symlink is also rejected.
+        fs::create_dir_all(root.join("pages")).unwrap();
+        symlink(outside.join("secret.json"), root.join("pages/[id].json")).unwrap();
+        let err = expand_includes(&root, &[PathBuf::from("pages/[id].json")])
+            .expect_err("symlinked literal bracket file outside root must fail");
+        assert!(
+            err.to_string().contains("outside the project root"),
+            "{err}"
         );
     }
 
