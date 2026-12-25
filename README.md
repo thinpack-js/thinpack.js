@@ -53,6 +53,8 @@ npx thinpack pack hello.js -o hello
 ./hello
 ```
 
+The first run downloads the release archive (~105 MiB on Linux x64) and caches the CLI, linker, and link kit (~330 MiB); only the packed executable is distributed.
+
 Or install globally:
 
 ```sh
@@ -86,7 +88,7 @@ printf '%s\n' 'console.log("Hello from Thinpack!")' > hello.js
 **Pack an npm CLI directly:**
 
 ```sh
-thinpack pack node_modules/js-yaml/bin/js-yaml.js -o js-yaml
+thinpack pack node_modules/js-yaml/bin/js-yaml.mjs -o js-yaml
 ```
 
 **Cross-pack for 7 targets from one machine** (`linux-{x64,arm64}` GNU & static musl, `darwin-{arm64,x64}`, `windows-x64`):
@@ -95,13 +97,15 @@ thinpack pack node_modules/js-yaml/bin/js-yaml.js -o js-yaml
 thinpack pack app.js --target aarch64-apple-darwin --link-kit /path/to/link-kit -o app-macos
 ```
 
+Extract the target platform's [release archive](https://github.com/thinpack-js/thinpack.js/releases/latest) and pass its `link-kit` directory to `--link-kit` (see [docs/link-kit.md](docs/link-kit.md)).
+
 **Release all platforms on every tag with GitHub Actions:**
 
 ```yaml
-- uses: thinpack-js/thinpack.js@12c5434a2d4d46cbc2e6fab5e1e4f646a6a79d31 # v0.8.8
+- uses: thinpack-js/thinpack.js@8db01383212d21b031ff94bf33462b4e3adb4c83 # v0.8.10
   id: pack
   with:
-    version: v0.8.8
+    version: v0.8.10
     entry: src/cli.js
     name: my-cli
 ```

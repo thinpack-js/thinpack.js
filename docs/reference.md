@@ -17,10 +17,16 @@ QuickJS when the GNU archive requires a newer glibc.
 
 ## Build from source
 
-Building a distribution requires Rust 1.99.1 (pinned by `rust-toolchain.toml`), a C
-toolchain and CMake. The release scripts build the CLI and its link kit together.
-Use the instructions for your platform, then run the CLI in the staging directory
-under `dist/`. [Build and verify a release archive](link-kit.md#build-and-verify-the-release-archive)
+Building from source requires:
+
+- `rustup` (or a Rust/Cargo toolchain matching the pinned `1.99.1` channel in `rust-toolchain.toml`; older system Cargo versions fail)
+- A C and C++20 compiler (C++20 is needed by `thinpack-cjs-lexer`)
+- `libclang` (needed by `rquickjs` bindgen)
+- CMake
+
+The release scripts build the CLI and its link kit together. Use the instructions for
+your platform, then run the CLI in the staging directory under `dist/`.
+[Build and verify a release archive](link-kit.md#build-and-verify-the-release-archive)
 
 ## Commands
 

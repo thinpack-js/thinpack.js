@@ -53,6 +53,8 @@ npx thinpack pack hello.js -o hello
 ./hello
 ```
 
+首次运行会下载对应平台的发布包（Linux x64 约 105 MiB）并在本地缓存 CLI、链接器与链接套件（约 330 MiB）；对外分发只需打包产出的单个可执行文件。
+
 或全局安装：
 
 ```sh
@@ -86,7 +88,7 @@ printf '%s\n' 'console.log("Hello from Thinpack!")' > hello.js
 **直接打包已安装的 npm CLI：**
 
 ```sh
-thinpack pack node_modules/js-yaml/bin/js-yaml.js -o js-yaml
+thinpack pack node_modules/js-yaml/bin/js-yaml.mjs -o js-yaml
 ```
 
 **一台主机交叉打包 7 个目标平台**（Linux `x64`/`arm64` GNU 与静态 musl、macOS `arm64`/`x64`、Windows `x64`）：
@@ -95,13 +97,15 @@ thinpack pack node_modules/js-yaml/bin/js-yaml.js -o js-yaml
 thinpack pack app.js --target aarch64-apple-darwin --link-kit /path/to/link-kit -o app-macos
 ```
 
+下载并解压目标平台的[发布压缩包](https://github.com/thinpack-js/thinpack.js/releases/latest)，将其中的 `link-kit` 目录传给 `--link-kit`（详见 [docs/link-kit.md](docs/link-kit.md)）。
+
 **用 GitHub Actions 在打 tag 时自动发布全平台二进制：**
 
 ```yaml
-- uses: thinpack-js/thinpack.js@12c5434a2d4d46cbc2e6fab5e1e4f646a6a79d31 # v0.8.8
+- uses: thinpack-js/thinpack.js@8db01383212d21b031ff94bf33462b4e3adb4c83 # v0.8.10
   id: pack
   with:
-    version: v0.8.8
+    version: v0.8.10
     entry: src/cli.js
     name: my-cli
 ```
