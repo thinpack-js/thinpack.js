@@ -8,36 +8,81 @@ const http = require("node:http");
 const https = require("node:https");
 const os = require("node:os");
 const path = require("node:path");
+const { Transform } = require("node:stream");
+const { pipeline } = require("node:stream/promises");
 
 const pkg = require("../package.json");
 const REPOSITORY = "thinpack-js/thinpack.js";
-const VERSION = process.env.THINPACK_VERSION || pkg.version;
-const TAG = VERSION.startsWith("v") ? VERSION : `v${VERSION}`;
-const BARE_VERSION = TAG.slice(1);
-const BASE_URL =
-  process.env.THINPACK_BASE_URL ||
-  `https://github.com/${REPOSITORY}/releases/download/${TAG}`;
+const DEFAULT_GNU_MIN_GLIBC = "2.36";
+const DEFAULT_TIMEOUT_MS = 30_000;
+const DEFAULT_MAX_RETRIES = 3;
+const DEFAULT_RETRY_BASE_DELAY_MS = 500;
+const MAX_REDIRECTS = 5;
+const MAX_TEXT_BYTES = 10 * 1024 * 1024;
+
+const RETRYABLE_HTTP_STATUSES = new Set([408, 429]);
+const RETRYABLE_ERROR_CODES = new Set([
+  "ECONNRESET",
+  "ECONNREFUSED",
+  "ETIMEDOUT",
+  "EPIPE",
+  "EAI_AGAIN",
+  "ENOTFOUND",
+  "ENETUNREACH",
+  "EHOSTUNREACH",
+  "ECONNABORTED",
+  "UND_ERR_SOCKET",
+  "ERR_STREAM_PREMATURE_CLOSE",
+]);
+const RETRYABLE_CURL_EXIT_CODES = new Set([6, 7, 18, 28, 35, 52, 55, 56, 92]);
+const CONCURRENT_RENAME_ERROR_CODES = new Set(["EEXIST", "ENOTEMPTY", "EACCES", "EPERM"]);
 
 function fail(message) {
   process.stderr.write(`thinpack: ${message}\n`);
   process.exit(1);
 }
 
-function hostGlibc() {
-  if (process.platform !== "linux") return null;
-  const result = spawnSync("ldd", ["--version"], { encoding: "utf8" });
-  const banner = `${result.stdout || ""}${result.stderr || ""}`.split("\n")[0] || "";
+function resolveConfig(env = process.env) {
+  const version = env.THINPACK_VERSION || pkg.version;
+  const tag = version.startsWith("v") ? version : `v${version}`;
+  const bareVersion = tag.slice(1);
+  const baseUrl =
+    env.THINPACK_BASE_URL ||
+    `https://github.com/${REPOSITORY}/releases/download/${tag}`;
+  return { version, tag, bareVersion, baseUrl };
+}
+
+function parseGlibcVersion(output) {
+  const banner = String(output || "").split(/\r?\n/)[0] || "";
   if (!banner || banner.includes("musl")) return null;
-  const match = banner.match(/(\d+)\.(\d+)\s*$/);
-  return match ? [Number(match[1]), Number(match[2])] : null;
+  const match = banner.match(/(\d+)\.(\d+)(?:\.(\d+))?\s*$/);
+  if (!match) return null;
+  return match[3] !== undefined
+    ? [Number(match[1]), Number(match[2]), Number(match[3])]
+    : [Number(match[1]), Number(match[2])];
+}
+
+function hostGlibc(platform = process.platform) {
+  if (platform !== "linux") return null;
+  const result = spawnSync("ldd", ["--version"], { encoding: "utf8" });
+  if (result.error) return null;
+  return parseGlibcVersion(`${result.stdout || ""}${result.stderr || ""}`);
 }
 
 function atLeast(have, need) {
-  const [needMajor, needMinor] = need.split(".").map(Number);
-  return have[0] > needMajor || (have[0] === needMajor && have[1] >= needMinor);
+  if (!Array.isArray(have) || have.length === 0 || !need) return false;
+  const needParts = String(need).split(".").map(Number);
+  if (needParts.some((n) => !Number.isFinite(n))) return false;
+  const len = Math.max(have.length, needParts.length);
+  for (let i = 0; i < len; i++) {
+    const h = have[i] || 0;
+    const n = needParts[i] || 0;
+    if (h !== n) return h > n;
+  }
+  return true;
 }
 
-function parseReleaseManifest(text, platformPrefix, glibc, forceStatic) {
+function parseReleaseManifest(text, prefix, glibc, forceStatic) {
   const fallback = [];
   const preferred = [];
   let entry = {};
@@ -47,7 +92,7 @@ function parseReleaseManifest(text, platformPrefix, glibc, forceStatic) {
     if (
       entry.backend === "quickjs" &&
       entry.target &&
-      (entry.target === platformPrefix || entry.target.startsWith(`${platformPrefix}-`))
+      (entry.target === prefix || entry.target.startsWith(`${prefix}-`))
     ) {
       if (!entry.min_glibc) {
         fallback.push(entry.archive);
@@ -71,8 +116,8 @@ function parseReleaseManifest(text, platformPrefix, glibc, forceStatic) {
   return [...preferred, ...fallback];
 }
 
-function platformPrefix() {
-  const key = `${process.platform}:${process.arch}`;
+function platformPrefix(platform = process.platform, arch = process.arch) {
+  const key = `${platform}:${arch}`;
   switch (key) {
     case "linux:x64":
       return "x86_64-unknown-linux";
@@ -85,21 +130,26 @@ function platformPrefix() {
     case "win32:x64":
       return "x86_64-pc-windows";
     default:
-      fail(`unsupported platform ${key}; see https://github.com/${REPOSITORY}/releases`);
+      throw new Error(`unsupported platform ${key}; see https://github.com/${REPOSITORY}/releases`);
   }
 }
 
-function cacheRoot() {
-  if (process.env.THINPACK_CACHE_DIR) return process.env.THINPACK_CACHE_DIR;
-  if (process.platform === "win32") {
+function cacheRoot(env = process.env, platform = process.platform, homedir = os.homedir()) {
+  if (env.THINPACK_CACHE_DIR && env.THINPACK_CACHE_DIR.trim() !== "") {
+    return env.THINPACK_CACHE_DIR;
+  }
+  if (env.THINPACK_CACHE && env.THINPACK_CACHE.trim() !== "") {
+    return path.join(env.THINPACK_CACHE, "launcher");
+  }
+  if (platform === "win32") {
     return path.join(
-      process.env.LOCALAPPDATA || path.join(os.homedir(), "AppData", "Local"),
+      env.LOCALAPPDATA || path.join(homedir, "AppData", "Local"),
       "thinpack",
       "launcher",
     );
   }
   return path.join(
-    process.env.XDG_CACHE_HOME || path.join(os.homedir(), ".cache"),
+    env.XDG_CACHE_HOME || path.join(homedir, ".cache"),
     "thinpack",
     "launcher",
   );
@@ -120,21 +170,138 @@ function hostMatchesNoProxy(host, port, noProxy) {
   return false;
 }
 
-function shouldUseProxy(urlString) {
+function shouldUseProxy(urlString, env = process.env) {
   const parsed = new URL(urlString);
   const proxy =
     parsed.protocol === "http:"
-      ? process.env.HTTP_PROXY || process.env.http_proxy || process.env.ALL_PROXY || process.env.all_proxy
-      : process.env.HTTPS_PROXY || process.env.https_proxy || process.env.ALL_PROXY || process.env.all_proxy;
+      ? env.HTTP_PROXY || env.http_proxy || env.ALL_PROXY || env.all_proxy
+      : env.HTTPS_PROXY || env.https_proxy || env.ALL_PROXY || env.all_proxy;
   if (!proxy) return false;
   const defaultPort = parsed.protocol === "http:" ? "80" : "443";
-  return !hostMatchesNoProxy(parsed.hostname, parsed.port || defaultPort, process.env.NO_PROXY || process.env.no_proxy);
+  return !hostMatchesNoProxy(parsed.hostname, parsed.port || defaultPort, env.NO_PROXY || env.no_proxy);
+}
+
+function parseHttpHeaderBlocks(headerText) {
+  const blocks = [];
+  for (const rawBlock of String(headerText || "").split(/\r?\n\r?\n/)) {
+    const lines = rawBlock
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter(Boolean);
+    if (lines.length === 0) continue;
+    const statusMatch = lines[0].match(/^HTTP\/\d+(?:\.\d+)?\s+(\d{3})(?:\s+(.*))?$/i);
+    if (!statusMatch) continue;
+    const statusCode = Number(statusMatch[1]);
+    const reason = (statusMatch[2] || "").trim();
+    const headers = Object.create(null);
+    for (let i = 1; i < lines.length; i++) {
+      const sep = lines[i].indexOf(":");
+      if (sep <= 0) continue;
+      const key = lines[i].slice(0, sep).trim().toLowerCase();
+      const value = lines[i].slice(sep + 1).trim();
+      headers[key] = value;
+    }
+    blocks.push({ statusCode, reason, headers });
+  }
+  return blocks;
+}
+
+function isProxyConnectBlock(block) {
+  return block.statusCode === 200 && /^connection established$/i.test(block.reason);
 }
 
 function parseContentLength(headerText) {
-  const matches = headerText.match(/^content-length:\s*(\d+)\s*$/gim);
-  if (!matches || matches.length === 0) return 0;
-  return Number(matches[matches.length - 1].split(":")[1].trim()) || 0;
+  const blocks = parseHttpHeaderBlocks(headerText);
+  for (let i = blocks.length - 1; i >= 0; i--) {
+    const block = blocks[i];
+    if (isProxyConnectBlock(block)) continue;
+    if (block.statusCode >= 200 && block.statusCode < 300) {
+      const len = Number(block.headers["content-length"]);
+      return Number.isFinite(len) && len > 0 ? len : 0;
+    }
+    return 0;
+  }
+  return 0;
+}
+
+function parseFinalStatusCode(headerText) {
+  const blocks = parseHttpHeaderBlocks(headerText);
+  for (let i = blocks.length - 1; i >= 0; i--) {
+    if (!isProxyConnectBlock(blocks[i])) {
+      return blocks[i].statusCode;
+    }
+  }
+  return 0;
+}
+
+function createTimeoutError(url, timeoutMs) {
+  const err = new Error(`request timed out after ${timeoutMs}ms for ${url}`);
+  err.code = "ETIMEDOUT";
+  err.retryable = true;
+  return err;
+}
+
+function createInactivityTimer(timeoutMs, onTimeout) {
+  let handle = null;
+  return {
+    reset() {
+      if (handle) clearTimeout(handle);
+      handle = setTimeout(() => {
+        handle = null;
+        onTimeout();
+      }, timeoutMs);
+    },
+    clear() {
+      if (handle) {
+        clearTimeout(handle);
+        handle = null;
+      }
+    },
+  };
+}
+
+function isRetryableError(err) {
+  if (!err) return false;
+  if (typeof err.statusCode === "number") {
+    return (
+      (err.statusCode >= 500 && err.statusCode < 600) ||
+      RETRYABLE_HTTP_STATUSES.has(err.statusCode)
+    );
+  }
+  if (err.retryable === true) return true;
+  if (err.code && RETRYABLE_ERROR_CODES.has(err.code)) return true;
+  if (typeof err.curlExitCode === "number" && RETRYABLE_CURL_EXIT_CODES.has(err.curlExitCode)) {
+    return true;
+  }
+  return false;
+}
+
+function defaultSleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function withRetry(fn, options = {}) {
+  const maxRetries = options.maxRetries ?? DEFAULT_MAX_RETRIES;
+  const baseDelayMs = options.retryBaseDelayMs ?? DEFAULT_RETRY_BASE_DELAY_MS;
+  const sleep = options.sleep ?? defaultSleep;
+  const onRetry = options.onRetry ?? null;
+
+  let attempt = 0;
+  while (true) {
+    try {
+      return await fn(attempt);
+    } catch (err) {
+      if (attempt >= maxRetries || !isRetryableError(err)) {
+        throw err;
+      }
+      attempt += 1;
+      const delayMs = baseDelayMs * (2 ** (attempt - 1));
+      if (onRetry) {
+        onRetry(err, attempt, maxRetries, delayMs);
+      }
+      await sleep(delayMs);
+    }
+  }
 }
 
 function formatMiB(bytes) {
@@ -213,137 +380,429 @@ function createProgressReporter(archiveName) {
   };
 }
 
-function fetchWithCurl(url, onProgress = null) {
-  return new Promise((resolve, reject) => {
-    const tmpDir = onProgress ? fs.mkdtempSync(path.join(os.tmpdir(), "thinpack-hdr-")) : null;
-    const headerPath = tmpDir ? path.join(tmpDir, "headers.txt") : null;
-    const args = ["-fsSL"];
-    if (headerPath) args.push("-D", headerPath);
-    args.push("-w", "\n%{http_code}", "-A", `thinpack-npm/${pkg.version}`, url);
+function buildCurlArgs(url, headerPath, timeoutMs) {
+  const timeoutSec = String(Math.max(1, Math.ceil(timeoutMs / 1000)));
+  return [
+    "-fsSL",
+    "--connect-timeout",
+    timeoutSec,
+    "--speed-time",
+    timeoutSec,
+    "--speed-limit",
+    "1",
+    "-D",
+    headerPath,
+    "-A",
+    `thinpack-npm/${pkg.version}`,
+    url,
+  ];
+}
 
-    const child = spawn("curl", args, { stdio: ["ignore", "pipe", "pipe"] });
-    const chunks = [];
+function createCurlError(url, headerText, stderrText, exitCode, exitSignal) {
+  const statusCode = parseFinalStatusCode(headerText);
+  if (statusCode >= 400) {
+    const err = new Error(`HTTP ${statusCode} for ${url}`);
+    err.statusCode = statusCode;
+    return err;
+  }
+  const err = new Error(
+    stderrText || `curl failed (${exitCode ?? exitSignal}) for ${url}`,
+  );
+  if (typeof exitCode === "number") {
+    err.curlExitCode = exitCode;
+    if (RETRYABLE_CURL_EXIT_CODES.has(exitCode)) {
+      err.retryable = true;
+    }
+  }
+  return err;
+}
+
+async function runCurl(url, options, consumeStdout) {
+  const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  const env = options.env ?? process.env;
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "thinpack-hdr-"));
+  const headerPath = path.join(tmpDir, "headers.txt");
+
+  try {
+    const child = spawn("curl", buildCurlArgs(url, headerPath, timeoutMs), {
+      stdio: ["ignore", "pipe", "pipe"],
+      env,
+    });
     const errChunks = [];
-    let received = 0;
-    let total = 0;
-    let lastHeaderCheck = 0;
-    let settled = false;
+    let abortError = null;
 
-    const cleanup = () => {
-      if (tmpDir) fs.rmSync(tmpDir, { recursive: true, force: true });
+    const abort = (err) => {
+      if (!abortError) abortError = err;
+      child.kill("SIGKILL");
     };
-    const maybeReadTotal = () => {
-      if (!headerPath || total > 0) return;
-      const now = Date.now();
-      if (now - lastHeaderCheck < 150) return;
-      lastHeaderCheck = now;
-      try {
-        total = parseContentLength(fs.readFileSync(headerPath, "utf8"));
-      } catch {}
-    };
+    const timer = createInactivityTimer(timeoutMs, () => abort(createTimeoutError(url, timeoutMs)));
 
-    child.stdout.on("data", (chunk) => {
-      chunks.push(chunk);
-      received += chunk.length;
-      if (onProgress) {
-        maybeReadTotal();
-        onProgress(received, total, false);
-      }
-    });
     child.stderr.on("data", (chunk) => errChunks.push(chunk));
-    child.on("error", (err) => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      if (err.code === "ENOENT") resolve(null);
-      else reject(err);
+    timer.reset();
+
+    const exitPromise = new Promise((resolve) => {
+      let done = false;
+      const settle = (value) => {
+        if (done) return;
+        done = true;
+        resolve(value);
+      };
+      child.on("error", (err) => settle({ spawnError: err, code: null, signal: null }));
+      child.on("close", (code, signal) => settle({ spawnError: null, code, signal }));
     });
-    child.on("close", (status) => {
-      if (settled) return;
-      settled = true;
-      if (headerPath && total === 0) {
+
+    let consumePromise;
+    try {
+      consumePromise = Promise.resolve(
+        consumeStdout({
+          stdout: child.stdout,
+          headerPath,
+          resetTimer: () => timer.reset(),
+          abort,
+        }),
+      );
+    } catch (consumeError) {
+      consumePromise = Promise.reject(consumeError);
+    }
+    consumePromise = consumePromise.then(
+      (value) => ({ value, consumeError: null }),
+      (consumeError) => ({ value: null, consumeError }),
+    );
+
+    const [exitResult, consumeResult] = await Promise.all([exitPromise, consumePromise]);
+    timer.clear();
+
+    if (exitResult.spawnError) {
+      if (exitResult.spawnError.code === "ENOENT") return null;
+      throw exitResult.spawnError;
+    }
+
+    let headerText = "";
+    try {
+      headerText = fs.readFileSync(headerPath, "utf8");
+    } catch {}
+
+    if (abortError) throw abortError;
+
+    if (exitResult.code !== 0) {
+      const stderrText = Buffer.concat(errChunks).toString("utf8").trim();
+      throw createCurlError(url, headerText, stderrText, exitResult.code, exitResult.signal);
+    }
+
+    if (consumeResult.consumeError) throw consumeResult.consumeError;
+
+    return { value: consumeResult.value, headerText };
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
+async function fetchTextWithCurl(url, options = {}) {
+  const result = await runCurl(url, options, ({ stdout, resetTimer, abort }) =>
+    new Promise((resolve, reject) => {
+      const chunks = [];
+      let received = 0;
+      stdout.on("data", (chunk) => {
+        resetTimer();
+        received += chunk.length;
+        if (received > MAX_TEXT_BYTES) {
+          abort(new Error(`response exceeded ${MAX_TEXT_BYTES} bytes for ${url}`));
+          return;
+        }
+        chunks.push(chunk);
+      });
+      stdout.on("end", () => resolve(Buffer.concat(chunks).toString("utf8")));
+      stdout.on("error", reject);
+    }),
+  );
+  return result === null ? null : result.value;
+}
+
+async function downloadWithCurlToFile(url, destPath, options = {}) {
+  const onProgress = options.onProgress ?? null;
+  let total = 0;
+  let lastHeaderCheck = 0;
+
+  try {
+    const result = await runCurl(url, options, async ({ stdout, headerPath, resetTimer }) => {
+      const hash = crypto.createHash("sha256");
+      const out = fs.createWriteStream(destPath);
+      let received = 0;
+
+      const maybeReadTotal = () => {
+        if (total > 0) return;
+        const now = Date.now();
+        if (now - lastHeaderCheck < 150) return;
+        lastHeaderCheck = now;
         try {
           total = parseContentLength(fs.readFileSync(headerPath, "utf8"));
         } catch {}
-      }
-      cleanup();
-      const stdout = Buffer.concat(chunks);
-      const splitAt = stdout.lastIndexOf(0x0a);
-      const body = splitAt >= 0 ? stdout.subarray(0, splitAt) : Buffer.alloc(0);
-      const statusCode = splitAt >= 0 ? Number(stdout.subarray(splitAt + 1).toString("utf8").trim()) : 0;
-      if (status !== 0) {
-        const stderrText = Buffer.concat(errChunks).toString("utf8").trim();
-        const err = new Error(
-          statusCode >= 400
-            ? `HTTP ${statusCode} for ${url}`
-            : stderrText || `curl failed (${status}) for ${url}`,
-        );
-        if (statusCode >= 400) err.statusCode = statusCode;
-        reject(err);
-        return;
-      }
-      if (onProgress) onProgress(body.length, total || body.length, true);
-      resolve(body);
+      };
+
+      const meter = new Transform({
+        transform(chunk, _encoding, callback) {
+          resetTimer();
+          hash.update(chunk);
+          received += chunk.length;
+          if (onProgress) {
+            maybeReadTotal();
+            onProgress(received, total, false);
+          }
+          callback(null, chunk);
+        },
+      });
+
+      await pipeline(stdout, meter, out);
+      return { bytes: received, sha256: hash.digest("hex") };
     });
-  });
+
+    if (result === null) {
+      fs.rmSync(destPath, { force: true });
+      return null;
+    }
+
+    const finalTotal = parseContentLength(result.headerText) || total;
+    if (finalTotal > 0 && result.value.bytes !== finalTotal) {
+      fs.rmSync(destPath, { force: true });
+      const err = new Error(
+        `incomplete download for ${url}: expected ${finalTotal} bytes, got ${result.value.bytes}`,
+      );
+      err.retryable = true;
+      throw err;
+    }
+
+    if (onProgress) onProgress(result.value.bytes, finalTotal || result.value.bytes, true);
+    return result.value;
+  } catch (err) {
+    fs.rmSync(destPath, { force: true });
+    throw err;
+  }
 }
 
-function fetchBufferDirect(url, redirects = 0, onProgress = null) {
-  if (redirects > 5) return Promise.reject(new Error(`too many redirects for ${url}`));
+function runDirectRequest(url, options, redirects, followRedirect, consumeResponse) {
+  if (redirects > MAX_REDIRECTS) {
+    return Promise.reject(new Error(`too many redirects for ${url}`));
+  }
   const parsed = new URL(url);
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
     return Promise.reject(new Error(`unsupported URL protocol ${parsed.protocol} for ${url}`));
   }
+  const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const client = parsed.protocol === "http:" ? http : https;
+
   return new Promise((resolve, reject) => {
-    client
-      .get(parsed, { headers: { "User-Agent": `thinpack-npm/${pkg.version}` } }, (res) => {
+    let settled = false;
+    let handedOff = false;
+    let abortError = null;
+    const finish = (err, value) => {
+      if (settled) return;
+      settled = true;
+      timer.clear();
+      if (err) reject(err);
+      else resolve(value);
+    };
+
+    const req = client.get(
+      parsed,
+      { headers: { "User-Agent": `thinpack-npm/${pkg.version}` } },
+      (res) => {
         if (
           res.statusCode >= 300 &&
           res.statusCode < 400 &&
           res.headers.location
         ) {
+          res.on("error", () => {});
           res.resume();
           const nextUrl = new URL(res.headers.location, parsed).toString();
-          resolve(fetchBuffer(nextUrl, redirects + 1, onProgress));
+          finish(null, followRedirect(nextUrl, redirects + 1));
           return;
         }
         if (res.statusCode !== 200) {
+          res.on("error", () => {});
           res.resume();
           const err = new Error(`HTTP ${res.statusCode} for ${url}`);
           err.statusCode = res.statusCode;
-          reject(err);
+          finish(err);
           return;
         }
-        const total = Number(res.headers["content-length"]) || 0;
-        let received = 0;
-        const chunks = [];
-        res.on("data", (chunk) => {
-          chunks.push(chunk);
-          received += chunk.length;
-          if (onProgress) onProgress(received, total, false);
-        });
-        res.on("end", () => {
-          const body = Buffer.concat(chunks);
-          if (onProgress) onProgress(body.length, total || body.length, true);
-          resolve(body);
-        });
-        res.on("error", reject);
-      })
-      .on("error", reject);
+        handedOff = true;
+        timer.clear();
+        // Attach consumer synchronously inside the response event before any chunk is lost.
+        let resultPromise;
+        try {
+          resultPromise = Promise.resolve(consumeResponse(req, res));
+        } catch (err) {
+          finish(err);
+          return;
+        }
+        resultPromise.then(
+          (value) => finish(null, value),
+          (err) => finish(err),
+        );
+      },
+    );
+
+    const timer = createInactivityTimer(timeoutMs, () => {
+      abortError = createTimeoutError(url, timeoutMs);
+      req.destroy(abortError);
+      finish(abortError);
+    });
+    timer.reset();
+
+    req.on("error", (err) => {
+      if (!handedOff) finish(abortError || err);
+    });
   });
 }
 
-async function fetchBuffer(url, redirects = 0, onProgress = null) {
-  if (shouldUseProxy(url)) {
-    const buf = await fetchWithCurl(url, onProgress);
-    if (buf !== null) return buf;
-  }
-  return fetchBufferDirect(url, redirects, onProgress);
+function fetchTextDirect(url, options = {}, redirects = 0) {
+  const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  return runDirectRequest(
+    url,
+    options,
+    redirects,
+    (nextUrl, nextRedirects) => fetchTextAttempt(nextUrl, options, nextRedirects),
+    (req, res) =>
+      new Promise((resolve, reject) => {
+        let settled = false;
+        let abortError = null;
+        const chunks = [];
+        let received = 0;
+
+        const finish = (err, value) => {
+          if (settled) return;
+          settled = true;
+          timer.clear();
+          if (err) reject(err);
+          else resolve(value);
+        };
+
+        const timer = createInactivityTimer(timeoutMs, () => {
+          abortError = createTimeoutError(url, timeoutMs);
+          res.destroy(abortError);
+          req.destroy(abortError);
+          finish(abortError);
+        });
+        timer.reset();
+
+        res.on("data", (chunk) => {
+          timer.reset();
+          received += chunk.length;
+          if (received > MAX_TEXT_BYTES) {
+            abortError = new Error(`response exceeded ${MAX_TEXT_BYTES} bytes for ${url}`);
+            res.destroy(abortError);
+            return;
+          }
+          chunks.push(chunk);
+        });
+        res.on("end", () => {
+          if (abortError) {
+            finish(abortError);
+            return;
+          }
+          if (!res.complete) {
+            const err = new Error(`incomplete response for ${url}`);
+            err.retryable = true;
+            finish(err);
+            return;
+          }
+          finish(null, Buffer.concat(chunks).toString("utf8"));
+        });
+        res.on("error", (err) => finish(abortError || err));
+      }),
+  );
 }
 
-function sha256(buffer) {
-  return crypto.createHash("sha256").update(buffer).digest("hex");
+function downloadDirectToFile(url, destPath, options = {}, redirects = 0) {
+  const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  const onProgress = options.onProgress ?? null;
+  return runDirectRequest(
+    url,
+    options,
+    redirects,
+    (nextUrl, nextRedirects) => downloadToFileAttempt(nextUrl, destPath, options, nextRedirects),
+    async (req, res) => {
+      const total = Number(res.headers["content-length"]) || 0;
+      const hash = crypto.createHash("sha256");
+      const out = fs.createWriteStream(destPath);
+      let received = 0;
+      let abortError = null;
+
+      const timer = createInactivityTimer(timeoutMs, () => {
+        abortError = createTimeoutError(url, timeoutMs);
+        res.destroy(abortError);
+        req.destroy(abortError);
+      });
+      timer.reset();
+
+      const meter = new Transform({
+        transform(chunk, _encoding, callback) {
+          timer.reset();
+          hash.update(chunk);
+          received += chunk.length;
+          if (onProgress) onProgress(received, total, false);
+          callback(null, chunk);
+        },
+      });
+
+      try {
+        await pipeline(res, meter, out);
+        timer.clear();
+        if (abortError) throw abortError;
+        if (!res.complete) {
+          const err = new Error(`incomplete download for ${url}`);
+          err.retryable = true;
+          throw err;
+        }
+        if (total > 0 && received !== total) {
+          const err = new Error(`incomplete download for ${url}: expected ${total} bytes, got ${received}`);
+          err.retryable = true;
+          throw err;
+        }
+        if (onProgress) onProgress(received, total || received, true);
+        return { bytes: received, sha256: hash.digest("hex") };
+      } catch (err) {
+        timer.clear();
+        fs.rmSync(destPath, { force: true });
+        throw abortError || err;
+      }
+    },
+  );
+}
+
+async function fetchTextAttempt(url, options = {}, redirects = 0) {
+  const env = options.env ?? process.env;
+  if (shouldUseProxy(url, env)) {
+    const text = await fetchTextWithCurl(url, options);
+    if (text !== null) return text;
+  }
+  return fetchTextDirect(url, options, redirects);
+}
+
+async function downloadToFileAttempt(url, destPath, options = {}, redirects = 0) {
+  const env = options.env ?? process.env;
+  if (shouldUseProxy(url, env)) {
+    const result = await downloadWithCurlToFile(url, destPath, options);
+    if (result !== null) return result;
+  }
+  return downloadDirectToFile(url, destPath, options, redirects);
+}
+
+async function fetchText(url, options = {}) {
+  return withRetry(() => fetchTextAttempt(url, options, 0), options);
+}
+
+async function downloadToFile(url, destPath, options = {}) {
+  return withRetry(
+    (attempt) => {
+      const attemptOptions =
+        attempt > 0 && typeof options.createProgress === "function"
+          ? { ...options, onProgress: options.createProgress() }
+          : options;
+      return downloadToFileAttempt(url, destPath, attemptOptions, 0);
+    },
+    options,
+  );
 }
 
 function findExpectedChecksum(sumsText, archiveName) {
@@ -356,119 +815,238 @@ function findExpectedChecksum(sumsText, archiveName) {
   return null;
 }
 
-function defaultCandidates(prefix, glibc, forceStatic) {
+function defaultCandidates(prefix, glibc, forceStatic, bareVersion) {
   if (prefix === "x86_64-pc-windows") {
-    return [`thinpack-${BARE_VERSION}-${prefix}-msvc.tar.gz`];
+    return [`thinpack-${bareVersion}-${prefix}-msvc.tar.gz`];
   }
   if (!prefix.endsWith("linux")) {
-    return [`thinpack-${BARE_VERSION}-${prefix}.tar.gz`];
+    return [`thinpack-${bareVersion}-${prefix}.tar.gz`];
   }
-  const musl = `thinpack-${BARE_VERSION}-${prefix}-musl.tar.gz`;
-  const gnu = `thinpack-${BARE_VERSION}-${prefix}-gnu.tar.gz`;
-  if (!forceStatic && glibc && atLeast(glibc, "2.39")) {
+  const musl = `thinpack-${bareVersion}-${prefix}-musl.tar.gz`;
+  const gnu = `thinpack-${bareVersion}-${prefix}-gnu.tar.gz`;
+  if (!forceStatic && glibc && atLeast(glibc, DEFAULT_GNU_MIN_GLIBC)) {
     return [gnu, musl];
   }
   return [musl];
 }
 
-async function ensureBinary() {
-  const prefix = platformPrefix();
-  const exeName = process.platform === "win32" ? "thinpack.exe" : "thinpack";
-  const root = cacheRoot();
-  const forceStatic = process.env.THINPACK_STATIC === "1";
-  const glibc = hostGlibc();
+function expectedCachedDirNames(prefix, glibc, forceStatic, bareVersion) {
+  const candidates = defaultCandidates(prefix, glibc, forceStatic, bareVersion);
+  return [candidates[0].replace(/\.tar\.gz$/, "")];
+}
 
-  // Reuse an already extracted matching release without hitting the network.
-  const preferredDirs = fs.existsSync(root)
-    ? fs
-        .readdirSync(root)
-        .filter((name) => {
-          if (
-            name !== `thinpack-${BARE_VERSION}-${prefix}` &&
-            !name.startsWith(`thinpack-${BARE_VERSION}-${prefix}-`)
-          ) {
-            return false;
-          }
-          if (forceStatic && prefix.endsWith("linux")) {
-            return name.endsWith("-musl");
-          }
-          return true;
-        })
-        .sort((a, b) => (forceStatic ? Number(b.endsWith("-musl")) - Number(a.endsWith("-musl")) : Number(b.endsWith("-gnu")) - Number(a.endsWith("-gnu"))))
-    : [];
-  for (const dir of preferredDirs) {
-    const candidate = path.join(root, dir, exeName);
-    if (fs.existsSync(candidate) && fs.existsSync(path.join(root, dir, "link-kit", "kit.json"))) {
-      return candidate;
+function isFile(filePath) {
+  try {
+    return fs.statSync(filePath).isFile();
+  } catch {
+    return false;
+  }
+}
+
+function isCompleteInstall(destDir, exeName) {
+  return isFile(path.join(destDir, exeName)) && isFile(path.join(destDir, "link-kit", "kit.json"));
+}
+
+function placeExtractedDir(unpacked, destDir, exeName) {
+  if (isCompleteInstall(destDir, exeName)) {
+    return;
+  }
+  try {
+    fs.renameSync(unpacked, destDir);
+  } catch (err) {
+    if (err && CONCURRENT_RENAME_ERROR_CODES.has(err.code) && isCompleteInstall(destDir, exeName)) {
+      return;
+    }
+    throw err;
+  }
+}
+
+async function ensureBinary(options = {}) {
+  const env = options.env ?? process.env;
+  const platform = options.platform ?? process.platform;
+  const arch = options.arch ?? process.arch;
+  const homedir = options.homedir ?? os.homedir();
+  const { bareVersion, baseUrl } = resolveConfig(env);
+  const prefix = platformPrefix(platform, arch);
+  const exeName = platform === "win32" ? "thinpack.exe" : "thinpack";
+  const root = cacheRoot(env, platform, homedir);
+  const forceStatic = env.THINPACK_STATIC === "1";
+  const glibc = options.glibc !== undefined ? options.glibc : hostGlibc(platform);
+  const netOptions = {
+    env,
+    timeoutMs: options.timeoutMs ?? DEFAULT_TIMEOUT_MS,
+    maxRetries: options.maxRetries ?? DEFAULT_MAX_RETRIES,
+    retryBaseDelayMs: options.retryBaseDelayMs ?? DEFAULT_RETRY_BASE_DELAY_MS,
+    sleep: options.sleep,
+  };
+
+  // Reuse an already extracted release only when it matches the desired candidate for this host.
+  for (const dir of expectedCachedDirNames(prefix, glibc, forceStatic, bareVersion)) {
+    const destDir = path.join(root, dir);
+    if (isCompleteInstall(destDir, exeName)) {
+      return path.join(destDir, exeName);
     }
   }
 
   let candidates;
+  let fromManifest = false;
   try {
-    const manifest = (await fetchBuffer(`${BASE_URL}/thinpack-release.toml`)).toString("utf8");
+    const manifest = await fetchText(`${baseUrl}/thinpack-release.toml`, netOptions);
     candidates = parseReleaseManifest(manifest, prefix, glibc, forceStatic);
+    fromManifest = true;
   } catch (err) {
     if (err && err.statusCode === 404) {
-      candidates = defaultCandidates(prefix, glibc, forceStatic);
+      candidates = defaultCandidates(prefix, glibc, forceStatic, bareVersion);
     } else {
       throw err;
     }
   }
   if (candidates.length === 0) {
-    fail(`no compatible release archive found for ${prefix} in ${BASE_URL}`);
+    throw new Error(`no compatible release archive found for ${prefix} in ${baseUrl}`);
   }
 
-  const archiveName = candidates[0];
+  if (fromManifest) {
+    const manifestDir = path.join(root, candidates[0].replace(/\.tar\.gz$/, ""));
+    if (isCompleteInstall(manifestDir, exeName)) {
+      return path.join(manifestDir, exeName);
+    }
+  }
+
+  const sumsText = await fetchText(`${baseUrl}/SHA256SUMS`, netOptions);
+  let archiveName = candidates[0];
+  let expected = findExpectedChecksum(sumsText, archiveName);
+  if (!expected && !fromManifest) {
+    for (let i = 1; i < candidates.length; i++) {
+      const altExpected = findExpectedChecksum(sumsText, candidates[i]);
+      if (altExpected) {
+        archiveName = candidates[i];
+        expected = altExpected;
+        break;
+      }
+    }
+  }
+  if (!expected) {
+    throw new Error(`SHA256SUMS has no entry for ${archiveName}`);
+  }
+
   const dirName = archiveName.replace(/\.tar\.gz$/, "");
   const destDir = path.join(root, dirName);
   const binPath = path.join(destDir, exeName);
-  if (fs.existsSync(binPath) && fs.existsSync(path.join(destDir, "link-kit", "kit.json"))) {
+  if (isCompleteInstall(destDir, exeName)) {
     return binPath;
   }
 
-  const onProgress = createProgressReporter(archiveName);
-  const [sumsBuf, archiveBuf] = await Promise.all([
-    fetchBuffer(`${BASE_URL}/SHA256SUMS`),
-    fetchBuffer(`${BASE_URL}/${archiveName}`, 0, onProgress),
-  ]);
-  const expected = findExpectedChecksum(sumsBuf.toString("utf8"), archiveName);
-  if (!expected) fail(`SHA256SUMS has no entry for ${archiveName}`);
-  const actual = sha256(archiveBuf);
-  if (actual !== expected) {
-    fail(`checksum mismatch for ${archiveName}: expected ${expected}, got ${actual}`);
-  }
-
   fs.mkdirSync(root, { recursive: true });
-  const stageDir = fs.mkdtempSync(path.join(root, ".stage-"));
+  const stageDir = fs.mkdtempSync(
+    path.join(root, `.stage-${process.pid}-${crypto.randomBytes(4).toString("hex")}-`),
+  );
   const archivePath = path.join(stageDir, archiveName);
   try {
-    fs.writeFileSync(archivePath, archiveBuf);
+    const progressFactory = options.quiet
+      ? () => null
+      : () => createProgressReporter(archiveName);
+    const { sha256: actual } = await downloadToFile(`${baseUrl}/${archiveName}`, archivePath, {
+      ...netOptions,
+      onProgress: progressFactory(),
+      createProgress: progressFactory,
+      onRetry: (err, attempt, maxRetries) => {
+        if (!options.quiet) {
+          process.stderr.write(
+            `thinpack: download failed (${err.message}); retrying (${attempt}/${maxRetries})...\n`,
+          );
+        }
+      },
+    });
+    if (actual !== expected) {
+      throw new Error(`checksum mismatch for ${archiveName}: expected ${expected}, got ${actual}`);
+    }
+
     const extract = spawnSync("tar", ["-xzf", archivePath, "-C", stageDir], { stdio: "inherit" });
-    if (extract.status !== 0) {
-      fail(`failed to extract ${archiveName} (requires tar in PATH)`);
+    if (extract.error || extract.status !== 0) {
+      throw new Error(`failed to extract ${archiveName} (requires tar in PATH)`);
     }
     const unpacked = path.join(stageDir, dirName);
-    if (!fs.existsSync(path.join(unpacked, exeName))) {
-      fail(`missing ${exeName} inside ${archiveName}`);
+    if (!isFile(path.join(unpacked, exeName))) {
+      throw new Error(`missing ${exeName} inside ${archiveName}`);
     }
-    if (!fs.existsSync(path.join(unpacked, "link-kit", "kit.json"))) {
-      fail(`incomplete link-kit inside ${archiveName}`);
+    if (!isFile(path.join(unpacked, "link-kit", "kit.json"))) {
+      throw new Error(`incomplete link-kit inside ${archiveName}`);
     }
-    if (!fs.existsSync(destDir)) {
-      fs.renameSync(unpacked, destDir);
-    }
+    placeExtractedDir(unpacked, destDir, exeName);
   } finally {
     fs.rmSync(stageDir, { recursive: true, force: true });
   }
   return binPath;
 }
 
-ensureBinary()
-  .then((binPath) => {
-    const result = spawnSync(binPath, process.argv.slice(2), { stdio: "inherit" });
-    if (result.error) fail(result.error.message);
-    process.exit(result.status === null ? 1 : result.status);
-  })
-  .catch((error) => {
-    fail(error instanceof Error ? error.message : String(error));
-  });
+function exitForChildResult(
+  result,
+  runtime = {
+    kill: process.kill.bind(process),
+    exit: process.exit.bind(process),
+    pid: process.pid,
+  },
+) {
+  if (result.error) {
+    fail(result.error.message);
+    return;
+  }
+  if (result.signal) {
+    try {
+      runtime.kill(runtime.pid, result.signal);
+    } catch {}
+    const signum = os.constants.signals[result.signal] || 0;
+    runtime.exit(signum > 0 ? 128 + signum : 1);
+    return;
+  }
+  runtime.exit(result.status === null ? 1 : result.status);
+}
+
+function main() {
+  ensureBinary()
+    .then((binPath) => {
+      const result = spawnSync(binPath, process.argv.slice(2), { stdio: "inherit" });
+      exitForChildResult(result);
+    })
+    .catch((error) => {
+      fail(error instanceof Error ? error.message : String(error));
+    });
+}
+
+if (require.main === module) {
+  main();
+}
+
+module.exports = {
+  DEFAULT_GNU_MIN_GLIBC,
+  DEFAULT_MAX_RETRIES,
+  DEFAULT_RETRY_BASE_DELAY_MS,
+  DEFAULT_TIMEOUT_MS,
+  atLeast,
+  cacheRoot,
+  defaultCandidates,
+  downloadDirectToFile,
+  downloadToFile,
+  downloadWithCurlToFile,
+  ensureBinary,
+  exitForChildResult,
+  expectedCachedDirNames,
+  fetchText,
+  fetchTextDirect,
+  fetchTextWithCurl,
+  findExpectedChecksum,
+  hostGlibc,
+  hostMatchesNoProxy,
+  isCompleteInstall,
+  isRetryableError,
+  parseContentLength,
+  parseFinalStatusCode,
+  parseGlibcVersion,
+  parseHttpHeaderBlocks,
+  parseReleaseManifest,
+  placeExtractedDir,
+  platformPrefix,
+  resolveConfig,
+  shouldUseProxy,
+  withRetry,
+};

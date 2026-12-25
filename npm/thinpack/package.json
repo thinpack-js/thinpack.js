@@ -15,6 +15,9 @@
   "bin": {
     "thinpack": "bin/thinpack.js"
   },
+  "scripts": {
+    "test": "node --test test/*.test.js"
+  },
   "files": [
     "bin/thinpack.js",
     "README.md"
