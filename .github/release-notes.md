@@ -1,16 +1,15 @@
-## What's new in 0.8.11
+## What's new in 0.8.12
 
-- **Output executable permissions.** Kept cached linked runtimes private (`0o700`) while setting output executable permissions from the process umask (`0o777 & !umask`, so `0o755` under umask `022`) on Linux and Windows (#688, #702).
-- **Intl parity & tzdata-legacy independence.** Added modern IANA zoneinfo fallbacks and `Etc/GMT*` resolution so `Intl.DateTimeFormat` handles `Asia/Kolkata`, `Asia/Calcutta`, `Europe/Kyiv`, `Europe/Dublin`, and Unix `TZ` overrides cleanly without `tzdata-legacy` symlinks (#691, #702). Implemented `Intl.supportedValuesOf` matching Node.js v26.13.1 across all six keys (`calendar` 18, `collation` 12, `currency` 162, `numberingSystem` 78, `timeZone` 418, `unit` 45) and aligned constructor option validation and `resolvedOptions()` (#698, #702).
-- **Uncaught exception formatting aligned with Node.js.** Deduplicated repeated error headers, unshifted CJS line-1 column numbers for the module wrapper prefix in stacks and `CallSite.getColumnNumber()`, added Node-style source line and caret (`^`) snippets, formatted non-Error throws without fabricating `Error:`, rendered `[cause]`, `AggregateError` `[errors]`, and custom enumerable properties, filtered internal loader frames, and reported CJS top-level frames as `Object.<anonymous>` (#697, #702).
-- **`--conditions` / `-C` & resolver parity.** Forwarded `thinpack run -C/--conditions` to host runs, `child_process.fork()`, `cluster.fork()`, self-exec, and `worker_threads` without exposing internal env vars (#702). Aligned `thinpack-resolve` conditional `exports`/`#imports` resolution with Node.js v26.13.1 (matched `null` targets block immediately, fallback array semantics, default `"node-addons"` condition, and additive custom conditions) (#702).
-- **CLI & analyzer diagnostics.** Improved the missing cross-target link-kit error (#690), missing entry/output-directory errors (#696), missing-dependency hint (`npm install` before `--allow-missing`, #693), suppressed false warnings for included `/app/...` assets (#694) and runtime-written `fs` paths such as `examples/hello-fs.js` (#695), and routed payload file warnings through `--strict` (#702).
-- **Docs.** Updated `js-yaml.mjs` example (#689), cross-pack `--link-kit` instructions (#690), `npx` first-run download/cache size note (#692), GitHub Actions pins to `v0.8.10` (#699), and source-build prerequisites (`rustup` 1.99.1, C++20 compiler, `libclang`, #700) (#702).
-- **Architecture cleanup (#701).** Extracted shared `thinpack-secure-fs` (`effective_uid`, `prepare_private_directory`, `cache_root`), contained `rquickjs` behind `thinpack-engine` (`is_esm_syntax` and shared `JsModuleHost`), added typed errors in `thinpack-caps`/`thinpack-link` and single-source `thinpack_core::internal_env` (#702); decoupled `thinpack-pack` from `thinpack-resolve`, separated `thinpack-analyze` diagnostics from CLI flags, and unified link-kit build orchestration in `xtask/src/dist/kit.rs` (#703).
+- **Cross-packing DX & standalone link kits (#710, #725).** Added target aliases (`linux-x64`, `linux-arm64`, `linux-x64-musl`, `linux-arm64-musl`, `darwin-arm64`, `darwin-x64`, `windows-x64`), automatic SHA-256-verified standalone link-kit downloads (use `--link-kit <dir> --offline` for air-gapped builds), `thinpack target {list,add,remove}`, standalone link-kit release archives, and the optional `target` input on the GitHub Action.
+- **macOS Mach-O template caching (#707, #724).** Cached linked Mach-O templates and added pure-Rust payload injection with SHA-256 ad-hoc signing so repeat packs on macOS skip relinking.
+- **CLI ergonomics, project config, and cache management (#708, #716, #717, #726).** Added `thinpack pack .` and project config (`thinpack.json` / `package.json#thinpack`), reusable dev runtime support for `thinpack run`, `thinpack cache {dir,info,prune,clean}`, and improved bytecode cache handling.
+- **ECMA-402 Intl & runtime parity (#709, #711–#715, #718, #722).** Implemented `Intl.NumberFormat`, `Intl.PluralRules`, `Intl.RelativeTimeFormat`, `Intl.Segmenter`, and `Intl.ListFormat` (#709); gated `process.versions` fields by linked capabilities (#714); moved the virtual filesystem root to `/__thinpack__`; fixed WAMR `noexec` fallback; added `--no-bytecode-cache` / `THINPACK_NO_BC_CACHE` (#718); enforced `--without` invariants with full transitive dependent reporting (#711); fixed `--asset` hints (#712); hardened the npm launcher (#713); and updated the Homebrew formula to prefer Linux GNU builds (`glibc >= 2.36`) with musl fallback (#715).
+- **Performance & OXC TypeScript stripping (#721).** Switched TypeScript stripping to OXC in-place stripping, applied zero-copy and cold-startup optimizations across core crates and Node built-ins, pruned unused dependencies, and added an offline core-path microbenchmark harness.
+- **TypeScript diagnostics & docs (#719, #720, #727).** Improved TypeScript diagnostics, reconciled documentation across README/docs, and added an `xtask` version-sync check.
 
-## Upgrading from 0.8.10
+## Upgrading from 0.8.11
 
-Upgrade the CLI and its adjacent link kit together. No CLI flag changes are required for existing commands (`-C` is now supported as a short alias for `--conditions`). `process.versions.thinpack` reports `0.8.11`.
+Upgrade the CLI, `host/` tool, and adjacent link kit together: this release bumps the pack format to v8 and link-kit template API to 3, and moves the virtual filesystem root to `/__thinpack__`. `process.versions.thinpack` reports `0.8.12`.
 
 ## Install
 
@@ -19,9 +18,9 @@ npx thinpack pack hello.js -o hello
 # or via Homebrew (macOS & Linux)
 brew install thinpack-js/tap/thinpack
 # or via shell script
-curl -fsSL https://raw.githubusercontent.com/thinpack-js/thinpack.js/v0.8.11/scripts/install.sh | THINPACK_VERSION=v0.8.11 sh
+curl -fsSL https://raw.githubusercontent.com/thinpack-js/thinpack.js/v0.8.12/scripts/install.sh | THINPACK_VERSION=v0.8.12 sh
 ```
 
 For manual downloads, verify the archive against `SHA256SUMS` and keep the extracted CLI, `host/` tool and `link-kit/` together.
 
-[Full changelog](https://github.com/thinpack-js/thinpack.js/compare/v0.8.10...v0.8.11)
+[Full changelog](https://github.com/thinpack-js/thinpack.js/compare/v0.8.11...v0.8.12)

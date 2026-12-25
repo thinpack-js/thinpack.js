@@ -1627,7 +1627,7 @@ const expected = {
   node: '26.13.1',
   openssl: '3.5.9',
   sqlite: '3.54.1',
-  thinpack: '0.8.11',
+  thinpack: '0.8.12',
   undici: '8.12.4',
   uv: '1.52.1',
   v8: '14.6.202.34-node.40',
@@ -1738,7 +1738,7 @@ for (const name of [
 }
 assert.deepEqual({ ...process.versions }, {
   node: '26.13.1',
-  thinpack: '0.8.11',
+  thinpack: '0.8.12',
   modules: '147',
   napi: '10',
   uv: '1.52.1',
