@@ -73,9 +73,14 @@ pub(crate) fn build(
     analysis: &Analysis,
     assets: &[AssetInput],
     conditions: &[String],
+    strict: bool,
     level: CompressionLevel,
 ) -> Result<Bundle> {
-    let files = analysis.payload_files(root, &HostFs, |message| eprintln!("warning: {message}"))?;
+    let mut warnings = Vec::new();
+    let files = analysis.payload_files(root, &HostFs, |message| warnings.push(message))?;
+    for message in &warnings {
+        crate::capabilities::report_warning(message, strict)?;
+    }
     let (manifest, blob) = build_manifest(
         root,
         entry,
@@ -151,7 +156,7 @@ pub(crate) fn write(
                 compression,
                 output,
             )?;
-            copy_permissions(&template.path, output)?;
+            set_executable_permissions(output)?;
             Ok((written.payload, written.total))
         }
         Runtime::MachO(selection) => {
@@ -178,22 +183,78 @@ pub(crate) fn write(
     }
 }
 
-/// Carries the template's executable bit over to the artifact.
+/// Gives the packed artifact normal umask-respecting executable permissions
+/// (`0o777 & !umask`), matching compilers and linkers even though the cached
+/// runtime template stays private (`0o700`).
 #[cfg(unix)]
-fn copy_permissions(template: &Path, output: &Path) -> io::Result<()> {
+fn set_executable_permissions(output: &Path) -> io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
 
-    let mode = fs::metadata(template)?.permissions().mode();
+    let mode = 0o777 & !current_umask();
     fs::set_permissions(output, fs::Permissions::from_mode(mode))
+}
+
+#[cfg(unix)]
+fn current_umask() -> u32 {
+    #[cfg(target_os = "linux")]
+    if let Ok(status) = fs::read_to_string("/proc/self/status")
+        && let Some(mask) = status
+            .lines()
+            .find_map(|line| line.strip_prefix("Umask:"))
+            .and_then(|value| u32::from_str_radix(value.trim(), 8).ok())
+    {
+        return mask;
+    }
+
+    // SAFETY: `umask` accepts any mode bit pattern and returns the previous mask.
+    // Passing `0o077` avoids widening permissions during the brief read window.
+    let mask = unsafe {
+        let previous = libc::umask(0o077);
+        libc::umask(previous);
+        previous
+    };
+    mode_to_u32(mask)
+}
+
+#[cfg(all(unix, target_vendor = "apple"))]
+fn mode_to_u32(mode: libc::mode_t) -> u32 {
+    u32::from(mode)
+}
+
+#[cfg(all(unix, not(target_vendor = "apple")))]
+const fn mode_to_u32(mode: libc::mode_t) -> u32 {
+    mode
 }
 
 /// Windows decides executability by extension, not by a mode bit.
 #[cfg(not(unix))]
-fn copy_permissions(_template: &Path, _output: &Path) -> io::Result<()> {
+fn set_executable_permissions(_output: &Path) -> io::Result<()> {
     Ok(())
 }
 
 pub(crate) fn check_output(entry: &Path, output: &Path) -> Result<()> {
+    if let Some(parent) = output
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        match fs::metadata(parent) {
+            Ok(metadata) if !metadata.is_dir() => {
+                bail!("output parent {} is not a directory", parent.display());
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                bail!("output directory {} does not exist", parent.display());
+            }
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!("cannot access output directory {}", parent.display())
+                });
+            }
+        }
+    }
+    if fs::metadata(output).is_ok_and(|metadata| metadata.is_dir()) {
+        bail!("output {} is a directory", output.display());
+    }
     let output_handle = match same_file::Handle::from_path(output) {
         Ok(handle) => handle,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
@@ -585,15 +646,19 @@ mod tests {
             .unwrap();
             assert_eq!(
                 fs::metadata(output).unwrap().permissions().mode() & 0o777,
-                0o755
+                0o777 & !current_umask()
             );
             fs::read(output).unwrap()
         };
         let runtime_bytes = b"runtime image";
         let runtime = root.join("runtime");
         fs::write(&runtime, runtime_bytes).unwrap();
-        fs::set_permissions(&runtime, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&runtime, fs::Permissions::from_mode(0o700)).unwrap();
         let expected = write(&runtime, &root.join("reference"));
+        assert_eq!(
+            fs::metadata(&runtime).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
 
         let existing = root.join("existing");
         fs::write(&existing, vec![0; expected.len() + 4096]).unwrap();

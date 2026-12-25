@@ -580,3 +580,90 @@ fn parallel_host_assets_pack_deterministically_and_run_in_quickjs() {
         "packed app should execute its ESM, stripped TypeScript, and host assets"
     );
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn run_passes_custom_conditions_to_host_runtime() {
+    let directory = TempDir::new("run-custom-conditions");
+    let root = directory.path();
+    let project = root.join("project");
+    fs::create_dir_all(project.join("node_modules/pkg")).expect("create package directory");
+    fs::write(project.join("package.json"), r#"{ "name": "app" }"#)
+        .expect("write project manifest");
+    fs::write(
+        project.join("node_modules/pkg/package.json"),
+        r#"{ "exports": { ".": { "custom": "./custom.js", "default": "./default.js" } } }"#,
+    )
+    .expect("write package exports");
+    fs::write(
+        project.join("node_modules/pkg/custom.js"),
+        "module.exports = 'custom';\n",
+    )
+    .expect("write custom target");
+    fs::write(
+        project.join("node_modules/pkg/default.js"),
+        "module.exports = 'default';\n",
+    )
+    .expect("write default target");
+    let cjs_entry = project.join("main.cjs");
+    fs::write(
+        &cjs_entry,
+        "console.log(require('pkg'), 'THINPACK_INTERNAL_CONDITIONS' in process.env);\n",
+    )
+    .expect("write CJS entry");
+    let esm_entry = project.join("main.mjs");
+    fs::write(
+        &esm_entry,
+        "import value from 'pkg';\nconsole.log(value);\n",
+    )
+    .expect("write ESM entry");
+
+    let cli = copy_cli(&directory);
+    install_quickjs_link_kit(root);
+
+    let run = |entry: &Path, conditions: Option<&str>| {
+        let mut command = Command::new(&cli);
+        command
+            .current_dir(root)
+            .env("THINPACK_CACHE", root.join("cache"))
+            .arg("run")
+            .arg(entry);
+        for module in all_capability_names() {
+            command.args(["--with", module]);
+        }
+        if let Some(conditions) = conditions {
+            command.args(["--conditions", conditions]);
+        }
+        run_with_timeout(&mut command)
+    };
+
+    let custom_cjs = run(&cjs_entry, Some("custom"));
+    assert!(
+        custom_cjs.status.success(),
+        "thinpack run --conditions custom (CJS) failed:\n{}",
+        String::from_utf8_lossy(&custom_cjs.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&custom_cjs.stdout),
+        "custom false\n"
+    );
+
+    let default_cjs = run(&cjs_entry, None);
+    assert!(
+        default_cjs.status.success(),
+        "thinpack run (CJS default) failed:\n{}",
+        String::from_utf8_lossy(&default_cjs.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&default_cjs.stdout),
+        "default false\n"
+    );
+
+    let custom_esm = run(&esm_entry, Some("custom"));
+    assert!(
+        custom_esm.status.success(),
+        "thinpack run --conditions custom (ESM) failed:\n{}",
+        String::from_utf8_lossy(&custom_esm.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&custom_esm.stdout), "custom\n");
+}

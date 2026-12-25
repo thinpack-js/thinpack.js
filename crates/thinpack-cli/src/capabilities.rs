@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Context as _, Result, anyhow, bail};
 use thinpack_analyze::{
     Analysis, DirectoryExpansion, StaticDir, StaticDirPolicy, TargetPlatform,
     analyze_roots_with_directories_for_target, discover_babel_config_packages,
@@ -28,6 +28,22 @@ pub(crate) fn analyze_entry(options: &Options, pack: bool) -> Result<Analyzed> {
     // never match the runtime's normalized lookup, so the whole pipeline works
     // on lexically clean paths.
     let entry = normalize(&std::path::absolute(&options.entry)?);
+    match std::fs::metadata(&entry) {
+        Ok(metadata) if metadata.is_dir() => {
+            bail!(
+                "entry {} is a directory, not a file",
+                options.entry.display()
+            );
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            bail!("entry file not found: {}", options.entry.display());
+        }
+        Err(error) => {
+            return Err(error)
+                .with_context(|| format!("cannot read entry file {}", options.entry.display()));
+        }
+    }
     let root = project_root(&entry, options.root.as_deref())?;
     let allow_missing: BTreeSet<String> = options.allow_missing.iter().cloned().collect();
     let mut include_roots = options.include.clone();
@@ -72,13 +88,7 @@ pub(crate) fn analyze_entry(options: &Options, pack: bool) -> Result<Analyzed> {
         }
     }
     for warning in &analysis.warnings {
-        if options.strict && warning.strict {
-            bail!(
-                "{}\n(--strict turns this warning into an error)",
-                warning.message
-            );
-        }
-        eprintln!("warning: {}", warning.message);
+        report_warning(&warning.message, options.strict && warning.strict)?;
     }
     let capabilities = apply_overrides(&analysis, options)?;
     Ok(Analyzed {
@@ -88,6 +98,14 @@ pub(crate) fn analyze_entry(options: &Options, pack: bool) -> Result<Analyzed> {
         analysis,
         capabilities,
     })
+}
+
+pub(crate) fn report_warning(message: &str, strict: bool) -> Result<()> {
+    if strict {
+        bail!("{message}\n(--strict turns this warning into an error)");
+    }
+    eprintln!("warning: {message}");
+    Ok(())
 }
 
 /// The project's policy for directories the graph discovers. The payload is

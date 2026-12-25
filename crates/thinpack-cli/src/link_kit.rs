@@ -89,7 +89,8 @@ fn locate_kit(target: Target, explicit: Option<&Path>) -> Result<PathBuf> {
     if let Some(root) = explicit {
         return root
             .canonicalize()
-            .with_context(|| format!("{}: cannot open link kit", root.display()));
+            .with_context(|| format!("{}: cannot open link kit", root.display()))
+            .map_err(install_hint);
     }
     let directory = executable_dir()?;
     let preferred = if Target::current() == Some(target) {
@@ -100,7 +101,8 @@ fn locate_kit(target: Target, explicit: Option<&Path>) -> Result<PathBuf> {
     if Target::current() == Some(target) || preferred.is_dir() {
         return preferred
             .canonicalize()
-            .with_context(|| format!("{}: cannot open link kit", preferred.display()));
+            .with_context(|| format!("{}: cannot open link kit", preferred.display()))
+            .map_err(install_hint);
     }
     let adjacent = directory.join("link-kit");
     if adjacent.is_dir()
@@ -109,12 +111,19 @@ fn locate_kit(target: Target, explicit: Option<&Path>) -> Result<PathBuf> {
     {
         return adjacent
             .canonicalize()
-            .with_context(|| format!("{}: cannot open link kit", adjacent.display()));
+            .with_context(|| format!("{}: cannot open link kit", adjacent.display()))
+            .map_err(install_hint);
     }
     Err(anyhow!(
-        "{}: cannot open link kit for {}",
+        "{}: cannot open link kit for {}\n\
+         Download and extract the Thinpack release archive for {}, then re-run with \
+         `--link-kit <extracted>/link-kit` (or copy its `link-kit/` directory to `{}{}`).\n\
+         See docs/link-kit.md for cross-compiling instructions.",
         preferred.display(),
-        target.triple
+        target.triple,
+        target.triple,
+        preferred.display(),
+        std::path::MAIN_SEPARATOR,
     ))
 }
 
@@ -122,11 +131,14 @@ impl Kit {
     fn load(target: Target, backend: Option<Backend>, explicit: Option<&Path>) -> Result<Self> {
         let root = locate_kit(target, explicit)?;
         let path = root.join("kit.json");
-        let manifest = KitManifest::load(&path).map_err(anyhow::Error::msg)?;
+        let manifest = KitManifest::load(&path)
+            .map_err(anyhow::Error::msg)
+            .map_err(install_hint)?;
         let backend = manifest
             .validate(target, backend, VERSION, TEMPLATE_API)
             .map_err(anyhow::Error::msg)
-            .with_context(|| path.display().to_string())?;
+            .with_context(|| path.display().to_string())
+            .map_err(install_hint)?;
         Ok(Self {
             root,
             target,
@@ -230,7 +242,7 @@ impl Selection {
         explicit_kit: Option<&Path>,
         required: &[&'static Module],
     ) -> Result<Self> {
-        let kit = Kit::load(target, backend, explicit_kit).map_err(install_hint)?;
+        let kit = Kit::load(target, backend, explicit_kit)?;
         kit.select(required)
     }
 

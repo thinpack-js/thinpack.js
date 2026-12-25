@@ -627,3 +627,69 @@ fn a_babel_config_preset_is_packed_without_an_include() {
         "{paths:?}"
     );
 }
+
+#[test]
+fn outside_root_data_file_warning_fails_under_strict() {
+    let directory = TempDir::new("outside-root-data-strict");
+    let root = directory.path();
+    let project = root.join("project");
+    fs::create_dir(&project).expect("create project directory");
+    fs::write(root.join("outside.txt"), "external data\n").expect("write outside data file");
+    fs::write(project.join("package.json"), r#"{ "name": "app" }"#)
+        .expect("write package manifest");
+    let entry = project.join("main.js");
+    fs::write(
+        &entry,
+        "const fs = require('node:fs');\n\
+         const path = require('node:path');\n\
+         console.log(fs.readFileSync(path.join(__dirname, '../outside.txt'), 'utf8'));\n",
+    )
+    .expect("write entry");
+
+    fake_link_kit(&root.join("link-kit"), env!("CARGO_PKG_VERSION"));
+    let non_strict_out = root.join("packed-non-strict");
+    let non_strict = run_pack(
+        Path::new(env!("CARGO_BIN_EXE_thinpack")),
+        root,
+        &entry,
+        &[
+            "--output",
+            non_strict_out.to_str().expect("output path is UTF-8"),
+        ],
+    );
+    assert!(
+        non_strict.status.success(),
+        "non-strict pack failed:\n{}",
+        String::from_utf8_lossy(&non_strict.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&non_strict.stderr);
+    assert!(stderr.contains("warning: data file "), "{stderr}");
+    assert!(stderr.contains("is outside the project root"), "{stderr}");
+
+    let strict_out = root.join("packed-strict");
+    let strict = run_pack(
+        Path::new(env!("CARGO_BIN_EXE_thinpack")),
+        root,
+        &entry,
+        &[
+            "--strict",
+            "--output",
+            strict_out.to_str().expect("output path is UTF-8"),
+        ],
+    );
+    assert!(
+        !strict.status.success(),
+        "strict pack succeeded despite outside-root data file warning"
+    );
+    assert!(
+        !strict_out.exists(),
+        "strict failure must not write an output executable"
+    );
+    let stderr = String::from_utf8_lossy(&strict.stderr);
+    assert!(stderr.contains("data file "), "{stderr}");
+    assert!(stderr.contains("is outside the project root"), "{stderr}");
+    assert!(
+        stderr.contains("--strict turns this warning into an error"),
+        "{stderr}"
+    );
+}

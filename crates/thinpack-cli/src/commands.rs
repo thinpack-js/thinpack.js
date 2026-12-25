@@ -49,6 +49,7 @@ pub(crate) fn pack_command(mut options: Options) -> Result<()> {
         &analyzed.analysis,
         &options.assets,
         &options.conditions,
+        options.strict,
         options.compression,
     )?;
     let (payload_len, total) = bundle::write(
@@ -91,6 +92,9 @@ pub(crate) fn run_command(options: &Options, rest: &[String]) -> Result<i32> {
     let template = selection.resolve(&thinpack_pack::cache_root()?)?;
     let mut command = Command::new(&template.path);
     command.arg(analyzed.entry).args(rest);
+    if !options.conditions.is_empty() {
+        command.env("THINPACK_INTERNAL_CONDITIONS", options.conditions.join(","));
+    }
     if let Some(library) = wasm_library {
         command.env("THINPACK_INTERNAL_WAMR_LIB", library);
     }

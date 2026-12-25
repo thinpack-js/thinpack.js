@@ -11,7 +11,7 @@ mod hook;
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use thinpack_core::BuiltinSources;
 use thinpack_engine::{Extension, ExtensionFileSource};
@@ -40,6 +40,13 @@ pub enum Main {
     /// A `worker_threads` eval entry, named `[worker eval]` like Node while
     /// resolving relative requests from the working directory.
     WorkerEval(String),
+}
+
+static HOST_CONDITIONS: OnceLock<Vec<String>> = OnceLock::new();
+
+/// Installs custom package `exports`/`imports` conditions for unpacked host runs.
+pub fn install_host_conditions(conditions: Vec<String>) {
+    let _ = HOST_CONDITIONS.set(conditions);
 }
 
 /// Where the module system finds the files it loads.
@@ -78,7 +85,7 @@ impl FileSystem for ModuleFs {
 
     fn custom_conditions(&self) -> &[String] {
         match self {
-            Self::Host => &[],
+            Self::Host => HOST_CONDITIONS.get().map_or(&[], Vec::as_slice),
             Self::Packed(vfs) => vfs.custom_conditions(),
         }
     }

@@ -349,6 +349,37 @@ fn cross_pack_explains_a_missing_host_linker() {
     assert!(stderr.contains("cannot open host linker tool"), "{stderr}");
 }
 
+#[test]
+fn cross_pack_explains_how_to_obtain_a_missing_target_kit() {
+    let directory = TempDir::new("cross-pack-missing-target-kit");
+    let cli = copy_cli(&directory);
+    let root = directory.path();
+    let entry = root.join("main.js");
+    fs::write(&entry, "module.exports = 1;\n").expect("write entry");
+    let target = cross_darwin_target();
+
+    let result = run_pack(&cli, root, &entry, &["--target", target]);
+    assert!(!result.status.success());
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(
+        stderr.contains(&format!("cannot open link kit for {target}")),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("--link-kit <extracted>/link-kit"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains(&format!("link-kits{}{target}", std::path::MAIN_SEPARATOR)),
+        "{stderr}"
+    );
+    assert!(stderr.contains("docs/link-kit.md"), "{stderr}");
+    assert!(
+        !stderr.contains("Install the matching Thinpack distribution."),
+        "{stderr}"
+    );
+}
+
 #[cfg(target_os = "macos")]
 #[test]
 fn quickjs_darwin_distribution_pack_links_only_the_payload() {

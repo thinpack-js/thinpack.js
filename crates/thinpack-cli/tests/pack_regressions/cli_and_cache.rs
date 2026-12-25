@@ -242,6 +242,134 @@ printf 'bare\n' >> "$kit/link.log"
     );
 }
 
+#[cfg(all(unix, not(target_os = "macos")))]
+#[test]
+fn pack_writes_umask_respecting_output_mode_while_keeping_cache_private() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let directory = TempDir::new("output-mode-vs-cache-mode");
+    let root = directory.path();
+    let cli = copy_cli(&directory);
+    let entry = root.join("main.js");
+    let capabilities = ambient_capabilities();
+    let hash = thinpack_caps::capabilities_hash(&capabilities);
+    fake_link_kit_with(
+        &root.join("link-kit"),
+        env!("CARGO_PKG_VERSION"),
+        "quickjs",
+        &capabilities,
+        true,
+    );
+    fs::write(&entry, "module.exports = 1;\n").expect("write entry");
+
+    let run_with_umask = |umask: &str, output: &Path| {
+        let mut command = Command::new("/bin/sh");
+        command
+            .current_dir(root)
+            .env("THINPACK_CACHE", root.join("cache"))
+            .args([
+                "-c",
+                &format!("umask {umask} && exec \"$@\""),
+                "--",
+                cli.to_str().expect("cli path is UTF-8"),
+                "pack",
+                entry.to_str().expect("entry path is UTF-8"),
+                "-o",
+                output.to_str().expect("output path is UTF-8"),
+            ]);
+        run_with_timeout(&mut command)
+    };
+
+    let output_022 = root.join("packed-022");
+    let first = run_with_umask("022", &output_022);
+    assert!(first.status.success(), "{first:?}");
+    let cached = selected_runtime_path(&root.join("cache"), &"a".repeat(64), hash);
+    assert_eq!(
+        fs::symlink_metadata(&cached)
+            .expect("cached runtime metadata")
+            .permissions()
+            .mode()
+            & 0o777,
+        0o700
+    );
+    assert_eq!(
+        fs::metadata(&output_022)
+            .expect("output metadata under umask 022")
+            .permissions()
+            .mode()
+            & 0o777,
+        0o755
+    );
+
+    let output_077 = root.join("packed-077");
+    let second = run_with_umask("077", &output_077);
+    assert!(second.status.success(), "{second:?}");
+    assert_eq!(
+        fs::symlink_metadata(&cached)
+            .expect("cached runtime metadata")
+            .permissions()
+            .mode()
+            & 0o777,
+        0o700
+    );
+    assert_eq!(
+        fs::metadata(&output_077)
+            .expect("output metadata under umask 077")
+            .permissions()
+            .mode()
+            & 0o777,
+        0o700
+    );
+}
+
+#[test]
+fn pack_and_run_report_missing_entry_and_missing_output_directory_clearly() {
+    let directory = TempDir::new("missing-entry-and-output-dir");
+    let root = directory.path();
+    let cli = Path::new(env!("CARGO_BIN_EXE_thinpack"));
+
+    let missing_pack = run_cli(cli, root, &["pack", "nope.js", "-o", "nope"]);
+    assert!(!missing_pack.status.success());
+    let stderr = String::from_utf8_lossy(&missing_pack.stderr);
+    assert!(stderr.contains("entry file not found: nope.js"), "{stderr}");
+    assert!(!stderr.contains("os error"), "{stderr}");
+
+    let missing_run = run_cli(cli, root, &["run", "nope.js"]);
+    assert!(!missing_run.status.success());
+    let stderr = String::from_utf8_lossy(&missing_run.stderr);
+    assert!(stderr.contains("entry file not found: nope.js"), "{stderr}");
+    assert!(!stderr.contains("os error"), "{stderr}");
+
+    let sub_dir = root.join("src");
+    fs::create_dir(&sub_dir).expect("create src directory");
+    let dir_entry = run_cli(cli, root, &["pack", "src", "-o", "out"]);
+    assert!(!dir_entry.status.success());
+    let stderr = String::from_utf8_lossy(&dir_entry.stderr);
+    assert!(
+        stderr.contains("entry src is a directory, not a file"),
+        "{stderr}"
+    );
+
+    fs::write(root.join("hello.js"), "console.log('hi');\n").expect("write entry");
+    let missing_out_dir = run_cli(cli, root, &["pack", "hello.js", "-o", "dist-out/hello"]);
+    assert!(!missing_out_dir.status.success());
+    let stderr = String::from_utf8_lossy(&missing_out_dir.stderr);
+    assert!(
+        stderr.contains("output directory dist-out does not exist"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("os error"), "{stderr}");
+
+    fs::write(root.join("not-a-dir"), "file").expect("write file");
+    let file_parent = run_cli(cli, root, &["pack", "hello.js", "-o", "not-a-dir/hello"]);
+    assert!(!file_parent.status.success());
+    let stderr = String::from_utf8_lossy(&file_parent.stderr);
+    assert!(
+        stderr.contains("output parent not-a-dir is not a directory"),
+        "{stderr}"
+    );
+}
+
 #[test]
 fn pack_does_not_fall_back_to_a_sibling_runtime() {
     let directory = TempDir::new("pack-no-sibling-runtime-fallback");
