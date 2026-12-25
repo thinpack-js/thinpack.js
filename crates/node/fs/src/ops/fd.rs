@@ -12,7 +12,6 @@ use std::os::unix::fs::{FileExt, OpenOptionsExt};
 #[cfg(windows)]
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::ptr::NonNull;
-use std::rc::Rc;
 use std::sync::{Arc, Weak};
 #[cfg(windows)]
 use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
@@ -25,13 +24,16 @@ use thinpack_core::uv::{UV_EBADF, UV_EFBIG, UV_EIO, UV_EISDIR, UV_ENOENT, UV_ERO
 use thinpack_engine::{data_view_raw, typed_array_raw_inner};
 use thinpack_ops::rquickjs::{Ctx, qjs};
 use thinpack_ops::{
-    DirectOpFuture, DirectOpOutput, FromQjs, IntoOpError, IntoQjs, JsBuffer, JsError, JsErrorBox,
-    OpDecl, OpState, SharedOpState, into_qjs_value, op2, qjs_arg,
+    DirectOpFuture, FromQjs, IntoOpError, IntoQjs, JsError, JsErrorBox, OpDecl, OpState,
+    SharedOpState, op2, qjs_arg,
 };
 
 use crate::virtual_mount::VirtualMount;
 
-use super::{errno_error, fs_error, is_virtual_path, mount, payload_mount};
+use super::async_op::{
+    FsOutput, FsStep, host_fd_u32, host_fd_unit, host_path_unit, lazy_op, ready_err,
+};
+use super::{errno_error, fs_error, mount, payload_mount};
 
 // Match the host `O_*` constants exposed by `op_binding_fs_flags` in
 // `thinpack-node-internals/src/ops.rs`.
@@ -489,6 +491,7 @@ fn bytes_to_utf8_lossy(bytes: Vec<u8>) -> String {
         .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned())
 }
 
+#[inline(never)]
 fn read_all_utf8(mut file: &File) -> Result<String, JsErrorBox> {
     let size = file.metadata().map_err(fs_error)?.len();
     if size > MAX_UTF8_FILE_BYTES {
@@ -693,13 +696,24 @@ fn read_js_array_views<'ctx>(
     Ok(guard)
 }
 
+/// Performs a vectored read (`is_write == false`) or write (`is_write == true`) on `fd`.
+///
+/// # Safety
+/// Every `NonNull<[u8]>` in `views` must point to a live, rooted buffer valid for
+/// the duration of this call; when `is_write` is `false`, every buffer must be writable.
 #[cfg(unix)]
+#[inline(never)]
 #[expect(
     clippy::cast_possible_truncation,
     clippy::cast_possible_wrap,
     reason = "chunk length is bounded by MAX_IOV_CHUNK (1024) and file offsets match POSIX off_t"
 )]
-fn readv_unix(fd: i32, views: &[NonNull<[u8]>], position: f64) -> Result<u32, JsErrorBox> {
+unsafe fn iovec_unix(
+    fd: i32,
+    views: &[NonNull<[u8]>],
+    position: f64,
+    is_write: bool,
+) -> Result<u32, JsErrorBox> {
     if fd < 0 {
         return Err(errno_error(UV_EBADF));
     }
@@ -739,14 +753,14 @@ fn readv_unix(fd: i32, views: &[NonNull<[u8]>], position: f64) -> Result<u32, Js
             slot.iov_base = view.as_ptr().cast::<u8>().cast::<libc::c_void>();
             slot.iov_len = len;
         }
-        let read = loop {
-            let res = offset.map_or_else(
-                || {
-                    // SAFETY: each `iovec` points to a rooted mutable JS backing store for this sync op.
+        let transferred = loop {
+            let res = match (is_write, offset) {
+                (false, None) => {
+                    // SAFETY: caller guarantees each `iovec` points to a live writable buffer.
                     unsafe { libc::readv(fd, iovs.as_ptr(), iovs.len() as libc::c_int) }
-                },
-                |pos| {
-                    // SAFETY: each `iovec` points to a rooted mutable JS backing store for this sync op.
+                }
+                (false, Some(pos)) => {
+                    // SAFETY: caller guarantees each `iovec` points to a live writable buffer.
                     unsafe {
                         libc::preadv(
                             fd,
@@ -755,82 +769,13 @@ fn readv_unix(fd: i32, views: &[NonNull<[u8]>], position: f64) -> Result<u32, Js
                             pos as libc::off_t,
                         )
                     }
-                },
-            );
-            if res >= 0 {
-                break res.cast_unsigned();
-            }
-            let err = io::Error::last_os_error();
-            if err.kind() == io::ErrorKind::Interrupted {
-                continue;
-            }
-            return Err(fs_error(err));
-        };
-        total = total.saturating_add(read);
-        if let Some(pos) = offset.as_mut() {
-            *pos = pos.saturating_add(read as u64);
-        }
-        if read < expected {
-            break;
-        }
-    }
-    Ok(byte_count(total))
-}
-
-#[cfg(unix)]
-#[expect(
-    clippy::cast_possible_truncation,
-    clippy::cast_possible_wrap,
-    reason = "chunk length is bounded by MAX_IOV_CHUNK (1024) and file offsets match POSIX off_t"
-)]
-fn writev_unix(fd: i32, views: &[NonNull<[u8]>], position: f64) -> Result<u32, JsErrorBox> {
-    if fd < 0 {
-        return Err(errno_error(UV_EBADF));
-    }
-    if views.is_empty() {
-        return Ok(0);
-    }
-    let mut total = 0usize;
-    let mut offset = if position < 0.0 {
-        None
-    } else {
-        Some(file_offset(position))
-    };
-    let mut stack = [libc::iovec {
-        iov_base: std::ptr::null_mut(),
-        iov_len: 0,
-    }; STACK_IOV_LIMIT];
-    let mut heap = Vec::new();
-
-    for chunk in views.chunks(MAX_IOV_CHUNK) {
-        let mut expected = 0usize;
-        let iovs: &mut [libc::iovec] = if chunk.len() <= STACK_IOV_LIMIT {
-            &mut stack[..chunk.len()]
-        } else {
-            heap.clear();
-            heap.resize(
-                chunk.len(),
-                libc::iovec {
-                    iov_base: std::ptr::null_mut(),
-                    iov_len: 0,
-                },
-            );
-            &mut heap
-        };
-        for (slot, view) in iovs.iter_mut().zip(chunk) {
-            let len = view.len();
-            expected = expected.saturating_add(len);
-            slot.iov_base = view.as_ptr().cast::<u8>().cast::<libc::c_void>();
-            slot.iov_len = len;
-        }
-        let written = loop {
-            let res = offset.map_or_else(
-                || {
-                    // SAFETY: each `iovec` points to a rooted JS backing store for this sync op.
+                }
+                (true, None) => {
+                    // SAFETY: caller guarantees each `iovec` points to a live readable buffer.
                     unsafe { libc::writev(fd, iovs.as_ptr(), iovs.len() as libc::c_int) }
-                },
-                |pos| {
-                    // SAFETY: each `iovec` points to a rooted JS backing store for this sync op.
+                }
+                (true, Some(pos)) => {
+                    // SAFETY: caller guarantees each `iovec` points to a live readable buffer.
                     unsafe {
                         libc::pwritev(
                             fd,
@@ -839,8 +784,8 @@ fn writev_unix(fd: i32, views: &[NonNull<[u8]>], position: f64) -> Result<u32, J
                             pos as libc::off_t,
                         )
                     }
-                },
-            );
+                }
+            };
             if res >= 0 {
                 break res.cast_unsigned();
             }
@@ -850,23 +795,33 @@ fn writev_unix(fd: i32, views: &[NonNull<[u8]>], position: f64) -> Result<u32, J
             }
             return Err(fs_error(err));
         };
-        total = total.saturating_add(written);
+        total = total.saturating_add(transferred);
         if let Some(pos) = offset.as_mut() {
-            *pos = pos.saturating_add(written as u64);
+            *pos = pos.saturating_add(transferred as u64);
         }
-        if written < expected {
+        if transferred < expected {
             break;
         }
     }
     Ok(byte_count(total))
 }
 
+/// Performs a vectored read (`is_write == false`) or write (`is_write == true`) on `fd`.
+///
+/// # Safety
+/// Every `NonNull<[u8]>` in `views` must point to a live, rooted buffer valid for
+/// the duration of this call; when `is_write` is `false`, every buffer must be writable.
 #[cfg(windows)]
-fn readv_windows(fd: i32, views: &[NonNull<[u8]>], position: f64) -> Result<u32, JsErrorBox> {
+#[inline(never)]
+unsafe fn iovec_windows(
+    fd: i32,
+    views: &[NonNull<[u8]>],
+    position: f64,
+    is_write: bool,
+) -> Result<u32, JsErrorBox> {
     let file = borrowed(fd)?;
     let mut total = 0usize;
     for &view in views {
-        let mut ptr = view;
         #[expect(
             clippy::cast_precision_loss,
             reason = "file offsets fit comfortably in JS f64 safe integers"
@@ -876,36 +831,19 @@ fn readv_windows(fd: i32, views: &[NonNull<[u8]>], position: f64) -> Result<u32,
         } else {
             position + total as f64
         };
-        // SAFETY: only one `&mut [u8]` view is live at a time, preventing aliasing UB.
-        let slice = unsafe { ptr.as_mut() };
-        let read = read_fd(&file, slice, offset)? as usize;
-        total = total.saturating_add(read);
-        if read < slice.len() {
-            break;
-        }
-    }
-    Ok(byte_count(total))
-}
-
-#[cfg(windows)]
-fn writev_windows(fd: i32, views: &[NonNull<[u8]>], position: f64) -> Result<u32, JsErrorBox> {
-    let file = borrowed(fd)?;
-    let mut total = 0usize;
-    for &view in views {
-        // SAFETY: each `view` points to a rooted JS buffer for this synchronous op.
-        let slice = unsafe { view.as_ref() };
-        #[expect(
-            clippy::cast_precision_loss,
-            reason = "file offsets fit comfortably in JS f64 safe integers"
-        )]
-        let offset = if position < 0.0 {
-            -1.0
+        let (transferred, len) = if is_write {
+            // SAFETY: caller guarantees each `view` points to a live readable buffer.
+            let slice = unsafe { view.as_ref() };
+            (write_fd(&file, slice, offset)? as usize, slice.len())
         } else {
-            position + total as f64
+            let mut ptr = view;
+            // SAFETY: caller guarantees each `view` is writable, and only one `&mut [u8]`
+            // is live per iteration, preventing aliasing UB.
+            let slice = unsafe { ptr.as_mut() };
+            (read_fd(&file, slice, offset)? as usize, slice.len())
         };
-        let written = write_fd(&file, slice, offset)? as usize;
-        total = total.saturating_add(written);
-        if written < slice.len() {
+        total = total.saturating_add(transferred);
+        if transferred < len {
             break;
         }
     }
@@ -944,52 +882,51 @@ fn readv_virtual(
     Ok(byte_count(total))
 }
 
+fn vectored_sync(
+    ctx: &Ctx<'_>,
+    state: &SharedOpState,
+    args: &[qjs::JSValue],
+    is_write: bool,
+) -> Result<qjs::JSValue, JsError> {
+    let fd = i32::from_qjs(ctx, qjs_arg(args, 0))?;
+    let views = read_js_array_views(ctx, qjs_arg(args, 1), !is_write)?;
+    let position = f64::from_qjs(ctx, qjs_arg(args, 2))?;
+    let state = state.borrow();
+    let result = if VirtualMount::is_virtual_fd(fd) {
+        if is_write {
+            Err(errno_error(UV_EROFS))
+        } else {
+            readv_virtual(&state, fd, views.as_slice(), position)
+        }
+    } else {
+        check_not_closing(&state, fd).and_then(|()| {
+            #[cfg(unix)]
+            {
+                // SAFETY: `views` roots every buffer for this sync call, and requested
+                // `mutable = !is_write` from `read_js_array_views`.
+                unsafe { iovec_unix(fd, views.as_slice(), position, is_write) }
+            }
+            #[cfg(windows)]
+            {
+                // SAFETY: `views` roots every buffer for this sync call, and requested
+                // `mutable = !is_write` from `read_js_array_views`.
+                unsafe { iovec_windows(fd, views.as_slice(), position, is_write) }
+            }
+        })
+    };
+    drop(views);
+    result.map_err(IntoOpError::into_op_error)?.into_qjs(ctx)
+}
+
 pub(super) const fn op_fs_readv() -> OpDecl {
     OpDecl::direct_sync_with_shared_state_ref("op_fs_readv", |ctx, state, args| {
-        let fd = i32::from_qjs(ctx, qjs_arg(args, 0))?;
-        let views = read_js_array_views(ctx, qjs_arg(args, 1), true)?;
-        let position = f64::from_qjs(ctx, qjs_arg(args, 2))?;
-        let state = state.borrow();
-        let result = if VirtualMount::is_virtual_fd(fd) {
-            readv_virtual(&state, fd, views.as_slice(), position)
-        } else {
-            check_not_closing(&state, fd).and_then(|()| {
-                #[cfg(unix)]
-                {
-                    readv_unix(fd, views.as_slice(), position)
-                }
-                #[cfg(windows)]
-                {
-                    readv_windows(fd, views.as_slice(), position)
-                }
-            })
-        };
-        drop(views);
-        result.map_err(IntoOpError::into_op_error)?.into_qjs(ctx)
+        vectored_sync(ctx, state, args, false)
     })
 }
 
 pub(super) const fn op_fs_writev() -> OpDecl {
     OpDecl::direct_sync_with_shared_state_ref("op_fs_writev", |ctx, state, args| {
-        let fd = i32::from_qjs(ctx, qjs_arg(args, 0))?;
-        let views = read_js_array_views(ctx, qjs_arg(args, 1), false)?;
-        let position = f64::from_qjs(ctx, qjs_arg(args, 2))?;
-        if VirtualMount::is_virtual_fd(fd) {
-            return Err(errno_error(UV_EROFS).into_op_error());
-        }
-        let state = state.borrow();
-        let result = check_not_closing(&state, fd).and_then(|()| {
-            #[cfg(unix)]
-            {
-                writev_unix(fd, views.as_slice(), position)
-            }
-            #[cfg(windows)]
-            {
-                writev_windows(fd, views.as_slice(), position)
-            }
-        });
-        drop(views);
-        result.map_err(IntoOpError::into_op_error)?.into_qjs(ctx)
+        vectored_sync(ctx, state, args, true)
     })
 }
 
@@ -1001,9 +938,7 @@ pub(super) const fn op_fs_writev_async() -> OpDecl {
             let views = read_js_array_views(ctx, qjs_arg(args, 1), false)?;
             let position = f64::from_qjs(ctx, qjs_arg(args, 2))?;
             if VirtualMount::is_virtual_fd(fd) {
-                return Ok(Box::pin(async {
-                    Err(errno_error(UV_EROFS).into_op_error())
-                }));
+                return Ok(ready_err(state, errno_error(UV_EROFS)));
             }
             let slices = views.as_slice();
             let total: usize = slices.iter().map(|view| view.len()).sum();
@@ -1013,14 +948,8 @@ pub(super) const fn op_fs_writev_async() -> OpDecl {
                 data.extend_from_slice(unsafe { view.as_ref() });
             }
             drop(views);
-            Ok(Box::pin(async move {
-                let file = async_file(&state.borrow(), fd).map_err(IntoOpError::into_op_error)?;
-                let written = spawn_blocking(move || write_fd(&file, &data, position))
-                    .await
-                    .map_err(IntoOpError::into_op_error)?
-                    .map_err(IntoOpError::into_op_error)?;
-                let output: DirectOpOutput = Box::new(move |ctx| into_qjs_value(written, ctx));
-                Ok(output)
+            Ok(host_fd_u32(state, fd, move |file| {
+                write_fd(&file, &data, position)
             }))
         },
         true,
@@ -1040,18 +969,30 @@ pub(super) fn op_fs_open(
     into_fd(state, open(path, flags, mode).map_err(fs_error)?)
 }
 
-#[op2(async(lazy))]
-pub(super) async fn op_fs_open_async(
-    state: Rc<RefCell<OpState>>,
-    #[string] path: String,
-    flags: i32,
-    mode: u32,
-) -> Result<i32, JsErrorBox> {
-    if let Some(fd) = open_virtual(&state.borrow(), &path, flags) {
-        return fd;
-    }
-    let file = spawn_blocking(move || open(&path, flags, mode).map_err(fs_error)).await??;
-    into_fd(&state.borrow(), file)
+pub(super) const fn op_fs_open_async() -> OpDecl {
+    OpDecl::direct_async_with_shared_state(
+        "op_fs_open_async",
+        |ctx, state, args| {
+            let path = String::from_qjs(ctx, qjs_arg(args, 0))?;
+            let flags = i32::from_qjs(ctx, qjs_arg(args, 1))?;
+            let mode = u32::from_qjs(ctx, qjs_arg(args, 2))?;
+            Ok(Box::pin(async move {
+                let virtual_fd = open_virtual(&state.borrow(), &path, flags);
+                let fd = if let Some(result) = virtual_fd {
+                    result
+                } else {
+                    let file = spawn_blocking(move || open(&path, flags, mode).map_err(fs_error))
+                        .await
+                        .map_err(IntoOpError::into_op_error)?
+                        .map_err(IntoOpError::into_op_error)?;
+                    into_fd(&state.borrow(), file)
+                }
+                .map_err(IntoOpError::into_op_error)?;
+                Ok(FsOutput::I32(fd).into_direct_output())
+            }))
+        },
+        true,
+    )
 }
 
 #[op2]
@@ -1059,44 +1000,49 @@ pub(super) fn op_fs_close(state: &OpState, fd: i32) -> Result<(), JsErrorBox> {
     close_fd(state, fd)
 }
 
-#[op2(async(lazy))]
-pub(super) async fn op_fs_close_async(
-    state: Rc<RefCell<OpState>>,
-    fd: i32,
-) -> Result<(), JsErrorBox> {
-    if fd < 0 {
-        return Err(errno_error(UV_EBADF));
-    }
-    if VirtualMount::is_virtual_fd(fd) {
-        return if mount(&state.borrow()).is_some_and(|mount| mount.close(fd)) {
-            Ok(())
-        } else {
-            Err(errno_error(UV_EBADF))
-        };
-    }
-    let outcome = state
-        .borrow()
-        .try_borrow::<FdTable>()
-        .map_or(AsyncCloseResult::Untracked, |table| {
-            table.begin_close_async(fd)
-        });
-    match outcome {
-        AsyncCloseResult::CloseOnPool(host_file, token) => {
-            let result = spawn_blocking(move || {
-                let res = host_file.close();
-                drop(token);
-                res
-            })
-            .await?;
-            if let Some(table) = state.borrow().try_borrow::<FdTable>() {
-                table.cleanup_if_finished(fd);
-            }
-            result
-        }
-        AsyncCloseResult::Deferred => Ok(()),
-        AsyncCloseResult::AlreadyClosing => Err(errno_error(UV_EBADF)),
-        AsyncCloseResult::Untracked => spawn_blocking(move || close_raw_fd(fd)).await?,
-    }
+pub(super) const fn op_fs_close_async() -> OpDecl {
+    OpDecl::direct_async_with_shared_state(
+        "op_fs_close_async",
+        |ctx, state, args| {
+            let fd = i32::from_qjs(ctx, qjs_arg(args, 0))?;
+            Ok(lazy_op(state, move |state| {
+                if fd < 0 {
+                    return Err(errno_error(UV_EBADF));
+                }
+                if VirtualMount::is_virtual_fd(fd) {
+                    return if mount(state).is_some_and(|mount| mount.close(fd)) {
+                        Ok(FsStep::ready_ok(FsOutput::Unit))
+                    } else {
+                        Err(errno_error(UV_EBADF))
+                    };
+                }
+                let outcome = state
+                    .try_borrow::<FdTable>()
+                    .map_or(AsyncCloseResult::Untracked, |table| {
+                        table.begin_close_async(fd)
+                    });
+                Ok(match outcome {
+                    AsyncCloseResult::CloseOnPool(host_file, token) => FsStep::blocking_then_unit(
+                        move || {
+                            let res = host_file.close();
+                            drop(token);
+                            res
+                        },
+                        move |state, result| {
+                            if let Some(table) = state.try_borrow::<FdTable>() {
+                                table.cleanup_if_finished(fd);
+                            }
+                            result
+                        },
+                    ),
+                    AsyncCloseResult::Deferred => FsStep::ready_ok(FsOutput::Unit),
+                    AsyncCloseResult::AlreadyClosing => FsStep::ready_err(errno_error(UV_EBADF)),
+                    AsyncCloseResult::Untracked => FsStep::blocking_unit(move || close_raw_fd(fd)),
+                })
+            }))
+        },
+        true,
+    )
 }
 
 #[op2]
@@ -1113,33 +1059,39 @@ pub(super) fn op_fs_read(
     read_fd(&file, buffer, position)
 }
 
-#[op2(async(lazy))]
-#[buffer]
-pub(super) async fn op_fs_read_async(
-    state: Rc<RefCell<OpState>>,
-    fd: i32,
-    length: u32,
-    position: f64,
-) -> Result<Vec<u8>, JsErrorBox> {
-    if VirtualMount::is_virtual_fd(fd) {
-        return mount(&state.borrow())
-            .and_then(|mount| mount.read_slice_vec(fd, length as usize, position))
-            .ok_or_else(|| errno_error(UV_EIO));
-    }
-    let file = async_file(&state.borrow(), fd)?;
-    if length == 0 {
-        return Ok(Vec::new());
-    }
-    spawn_blocking(move || {
-        let mut buffer = vec![0; length as usize];
-        let read = read_fd(&file, &mut buffer, position)? as usize;
-        buffer.truncate(read);
-        if buffer.capacity() >= 4096 && buffer.capacity() > buffer.len().saturating_mul(4) {
-            buffer.shrink_to_fit();
-        }
-        Ok(buffer)
-    })
-    .await?
+pub(super) const fn op_fs_read_async() -> OpDecl {
+    OpDecl::direct_async_with_shared_state(
+        "op_fs_read_async",
+        |ctx, state, args| {
+            let fd = i32::from_qjs(ctx, qjs_arg(args, 0))?;
+            let length = u32::from_qjs(ctx, qjs_arg(args, 1))?;
+            let position = f64::from_qjs(ctx, qjs_arg(args, 2))?;
+            Ok(lazy_op(state, move |state| {
+                if VirtualMount::is_virtual_fd(fd) {
+                    let bytes = mount(state)
+                        .and_then(|mount| mount.read_slice_vec(fd, length as usize, position))
+                        .ok_or_else(|| errno_error(UV_EIO))?;
+                    return Ok(FsStep::ready_ok(FsOutput::Bytes(bytes)));
+                }
+                let file = async_file(state, fd)?;
+                if length == 0 {
+                    return Ok(FsStep::ready_ok(FsOutput::Bytes(Vec::new())));
+                }
+                Ok(FsStep::blocking_bytes(move || {
+                    let mut buffer = vec![0; length as usize];
+                    let read = read_fd(&file, &mut buffer, position)? as usize;
+                    buffer.truncate(read);
+                    if buffer.capacity() >= 4096
+                        && buffer.capacity() > buffer.len().saturating_mul(4)
+                    {
+                        buffer.shrink_to_fit();
+                    }
+                    Ok(buffer)
+                }))
+            }))
+        },
+        true,
+    )
 }
 
 #[expect(
@@ -1196,86 +1148,86 @@ pub(super) fn op_fs_read_file_utf8(
     read_all_utf8(&file).map_err(fs_read_error)
 }
 
-#[op2(async(lazy))]
-#[buffer]
-pub(super) async fn op_fs_read_file_async(
-    state: Rc<RefCell<OpState>>,
-    #[string] path: String,
-    flags: i32,
-) -> Result<Vec<u8>, JsErrorBox> {
-    let virtual_result = {
-        let state = state.borrow();
-        payload_mount(&state, &path).map(|mount| {
-            if !opens_readonly(flags) {
-                return Err(errno_error(UV_EROFS));
-            }
-            mount
-                .read_cow(&path)
-                .map(Cow::into_owned)
-                .ok_or_else(|| errno_error(UV_ENOENT))
-        })
-    };
-    if let Some(result) = virtual_result {
-        return result;
-    }
-    spawn_blocking(move || {
-        let file = open(&path, flags, 0o666).map_err(fs_error)?;
-        let length = file.metadata().map_err(fs_error)?.len();
-        let capacity = usize::try_from(length).map_err(|_| errno_error(UV_EFBIG))?;
-        let mut bytes = Vec::with_capacity(capacity.saturating_add(1));
-        (&file).read_to_end(&mut bytes).map_err(fs_error)?;
-        Ok(bytes)
-    })
-    .await?
+pub(super) const fn op_fs_read_file_async() -> OpDecl {
+    OpDecl::direct_async_with_shared_state(
+        "op_fs_read_file_async",
+        |ctx, state, args| {
+            let path = String::from_qjs(ctx, qjs_arg(args, 0))?;
+            let flags = i32::from_qjs(ctx, qjs_arg(args, 1))?;
+            Ok(lazy_op(state, move |state| {
+                if let Some(mount) = payload_mount(state, &path) {
+                    if !opens_readonly(flags) {
+                        return Err(errno_error(UV_EROFS));
+                    }
+                    let bytes = mount
+                        .read_cow(&path)
+                        .map(Cow::into_owned)
+                        .ok_or_else(|| errno_error(UV_ENOENT))?;
+                    return Ok(FsStep::ready_ok(FsOutput::Bytes(bytes)));
+                }
+                Ok(FsStep::blocking_bytes(move || {
+                    let file = open(&path, flags, 0o666).map_err(fs_error)?;
+                    let length = file.metadata().map_err(fs_error)?.len();
+                    let capacity = usize::try_from(length).map_err(|_| errno_error(UV_EFBIG))?;
+                    let mut bytes = Vec::with_capacity(capacity.saturating_add(1));
+                    (&file).read_to_end(&mut bytes).map_err(fs_error)?;
+                    Ok(bytes)
+                }))
+            }))
+        },
+        true,
+    )
 }
 
-#[op2(async(lazy))]
-#[buffer]
-pub(super) async fn op_fs_read_fd_async(
-    state: Rc<RefCell<OpState>>,
-    fd: i32,
-) -> Result<Vec<u8>, JsErrorBox> {
-    if VirtualMount::is_virtual_fd(fd) {
-        return mount(&state.borrow())
-            .and_then(|mount| mount.read_to_end(fd))
-            .ok_or_else(|| errno_error(UV_EIO));
-    }
-    let file = async_file(&state.borrow(), fd)?;
-    spawn_blocking(move || {
-        let initial_cap = file
-            .metadata()
-            .ok()
-            .filter(std::fs::Metadata::is_file)
-            .map_or(0, |meta| {
-                usize::try_from(meta.len())
-                    .unwrap_or(0)
-                    .min(MAX_PREALLOC_READ_FD)
-                    .saturating_add(1)
-            });
-        let mut bytes = Vec::with_capacity(initial_cap);
-        (&*file).read_to_end(&mut bytes).map_err(fs_error)?;
-        Ok(bytes)
-    })
-    .await?
+pub(super) const fn op_fs_read_fd_async() -> OpDecl {
+    OpDecl::direct_async_with_shared_state(
+        "op_fs_read_fd_async",
+        |ctx, state, args| {
+            let fd = i32::from_qjs(ctx, qjs_arg(args, 0))?;
+            Ok(lazy_op(state, move |state| {
+                if VirtualMount::is_virtual_fd(fd) {
+                    let bytes = mount(state)
+                        .and_then(|mount| mount.read_to_end(fd))
+                        .ok_or_else(|| errno_error(UV_EIO))?;
+                    return Ok(FsStep::ready_ok(FsOutput::Bytes(bytes)));
+                }
+                let file = async_file(state, fd)?;
+                Ok(FsStep::blocking_bytes(move || {
+                    let initial_cap = file
+                        .metadata()
+                        .ok()
+                        .filter(std::fs::Metadata::is_file)
+                        .map_or(0, |meta| {
+                            usize::try_from(meta.len())
+                                .unwrap_or(0)
+                                .min(MAX_PREALLOC_READ_FD)
+                                .saturating_add(1)
+                        });
+                    let mut bytes = Vec::with_capacity(initial_cap);
+                    (&*file).read_to_end(&mut bytes).map_err(fs_error)?;
+                    Ok(bytes)
+                }))
+            }))
+        },
+        true,
+    )
 }
 
-#[op2(async(lazy))]
-pub(super) async fn op_fs_write_file_async(
-    state: Rc<RefCell<OpState>>,
-    #[string] path: String,
-    flags: i32,
-    mode: u32,
-    #[buffer] data: JsBuffer,
-) -> Result<(), JsErrorBox> {
-    if is_virtual_path(&state.borrow(), &path) {
-        return Err(errno_error(UV_EROFS));
-    }
-    let data = data.into_vec();
-    spawn_blocking(move || {
-        let file = open(&path, flags, mode).map_err(fs_error)?;
-        (&file).write_all(&data).map_err(fs_error)
-    })
-    .await?
+pub(super) const fn op_fs_write_file_async() -> OpDecl {
+    OpDecl::direct_async_with_shared_state(
+        "op_fs_write_file_async",
+        |ctx, state, args| {
+            let path = String::from_qjs(ctx, qjs_arg(args, 0))?;
+            let flags = i32::from_qjs(ctx, qjs_arg(args, 1))?;
+            let mode = u32::from_qjs(ctx, qjs_arg(args, 2))?;
+            let data = Vec::<u8>::from_qjs(ctx, qjs_arg(args, 3))?;
+            Ok(host_path_unit(state, path, move |path| {
+                let file = open(&path, flags, mode).map_err(fs_error)?;
+                (&file).write_all(&data).map_err(fs_error)
+            }))
+        },
+        true,
+    )
 }
 
 #[op2]
@@ -1292,18 +1244,19 @@ pub(super) fn op_fs_write(
     write_fd(&file, buffer, position)
 }
 
-#[op2(async(lazy))]
-pub(super) async fn op_fs_write_async(
-    state: Rc<RefCell<OpState>>,
-    fd: i32,
-    #[buffer(copy)] buffer: Vec<u8>,
-    position: f64,
-) -> Result<u32, JsErrorBox> {
-    if VirtualMount::is_virtual_fd(fd) {
-        return Err(errno_error(UV_EROFS));
-    }
-    let file = async_file(&state.borrow(), fd)?;
-    spawn_blocking(move || write_fd(&file, &buffer, position)).await?
+pub(super) const fn op_fs_write_async() -> OpDecl {
+    OpDecl::direct_async_with_shared_state(
+        "op_fs_write_async",
+        |ctx, state, args| {
+            let fd = i32::from_qjs(ctx, qjs_arg(args, 0))?;
+            let buffer = Vec::<u8>::from_qjs(ctx, qjs_arg(args, 1))?;
+            let position = f64::from_qjs(ctx, qjs_arg(args, 2))?;
+            Ok(host_fd_u32(state, fd, move |file| {
+                write_fd(&file, &buffer, position)
+            }))
+        },
+        true,
+    )
 }
 
 #[op2]
@@ -1335,28 +1288,32 @@ pub(super) fn op_fs_fdatasync(state: &OpState, fd: i32) -> Result<(), JsErrorBox
     borrowed_checked(state, fd)?.sync_data().map_err(fs_error)
 }
 
-#[op2(async(lazy))]
-pub(super) async fn op_fs_fsync_async(
-    state: Rc<RefCell<OpState>>,
-    fd: i32,
-) -> Result<(), JsErrorBox> {
-    if VirtualMount::is_virtual_fd(fd) {
-        return Ok(());
-    }
-    let file = async_file(&state.borrow(), fd)?;
-    spawn_blocking(move || file.sync_all().map_err(fs_error)).await?
+fn fsync_async(
+    ctx: &Ctx<'_>,
+    state: SharedOpState,
+    args: &[qjs::JSValue],
+    sync: fn(&File) -> io::Result<()>,
+) -> Result<DirectOpFuture, JsError> {
+    let fd = i32::from_qjs(ctx, qjs_arg(args, 0))?;
+    Ok(host_fd_unit(state, fd, true, move |file| {
+        sync(&file).map_err(fs_error)
+    }))
 }
 
-#[op2(async(lazy))]
-pub(super) async fn op_fs_fdatasync_async(
-    state: Rc<RefCell<OpState>>,
-    fd: i32,
-) -> Result<(), JsErrorBox> {
-    if VirtualMount::is_virtual_fd(fd) {
-        return Ok(());
-    }
-    let file = async_file(&state.borrow(), fd)?;
-    spawn_blocking(move || file.sync_data().map_err(fs_error)).await?
+pub(super) const fn op_fs_fsync_async() -> OpDecl {
+    OpDecl::direct_async_with_shared_state(
+        "op_fs_fsync_async",
+        |ctx, state, args| fsync_async(ctx, state, args, File::sync_all),
+        true,
+    )
+}
+
+pub(super) const fn op_fs_fdatasync_async() -> OpDecl {
+    OpDecl::direct_async_with_shared_state(
+        "op_fs_fdatasync_async",
+        |ctx, state, args| fsync_async(ctx, state, args, File::sync_data),
+        true,
+    )
 }
 
 #[op2]
@@ -1369,18 +1326,19 @@ pub(super) fn op_fs_ftruncate(state: &OpState, fd: i32, length: f64) -> Result<(
         .map_err(fs_error)
 }
 
-#[op2(async(lazy))]
-pub(super) async fn op_fs_ftruncate_async(
-    state: Rc<RefCell<OpState>>,
-    fd: i32,
-    length: f64,
-) -> Result<(), JsErrorBox> {
-    if VirtualMount::is_virtual_fd(fd) {
-        return Err(errno_error(UV_EROFS));
-    }
-    let file = async_file(&state.borrow(), fd)?;
-    let target = file_offset(length.max(0.0));
-    spawn_blocking(move || file.set_len(target).map_err(fs_error)).await?
+pub(super) const fn op_fs_ftruncate_async() -> OpDecl {
+    OpDecl::direct_async_with_shared_state(
+        "op_fs_ftruncate_async",
+        |ctx, state, args| {
+            let fd = i32::from_qjs(ctx, qjs_arg(args, 0))?;
+            let length = f64::from_qjs(ctx, qjs_arg(args, 1))?;
+            let target = file_offset(length.max(0.0));
+            Ok(host_fd_unit(state, fd, false, move |file| {
+                file.set_len(target).map_err(fs_error)
+            }))
+        },
+        true,
+    )
 }
 
 #[cfg(test)]
@@ -1511,7 +1469,8 @@ mod tests {
             NonNull::from(&mut c[..]),
         ];
         assert_eq!(
-            super::writev_unix(fd, &write_views, -1.0).expect("writev"),
+            // SAFETY: all views point to live local buffers for this call.
+            unsafe { super::iovec_unix(fd, &write_views, -1.0, true) }.expect("writev"),
             20
         );
 
@@ -1523,19 +1482,27 @@ mod tests {
             NonNull::from(&mut r2[..]),
             NonNull::from(&mut r3[..]),
         ];
-        assert_eq!(super::readv_unix(fd, &read_views, 0.0).expect("preadv"), 20);
+        assert_eq!(
+            // SAFETY: all views point to live mutable local buffers for this call.
+            unsafe { super::iovec_unix(fd, &read_views, 0.0, false) }.expect("preadv"),
+            20
+        );
         assert_eq!(&r1, b"hello ");
         assert_eq!(&r2, b"vectored");
         assert_eq!(&r3, b" world");
 
         let mut update = *b"IOVEC!";
         assert_eq!(
-            super::writev_unix(fd, &[NonNull::from(&mut update[..])], 6.0).expect("pwritev"),
+            // SAFETY: view points to a live local buffer for this call.
+            unsafe { super::iovec_unix(fd, &[NonNull::from(&mut update[..])], 6.0, true) }
+                .expect("pwritev"),
             6
         );
         let mut verify = [0u8; 8];
         assert_eq!(
-            super::readv_unix(fd, &[NonNull::from(&mut verify[..])], 6.0).expect("preadv patch"),
+            // SAFETY: view points to a live mutable local buffer for this call.
+            unsafe { super::iovec_unix(fd, &[NonNull::from(&mut verify[..])], 6.0, false) }
+                .expect("preadv patch"),
             8
         );
         assert_eq!(&verify, b"IOVEC!ed");

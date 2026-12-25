@@ -1,28 +1,29 @@
 use std::borrow::Cow;
-use std::cell::RefCell;
 #[cfg(unix)]
 use std::ffi::CString;
 use std::fmt::Write as _;
 #[cfg(unix)]
 use std::fs::Permissions;
 use std::fs::{DirBuilder, File, FileTimes, OpenOptions};
-use std::io::{self, Write as _};
+use std::io::{self, Read as _, Write as _};
 #[cfg(unix)]
 use std::os::fd::AsRawFd as _;
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use thinpack_core::spawn_blocking;
 use thinpack_core::uv::{
     UV_EEXIST, UV_EINVAL, UV_EIO, UV_EISDIR, UV_ENOENT, UV_ENOTDIR, UV_ENOTSUP, UV_EROFS,
 };
-use thinpack_ops::{JsErrorBox, OpState, op2};
+use thinpack_ops::rquickjs::{Ctx, qjs};
+use thinpack_ops::{
+    DirectOpFuture, FromQjs, JsError, JsErrorBox, OpDecl, OpState, SharedOpState, op2, qjs_arg,
+};
 
 use crate::virtual_mount::{self, VirtualMount};
 
+use super::async_op::{FsOutput, FsStep, host_fd_unit, host_path_string, host_path_unit, lazy_op};
 #[cfg(unix)]
 use super::fd::check_not_closing;
 use super::fd::{async_file, borrowed_checked};
@@ -78,6 +79,44 @@ fn dirent_type(file_type: std::fs::FileType) -> u32 {
     }
 }
 
+fn sift_down(entries: &mut [(String, u32)], mut root: usize, end: usize) {
+    loop {
+        let left = 2 * root + 1;
+        if left >= end {
+            return;
+        }
+        let mut largest = root;
+        if entries[largest].0.as_bytes() < entries[left].0.as_bytes() {
+            largest = left;
+        }
+        let right = left + 1;
+        if right < end && entries[largest].0.as_bytes() < entries[right].0.as_bytes() {
+            largest = right;
+        }
+        if largest == root {
+            return;
+        }
+        entries.swap(root, largest);
+        root = largest;
+    }
+}
+
+/// In-place `O(n log n)` heapsort by entry name bytes; avoids monomorphizing
+/// `core::slice::sort::stable::{drift, quicksort}` for directory listings.
+fn sort_entries_by_name(entries: &mut [(String, u32)]) {
+    let len = entries.len();
+    if len < 2 {
+        return;
+    }
+    for start in (0..len / 2).rev() {
+        sift_down(entries, start, len);
+    }
+    for end in (1..len).rev() {
+        entries.swap(0, end);
+        sift_down(entries, 0, end);
+    }
+}
+
 fn read_directory(path: &str, with_types: bool) -> Result<String, JsErrorBox> {
     let directory = std::fs::read_dir(path).map_err(fs_error)?;
     let mut entries: Vec<(String, u32)> = Vec::new();
@@ -94,7 +133,7 @@ fn read_directory(path: &str, with_types: bool) -> Result<String, JsErrorBox> {
     // Node returns readdir(3) order (directory order); this sorts byte-wise instead
     // so results are deterministic across filesystems. The divergence is
     // observable in the entry order.
-    entries.sort_by(|left, right| left.0.as_bytes().cmp(right.0.as_bytes()));
+    sort_entries_by_name(&mut entries);
     let extra = if with_types { 3 } else { 1 };
     let capacity: usize = entries.iter().map(|(name, _)| name.len() + extra).sum();
     let mut encoded = String::with_capacity(capacity);
@@ -138,21 +177,25 @@ pub(super) fn op_fs_readdir(
     read_directory(path, with_types)
 }
 
-#[op2(async(lazy))]
-#[string]
-pub(super) async fn op_fs_readdir_async(
-    state: Rc<RefCell<OpState>>,
-    #[string] path: String,
-    with_types: bool,
-) -> Result<String, JsErrorBox> {
-    let virtual_result = {
-        let state = state.borrow();
-        payload_mount(&state, &path).map(|mount| read_virtual_directory(mount, &path, with_types))
-    };
-    if let Some(result) = virtual_result {
-        return result;
-    }
-    spawn_blocking(move || read_directory(&path, with_types)).await?
+pub(super) const fn op_fs_readdir_async() -> OpDecl {
+    OpDecl::direct_async_with_shared_state(
+        "op_fs_readdir_async",
+        |ctx, state, args| {
+            let path = String::from_qjs(ctx, qjs_arg(args, 0))?;
+            let with_types = bool::from_qjs(ctx, qjs_arg(args, 1))?;
+            Ok(lazy_op(state, move |state| {
+                if let Some(mount) = payload_mount(state, &path) {
+                    return Ok(FsStep::Ready(
+                        read_virtual_directory(mount, &path, with_types).map(FsOutput::String),
+                    ));
+                }
+                Ok(FsStep::blocking_string(move || {
+                    read_directory(&path, with_types)
+                }))
+            }))
+        },
+        true,
+    )
 }
 
 #[cfg(unix)]
@@ -237,18 +280,54 @@ pub(super) fn op_fs_mkdir(
     mkdir(path, mode, recursive)
 }
 
-#[op2(async(lazy))]
-#[string]
-pub(super) async fn op_fs_mkdir_async(
-    state: Rc<RefCell<OpState>>,
-    #[string] path: String,
-    mode: u32,
-    recursive: bool,
-) -> Result<String, JsErrorBox> {
-    if let Some(result) = mkdir_virtual(&state.borrow(), &path, recursive) {
-        return result;
-    }
-    spawn_blocking(move || mkdir(&path, mode, recursive)).await?
+pub(super) const fn op_fs_mkdir_async() -> OpDecl {
+    OpDecl::direct_async_with_shared_state(
+        "op_fs_mkdir_async",
+        |ctx, state, args| {
+            let path = String::from_qjs(ctx, qjs_arg(args, 0))?;
+            let mode = u32::from_qjs(ctx, qjs_arg(args, 1))?;
+            let recursive = bool::from_qjs(ctx, qjs_arg(args, 2))?;
+            Ok(lazy_op(state, move |state| {
+                if let Some(result) = mkdir_virtual(state, &path, recursive) {
+                    return Ok(FsStep::Ready(result.map(FsOutput::String)));
+                }
+                Ok(FsStep::blocking_string(move || {
+                    mkdir(&path, mode, recursive)
+                }))
+            }))
+        },
+        true,
+    )
+}
+
+fn host_path_io_async(
+    ctx: &Ctx<'_>,
+    state: SharedOpState,
+    args: &[qjs::JSValue],
+    op: fn(&str) -> io::Result<()>,
+) -> Result<DirectOpFuture, JsError> {
+    let path = String::from_qjs(ctx, qjs_arg(args, 0))?;
+    Ok(host_path_unit(state, path, move |path| {
+        op(&path).map_err(fs_error)
+    }))
+}
+
+fn host_path_pair_io_async(
+    ctx: &Ctx<'_>,
+    state: SharedOpState,
+    args: &[qjs::JSValue],
+    op: fn(&str, &str) -> io::Result<()>,
+) -> Result<DirectOpFuture, JsError> {
+    let first = String::from_qjs(ctx, qjs_arg(args, 0))?;
+    let second = String::from_qjs(ctx, qjs_arg(args, 1))?;
+    Ok(lazy_op(state, move |state| {
+        if is_virtual_path(state, &first) || is_virtual_path(state, &second) {
+            return Err(errno_error(UV_EROFS));
+        }
+        Ok(FsStep::blocking_unit(move || {
+            op(&first, &second).map_err(fs_error)
+        }))
+    }))
 }
 
 #[op2]
@@ -259,15 +338,12 @@ pub(super) fn op_fs_rmdir(state: &OpState, #[string] path: &str) -> Result<(), J
     std::fs::remove_dir(path).map_err(fs_error)
 }
 
-#[op2(async(lazy))]
-pub(super) async fn op_fs_rmdir_async(
-    state: Rc<RefCell<OpState>>,
-    #[string] path: String,
-) -> Result<(), JsErrorBox> {
-    if is_virtual_path(&state.borrow(), &path) {
-        return Err(errno_error(UV_EROFS));
-    }
-    spawn_blocking(move || std::fs::remove_dir(&path).map_err(fs_error)).await?
+pub(super) const fn op_fs_rmdir_async() -> OpDecl {
+    OpDecl::direct_async_with_shared_state(
+        "op_fs_rmdir_async",
+        |ctx, state, args| host_path_io_async(ctx, state, args, |path| std::fs::remove_dir(path)),
+        true,
+    )
 }
 
 fn remove(path: &str, recursive: bool) -> Result<(), JsErrorBox> {
@@ -299,16 +375,18 @@ pub(super) fn op_fs_rm(
     remove(path, recursive)
 }
 
-#[op2(async(lazy))]
-pub(super) async fn op_fs_rm_async(
-    state: Rc<RefCell<OpState>>,
-    #[string] path: String,
-    recursive: bool,
-) -> Result<(), JsErrorBox> {
-    if is_virtual_path(&state.borrow(), &path) {
-        return Err(errno_error(UV_EROFS));
-    }
-    spawn_blocking(move || remove(&path, recursive)).await?
+pub(super) const fn op_fs_rm_async() -> OpDecl {
+    OpDecl::direct_async_with_shared_state(
+        "op_fs_rm_async",
+        |ctx, state, args| {
+            let path = String::from_qjs(ctx, qjs_arg(args, 0))?;
+            let recursive = bool::from_qjs(ctx, qjs_arg(args, 1))?;
+            Ok(host_path_unit(state, path, move |path| {
+                remove(&path, recursive)
+            }))
+        },
+        true,
+    )
 }
 
 #[op2]
@@ -319,15 +397,12 @@ pub(super) fn op_fs_unlink(state: &OpState, #[string] path: &str) -> Result<(), 
     std::fs::remove_file(path).map_err(fs_error)
 }
 
-#[op2(async(lazy))]
-pub(super) async fn op_fs_unlink_async(
-    state: Rc<RefCell<OpState>>,
-    #[string] path: String,
-) -> Result<(), JsErrorBox> {
-    if is_virtual_path(&state.borrow(), &path) {
-        return Err(errno_error(UV_EROFS));
-    }
-    spawn_blocking(move || std::fs::remove_file(&path).map_err(fs_error)).await?
+pub(super) const fn op_fs_unlink_async() -> OpDecl {
+    OpDecl::direct_async_with_shared_state(
+        "op_fs_unlink_async",
+        |ctx, state, args| host_path_io_async(ctx, state, args, |path| std::fs::remove_file(path)),
+        true,
+    )
 }
 
 #[op2]
@@ -342,16 +417,14 @@ pub(super) fn op_fs_rename(
     std::fs::rename(old_path, new_path).map_err(fs_error)
 }
 
-#[op2(async(lazy))]
-pub(super) async fn op_fs_rename_async(
-    state: Rc<RefCell<OpState>>,
-    #[string] old_path: String,
-    #[string] new_path: String,
-) -> Result<(), JsErrorBox> {
-    if is_virtual_path(&state.borrow(), &old_path) || is_virtual_path(&state.borrow(), &new_path) {
-        return Err(errno_error(UV_EROFS));
-    }
-    spawn_blocking(move || std::fs::rename(&old_path, &new_path).map_err(fs_error)).await?
+pub(super) const fn op_fs_rename_async() -> OpDecl {
+    OpDecl::direct_async_with_shared_state(
+        "op_fs_rename_async",
+        |ctx, state, args| {
+            host_path_pair_io_async(ctx, state, args, |old, new| std::fs::rename(old, new))
+        },
+        true,
+    )
 }
 
 fn resolve_virtual_copy_cow<'a>(
@@ -391,6 +464,18 @@ fn open_copy_destination(destination: &str, mode: u32) -> Result<File, JsErrorBo
     options.open(destination).map_err(fs_error)
 }
 
+fn copy_file_stream(src: &mut File, dest: &mut File) -> io::Result<()> {
+    let mut buffer = [0u8; 16 * 1024];
+    loop {
+        match src.read(&mut buffer) {
+            Ok(0) => return Ok(()),
+            Ok(read) => dest.write_all(&buffer[..read])?,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 fn copy_file_bytes(
     source: &str,
     destination: &str,
@@ -412,7 +497,7 @@ fn copy_file_bytes(
     }
     let mut src = File::open(source).map_err(fs_error)?;
     let mut dest = open_copy_destination(destination, mode)?;
-    io::copy(&mut src, &mut dest).map(|_| ()).map_err(fs_error)
+    copy_file_stream(&mut src, &mut dest).map_err(fs_error)
 }
 
 #[op2]
@@ -426,19 +511,23 @@ pub(super) fn op_fs_copy_file(
     copy_file_bytes(source, destination, mode, virtual_contents.as_deref())
 }
 
-#[op2(async(lazy))]
-pub(super) async fn op_fs_copy_file_async(
-    state: Rc<RefCell<OpState>>,
-    #[string] source: String,
-    #[string] destination: String,
-    mode: u32,
-) -> Result<(), JsErrorBox> {
-    let virtual_contents =
-        resolve_virtual_copy_cow(&state.borrow(), &source, &destination)?.map(Cow::into_owned);
-    spawn_blocking(move || {
-        copy_file_bytes(&source, &destination, mode, virtual_contents.as_deref())
-    })
-    .await?
+pub(super) const fn op_fs_copy_file_async() -> OpDecl {
+    OpDecl::direct_async_with_shared_state(
+        "op_fs_copy_file_async",
+        |ctx, state, args| {
+            let source = String::from_qjs(ctx, qjs_arg(args, 0))?;
+            let destination = String::from_qjs(ctx, qjs_arg(args, 1))?;
+            let mode = u32::from_qjs(ctx, qjs_arg(args, 2))?;
+            Ok(lazy_op(state, move |state| {
+                let virtual_contents =
+                    resolve_virtual_copy_cow(state, &source, &destination)?.map(Cow::into_owned);
+                Ok(FsStep::blocking_unit(move || {
+                    copy_file_bytes(&source, &destination, mode, virtual_contents.as_deref())
+                }))
+            }))
+        },
+        true,
+    )
 }
 
 #[cfg(unix)]
@@ -472,16 +561,18 @@ pub(super) fn op_fs_chmod(
     chmod(path, mode).map_err(fs_error)
 }
 
-#[op2(async(lazy))]
-pub(super) async fn op_fs_chmod_async(
-    state: Rc<RefCell<OpState>>,
-    #[string] path: String,
-    mode: u32,
-) -> Result<(), JsErrorBox> {
-    if is_virtual_path(&state.borrow(), &path) {
-        return Err(errno_error(UV_EROFS));
-    }
-    spawn_blocking(move || chmod(&path, mode).map_err(fs_error)).await?
+pub(super) const fn op_fs_chmod_async() -> OpDecl {
+    OpDecl::direct_async_with_shared_state(
+        "op_fs_chmod_async",
+        |ctx, state, args| {
+            let path = String::from_qjs(ctx, qjs_arg(args, 0))?;
+            let mode = u32::from_qjs(ctx, qjs_arg(args, 1))?;
+            Ok(host_path_unit(state, path, move |path| {
+                chmod(&path, mode).map_err(fs_error)
+            }))
+        },
+        true,
+    )
 }
 
 #[cfg(unix)]
@@ -524,17 +615,18 @@ pub(super) fn op_fs_fchmod(
 }
 
 #[cfg(unix)]
-#[op2(async(lazy))]
-pub(super) async fn op_fs_fchmod_async(
-    state: Rc<RefCell<OpState>>,
-    #[smi] fd: i32,
-    #[smi] mode: u32,
-) -> Result<(), JsErrorBox> {
-    if VirtualMount::is_virtual_fd(fd) {
-        return Err(errno_error(UV_EROFS));
-    }
-    let file = async_file(&state.borrow(), fd)?;
-    spawn_blocking(move || fchmod_fd(file.as_raw_fd(), mode)).await?
+pub(super) const fn op_fs_fchmod_async() -> OpDecl {
+    OpDecl::direct_async_with_shared_state(
+        "op_fs_fchmod_async",
+        |ctx, state, args| {
+            let fd = i32::from_qjs(ctx, qjs_arg(args, 0))?;
+            let mode = u32::from_qjs(ctx, qjs_arg(args, 1))?;
+            Ok(host_fd_unit(state, fd, false, move |file| {
+                fchmod_fd(file.as_raw_fd(), mode)
+            }))
+        },
+        true,
+    )
 }
 
 #[cfg(windows)]
@@ -559,17 +651,18 @@ pub(super) fn op_fs_fchmod(
 }
 
 #[cfg(windows)]
-#[op2(async(lazy))]
-pub(super) async fn op_fs_fchmod_async(
-    state: Rc<RefCell<OpState>>,
-    #[smi] fd: i32,
-    #[smi] mode: u32,
-) -> Result<(), JsErrorBox> {
-    if VirtualMount::is_virtual_fd(fd) {
-        return Err(errno_error(UV_EROFS));
-    }
-    let file = async_file(&state.borrow(), fd)?;
-    spawn_blocking(move || fchmod_file(&file, mode)).await?
+pub(super) const fn op_fs_fchmod_async() -> OpDecl {
+    OpDecl::direct_async_with_shared_state(
+        "op_fs_fchmod_async",
+        |ctx, state, args| {
+            let fd = i32::from_qjs(ctx, qjs_arg(args, 0))?;
+            let mode = u32::from_qjs(ctx, qjs_arg(args, 1))?;
+            Ok(host_fd_unit(state, fd, false, move |file| {
+                fchmod_file(&file, mode)
+            }))
+        },
+        true,
+    )
 }
 
 fn system_time(seconds: f64) -> Result<SystemTime, JsErrorBox> {
@@ -589,6 +682,26 @@ fn file_times(atime: f64, mtime: f64) -> Result<FileTimes, JsErrorBox> {
         .set_modified(system_time(mtime)?))
 }
 
+fn host_utimes_async(
+    ctx: &Ctx<'_>,
+    state: SharedOpState,
+    args: &[qjs::JSValue],
+    op: fn(&str, FileTimes) -> io::Result<()>,
+) -> Result<DirectOpFuture, JsError> {
+    let path = String::from_qjs(ctx, qjs_arg(args, 0))?;
+    let atime = f64::from_qjs(ctx, qjs_arg(args, 1))?;
+    let mtime = f64::from_qjs(ctx, qjs_arg(args, 2))?;
+    Ok(lazy_op(state, move |state| {
+        if is_virtual_path(state, &path) {
+            return Err(errno_error(UV_EROFS));
+        }
+        let times = file_times(atime, mtime)?;
+        Ok(FsStep::blocking_unit(move || {
+            op(&path, times).map_err(fs_error)
+        }))
+    }))
+}
+
 #[op2]
 pub(super) fn op_fs_utimes(
     state: &OpState,
@@ -602,18 +715,16 @@ pub(super) fn op_fs_utimes(
     std::fs::set_times(path, file_times(atime, mtime)?).map_err(fs_error)
 }
 
-#[op2(async(lazy))]
-pub(super) async fn op_fs_utimes_async(
-    state: Rc<RefCell<OpState>>,
-    #[string] path: String,
-    atime: f64,
-    mtime: f64,
-) -> Result<(), JsErrorBox> {
-    if is_virtual_path(&state.borrow(), &path) {
-        return Err(errno_error(UV_EROFS));
-    }
-    let times = file_times(atime, mtime)?;
-    spawn_blocking(move || std::fs::set_times(&path, times).map_err(fs_error)).await?
+pub(super) const fn op_fs_utimes_async() -> OpDecl {
+    OpDecl::direct_async_with_shared_state(
+        "op_fs_utimes_async",
+        |ctx, state, args| {
+            host_utimes_async(ctx, state, args, |path, times| {
+                std::fs::set_times(path, times)
+            })
+        },
+        true,
+    )
 }
 
 #[op2]
@@ -630,19 +741,26 @@ pub(super) fn op_fs_futimes(
     file.set_times(file_times(atime, mtime)?).map_err(fs_error)
 }
 
-#[op2(async(lazy))]
-pub(super) async fn op_fs_futimes_async(
-    state: Rc<RefCell<OpState>>,
-    #[smi] fd: i32,
-    atime: f64,
-    mtime: f64,
-) -> Result<(), JsErrorBox> {
-    if VirtualMount::is_virtual_fd(fd) {
-        return Err(errno_error(UV_EROFS));
-    }
-    let times = file_times(atime, mtime)?;
-    let file = async_file(&state.borrow(), fd)?;
-    spawn_blocking(move || file.set_times(times).map_err(fs_error)).await?
+pub(super) const fn op_fs_futimes_async() -> OpDecl {
+    OpDecl::direct_async_with_shared_state(
+        "op_fs_futimes_async",
+        |ctx, state, args| {
+            let fd = i32::from_qjs(ctx, qjs_arg(args, 0))?;
+            let atime = f64::from_qjs(ctx, qjs_arg(args, 1))?;
+            let mtime = f64::from_qjs(ctx, qjs_arg(args, 2))?;
+            Ok(lazy_op(state, move |state| {
+                if VirtualMount::is_virtual_fd(fd) {
+                    return Err(errno_error(UV_EROFS));
+                }
+                let times = file_times(atime, mtime)?;
+                let file = async_file(state, fd)?;
+                Ok(FsStep::blocking_unit(move || {
+                    file.set_times(times).map_err(fs_error)
+                }))
+            }))
+        },
+        true,
+    )
 }
 
 #[op2]
@@ -658,18 +776,16 @@ pub(super) fn op_fs_lutimes(
     std::fs::set_times_nofollow(path, file_times(atime, mtime)?).map_err(fs_error)
 }
 
-#[op2(async(lazy))]
-pub(super) async fn op_fs_lutimes_async(
-    state: Rc<RefCell<OpState>>,
-    #[string] path: String,
-    atime: f64,
-    mtime: f64,
-) -> Result<(), JsErrorBox> {
-    if is_virtual_path(&state.borrow(), &path) {
-        return Err(errno_error(UV_EROFS));
-    }
-    let times = file_times(atime, mtime)?;
-    spawn_blocking(move || std::fs::set_times_nofollow(&path, times).map_err(fs_error)).await?
+pub(super) const fn op_fs_lutimes_async() -> OpDecl {
+    OpDecl::direct_async_with_shared_state(
+        "op_fs_lutimes_async",
+        |ctx, state, args| {
+            host_utimes_async(ctx, state, args, |path, times| {
+                std::fs::set_times_nofollow(path, times)
+            })
+        },
+        true,
+    )
 }
 
 #[op2]
@@ -687,31 +803,28 @@ pub(super) fn op_fs_readlink(state: &OpState, #[string] path: &str) -> Result<St
         .map_err(fs_error)
 }
 
-#[op2(async(lazy))]
-#[string]
-pub(super) async fn op_fs_readlink_async(
-    state: Rc<RefCell<OpState>>,
-    #[string] path: String,
-) -> Result<String, JsErrorBox> {
-    let virtual_result = {
-        let state = state.borrow();
-        payload_mount(&state, &path).map(|mount| {
-            if mount.stat(&path).is_some() {
-                Err(errno_error(UV_EINVAL))
-            } else {
-                Err(errno_error(UV_ENOENT))
-            }
-        })
-    };
-    if let Some(result) = virtual_result {
-        return result;
-    }
-    spawn_blocking(move || {
-        std::fs::read_link(&path)
-            .map(|target: PathBuf| target.to_string_lossy().into_owned())
-            .map_err(fs_error)
-    })
-    .await?
+pub(super) const fn op_fs_readlink_async() -> OpDecl {
+    OpDecl::direct_async_with_shared_state(
+        "op_fs_readlink_async",
+        |ctx, state, args| {
+            let path = String::from_qjs(ctx, qjs_arg(args, 0))?;
+            Ok(lazy_op(state, move |state| {
+                if let Some(mount) = payload_mount(state, &path) {
+                    return Err(if mount.stat(&path).is_some() {
+                        errno_error(UV_EINVAL)
+                    } else {
+                        errno_error(UV_ENOENT)
+                    });
+                }
+                Ok(FsStep::blocking_string(move || {
+                    std::fs::read_link(&path)
+                        .map(|target: PathBuf| target.to_string_lossy().into_owned())
+                        .map_err(fs_error)
+                }))
+            }))
+        },
+        true,
+    )
 }
 
 #[cfg(unix)]
@@ -749,28 +862,33 @@ pub(super) fn op_fs_symlink(
     symlink(target, path).map_err(fs_error)
 }
 
-#[op2(async(lazy))]
-pub(super) async fn op_fs_symlink_async(
-    state: Rc<RefCell<OpState>>,
-    #[string] target: String,
-    #[string] path: String,
-) -> Result<(), JsErrorBox> {
-    if is_virtual_path(&state.borrow(), &path) {
-        return Err(errno_error(UV_EROFS));
-    }
-    #[cfg(windows)]
-    let virtual_dir = payload_mount(&state.borrow(), &target)
-        .map(|mount| mount.stat(&target).is_some_and(|stat| stat.is_dir));
-    spawn_blocking(move || {
-        #[cfg(windows)]
-        {
-            let target_is_dir = virtual_dir.unwrap_or_else(|| Path::new(&target).is_dir());
-            symlink(&target, &path, target_is_dir).map_err(fs_error)
-        }
-        #[cfg(not(windows))]
-        symlink(&target, &path).map_err(fs_error)
-    })
-    .await?
+pub(super) const fn op_fs_symlink_async() -> OpDecl {
+    OpDecl::direct_async_with_shared_state(
+        "op_fs_symlink_async",
+        |ctx, state, args| {
+            let target = String::from_qjs(ctx, qjs_arg(args, 0))?;
+            let path = String::from_qjs(ctx, qjs_arg(args, 1))?;
+            Ok(lazy_op(state, move |state| {
+                if is_virtual_path(state, &path) {
+                    return Err(errno_error(UV_EROFS));
+                }
+                #[cfg(windows)]
+                let virtual_dir = payload_mount(state, &target)
+                    .map(|mount| mount.stat(&target).is_some_and(|stat| stat.is_dir));
+                Ok(FsStep::blocking_unit(move || {
+                    #[cfg(windows)]
+                    {
+                        let target_is_dir =
+                            virtual_dir.unwrap_or_else(|| Path::new(&target).is_dir());
+                        symlink(&target, &path, target_is_dir).map_err(fs_error)
+                    }
+                    #[cfg(not(windows))]
+                    symlink(&target, &path).map_err(fs_error)
+                }))
+            }))
+        },
+        true,
+    )
 }
 
 fn random_suffix() -> Result<String, getrandom::Error> {
@@ -808,16 +926,15 @@ pub(super) fn op_fs_mkdtemp(state: &OpState, #[string] prefix: &str) -> Result<S
     mkdtemp(prefix)
 }
 
-#[op2(async(lazy))]
-#[string]
-pub(super) async fn op_fs_mkdtemp_async(
-    state: Rc<RefCell<OpState>>,
-    #[string] prefix: String,
-) -> Result<String, JsErrorBox> {
-    if is_virtual_path(&state.borrow(), &prefix) {
-        return Err(errno_error(UV_EROFS));
-    }
-    spawn_blocking(move || mkdtemp(&prefix)).await?
+pub(super) const fn op_fs_mkdtemp_async() -> OpDecl {
+    OpDecl::direct_async_with_shared_state(
+        "op_fs_mkdtemp_async",
+        |ctx, state, args| {
+            let prefix = String::from_qjs(ctx, qjs_arg(args, 0))?;
+            Ok(host_path_string(state, prefix, |prefix| mkdtemp(&prefix)))
+        },
+        true,
+    )
 }
 
 #[cfg(not(windows))]
@@ -858,26 +975,24 @@ pub(super) fn op_fs_realpath(state: &OpState, #[string] path: &str) -> Result<St
     realpath(path)
 }
 
-#[op2(async(lazy))]
-#[string]
-pub(super) async fn op_fs_realpath_async(
-    state: Rc<RefCell<OpState>>,
-    #[string] path: String,
-) -> Result<String, JsErrorBox> {
-    let virtual_result = {
-        let state = state.borrow();
-        payload_mount(&state, &path).map(|mount| {
-            if mount.stat(&path).is_some() {
-                Ok(path.clone())
-            } else {
-                Err(errno_error(UV_ENOENT))
-            }
-        })
-    };
-    if let Some(result) = virtual_result {
-        return result;
-    }
-    spawn_blocking(move || realpath(&path)).await?
+pub(super) const fn op_fs_realpath_async() -> OpDecl {
+    OpDecl::direct_async_with_shared_state(
+        "op_fs_realpath_async",
+        |ctx, state, args| {
+            let path = String::from_qjs(ctx, qjs_arg(args, 0))?;
+            Ok(lazy_op(state, move |state| {
+                if let Some(mount) = payload_mount(state, &path) {
+                    return if mount.stat(&path).is_some() {
+                        Ok(FsStep::ready_ok(FsOutput::String(path)))
+                    } else {
+                        Err(errno_error(UV_ENOENT))
+                    };
+                }
+                Ok(FsStep::blocking_string(move || realpath(&path)))
+            }))
+        },
+        true,
+    )
 }
 
 fn access_virtual(state: &OpState, path: &str, mode: u32) -> Option<Result<(), JsErrorBox>> {
@@ -930,17 +1045,21 @@ pub(super) fn op_fs_access(
     check_access(path, mode)
 }
 
-#[op2(async(lazy))]
-pub(super) async fn op_fs_access_async(
-    state: Rc<RefCell<OpState>>,
-    #[string] path: String,
-    mode: Option<u32>,
-) -> Result<(), JsErrorBox> {
-    let mode = mode.unwrap_or(0);
-    if let Some(result) = access_virtual(&state.borrow(), &path, mode) {
-        return result;
-    }
-    spawn_blocking(move || check_access(&path, mode)).await?
+pub(super) const fn op_fs_access_async() -> OpDecl {
+    OpDecl::direct_async_with_shared_state(
+        "op_fs_access_async",
+        |ctx, state, args| {
+            let path = String::from_qjs(ctx, qjs_arg(args, 0))?;
+            let mode = Option::<u32>::from_qjs(ctx, qjs_arg(args, 1))?.unwrap_or(0);
+            Ok(lazy_op(state, move |state| {
+                if let Some(result) = access_virtual(state, &path, mode) {
+                    return Ok(FsStep::Ready(result.map(|()| FsOutput::Unit)));
+                }
+                Ok(FsStep::blocking_unit(move || check_access(&path, mode)))
+            }))
+        },
+        true,
+    )
 }
 
 #[op2]
@@ -963,16 +1082,16 @@ pub(super) fn op_fs_link(
     std::fs::hard_link(existing, new_path).map_err(fs_error)
 }
 
-#[op2(async(lazy))]
-pub(super) async fn op_fs_link_async(
-    state: Rc<RefCell<OpState>>,
-    #[string] existing: String,
-    #[string] new_path: String,
-) -> Result<(), JsErrorBox> {
-    if is_virtual_path(&state.borrow(), &existing) || is_virtual_path(&state.borrow(), &new_path) {
-        return Err(errno_error(UV_EROFS));
-    }
-    spawn_blocking(move || std::fs::hard_link(&existing, &new_path).map_err(fs_error)).await?
+pub(super) const fn op_fs_link_async() -> OpDecl {
+    OpDecl::direct_async_with_shared_state(
+        "op_fs_link_async",
+        |ctx, state, args| {
+            host_path_pair_io_async(ctx, state, args, |existing, new_path| {
+                std::fs::hard_link(existing, new_path)
+            })
+        },
+        true,
+    )
 }
 
 #[cfg(unix)]
@@ -996,6 +1115,22 @@ fn fchown_fd(fd: i32, uid: i32, gid: i32) -> Result<(), JsErrorBox> {
 }
 
 #[cfg(unix)]
+fn host_chown_async(
+    ctx: &Ctx<'_>,
+    state: SharedOpState,
+    args: &[qjs::JSValue],
+    op: fn(&str, Option<u32>, Option<u32>) -> io::Result<()>,
+) -> Result<DirectOpFuture, JsError> {
+    let path = String::from_qjs(ctx, qjs_arg(args, 0))?;
+    let uid = i32::from_qjs(ctx, qjs_arg(args, 1))?;
+    let gid = i32::from_qjs(ctx, qjs_arg(args, 2))?;
+    let (uid, gid) = ownership(uid, gid);
+    Ok(host_path_unit(state, path, move |path| {
+        op(&path, Some(uid), Some(gid)).map_err(fs_error)
+    }))
+}
+
+#[cfg(unix)]
 #[op2]
 pub(super) fn op_fs_chown(
     state: &OpState,
@@ -1011,19 +1146,16 @@ pub(super) fn op_fs_chown(
 }
 
 #[cfg(unix)]
-#[op2(async(lazy))]
-pub(super) async fn op_fs_chown_async(
-    state: Rc<RefCell<OpState>>,
-    #[string] path: String,
-    #[smi] uid: i32,
-    #[smi] gid: i32,
-) -> Result<(), JsErrorBox> {
-    if is_virtual_path(&state.borrow(), &path) {
-        return Err(errno_error(UV_EROFS));
-    }
-    let (uid, gid) = ownership(uid, gid);
-    spawn_blocking(move || std::os::unix::fs::chown(&path, Some(uid), Some(gid)).map_err(fs_error))
-        .await?
+pub(super) const fn op_fs_chown_async() -> OpDecl {
+    OpDecl::direct_async_with_shared_state(
+        "op_fs_chown_async",
+        |ctx, state, args| {
+            host_chown_async(ctx, state, args, |path, uid, gid| {
+                std::os::unix::fs::chown(path, uid, gid)
+            })
+        },
+        true,
+    )
 }
 
 #[cfg(unix)]
@@ -1042,19 +1174,16 @@ pub(super) fn op_fs_lchown(
 }
 
 #[cfg(unix)]
-#[op2(async(lazy))]
-pub(super) async fn op_fs_lchown_async(
-    state: Rc<RefCell<OpState>>,
-    #[string] path: String,
-    #[smi] uid: i32,
-    #[smi] gid: i32,
-) -> Result<(), JsErrorBox> {
-    if is_virtual_path(&state.borrow(), &path) {
-        return Err(errno_error(UV_EROFS));
-    }
-    let (uid, gid) = ownership(uid, gid);
-    spawn_blocking(move || std::os::unix::fs::lchown(&path, Some(uid), Some(gid)).map_err(fs_error))
-        .await?
+pub(super) const fn op_fs_lchown_async() -> OpDecl {
+    OpDecl::direct_async_with_shared_state(
+        "op_fs_lchown_async",
+        |ctx, state, args| {
+            host_chown_async(ctx, state, args, |path, uid, gid| {
+                std::os::unix::fs::lchown(path, uid, gid)
+            })
+        },
+        true,
+    )
 }
 
 #[cfg(unix)]
@@ -1073,18 +1202,37 @@ pub(super) fn op_fs_fchown(
 }
 
 #[cfg(unix)]
-#[op2(async(lazy))]
-pub(super) async fn op_fs_fchown_async(
-    state: Rc<RefCell<OpState>>,
-    #[smi] fd: i32,
-    #[smi] uid: i32,
-    #[smi] gid: i32,
-) -> Result<(), JsErrorBox> {
-    if VirtualMount::is_virtual_fd(fd) {
-        return Err(errno_error(UV_EROFS));
-    }
-    let file = async_file(&state.borrow(), fd)?;
-    spawn_blocking(move || fchown_fd(file.as_raw_fd(), uid, gid)).await?
+pub(super) const fn op_fs_fchown_async() -> OpDecl {
+    OpDecl::direct_async_with_shared_state(
+        "op_fs_fchown_async",
+        |ctx, state, args| {
+            let fd = i32::from_qjs(ctx, qjs_arg(args, 0))?;
+            let uid = i32::from_qjs(ctx, qjs_arg(args, 1))?;
+            let gid = i32::from_qjs(ctx, qjs_arg(args, 2))?;
+            Ok(host_fd_unit(state, fd, false, move |file| {
+                fchown_fd(file.as_raw_fd(), uid, gid)
+            }))
+        },
+        true,
+    )
+}
+
+#[cfg(windows)]
+fn unsupported_path_chown_async(
+    ctx: &Ctx<'_>,
+    state: SharedOpState,
+    args: &[qjs::JSValue],
+) -> Result<DirectOpFuture, JsError> {
+    let path = String::from_qjs(ctx, qjs_arg(args, 0))?;
+    let _uid = i32::from_qjs(ctx, qjs_arg(args, 1))?;
+    let _gid = i32::from_qjs(ctx, qjs_arg(args, 2))?;
+    Ok(lazy_op(state, move |state| {
+        Err(errno_error(if is_virtual_path(state, &path) {
+            UV_EROFS
+        } else {
+            UV_ENOTSUP
+        }))
+    }))
 }
 
 #[cfg(windows)]
@@ -1102,17 +1250,8 @@ pub(super) fn op_fs_chown(
 }
 
 #[cfg(windows)]
-#[op2(async(lazy))]
-pub(super) async fn op_fs_chown_async(
-    state: Rc<RefCell<OpState>>,
-    #[string] path: String,
-    #[smi] _uid: i32,
-    #[smi] _gid: i32,
-) -> Result<(), JsErrorBox> {
-    if is_virtual_path(&state.borrow(), &path) {
-        return Err(errno_error(UV_EROFS));
-    }
-    Err(errno_error(UV_ENOTSUP))
+pub(super) const fn op_fs_chown_async() -> OpDecl {
+    OpDecl::direct_async_with_shared_state("op_fs_chown_async", unsupported_path_chown_async, true)
 }
 
 #[cfg(windows)]
@@ -1130,17 +1269,8 @@ pub(super) fn op_fs_lchown(
 }
 
 #[cfg(windows)]
-#[op2(async(lazy))]
-pub(super) async fn op_fs_lchown_async(
-    state: Rc<RefCell<OpState>>,
-    #[string] path: String,
-    #[smi] _uid: i32,
-    #[smi] _gid: i32,
-) -> Result<(), JsErrorBox> {
-    if is_virtual_path(&state.borrow(), &path) {
-        return Err(errno_error(UV_EROFS));
-    }
-    Err(errno_error(UV_ENOTSUP))
+pub(super) const fn op_fs_lchown_async() -> OpDecl {
+    OpDecl::direct_async_with_shared_state("op_fs_lchown_async", unsupported_path_chown_async, true)
 }
 
 #[cfg(windows)]
@@ -1157,17 +1287,23 @@ pub(super) fn op_fs_fchown(
 }
 
 #[cfg(windows)]
-#[op2(async(lazy))]
-pub(super) async fn op_fs_fchown_async(
-    _state: Rc<RefCell<OpState>>,
-    #[smi] fd: i32,
-    #[smi] _uid: i32,
-    #[smi] _gid: i32,
-) -> Result<(), JsErrorBox> {
-    if VirtualMount::is_virtual_fd(fd) {
-        return Err(errno_error(UV_EROFS));
-    }
-    Err(errno_error(UV_ENOTSUP))
+pub(super) const fn op_fs_fchown_async() -> OpDecl {
+    OpDecl::direct_async_with_shared_state(
+        "op_fs_fchown_async",
+        |ctx, state, args| {
+            let fd = i32::from_qjs(ctx, qjs_arg(args, 0))?;
+            let _uid = i32::from_qjs(ctx, qjs_arg(args, 1))?;
+            let _gid = i32::from_qjs(ctx, qjs_arg(args, 2))?;
+            Ok(lazy_op(state, move |_state| {
+                Err(errno_error(if VirtualMount::is_virtual_fd(fd) {
+                    UV_EROFS
+                } else {
+                    UV_ENOTSUP
+                }))
+            }))
+        },
+        true,
+    )
 }
 
 #[cfg(test)]
@@ -1184,8 +1320,36 @@ mod tests {
     use super::super::payload_mount;
     use super::{
         W_OK, access_virtual, copy_file_bytes, mkdir_virtual, random_suffix, read_directory,
-        read_virtual_directory, resolve_virtual_copy,
+        read_virtual_directory, resolve_virtual_copy, sort_entries_by_name,
     };
+
+    #[test]
+    fn sort_entries_by_name_matches_byte_order() {
+        for input in [
+            vec![],
+            vec![("only", 1)],
+            vec![("b", 1), ("a", 2)],
+            vec![("z", 1), ("a", 2), ("m", 1), ("B", 1), ("a0", 1), ("_", 2)],
+            vec![
+                ("e", 1),
+                ("d", 1),
+                ("c", 1),
+                ("b", 1),
+                ("a", 1),
+                ("f", 2),
+                ("0", 1),
+            ],
+        ] {
+            let mut actual: Vec<(String, u32)> = input
+                .iter()
+                .map(|&(name, kind)| (name.to_owned(), kind))
+                .collect();
+            let mut expected = actual.clone();
+            expected.sort_by(|left, right| left.0.as_bytes().cmp(right.0.as_bytes()));
+            sort_entries_by_name(&mut actual);
+            assert_eq!(actual, expected);
+        }
+    }
 
     #[derive(Debug)]
     struct TestVirtualFiles;

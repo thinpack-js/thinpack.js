@@ -1,3 +1,4 @@
+mod async_op;
 mod fd;
 mod path;
 mod stat;

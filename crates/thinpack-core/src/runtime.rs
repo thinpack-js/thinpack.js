@@ -1,6 +1,11 @@
+use std::any::Any;
 use std::fmt;
+use std::future::Future;
+use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::rc::Rc;
+use std::task::{Context, Poll};
 
 use thinpack_engine::{Extension, ModuleLoader, RuntimeCore, Turn};
 use thinpack_ops::JsErrorBox;
@@ -170,18 +175,79 @@ impl Runtime {
     }
 }
 
+type ErasedBlockingWork = Box<dyn FnOnce() -> Box<dyn Any + Send> + Send>;
+
+enum BlockingState {
+    Pending(ErasedBlockingWork),
+    Running(tokio::task::JoinHandle<Box<dyn Any + Send>>),
+    Complete,
+}
+
+impl BlockingState {
+    #[inline(never)]
+    fn poll_erased(
+        &mut self,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<Box<dyn Any + Send>, JsErrorBox>> {
+        if matches!(self, Self::Pending(_)) {
+            let Self::Pending(work) = std::mem::replace(self, Self::Complete) else {
+                unreachable!()
+            };
+            *self = Self::Running(tokio::task::spawn_blocking(work));
+        }
+        let Self::Running(handle) = self else {
+            panic!("spawn_blocking future polled after completion");
+        };
+        match Pin::new(handle).poll(cx) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(result) => {
+                *self = Self::Complete;
+                Poll::Ready(
+                    result.map_err(|error| {
+                        JsErrorBox::generic(format!("blocking task failed: {error}"))
+                    }),
+                )
+            }
+        }
+    }
+}
+
+struct BlockingFuture<T> {
+    state: BlockingState,
+    _marker: PhantomData<fn() -> T>,
+}
+
+impl<T> Unpin for BlockingFuture<T> {}
+
+impl<T: Send + 'static> Future for BlockingFuture<T> {
+    type Output = Result<T, JsErrorBox>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        self.state.poll_erased(cx).map(|result| {
+            result.map(|value| *value.downcast::<T>().expect("spawn_blocking type mismatch"))
+        })
+    }
+}
+
 /// Runs blocking work on Tokio's blocking thread pool, mapping a task panic
 /// or cancellation into a [`JsErrorBox`].
+///
+/// The closure is type-erased onto a single `tokio::task::spawn_blocking`
+/// instantiation so callers across the workspace do not monomorphize per-closure
+/// task harnesses. Dispatch remains lazy until the returned future is first polled.
 ///
 /// # Errors
 ///
 /// Returns an error when the spawned blocking task panics or is cancelled.
-pub async fn spawn_blocking<T: Send + 'static>(
+pub fn spawn_blocking<T: Send + 'static>(
     work: impl FnOnce() -> T + Send + 'static,
-) -> Result<T, JsErrorBox> {
-    tokio::task::spawn_blocking(work)
-        .await
-        .map_err(|error| JsErrorBox::generic(format!("blocking task failed: {error}")))
+) -> impl Future<Output = Result<T, JsErrorBox>> + Send + 'static {
+    BlockingFuture {
+        state: BlockingState::Pending(Box::new(move || -> Box<dyn Any + Send> {
+            Box::new(work())
+        })),
+        _marker: PhantomData,
+    }
 }
 
 fn esm_specifier(path: &Path) -> Result<Url, Error> {
@@ -561,5 +627,29 @@ for (const key of expectedKeys) {{
     fn spawn_blocking_runs_work_and_returns_value() {
         let value = block_on(spawn_blocking(|| 21 * 2)).expect("blocking task succeeds");
         assert_eq!(value, 42);
+    }
+
+    #[test]
+    fn spawn_blocking_is_lazy_until_first_poll() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let ran = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&ran);
+        let future = spawn_blocking(move || {
+            flag.store(true, Ordering::SeqCst);
+        });
+        assert!(!ran.load(Ordering::SeqCst));
+        drop(future);
+        assert!(!ran.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn spawn_blocking_maps_panic_to_js_error() {
+        let error = block_on(spawn_blocking::<()>(|| panic!("boom")))
+            .expect_err("panicking blocking task must return Err");
+        assert!(
+            error.get_message().contains("blocking task failed:"),
+            "{error:?}"
+        );
     }
 }

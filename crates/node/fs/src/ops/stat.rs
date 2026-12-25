@@ -1,4 +1,3 @@
-use std::cell::RefCell;
 #[cfg(unix)]
 use std::ffi::CString;
 use std::fmt::Write as _;
@@ -8,16 +7,19 @@ use std::io;
 use std::os::unix::fs::MetadataExt;
 #[cfg(windows)]
 use std::path::Path;
-use std::rc::Rc;
 #[cfg(windows)]
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use thinpack_core::VirtualStat;
 use thinpack_core::uv::{UV_EINVAL, UV_EIO, UV_ENOENT};
-use thinpack_core::{VirtualStat, spawn_blocking};
-use thinpack_ops::{JsErrorBox, OpState, op2};
+use thinpack_ops::rquickjs::{Ctx, qjs};
+use thinpack_ops::{
+    DirectOpFuture, FromQjs, JsError, JsErrorBox, OpDecl, OpState, SharedOpState, op2, qjs_arg,
+};
 
 use crate::virtual_mount::VirtualMount;
 
+use super::async_op::{FsOutput, FsStep, lazy_op};
 use super::fd::{async_file, borrowed_checked};
 use super::{errno_error, fs_error, mount, payload_mount};
 
@@ -214,21 +216,41 @@ fn stat_path(path: &str, follow_links: bool) -> Result<StatFields, JsErrorBox> {
         .map_err(fs_error)
 }
 
-async fn stat_async(
-    state: &Rc<RefCell<OpState>>,
-    path: String,
+fn stat_path_sync(
+    state: &OpState,
+    path: &str,
     follow_links: bool,
     bigint: bool,
-) -> Result<Vec<u8>, JsErrorBox> {
-    {
-        let state = state.borrow();
-        if let Some(mount) = payload_mount(&state, &path) {
+    out: &mut [u8],
+) -> Result<(), JsErrorBox> {
+    let fields = if let Some(mount) = payload_mount(state, path) {
+        let stat = mount.stat(path).ok_or_else(|| errno_error(UV_ENOENT))?;
+        StatFields::from_virtual(&stat)
+    } else {
+        stat_path(path, follow_links)?
+    };
+    fields.write_into(out, bigint)
+}
+
+fn stat_path_async(
+    ctx: &Ctx<'_>,
+    state: SharedOpState,
+    args: &[qjs::JSValue],
+    follow_links: bool,
+) -> Result<DirectOpFuture, JsError> {
+    let path = String::from_qjs(ctx, qjs_arg(args, 0))?;
+    let bigint = bool::from_qjs(ctx, qjs_arg(args, 1))?;
+    Ok(lazy_op(state, move |state| {
+        if let Some(mount) = payload_mount(state, &path) {
             let stat = mount.stat(&path).ok_or_else(|| errno_error(UV_ENOENT))?;
-            return Ok(StatFields::from_virtual(&stat).to_bytes(bigint));
+            return Ok(FsStep::ready_ok(FsOutput::Bytes(
+                StatFields::from_virtual(&stat).to_bytes(bigint),
+            )));
         }
-    }
-    spawn_blocking(move || stat_path(&path, follow_links).map(|fields| fields.to_bytes(bigint)))
-        .await?
+        Ok(FsStep::blocking_bytes(move || {
+            stat_path(&path, follow_links).map(|fields| fields.to_bytes(bigint))
+        }))
+    }))
 }
 
 #[op2]
@@ -247,18 +269,26 @@ pub(super) fn op_fs_fstat(
     fields.write_into(out, bigint)
 }
 
-#[op2(async(lazy))]
-#[buffer]
-pub(super) async fn op_fs_fstat_async(
-    state: Rc<RefCell<OpState>>,
-    fd: i32,
-    bigint: bool,
-) -> Result<Vec<u8>, JsErrorBox> {
-    if VirtualMount::is_virtual_fd(fd) {
-        return Ok(stat_virtual_fd(&state.borrow(), fd)?.to_bytes(bigint));
-    }
-    let file = async_file(&state.borrow(), fd)?;
-    spawn_blocking(move || file_stats(&file).map(|fields| fields.to_bytes(bigint))).await?
+pub(super) const fn op_fs_fstat_async() -> OpDecl {
+    OpDecl::direct_async_with_shared_state(
+        "op_fs_fstat_async",
+        |ctx, state, args| {
+            let fd = i32::from_qjs(ctx, qjs_arg(args, 0))?;
+            let bigint = bool::from_qjs(ctx, qjs_arg(args, 1))?;
+            Ok(lazy_op(state, move |state| {
+                if VirtualMount::is_virtual_fd(fd) {
+                    return Ok(FsStep::ready_ok(FsOutput::Bytes(
+                        stat_virtual_fd(state, fd)?.to_bytes(bigint),
+                    )));
+                }
+                let file = async_file(state, fd)?;
+                Ok(FsStep::blocking_bytes(move || {
+                    file_stats(&file).map(|fields| fields.to_bytes(bigint))
+                }))
+            }))
+        },
+        true,
+    )
 }
 
 #[op2]
@@ -268,13 +298,7 @@ pub(super) fn op_fs_stat(
     bigint: bool,
     #[buffer] out: &mut [u8],
 ) -> Result<(), JsErrorBox> {
-    let fields = if let Some(mount) = payload_mount(state, path) {
-        let stat = mount.stat(path).ok_or_else(|| errno_error(UV_ENOENT))?;
-        StatFields::from_virtual(&stat)
-    } else {
-        stat_path(path, true)?
-    };
-    fields.write_into(out, bigint)
+    stat_path_sync(state, path, true, bigint, out)
 }
 
 #[op2]
@@ -284,33 +308,23 @@ pub(super) fn op_fs_lstat(
     bigint: bool,
     #[buffer] out: &mut [u8],
 ) -> Result<(), JsErrorBox> {
-    let fields = if let Some(mount) = payload_mount(state, path) {
-        let stat = mount.stat(path).ok_or_else(|| errno_error(UV_ENOENT))?;
-        StatFields::from_virtual(&stat)
-    } else {
-        stat_path(path, false)?
-    };
-    fields.write_into(out, bigint)
+    stat_path_sync(state, path, false, bigint, out)
 }
 
-#[op2(async(lazy))]
-#[buffer]
-pub(super) async fn op_fs_stat_async(
-    state: Rc<RefCell<OpState>>,
-    #[string] path: String,
-    bigint: bool,
-) -> Result<Vec<u8>, JsErrorBox> {
-    stat_async(&state, path, true, bigint).await
+pub(super) const fn op_fs_stat_async() -> OpDecl {
+    OpDecl::direct_async_with_shared_state(
+        "op_fs_stat_async",
+        |ctx, state, args| stat_path_async(ctx, state, args, true),
+        true,
+    )
 }
 
-#[op2(async(lazy))]
-#[buffer]
-pub(super) async fn op_fs_lstat_async(
-    state: Rc<RefCell<OpState>>,
-    #[string] path: String,
-    bigint: bool,
-) -> Result<Vec<u8>, JsErrorBox> {
-    stat_async(&state, path, false, bigint).await
+pub(super) const fn op_fs_lstat_async() -> OpDecl {
+    OpDecl::direct_async_with_shared_state(
+        "op_fs_lstat_async",
+        |ctx, state, args| stat_path_async(ctx, state, args, false),
+        true,
+    )
 }
 
 fn virtual_statfs() -> String {
@@ -423,25 +437,21 @@ pub(super) fn op_fs_statfs(state: &OpState, #[string] path: &str) -> Result<Stri
     statfs_host(path)
 }
 
-#[op2(async(lazy))]
-#[string]
-pub(super) async fn op_fs_statfs_async(
-    state: Rc<RefCell<OpState>>,
-    #[string] path: String,
-) -> Result<String, JsErrorBox> {
-    let virtual_result = {
-        let state = state.borrow();
-        payload_mount(&state, &path).map(|mount| {
-            mount
-                .stat(&path)
-                .map(|_| virtual_statfs())
-                .ok_or_else(|| errno_error(UV_ENOENT))
-        })
-    };
-    if let Some(result) = virtual_result {
-        return result;
-    }
-    spawn_blocking(move || statfs_host(&path)).await?
+pub(super) const fn op_fs_statfs_async() -> OpDecl {
+    OpDecl::direct_async_with_shared_state(
+        "op_fs_statfs_async",
+        |ctx, state, args| {
+            let path = String::from_qjs(ctx, qjs_arg(args, 0))?;
+            Ok(lazy_op(state, move |state| {
+                if let Some(mount) = payload_mount(state, &path) {
+                    mount.stat(&path).ok_or_else(|| errno_error(UV_ENOENT))?;
+                    return Ok(FsStep::ready_ok(FsOutput::String(virtual_statfs())));
+                }
+                Ok(FsStep::blocking_string(move || statfs_host(&path)))
+            }))
+        },
+        true,
+    )
 }
 
 #[cfg(test)]
