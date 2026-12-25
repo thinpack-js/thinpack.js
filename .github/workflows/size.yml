@@ -70,5 +70,5 @@ jobs:
         run: |
           (cd dist && sha256sum -c ./*.tar.gz.sha256)
           unpacked=$(mktemp -d)
-          tar -xzf dist/*.tar.gz -C "$unpacked"
+          tar -xzf dist/thinpack-[0-9]*.tar.gz -C "$unpacked"
           cargo xtask apps --dist "$unpacked"/thinpack-* --summary "$GITHUB_STEP_SUMMARY"
