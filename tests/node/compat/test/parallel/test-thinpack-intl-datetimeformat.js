@@ -242,3 +242,29 @@ assert.equal(
   new Intl.DateTimeFormat('en-US', { timeZone: 'US/Eastern' }).resolvedOptions().timeZone,
   'America/New_York',
 );
+
+// #691: modern IANA names and legacy CLDR canonical aliases both format and
+// canonicalize consistently without requiring tzdata-legacy entries on disk.
+for (const [modern, legacy, expected] of [
+  ['Asia/Kolkata', 'Asia/Calcutta', '12/21/2026, 18:04 GMT+5:30'],
+  ['Europe/Kyiv', 'Europe/Kiev', '12/21/2026, 14:34 GMT+2'],
+  ['Asia/Ho_Chi_Minh', 'Asia/Saigon', '12/21/2026, 19:34 GMT+7'],
+  ['Asia/Yangon', 'Asia/Rangoon', '12/21/2026, 19:04 GMT+6:30'],
+  ['America/Nuuk', 'America/Godthab', '12/21/2026, 10:34 GMT-2'],
+  ['America/Argentina/Buenos_Aires', 'America/Buenos_Aires', '12/21/2026, 09:34 GMT-3'],
+]) {
+  for (const input of [modern, legacy]) {
+    const formatter = new Intl.DateTimeFormat('en-US', {
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false,
+      timeZone: input,
+      timeZoneName: 'short',
+    });
+    assert.equal(formatter.format(instant), expected);
+    assert.equal(formatter.resolvedOptions().timeZone, legacy);
+  }
+}

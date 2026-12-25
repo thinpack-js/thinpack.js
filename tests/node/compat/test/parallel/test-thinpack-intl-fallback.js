@@ -135,3 +135,96 @@ assert.deepEqual(
   { locale: 'en', style: 'long', type: 'region', fallback: 'code' },
 );
 assert.deepEqual(Intl.DisplayNames.supportedLocalesOf(['en', 'fr', 'xx']), ['en', 'fr']);
+
+// #698: Intl.supportedValuesOf(key) per ECMA-402.
+{
+  const descriptor = Object.getOwnPropertyDescriptor(Intl, 'supportedValuesOf');
+  assert.equal(typeof Intl.supportedValuesOf, 'function');
+  assert.equal(descriptor.writable, true);
+  assert.equal(descriptor.enumerable, false);
+  assert.equal(descriptor.configurable, true);
+  assert.equal(Intl.supportedValuesOf.name, 'supportedValuesOf');
+  assert.equal(Intl.supportedValuesOf.length, 1);
+  assert.throws(() => new Intl.supportedValuesOf('unit'), TypeError);
+
+  const assertSortedUniqueStrings = (values, label) => {
+    assert.ok(Array.isArray(values), `${label} should return an Array`);
+    for (let index = 0; index < values.length; index += 1) {
+      assert.equal(typeof values[index], 'string', `${label}[${index}] must be a string`);
+      if (index > 0) {
+        assert.ok(
+          values[index - 1] < values[index],
+          `${label} not strictly sorted/unique at ${index}: ${values[index - 1]} vs ${values[index]}`,
+        );
+      }
+    }
+  };
+
+  for (const key of ['calendar', 'collation', 'currency', 'numberingSystem', 'timeZone', 'unit']) {
+    const first = Intl.supportedValuesOf(key);
+    assertSortedUniqueStrings(first, key);
+    const snapshot = first.slice();
+    first.push('__mutated__');
+    const second = Intl.supportedValuesOf(key);
+    assert.notEqual(first, second);
+    assert.deepEqual(second, snapshot);
+  }
+
+  const calendars = Intl.supportedValuesOf('calendar');
+  assert.ok(calendars.includes('gregory'));
+
+  const collations = Intl.supportedValuesOf('collation');
+  assert.ok(!collations.includes('standard'));
+  assert.ok(!collations.includes('search'));
+  assert.ok(!collations.includes('default'));
+
+  const currencies = Intl.supportedValuesOf('currency');
+  assert.ok(currencies.length >= 160);
+  for (const code of ['USD', 'EUR', 'GBP', 'JPY', 'CNY', 'INR']) {
+    assert.ok(currencies.includes(code), `missing currency ${code}`);
+  }
+  assert.ok(!currencies.includes('XXX'));
+  for (const code of currencies) {
+    assert.match(code, /^[A-Z]{3}$/);
+  }
+
+  const numberingSystems = Intl.supportedValuesOf('numberingSystem');
+  assert.ok(numberingSystems.includes('latn'));
+
+  const timeZones = Intl.supportedValuesOf('timeZone');
+  assert.equal(timeZones.length, 418);
+  for (const zone of [
+    'Africa/Abidjan',
+    'America/New_York',
+    'Asia/Calcutta',
+    'Asia/Tokyo',
+    'Europe/Kiev',
+    'Europe/London',
+    'Pacific/Auckland',
+  ]) {
+    assert.ok(timeZones.includes(zone), `missing timeZone ${zone}`);
+    assert.equal(
+      new Intl.DateTimeFormat('en-US', { timeZone: zone }).resolvedOptions().timeZone,
+      zone,
+    );
+  }
+  assert.ok(!timeZones.includes('UTC'));
+  assert.ok(!timeZones.includes('EST5EDT'));
+  assert.ok(!timeZones.some((zone) => zone.startsWith('Etc/')));
+
+  const units = Intl.supportedValuesOf('unit');
+  assert.equal(units.length, 45);
+  for (const unit of ['acre', 'byte', 'celsius', 'kilometer', 'millisecond', 'percent', 'year']) {
+    assert.ok(units.includes(unit), `missing unit ${unit}`);
+  }
+
+  // ToString coercion and invalid key handling.
+  assert.deepEqual(
+    Intl.supportedValuesOf({ toString() { return 'unit'; } }),
+    units,
+  );
+  assert.throws(() => Intl.supportedValuesOf(Symbol('unit')), TypeError);
+  for (const bad of [undefined, null, '', 'invalid', 'Calendar', 'timezones', 123]) {
+    assert.throws(() => Intl.supportedValuesOf(bad), RangeError);
+  }
+}

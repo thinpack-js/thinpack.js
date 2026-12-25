@@ -14,6 +14,7 @@ pub(super) struct IntlTest {
 const EXPLICIT_NAME: &str = "packed::intl-datetimeformat-explicit";
 const DEFAULT_NAME: &str = "packed::intl-datetimeformat-default-timezone";
 const DISPLAY_NAMES_NAME: &str = "packed::intl-displaynames-collator";
+const NO_LEGACY_TZDATA_NAME: &str = "packed::intl-datetimeformat-no-legacy-tzdata";
 
 const TESTS: &[IntlTest] = &[
     IntlTest {
@@ -27,6 +28,10 @@ const TESTS: &[IntlTest] = &[
     IntlTest {
         name: DISPLAY_NAMES_NAME,
         directory: "intl-displaynames-collator",
+    },
+    IntlTest {
+        name: NO_LEGACY_TZDATA_NAME,
+        directory: "intl-datetimeformat-no-legacy-tzdata",
     },
 ];
 
@@ -202,7 +207,73 @@ const { format: formatDate } = new Intl.DateTimeFormat('en-US', {
 assert.equal(formatDate(new Date(0)), '1970');
 const { format: formatNumber } = new Intl.NumberFormat('en');
 assert.equal(formatNumber(42), '42');
+
+// #698: Intl.supportedValuesOf works in packed executables.
+assert.equal(typeof Intl.supportedValuesOf, 'function');
+assert.ok(Intl.supportedValuesOf('calendar').includes('gregory'));
+assert.ok(Array.isArray(Intl.supportedValuesOf('collation')));
+assert.ok(Intl.supportedValuesOf('currency').includes('USD'));
+assert.ok(Intl.supportedValuesOf('numberingSystem').includes('latn'));
+assert.ok(Intl.supportedValuesOf('timeZone').includes('Asia/Calcutta'));
+assert.equal(Intl.supportedValuesOf('unit').length, 45);
+assert.throws(() => Intl.supportedValuesOf('invalid'), RangeError);
 console.log('displaynames collator ok');
+";
+
+const NO_LEGACY_TZDATA_SOURCE: &str = r"
+const assert = require('node:assert/strict');
+const instant = new Date('2026-12-21T12:34:56.000Z');
+
+// #691: modern and legacy IANA names resolve when host zoneinfo lacks tzdata-legacy links.
+for (const [input, expectedCanonical, expectedFormat] of [
+  ['Asia/Kolkata', 'Asia/Calcutta', '12/21/2026, 18:04 GMT+5:30'],
+  ['Asia/Calcutta', 'Asia/Calcutta', '12/21/2026, 18:04 GMT+5:30'],
+  ['Europe/Kyiv', 'Europe/Kiev', '12/21/2026, 14:34 GMT+2'],
+  ['Europe/Kiev', 'Europe/Kiev', '12/21/2026, 14:34 GMT+2'],
+  ['Asia/Ho_Chi_Minh', 'Asia/Saigon', '12/21/2026, 19:34 GMT+7'],
+  ['Asia/Saigon', 'Asia/Saigon', '12/21/2026, 19:34 GMT+7'],
+  ['America/Argentina/Buenos_Aires', 'America/Buenos_Aires', '12/21/2026, 09:34 GMT-3'],
+  ['America/Buenos_Aires', 'America/Buenos_Aires', '12/21/2026, 09:34 GMT-3'],
+  ['EST5EDT', 'EST5EDT', '12/21/2026, 07:34 GMT-5'],
+  ['Pacific/Chuuk', 'Pacific/Truk', '12/21/2026, 22:34 GMT+10'],
+  ['Pacific/Truk', 'Pacific/Truk', '12/21/2026, 22:34 GMT+10'],
+  ['UTC', 'UTC', '12/21/2026, 12:34 UTC'],
+]) {
+  const formatter = new Intl.DateTimeFormat('en-US', {
+    year: 'numeric', month: '2-digit', day: '2-digit',
+    hour: '2-digit', minute: '2-digit', hour12: false,
+    timeZone: input, timeZoneName: 'short',
+  });
+  assert.equal(formatter.format(instant), expectedFormat, `format mismatch for ${input}`);
+  assert.equal(formatter.resolvedOptions().timeZone, expectedCanonical, `canonical mismatch for ${input}`);
+}
+
+// Default TZ via process.env.TZ also resolves without legacy entries.
+for (const [tzEnv, expectedCanonical, expectedFormat] of [
+  ['Asia/Kolkata', 'Asia/Calcutta', '12/21/2026, 18:04 GMT+5:30'],
+  ['Asia/Calcutta', 'Asia/Calcutta', '12/21/2026, 18:04 GMT+5:30'],
+  ['US/Eastern', 'America/New_York', '12/21/2026, 07:34 EST'],
+]) {
+  process.env.TZ = tzEnv;
+  const formatter = new Intl.DateTimeFormat('en-US', {
+    year: 'numeric', month: '2-digit', day: '2-digit',
+    hour: '2-digit', minute: '2-digit', hour12: false,
+    timeZoneName: 'short',
+  });
+  assert.equal(formatter.resolvedOptions().timeZone, expectedCanonical, `TZ=${tzEnv} canonical`);
+  assert.equal(formatter.format(instant), expectedFormat, `TZ=${tzEnv} format`);
+}
+
+// Confirm TZDIR isolation: Asia/Tokyo was intentionally omitted from the test zoneinfo dir.
+assert.throws(
+  () => new Intl.DateTimeFormat('en-US', { timeZone: 'Asia/Tokyo' }).format(instant),
+  { name: 'RangeError', message: 'Invalid time zone specified: Asia/Tokyo' },
+);
+assert.throws(
+  () => new Intl.DateTimeFormat('en-US', { timeZone: 'Invalid/Zone' }),
+  { name: 'RangeError', message: 'Invalid time zone specified: Invalid/Zone' },
+);
+console.log('no legacy tzdata ok');
 ";
 
 const DEFAULT_SOURCE: &str = r"
@@ -244,6 +315,7 @@ pub(super) fn run_test(test: &IntlTest) -> Outcome {
             DISPLAY_NAMES_SOURCE,
             "displaynames collator ok",
         ),
+        NO_LEGACY_TZDATA_NAME => run_no_legacy_tzdata(test.directory),
         _ => Err(format!("unknown intl test: {}", test.name)),
     };
     match result {
@@ -318,4 +390,46 @@ fn run_default(directory: &str) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+fn run_no_legacy_tzdata(directory: &str) -> Result<(), String> {
+    let host_zoneinfo = std::path::Path::new("/usr/share/zoneinfo");
+    if !host_zoneinfo.join("Asia/Kolkata").is_file() {
+        return Ok(());
+    }
+    let (temp, binary) = build(directory, NO_LEGACY_TZDATA_SOURCE)?;
+    let tzdir = temp.path().join("zoneinfo");
+    for modern in [
+        "Asia/Kolkata",
+        "Europe/Kyiv",
+        "Asia/Ho_Chi_Minh",
+        "America/Argentina/Buenos_Aires",
+        "America/New_York",
+        "Pacific/Port_Moresby",
+    ] {
+        let src = host_zoneinfo.join(modern);
+        let dst = tzdir.join(modern);
+        let parent = dst.parent().ok_or("zoneinfo entry has no parent")?;
+        std::fs::create_dir_all(parent)
+            .map_err(|error| format!("cannot create {}: {error}", parent.display()))?;
+        std::fs::copy(&src, &dst).map_err(|error| {
+            format!(
+                "cannot copy {} to {}: {error}",
+                src.display(),
+                dst.display()
+            )
+        })?;
+    }
+    let mut command = Command::new(&binary);
+    command.current_dir(
+        binary
+            .parent()
+            .ok_or("packed executable has no parent directory")?,
+    );
+    command.env("TZDIR", &tzdir);
+    command.env_remove("TZ");
+    match run_command(command, None, Some("no legacy tzdata ok"), None) {
+        Outcome::Passed => Ok(()),
+        Outcome::Failed(report) => Err(report),
+    }
 }

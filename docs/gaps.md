@@ -83,6 +83,15 @@ usage are documented in the [runtime reference](reference.md).
   `RelativeTimeFormat`, `Locale`, `DurationFormat`, `Segmenter`) are
   deterministic English approximations with Node's call/`new` rules and basic
   APIs rather than data-backed ICU output.
+- `Intl.supportedValuesOf` supports all six ECMA-402 keys (`calendar`,
+  `collation`, `currency`, `numberingSystem`, `timeZone`, `unit`) in
+  `crates/thinpack-rt/src/bootstrap/intl_fallback.js`. `timeZone` returns the
+  418 canonical IANA location zones matching Node 26, and `unit` returns the 45
+  ECMA-402 sanctioned single units. Limitations compared to full ICU:
+  `currency` is backed by the embedded CLDR 48.0 display-names currency table
+  (which includes historical ISO 4217 codes alongside active currencies), while
+  `calendar`, `numberingSystem` and `collation` report only the fallback's
+  supported values (`['gregory']`, `['latn']` and `[]`).
 
 ## Globals
 

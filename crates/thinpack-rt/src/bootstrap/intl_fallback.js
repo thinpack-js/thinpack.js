@@ -256,7 +256,14 @@
     const hasProcessEnv = environment !== null && typeof environment === "object";
     const tzEnv = hasProcessEnv && typeof environment.TZ === "string" ? environment.TZ : undefined;
     const raw = opDefaultZone(tzEnv, hasProcessEnv);
-    if (raw === "") return { resolved: undefined, zone: "Etc/Unknown" };
+    if (raw === "") {
+      if (tzEnv !== undefined && tzEnv !== "") {
+        const trimmed = tzEnv.startsWith(":") ? tzEnv.slice(1) : tzEnv;
+        const canonical = data.aliases[trimmed.toLowerCase()];
+        if (canonical !== undefined) return { resolved: canonical, zone: canonical };
+      }
+      return { resolved: undefined, zone: "Etc/Unknown" };
+    }
     if (raw === "Etc/Unknown") return { resolved: "Etc/Unknown", zone: "Etc/Unknown" };
     const canonical = data.aliases[raw.toLowerCase()] ?? raw;
     return { resolved: canonical, zone: canonical };
@@ -1435,9 +1442,60 @@
     }
   });
 
+  // ECMA-402 Table 2: Sanctioned single unit identifiers (sorted lexicographically).
+  const SANCTIONED_UNITS = [
+    "acre", "bit", "byte", "celsius", "centimeter", "day", "degree",
+    "fahrenheit", "fluid-ounce", "foot", "gallon", "gigabit", "gigabyte",
+    "gram", "hectare", "hour", "inch", "kilobit", "kilobyte", "kilogram",
+    "kilometer", "liter", "megabit", "megabyte", "meter", "microsecond",
+    "mile", "mile-scandinavian", "milliliter", "millimeter", "millisecond",
+    "minute", "month", "nanosecond", "ounce", "percent", "petabyte", "pound",
+    "second", "stone", "terabit", "terabyte", "week", "yard", "year",
+  ];
+  let supportedCurrencies;
+  const getSupportedCurrencies = () => {
+    if (supportedCurrencies === undefined) {
+      supportedCurrencies = Object.keys(getDisplayNamesData().currencies)
+        .filter((code) => code !== "XXX")
+        .sort();
+    }
+    return supportedCurrencies;
+  };
+  let supportedTimeZones;
+  const getSupportedTimeZones = () => {
+    if (supportedTimeZones === undefined) {
+      supportedTimeZones = [...new Set(Object.values(getCldr().aliases))]
+        .filter((zone) => zone.includes("/") && !zone.startsWith("Etc/"))
+        .sort();
+    }
+    return supportedTimeZones;
+  };
+  const supportedValuesOf = (key) => {
+    const name = toStringValue(key);
+    switch (name) {
+      case "calendar":
+        return ["gregory"];
+      case "collation":
+        return [];
+      case "currency":
+        return getSupportedCurrencies().slice();
+      case "numberingSystem":
+        return ["latn"];
+      case "timeZone":
+        return getSupportedTimeZones().slice();
+      case "unit":
+        return SANCTIONED_UNITS.slice();
+      default:
+        throw new RangeError(`Invalid key : ${name}`);
+    }
+  };
+
   Object.defineProperty(intl, "getCanonicalLocales", {
     value: (locales) => Array.isArray(locales) ? locales.slice() : (locales ? [locales] : []),
     writable: true, configurable: true,
+  });
+  Object.defineProperty(intl, "supportedValuesOf", {
+    value: supportedValuesOf, writable: true, configurable: true,
   });
   Object.defineProperty(globalThis, "Intl", {
     value: intl, writable: true, configurable: true, enumerable: false,
