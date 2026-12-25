@@ -37,6 +37,7 @@ def gnu_flags(x64):
     return [
         "-m", "elf_x86_64" if x64 else "aarch64linux", "-pie",
         "--dynamic-linker=" + ("/lib64/ld-linux-x86-64.so.2" if x64 else "/lib/ld-linux-aarch64.so.1"),
+        "-O2", "--hash-style=gnu",
         "--as-needed", "--gc-sections", "--icf=safe", "--eh-frame-hdr", "--strip-all",
         "-z", "noexecstack", "-z", "relro", "-z", "now", "-z", "pack-relative-relocs",
     ]

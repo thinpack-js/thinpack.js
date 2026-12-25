@@ -260,16 +260,22 @@ mod kit_plan {
         assert!(plan.windows_package.is_none());
         assert_eq!(
             plan.env.get("RUSTFLAGS").map(String::as_str),
-            Some("-C force-unwind-tables=no")
+            Some(
+                "-C force-unwind-tables=no -C llvm-args=-inline-threshold=12 -C llvm-args=-inlinehint-threshold=12"
+            )
         );
         assert!(!plan.env.contains_key("CARGO_PROFILE_RELEASE_LTO"));
         assert_eq!(
             plan.env.get("CFLAGS").map(String::as_str),
-            Some("-Os -g0 -fno-asynchronous-unwind-tables -fno-unwind-tables")
+            Some(
+                "-Os -g0 -fno-asynchronous-unwind-tables -fno-unwind-tables -fmerge-all-constants -fno-ident"
+            )
         );
         assert_eq!(
             plan.env.get("CXXFLAGS").map(String::as_str),
-            Some("-Os -g0 -fno-asynchronous-unwind-tables -fno-unwind-tables -fno-exceptions")
+            Some(
+                "-Os -g0 -fno-asynchronous-unwind-tables -fno-unwind-tables -fno-exceptions -fmerge-all-constants -fno-ident"
+            )
         );
         assert_eq!(
             plan.env
@@ -310,16 +316,22 @@ mod kit_plan {
         );
         assert_eq!(
             plan.env.get("RUSTFLAGS").map(String::as_str),
-            Some("-C force-unwind-tables=no")
+            Some(
+                "-C force-unwind-tables=no -C llvm-args=-inline-threshold=12 -C llvm-args=-inlinehint-threshold=12"
+            )
         );
         assert!(!plan.env.contains_key("CARGO_PROFILE_RELEASE_LTO"));
         assert_eq!(
             plan.env.get("CFLAGS").map(String::as_str),
-            Some("-Os -g0 -fno-asynchronous-unwind-tables -fno-unwind-tables -mno-outline-atomics")
+            Some(
+                "-Os -g0 -fno-asynchronous-unwind-tables -fno-unwind-tables -fmerge-all-constants -fno-ident -mno-outline-atomics"
+            )
         );
         assert_eq!(
             plan.env.get("CXXFLAGS").map(String::as_str),
-            Some("-Os -g0 -fno-asynchronous-unwind-tables -fno-unwind-tables -fno-exceptions")
+            Some(
+                "-Os -g0 -fno-asynchronous-unwind-tables -fno-unwind-tables -fno-exceptions -fmerge-all-constants -fno-ident"
+            )
         );
         assert!(!plan.env.contains_key("CFLAGS_x86_64_unknown_linux_gnu"));
     }
@@ -338,7 +350,9 @@ mod kit_plan {
             );
             assert_eq!(
                 plan.env.get("RUSTFLAGS").map(String::as_str),
-                Some("-C force-unwind-tables=no")
+                Some(
+                    "-C force-unwind-tables=no -C llvm-args=-inline-threshold=12 -C llvm-args=-inlinehint-threshold=12"
+                )
             );
             assert!(!plan.env.contains_key("CARGO_PROFILE_RELEASE_LTO"));
             assert!(!plan.env.contains_key("CFLAGS_x86_64_unknown_linux_gnu"));
@@ -385,7 +399,9 @@ mod kit_plan {
             );
             assert_eq!(
                 plan.env.get("RUSTFLAGS").map(String::as_str),
-                Some("-C force-unwind-tables=no")
+                Some(
+                    "-C force-unwind-tables=no -C llvm-args=-inline-threshold=12 -C llvm-args=-inlinehint-threshold=12"
+                )
             );
             assert_eq!(
                 plan.env.get("CFLAGS").map(String::as_str),
@@ -549,6 +565,8 @@ import link
 assert not hasattr(link, 'premerge')
 for x64 in (True, False):
     flags = link.gnu_flags(x64)
+    assert '-O2' in flags
+    assert '--hash-style=gnu' in flags
     assert '--gc-sections' in flags
     assert '--icf=safe' in flags
     assert '--strip-all' in flags

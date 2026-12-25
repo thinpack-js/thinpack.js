@@ -188,7 +188,7 @@ def build(kit, target, *, copy_notices=True, static=False):
             "cmake",
             "-S", str(ROOT / "scripts/link-kit/wamr"),
             "-B", str(build_dir),
-            "-DCMAKE_BUILD_TYPE=Release",
+            "-DCMAKE_BUILD_TYPE=MinSizeRel",
             f"-DTHINPACK_WAMR_STATIC={'ON' if static else 'OFF'}",
             f"-DWAMR_ROOT_DIR={wamr_root}",
             f"-DSIMDE_ROOT_DIR={simde_root}",
@@ -215,7 +215,7 @@ def build(kit, target, *, copy_notices=True, static=False):
         run_quiet(options)
         jobs = os.environ.get("CARGO_BUILD_JOBS", "4")
         run_quiet(
-            ["cmake", "--build", str(build_dir), "--config", "Release", "--parallel", jobs]
+            ["cmake", "--build", str(build_dir), "--config", "MinSizeRel", "--parallel", jobs]
         )
         if static:
             name = "libiwasm.a"

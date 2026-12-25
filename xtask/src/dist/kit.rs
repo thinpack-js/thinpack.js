@@ -31,13 +31,31 @@ use super::{HOST_DIR, KIT_DIR};
 const EXPECTED_GNU_GLIBC: &str = "glibc 2.36";
 const EXPECTED_GNU_LLVM_VERSION: &str = "LLVM version: 23.1.1";
 
-const UNWIND_RUSTFLAGS: &str = "-C force-unwind-tables=no";
+/// Size-oriented Rust flags for link-kit runtime builds:
+/// - `-C force-unwind-tables=no` omits CFI tables under `panic = "abort"`.
+/// - `-inline-threshold=12` / `-inlinehint-threshold=12` clamp non-`minsize` functions from
+///   precompiled `std`/`core`/`alloc` during fat LTO without affecting `rquickjs-sys` C code.
+const KIT_RUSTFLAGS: &str = "-C force-unwind-tables=no -C llvm-args=-inline-threshold=12 -C llvm-args=-inlinehint-threshold=12";
+
+/// Workspace `Cargo.toml` compiles OXC and `aho-corasick` at `opt-level = 3` for `thinpack-cli`
+/// pack throughput; override those back to `opt-level = "z"` for the `thinpack-rt` link-kit build
+/// so the optional `ts_strip` runtime capability does not bloat packed apps.
+const RUNTIME_SIZE_OVERRIDES: &[&str] = &[
+    "profile.release.package.oxc_parser.opt-level=\"z\"",
+    "profile.release.package.oxc_semantic.opt-level=\"z\"",
+    "profile.release.package.oxc_allocator.opt-level=\"z\"",
+    "profile.release.package.oxc_ast.opt-level=\"z\"",
+    "profile.release.package.oxc_ast_visit.opt-level=\"z\"",
+    "profile.release.package.oxc_span.opt-level=\"z\"",
+    "profile.release.package.oxc_str.opt-level=\"z\"",
+    "profile.release.package.aho-corasick.opt-level=\"z\"",
+];
 
 /// `-g0` overrides `ring`'s `-g3` so debug info does not bloat native objects or force CFI
 /// emission.
-const LINUX_CFLAGS: &str = "-Os -g0 -fno-asynchronous-unwind-tables -fno-unwind-tables";
-const LINUX_CXXFLAGS: &str =
-    "-Os -g0 -fno-asynchronous-unwind-tables -fno-unwind-tables -fno-exceptions";
+const LINUX_CFLAGS: &str =
+    "-Os -g0 -fno-asynchronous-unwind-tables -fno-unwind-tables -fmerge-all-constants -fno-ident";
+const LINUX_CXXFLAGS: &str = "-Os -g0 -fno-asynchronous-unwind-tables -fno-unwind-tables -fno-exceptions -fmerge-all-constants -fno-ident";
 const DARWIN_CFLAGS: &str = "-g0 -fno-asynchronous-unwind-tables -fno-unwind-tables";
 const DARWIN_CXXFLAGS: &str =
     "-g0 -fno-asynchronous-unwind-tables -fno-unwind-tables -fno-exceptions";
@@ -162,7 +180,7 @@ impl KitBuildPlan {
             .as_ref()
             .ok_or_else(|| anyhow!("missing Rust sysroot for {}", target.triple))?;
         env.insert("THINPACK_KIT_SYSROOT".to_owned(), path_string(sysroot));
-        env.insert("RUSTFLAGS".to_owned(), UNWIND_RUSTFLAGS.to_owned());
+        env.insert("RUSTFLAGS".to_owned(), KIT_RUSTFLAGS.to_owned());
 
         let mut cflags = LINUX_CFLAGS.to_owned();
         let mut target_dir = host.target_root.join(KIT_DIR);
@@ -204,7 +222,7 @@ impl KitBuildPlan {
             .as_ref()
             .ok_or_else(|| anyhow!("missing Rust sysroot for {}", target.triple))?;
         env.insert("THINPACK_KIT_SYSROOT".to_owned(), path_string(sysroot));
-        env.insert("RUSTFLAGS".to_owned(), UNWIND_RUSTFLAGS.to_owned());
+        env.insert("RUSTFLAGS".to_owned(), KIT_RUSTFLAGS.to_owned());
         env.insert("CFLAGS".to_owned(), LINUX_CFLAGS.to_owned());
         env.insert("CXXFLAGS".to_owned(), LINUX_CXXFLAGS.to_owned());
 
@@ -238,7 +256,7 @@ impl KitBuildPlan {
             .ok_or_else(|| anyhow!("missing macOS SDKROOT for {}", target.triple))?;
         env.insert("THINPACK_KIT_SYSROOT".to_owned(), path_string(sysroot));
         env.insert("SDKROOT".to_owned(), path_string(sdkroot));
-        env.insert("RUSTFLAGS".to_owned(), UNWIND_RUSTFLAGS.to_owned());
+        env.insert("RUSTFLAGS".to_owned(), KIT_RUSTFLAGS.to_owned());
         env.insert(
             "CFLAGS".to_owned(),
             profile::append(host.existing_cflags.clone(), DARWIN_CFLAGS),
@@ -341,7 +359,11 @@ impl KitBuildPlan {
                 "-p",
                 "thinpack-rt",
             ])
-            .args(&self.cargo_extra_args)
+            .args(&self.cargo_extra_args);
+        for config in RUNTIME_SIZE_OVERRIDES {
+            command.args(["--config", config]);
+        }
+        command
             .args([
                 "--no-default-features",
                 "--features",

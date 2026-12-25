@@ -1,0 +1,213 @@
+Size-oriented runtime trimming for Thinpack's embedded wasm-c-api WAMR build.
+
+1. `crates/thinpack-wasm` unconditionally sets `wasm_runtime_set_log_level(0)`
+   so WAMR never prints to host stderr; turning `LOG_*` macros and `bh_log.c`
+   formatters into no-ops eliminates unused diagnostic strings, call sites, and
+   the unused `runtime_timer.c` dependency while preserving the C ABI symbols.
+2. Upstream WAMR's `wasm-c-api` (`wasm_module_new` / `wasm_module_validate`)
+   discards `wasm_loader.c`'s internal `error_buf` string after logging it;
+   turning `wasm_loader.c`'s `set_error_buf`/`set_error_buf_v` into no-ops
+   removes ~12 KiB of dead `.rodata` error strings while preserving all
+   WebAssembly validation checks and all runtime trap messages in
+   `wasm_runtime.c`.
+
+diff --git a/core/shared/utils/bh_log.h b/core/shared/utils/bh_log.h
+--- a/core/shared/utils/bh_log.h
++++ b/core/shared/utils/bh_log.h
+@@ -57,24 +57,12 @@
+ 
+ #endif
+ 
+-#if BH_DEBUG != 0
+-#define LOG_FATAL(...) \
+-    bh_log(BH_LOG_LEVEL_FATAL, __FILE__, __LINE__, __VA_ARGS__)
+-#else
+-#define LOG_FATAL(...) \
+-    bh_log(BH_LOG_LEVEL_FATAL, __FUNCTION__, __LINE__, __VA_ARGS__)
+-#endif
+-
+-#define LOG_ERROR(...) bh_log(BH_LOG_LEVEL_ERROR, NULL, 0, __VA_ARGS__)
+-#define LOG_WARNING(...) bh_log(BH_LOG_LEVEL_WARNING, NULL, 0, __VA_ARGS__)
+-#define LOG_VERBOSE(...) bh_log(BH_LOG_LEVEL_VERBOSE, NULL, 0, __VA_ARGS__)
+-
+-#if BH_DEBUG != 0
+-#define LOG_DEBUG(...) \
+-    bh_log(BH_LOG_LEVEL_DEBUG, __FILE__, __LINE__, __VA_ARGS__)
+-#else
++#define LOG_FATAL(...) (void)0
++#define LOG_ERROR(...) (void)0
++#define LOG_WARNING(...) (void)0
++#define LOG_VERBOSE(...) (void)0
+ #define LOG_DEBUG(...) (void)0
+-#endif
+ 
+ void
+ bh_print_time(const char *prompt);
+@@ -85,7 +73,7 @@
+ void
+ bh_log_proc_mem(const char *function, uint32 line);
+ 
+-#define LOG_PROC_MEM(...) bh_log_proc_mem(__FUNCTION__, __LINE__)
++#define LOG_PROC_MEM(...) (void)0
+ 
+ #ifdef __cplusplus
+ }
+diff --git a/core/shared/utils/bh_log.c b/core/shared/utils/bh_log.c
+--- a/core/shared/utils/bh_log.c
++++ b/core/shared/utils/bh_log.c
+@@ -5,107 +5,36 @@
+ 
+ #include "bh_log.h"
+ 
+-/**
+- * The verbose level of the log system.  Only those verbose logs whose
+- * levels are less than or equal to this value are output.
+- */
+-static uint32 log_verbose_level = BH_LOG_LEVEL_WARNING;
+-
+ void
+ bh_log_set_verbose_level(uint32 level)
+ {
+-    log_verbose_level = level;
++    (void)level;
+ }
+ 
+ #ifndef BH_LOG
+ void
+ bh_log(LogLevel log_level, const char *file, int line, const char *fmt, ...)
+ {
+-    va_list ap;
+-    korp_tid self;
+-    char buf[32] = { 0 };
+-    uint64 usec;
+-    uint32 t, h, m, s, mills;
+-
+-    if ((uint32)log_level > log_verbose_level)
+-        return;
+-
+-    self = os_self_thread();
+-
+-    usec = os_time_get_boot_us();
+-    t = (uint32)(usec / 1000000) % (24 * 60 * 60);
+-    h = t / (60 * 60);
+-    t = t % (60 * 60);
+-    m = t / 60;
+-    s = t % 60;
+-    mills = (uint32)((usec % 1000000) / 1000);
+-
+-    snprintf(buf, sizeof(buf),
+-             "%02" PRIu32 ":%02" PRIu32 ":%02" PRIu32 ":%03" PRIu32, h, m, s,
+-             mills);
+-
+-#ifndef BH_VPRINTF
+-    os_printf("[%s - %" PRIXPTR "]: ", buf, (uintptr_t)self);
+-#endif
+-
+-    if (file)
+-        os_printf("%s, line %d, ", file, line);
+-
+-    va_start(ap, fmt);
+-    os_vprintf(fmt, ap);
+-    va_end(ap);
+-
+-    os_printf("\n");
++    (void)log_level;
++    (void)file;
++    (void)line;
++    (void)fmt;
+ }
+ #endif
+ 
+-static uint32 last_time_ms = 0;
+-static uint32 total_time_ms = 0;
+-
+ void
+ bh_print_time(const char *prompt)
+ {
+-    uint32 curr_time_ms;
+-
+-    if (log_verbose_level < 3)
+-        return;
+-
+-    curr_time_ms = (uint32)bh_get_tick_ms();
+-
+-    if (last_time_ms == 0)
+-        last_time_ms = curr_time_ms;
+-
+-    total_time_ms += curr_time_ms - last_time_ms;
+-
+-    os_printf("%-48s time of last stage: %" PRIu32 " ms, total time: %" PRIu32
+-              " ms\n",
+-              prompt, curr_time_ms - last_time_ms, total_time_ms);
+-
+-    last_time_ms = curr_time_ms;
++    (void)prompt;
+ }
+ 
+ void
+ bh_print_proc_mem(const char *prompt)
+ {
+-    char buf[1024] = { 0 };
+-
+-    if (log_verbose_level < BH_LOG_LEVEL_DEBUG)
+-        return;
+-
+-    if (os_dumps_proc_mem_info(buf, sizeof(buf)) != 0)
+-        return;
+-
+-    os_printf("%s\n", prompt);
+-    os_printf("===== memory usage =====\n");
+-    os_printf("%s", buf);
+-    os_printf("==========\n");
+-    return;
++    (void)prompt;
+ }
+ 
+ void
+ bh_log_proc_mem(const char *function, uint32 line)
+ {
+-    char prompt[128] = { 0 };
+-    snprintf(prompt, sizeof(prompt), "[MEM] %s(...) L%" PRIu32, function, line);
+-    bh_print_proc_mem(prompt);
++    (void)function;
++    (void)line;
+ }
+diff --git a/core/iwasm/interpreter/wasm_loader.c b/core/iwasm/interpreter/wasm_loader.c
+--- a/core/iwasm/interpreter/wasm_loader.c
++++ b/core/iwasm/interpreter/wasm_loader.c
+@@ -68,11 +68,8 @@
+ }
+ #endif
+ 
+-static void
+-set_error_buf(char *error_buf, uint32 error_buf_size, const char *string)
+-{
+-    wasm_loader_set_error_buf(error_buf, error_buf_size, string, false);
+-}
++#define set_error_buf(error_buf, error_buf_size, string) \
++    ((void)(error_buf), (void)(error_buf_size))
+ 
+ #if WASM_ENABLE_MEMORY64 != 0
+ static void
+@@ -83,18 +80,8 @@
+ }
+ #endif
+ 
+-static void
+-set_error_buf_v(char *error_buf, uint32 error_buf_size, const char *format, ...)
+-{
+-    va_list args;
+-    char buf[128];
+-
+-    if (error_buf != NULL) {
+-        va_start(args, format);
+-        vsnprintf(buf, sizeof(buf), format, args);
+-        va_end(args);
+-        snprintf(error_buf, error_buf_size, "WASM module load failed: %s", buf);
+-    }
+-}
++#define set_error_buf_v(error_buf, error_buf_size, ...) \
++    ((void)(error_buf), (void)(error_buf_size))
+ 
+ static bool
+ check_buf(const uint8 *buf, const uint8 *buf_end, uint32 length,

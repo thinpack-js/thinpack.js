@@ -33,7 +33,7 @@ set(WAMR_BUILD_INTERP 1)
 set(WAMR_BUILD_FAST_INTERP 1)
 set(WAMR_BUILD_AOT 0)
 set(WAMR_BUILD_JIT 0)
-set(WAMR_BUILD_LIBC_BUILTIN 1)
+set(WAMR_BUILD_LIBC_BUILTIN 0)
 set(WAMR_BUILD_LIBC_WASI 0)
 set(WAMR_BUILD_MULTI_MODULE 0)
 set(WAMR_BUILD_REF_TYPES 1)
@@ -43,6 +43,7 @@ set(WAMR_BUILD_DUMP_CALL_STACK 1)
 set(WAMR_BUILD_SHRUNK_MEMORY 0)
 set(WAMR_DISABLE_HW_BOUND_CHECK 1)
 set(WAMR_DISABLE_STACK_HW_BOUND_CHECK 1)
+set(WAMR_DISABLE_WAKEUP_BLOCKING_OP 1)
 set(WAMR_DISABLE_WRITE_GS_BASE 1)
 if (WIN32)
   set(WAMR_BUILD_INVOKE_NATIVE_GENERAL 1)
@@ -75,16 +76,31 @@ else ()
   endif ()
 endif ()
 
+# Use compact switch dispatch instead of the 256-entry computed-goto pointer
+# table (`handle_table`), avoiding writable relocations and reducing code size.
+target_compile_definitions(vmlib PRIVATE WASM_ENABLE_LABELS_AS_VALUES=0)
+
 if (CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
+  if (CMAKE_C_COMPILER_ID MATCHES "Clang"
+      OR CMAKE_C_COMPILER_VERSION VERSION_GREATER_EQUAL 12.0)
+    target_compile_options(vmlib PRIVATE -Oz)
+  else ()
+    target_compile_options(vmlib PRIVATE -Os)
+  endif ()
   target_compile_options(vmlib PRIVATE
-    -Os
     -ffunction-sections
     -fdata-sections
     -fno-asynchronous-unwind-tables
     -fno-unwind-tables
+    -fno-jump-tables
+    -fmerge-all-constants
+    -fno-ident
   )
   if (NOT WIN32)
     target_compile_options(vmlib PRIVATE -fPIC)
+    if (THINPACK_WAMR_STATIC)
+      target_compile_options(vmlib PRIVATE -fvisibility=hidden)
+    endif ()
   endif ()
 endif ()
 
