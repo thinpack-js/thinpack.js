@@ -13,11 +13,14 @@ Constraints:
   No `deno_core`, `v8x`, `deno_v8`, `deno_error`, V8 or JSC production dependency remains.
 - QuickJS-NG 0.18 is used **unmodified** (zero QuickJS C patches); missing JS
   engine behavior is solved in Rust/JS or documented as a limitation.
-- WebAssembly uses a dynamically loaded WAMR 2.4.6 shared library built from
-  pinned upstream sources with a single host-side `wasm_table_grow` patch
-  (`scripts/link-kit/wamr/table-grow.patch`); no WAMR code is linked into
-  Thinpack templates. Link kits stage the library, and packed apps embed it only
-  when the `wasm` capability is selected.
+- WebAssembly uses WAMR 2.4.6 built from pinned upstream sources with Thinpack's
+  three minimal host-side patches (`scripts/link-kit/wamr/table-grow.patch`,
+  `memory-grow.patch`, and `memory-import.patch`). Link kits compile
+  `thinpack-rt` with `thinpack-engine/static-wamr` and ship static
+  `inputs/libiwasm.a` on all 7 targets (including static musl), which linker GC
+  eliminates to 0 bytes unless the `wasm` capability is selected (avoiding any
+  runtime shared-library extraction). Dynamic loading (`dynamic-wamr`) remains
+  available as a dev/override fallback.
 - AOT (`tsn`/`scriptc`) is deferred and is not part of `RuntimeCore`; any future AOT
   pipeline is a separate compile-time tool.
 - Keep strict workspace lints: no undocumented unsafe, no reasonless allowances, no new
@@ -38,7 +41,7 @@ thinpack-rt / capability crates / thinpack-loader / thinpack-core
   Runtime/Context, hidden __thinpack.core/ops/timers, values & serde ops,
   async promises, structured clone/SAB, module resolver/loader hooks
                          │
-        (future) optional thinpack-wasm capability
+        optional thinpack-wasm capability (static libiwasm.a in link kits; dynamic fallback)
 ```
 
 - **`thinpack-engine`**: engine-neutral runtime core.
@@ -63,21 +66,26 @@ thinpack-rt / capability crates / thinpack-loader / thinpack-core
     `ArrayBuffer`/views, arrays, plain objects, errors with properties and in-place
     mutable-buffer writeback (`ArrayBuffer` views, including DataView/typed arrays).
   - `serialize`/`deserialize` use QuickJS's object codec with a thinpack wrapper for
-    host-object `deserializers`/`brand`, transferable ArrayBuffers, uncloneable values
-    and SharedArrayBuffer. In-process SAB backing stores are reference-counted globally so
-    worker isolates and `Atomics.wait`/`notify` share memory.
+    host-object `deserializers`/`brand`, built-in `Error` subclasses and `DOMException`,
+    transferable ArrayBuffers, uncloneable values and SharedArrayBuffer. In-process SAB
+    backing stores are reference-counted globally so worker isolates and
+    `Atomics.wait`/`notify` share memory.
   - Synchronous module resolver/loader supports registered sources, host loader
     responses/preloaded sources, JSON modules, dynamic imports and host bridge globals,
     with clean reentrancy errors and rejection status tracking.
-  - Node-style timer/immediate globals and core timer APIs over a Rust metadata store;
-    callbacks stay in JS maps, jobs drain after each callback, callback exceptions remove
-    the handle.
-  - `.node` Node-API addon bridge: extracts host or packed payload bytes and calls
-    `napi_register_module_v1` through exported `napi_*`/`node_api_*` entry points backed by
-    QuickJS, covering the entry points used by `unrs-resolver` and common addon APIs
-    including errors, buffers, typed arrays, external values, finalizers, threadsafe
-    functions and module filename lookup; canonical symbol lists configure Linux, macOS
-    and Windows link kits (see [Compatibility gaps](gaps.md#native-addons)).
+  - Node-style timer/immediate globals, core timer APIs over a Rust metadata store, and a
+    dedicated engine-hooked `process.nextTick` queue draining strictly ahead of Promise
+    microtasks; callbacks stay in JS maps, jobs drain after each callback, callback
+    exceptions remove the handle.
+  - Capability-gated `.node` Node-API addon bridge (`[modules.napi]`): extracts host or
+    packed payload bytes and calls `napi_register_module_v1` (or legacy
+    `napi_module_register`) through exported `napi_*`/`node_api_*` entry points backed by
+    QuickJS, covering the entry points used by `better-sqlite3`, `@swc/core`,
+    `unrs-resolver`, and common addon APIs including errors, buffers, typed arrays,
+    external values, finalizers, threadsafe functions and module filename lookup;
+    `thinpack-link` emits canonical symbol export flags on Linux GNU, macOS, and Windows
+    only when `napi` is selected (zero dynamic `napi_*` symbols exported otherwise; see
+    [Compatibility gaps](gaps.md#native-addons)).
 - **`thinpack-ops` / `thinpack-ops-macros`**: portable `#[op2]` support over `OpValue`.
   - Supported production shapes: scalars/Options/Results, `#[string]`, `#[number]`,
     `#[smi]`, `#[bigint]`, `#[buffer]` borrowed/owned/mutable sync buffers,
@@ -89,12 +97,13 @@ thinpack-rt / capability crates / thinpack-loader / thinpack-core
 - **Embedded `contract` suite (`crates/thinpack-engine/src/rquickjs/contract`)**: shared behavioral cases exercised by the rquickjs
   backend tests (hidden namespace, ops/state/resources, values/errors, promises/timers,
   modules/TLA, core facade and module host loader).
-- **`thinpack-wasm` + rquickjs WebAssembly binding**: safe wrapper over an external,
-  dynamically loaded WAMR 2.4.6 shared library built from pinned upstream sources
-  plus `scripts/link-kit/wamr/table-grow.patch` (interpreter-only, no
-  AOT/JIT/WASI/multi-module), with no vendored C tree or static linkage. The rquickjs
-  backend lazily materializes `globalThis.WebAssembly` and loads the library on first
-  WebAssembly operation.
+- **`thinpack-wasm` + rquickjs WebAssembly binding**: safe wrapper over WAMR 2.4.6
+  built from pinned upstream sources plus `scripts/link-kit/wamr/{table-grow,memory-grow,memory-import}.patch`
+  (interpreter-only, no AOT/JIT/WASI/multi-module), supporting both static linkage
+  (`static-wamr` via `inputs/libiwasm.a`, used by all link kits including static musl with
+  zero runtime extraction and linker GC elimination when unused) and dynamic loading
+  (`dynamic-wamr` for dev/override builds). The rquickjs backend lazily materializes
+  `globalThis.WebAssembly` when `[modules.wasm]` is selected.
 
 ## Runtime behavior contract
 
@@ -118,10 +127,16 @@ thinpack-rt / capability crates / thinpack-loader / thinpack-core
 
 - The runtime, loader, worker, VM, FFI, SQLite and builtin crates are migrated to
   `thinpack-engine`/`rquickjs`; `thinpack-ffi` uses `libffi` and `libloading` directly.
-- `node:http` and undici's client use a pure-JavaScript HTTP/1.1 parser. WebAssembly is
-  available through a dynamically loaded WAMR 2.4.6 shared library; runtime templates
-  embed no WAMR C code, while packed WebAssembly apps carry the kit library in their
-  payload when `wasm` is selected.
+- `node:http` uses the streaming Rust `httparse` HTTP/1.1 parser
+  (`crates/node/builtins/src/http/parser.rs`), `fetch` uses the native Rust HTTP/1.1 +
+  `tokio-rustls` client with streaming `gzip`/`deflate`/`deflate-raw`/`br` decompression
+  (`crates/node/fetch`, `thinpack-node-fetch`), and `WebSocket` is a standalone RFC 6455
+  client (`[modules.websocket]`, `crates/node/builtins/src/websocket/websocket.js`).
+  `WebAssembly` (`[modules.wasm]`) statically links WAMR 2.4.6 (`inputs/libiwasm.a`) in
+  link-kit builds (eliminated by linker GC to 0 bytes when unselected, with zero runtime
+  extraction and full static musl / `noexec` support; `dynamic-wamr` remains available for
+  dev overrides). `Intl` (`[modules.intl]`, `crates/node/intl`) and Node-API
+  (`[modules.napi]`) are capability-gated.
 - Async-local context is propagated in the JS layer around timers, microtasks, promise
   handlers and explicit scopes because unmodified QuickJS-NG 0.18 lacks per-reaction
   before/after promise hooks and job context hooks.
@@ -131,9 +146,10 @@ thinpack-rt / capability crates / thinpack-loader / thinpack-core
 - `core.loadExtScript` cannot resolve lazy `ext:` extension sources because
   `thinpack-engine` does not expose lazy extension-source metadata to backends.
 - Performance/size: `OpValue` copies buffer arguments/results across the seam; QuickJS
-  sources stay unmodified (WAMR carries only the single host-side `table-grow.patch`),
-  and unmodified QuickJS parses large lexical scopes quadratically (the packed
-  50k-declaration startup fixture documents this).
+  sources stay unmodified (WAMR carries three minimal host-side patches:
+  `table-grow.patch`, `memory-grow.patch`, and `memory-import.patch`), and unmodified
+  QuickJS parses large lexical scopes quadratically (the packed 50k-declaration startup
+  fixture documents this).
 - Error/property capture: `JsError` carries `name`/`message`/`stack`/`code`/
   `properties`; rejections without a JS object still use best-effort string conversion.
 
@@ -147,8 +163,10 @@ Track detailed phase gates in [native-engine-migration.md](native-engine-migrati
    loader hooks; no `deno_core`/`deno_error`/`v8x` dependency remains.
 3. `thinpack-core`, `thinpack-loader`, `thinpack-rt` and builtins run on rquickjs with
    node/timer globals, module loading and hidden `__thinpack.core`.
-4. Dynamic WebAssembly support is landed: `thinpack-wasm` loads a WAMR shared library
-   (including a payload-embedded copy extracted on first use) and the rquickjs backend
-   installs a lazy `WebAssembly` binding.
+4. WebAssembly support is landed: `thinpack-wasm` binds WAMR 2.4.6 statically via
+   `inputs/libiwasm.a` (`static-wamr`) in link kits (with `dynamic-wamr` fallback for dev
+   builds), supporting `Memory.grow`, imported `Memory`, `Table.grow`, and trap stack
+   frames, and the rquickjs backend installs a lazy `WebAssembly` binding when `wasm` is
+   selected.
 5. Cutover/deletion is landed; keep packed + Node suites and `cargo xtask lint`
    (warning-deny Rust 1.99.1) green.

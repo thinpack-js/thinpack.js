@@ -14,18 +14,25 @@ distribution.
 ```sh
 thinpack run app.mjs
 thinpack pack app.mjs -o app
-thinpack warm-cache ./app
 ./app
 ```
 
 The CLI analyzes the application and links a runtime for its selected built-ins. Native
-packing runs offline. The output executable is the file to distribute to compatible
-systems. The CLI caches linked runtimes by kit ID and capability set across **all targets
-including macOS**: on macOS, repeat packs reuse the cached Mach-O template, inject the
-payload into a `__THINPACK,__thinpack` segment, and write a SHA-256 ad-hoc
-`LC_CODE_SIGNATURE` in pure Rust without re-running `lld`. Use `--compression fast` to
-favor packing speed or `--compression max` to favor payload size. The default is
-`balanced`.
+packing runs offline. Link kits are produced with build-time LTO into precompiled native
+`.o`/`.a` inputs (on Linux GNU, `inputs/native.a` plus explicit objects stripped of
+`.eh_frame`, `.llvmbc`, `.llvmcmd`, and debug sections) and linked at pack time with
+`lld --gc-sections --icf=safe` — no pack-time LTO or LLVM bitcode recompilation is
+performed, so cold Linux GNU links finish in **milliseconds** at ~70–90 MiB RSS. Repeat
+packs hit the local template cache by kit ID and capability set and skip relinking
+completely across **all targets including macOS**: on macOS, repeat packs reuse the cached
+Mach-O template, inject the payload into a `__THINPACK,__thinpack` segment, and write a
+SHA-256 ad-hoc `LC_CODE_SIGNATURE` in pure Rust without re-running `lld`. The output
+executable is the only file to distribute to compatible systems. Use `--compression fast`
+to favor packing speed or `--compression max` to favor payload size (the default is
+`balanced`); pack-time QuickJS-NG bytecode precompilation (`--precompile`) is enabled by
+default for `fast`/`balanced` and off for `max`, while the on-disk `.qbc` bytecode cache
+(`--bytecode-cache`, warmed with `thinpack warm-cache`) defaults to off so packed
+executables write zero cache files at runtime.
 
 ## Cross-compiling
 
@@ -57,9 +64,11 @@ kits cross-pack from hosts with `host/bin/lld` (GNU flavor) using their GNU-comp
 
 `kit.json` format 3 describes only target data: target, ABI, backend, version, template API,
 modules, linker flavor, and ID. `link-kit/SHA256SUMS` covers the kit files. `link-kit/link.args`
-uses relative paths and target inputs; `host/bin/lld` (or the static `host/bin/ld` in a
-native musl distribution) is supplied separately by the CLI installation. Host runtime
-libraries live in `host/lib` (or beside `lld.exe` on Windows).
+uses relative paths and target inputs (and intentionally omits Node-API export flags so
+non-addon apps export zero dynamic `napi_*` / `node_api_*` symbols; `thinpack-link` passes
+platform export flags only when `[modules.napi]` is selected); `host/bin/lld` (or the static
+`host/bin/ld` in a native musl distribution) is supplied separately by the CLI installation.
+Host runtime libraries live in `host/lib` (or beside `lld.exe` on Windows).
 
 ## Build and verify the release archive
 
@@ -110,12 +119,17 @@ Windows consumers extract the archive and keep `host/` and `link-kit/` beside
 `thinpack.exe`. Packing uses the bundled `host/bin/lld.exe` and requires Windows x64
 with the system UCRT. The packed executable uses Windows system DLLs.
 
-The kit also carries `lib/libiwasm.so` (or `.dylib` / `iwasm.dll`) plus WAMR and SIMDe
-licenses. Kit builders fetch and build the pinned upstream WAMR 2.4.6 (with Thinpack's
-single host-side `scripts/link-kit/wamr/table-grow.patch`) and SIMDe 0.8.2 sources with
-`scripts/link-kit/wamr.py`; the shared library is not linked into the runtime template. `thinpack pack` embeds it in the payload only when the app selects the `wasm`
-capability from a `WebAssembly` reference or `--with wasm`. The static musl distribution
-omits the library because static musl binaries cannot `dlopen`.
+Every target link kit — **including static Linux musl** — carries static `inputs/libiwasm.a`
+plus WAMR and SIMDe licenses. Kit builders fetch and build pinned upstream WAMR 2.4.6 (with
+Thinpack's three host-side patches in `scripts/link-kit/wamr/`: `table-grow.patch`,
+`memory-grow.patch`, and `memory-import.patch`) and SIMDe 0.8.2 with
+`scripts/link-kit/wamr.py --static`, and compile `thinpack-rt` with
+`thinpack-engine/static-wamr` (`link-kit` feature). `inputs/libiwasm.a` is listed in
+`link.args`: when an app does not select `wasm`, linker section GC (`--gc-sections` /
+`-dead_strip`) eliminates WAMR completely (0 bytes added); when `wasm` is selected (from a
+`WebAssembly` reference or `--with wasm`), `libiwasm.a` is statically linked directly into
+the packed executable with zero runtime `.so`/`.dylib`/`.dll` extraction, working on static
+musl and `noexec` mounts alike.
 
 The registry object contains a little-endian 64-bit descriptor count followed by one pointer
 slot per selected descriptor. The layer slots precede the builtin slots, which follow

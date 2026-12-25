@@ -117,15 +117,15 @@ thinpack pack app.js --target darwin-arm64 -o app-macos
 
 完整原生与交叉打包工作流示例见 [docs/github-actions.md](docs/github-actions.md)。
 
-> **提示：** 请保持 `host/` 与 `link-kit/` 位于 `thinpack` 同级目录（Shell 安装脚本会将解压后的发行包存放在 `${XDG_DATA_HOME:-~/.local/share}/thinpack`，仅在 `~/.local/bin/thinpack` 创建符号链接；对外分发只需打包产出的单个可执行文件）。首次为某个 `(目标平台, 能力集合)` 组合链接可能耗时约一分钟；命中本地缓存后，**Linux、macOS 与 Windows 均可跳过链接**（macOS 缓存已链接的 Mach-O 模板，复打包时以纯 Rust 注入 payload 并做 SHA-256 ad-hoc 签名）。`thinpack run` 会复用共享开发运行时以跳过编辑-运行循环中的重复链接；可用 `thinpack cache {info,prune,clean}` 查看与清理模板、套件、启动器与 `.qbc` 字节码缓存。在 Linux 上，Shell 安装脚本、npm 启动器与 Homebrew 公式均优先安装 GNU 构建（`glibc >= 2.36`），旧版或非 glibc 主机自动回退到静态 musl 构建（静态 musl 不支持 `--target` 交叉打包、WebAssembly 及 `.node` 原生扩展）。
+> **提示：** 请保持 `host/` 与 `link-kit/` 位于 `thinpack` 同级目录（Shell 安装脚本会将解压后的发行包存放在 `${XDG_DATA_HOME:-~/.local/share}/thinpack`，仅在 `~/.local/bin/thinpack` 创建符号链接；对外分发只需打包产出的单个可执行文件）。预编译链接套件在 Linux GNU 上为新的 `(目标平台, 能力集合)` 组合做冷链接仅需毫秒级耗时（约 70–90 MiB 内存，使用 `lld --gc-sections --icf=safe`，无需打包期 LTO）；命中本地模板缓存后，**Linux、macOS 与 Windows 均可完全跳过链接**（macOS 缓存已链接的 Mach-O 模板，复打包时以纯 Rust 注入 payload 并做 SHA-256 ad-hoc 签名）。打包产出的可执行文件在 `fast`/`balanced` 模式下默认内嵌打包期预编译的 QuickJS-NG 字节码，且默认不写入磁盘 `.qbc` 缓存（除非显式传入 `--bytecode-cache`）。`thinpack run` 会复用共享开发运行时以跳过编辑-运行循环中的重复链接；可用 `thinpack cache {info,prune,clean}` 查看与清理模板、套件、启动器与按需启用的 `.qbc` 字节码缓存。在 Linux 上，Shell 安装脚本、npm 启动器与 Homebrew 公式均优先安装 GNU 构建（`glibc >= 2.36`），旧版或非 glibc 主机自动回退到静态 musl 构建（静态 musl 通过静态链接 `libiwasm.a` 支持 WebAssembly，但不支持 `--target` 交叉打包或 `.node` 原生扩展）。
 
 ## 核心特性
 
-- **链接期按需裁剪标准库：** `oxc` 静态分析 JavaScript 模块依赖图，精确推导能力集合；使用随包附带的[链接套件（Link Kit）](docs/link-kit.md)与 `lld` 仅链接实际用到的内置模块（`fs`、`crypto`、`http`、`tls`、`zlib`、`sqlite`、`worker_threads` 等）。
-- **重型引擎不用即零开销（`WebAssembly` / `fetch` / `encoding`）：**
-  - **WebAssembly（WAMR 2.4.6）：** 不链接进基础运行时，仅在引用 `WebAssembly`（或传入 `--with wasm`）时随包嵌入并按需加载，不用增加 0 字节*（静态 musl 不支持 `dlopen`）*。
-  - **`fetch` / `WebSocket`（undici）与传统字符集 `encoding`（`encoding_rs`）：** 仅在被引用时打入。
-- **保留真实 Node.js 模块语义：** 在只读 `/__thinpack__` 虚拟文件系统内保留逐文件 ESM/CJS 边界与 `import.meta`，并提供 Node-API（`.node`）原生扩展桥接（Linux 运行时已验证）。
+- **链接期按需裁剪标准库：** `oxc` 静态分析 JavaScript 模块依赖图，精确推导能力集合；使用随包附带的预编译[链接套件（Link Kit）](docs/link-kit.md)与 `lld` 在毫秒级时间内仅链接实际用到的内置模块（`fs`、`crypto`、`http`、`tls`、`zlib`、`sqlite`、`worker_threads` 等）。
+- **重型可选引擎不用即零开销（`WebAssembly` / `fetch` / `WebSocket` / `Intl` / `napi` / `encoding`）：**
+  - **WebAssembly（WAMR 2.4.6）：** 仅在引用 `WebAssembly`（或传入 `--with wasm`）时从静态库 `libiwasm.a` 链接进运行时，未引用时由链接器 GC 完全裁掉（0 字节开销），运行时无需释放任何 `.so`/`.dylib`/`.dll`（支持静态 musl 与 `noexec` 挂载点）。
+  - **原生 Rust `fetch`、独立 `WebSocket`、`Intl`、Node-API 与传统字符集 `encoding`：** 原生 Rust HTTP/1.1 + rustls `fetch`（`thinpack-node-fetch`，流式 gzip/deflate/br 解压）、独立 RFC 6455 `WebSocket`（`[modules.websocket]`）、可选 ECMA-402 `Intl`（`[modules.intl]`）、Node-API（`[modules.napi]`，未引用原生扩展或 `process.dlopen` 时导出 0 个动态 `napi_*` 符号）以及传统 `encoding_rs` 编码表均按能力门控，仅在被引用时打入。
+- **保留真实 Node.js 模块语义与零落盘启动：** 在只读 `/__thinpack__` 虚拟文件系统内保留逐文件 ESM/CJS 边界、`import.meta` 与 pnpm/monorepo 符号链接规范化（含 VFS 符号链接），在 `fast`/`balanced` 下默认内嵌打包期预编译的 QuickJS-NG 字节码实现零落盘热启动，隔离宿主机 `NODE_OPTIONS`，并提供 Node-API（`.node`）原生扩展桥接（Linux 运行时已验证）。
 - **可配置、可查看与可定制：** 支持 `thinpack.json` 与 `package.json#thinpack` 配置，用 `--list-capabilities` 查看能力来源，用 `--with` / `--without` 手动增减，用 `--include <path|glob>` 打入运行时动态拼接的资源文件。
 
 ## 取舍与适用边界
@@ -147,8 +147,8 @@ Thinpack 面向分发**JavaScript（`.js`/`.mjs`/`.cjs`）命令行工具、lint
 
 - **仅支持 JavaScript（不直接支持 TypeScript）：** Thinpack 面向 JavaScript（`.js`/`.mjs`/`.cjs`），**不直接支持** TypeScript。请先使用 `tsc`、`esbuild` 或 `tsdown` 将 TypeScript 编译为 JavaScript，再打包输出的 JS 入口文件（`thinpack pack dist/cli.js -o my-cli`）。
 - **无 JIT 解释器与正则性能取舍：** QuickJS-NG **没有 JIT** 且采用回溯式正则引擎，持续 CPU 密集型 JS（如 `tsc`：`3.27 s` vs Node.js `26.12.0` 的 `0.45 s` / Bun `1.4.4` 的 `0.43 s`，慢 **7.3 倍**）及正则/解析器密集型热循环（如 `marked.parse()`）会明显慢于 V8/JSC（热点循环常见 7–75 倍差距）。Thinpack 更适合看重体积、低内存与快速启动的短生命周期 CLI 及原生操作主导型工具。
-- **非英语 `Intl` 国际化限制：** QuickJS-NG 不包含完整 ICU 数据，也不支持 `Temporal`。`Intl.DateTimeFormat` 与 `Intl.DisplayNames` 仅内嵌**英语** CLDR 48.0 数据（非英语区域会保留请求的 locale 标签但使用英语名称与格式），日历与数字系统固定为公历/拉丁数字（`gregory`/`latn`）；`Intl.NumberFormat`/`RelativeTimeFormat`/`ListFormat` 仅内置主要语言子集，其余语言回退英语；`Intl.Collator`/`Locale`/`DurationFormat` 为确定性英语近似实现，不含 ICU 排序表。详见[国际化差异清单](docs/gaps.md#internationalization)。
-- **大型多文件 CLI 建议先预打包：** 首页启动数据（冷启 `6.9 ms` / 热 `.qbc` `3.4 ms`）基于紧凑入口；包含 100+ 未合并文件的多文件 CLI 在冷启动时会承担逐文件解析开销。推荐在执行 `thinpack pack` 前先用 `esbuild`、`rolldown` 或 `tsdown` 预打包，以兼顾快速启动与更小体积。
+- **非英语 `Intl` 国际化限制：** QuickJS-NG 不包含完整 ICU 数据，也不支持 `Temporal`；`Intl` 是可选能力（`[modules.intl]`，仅在被引用时打入）并遵循如实的 ECMA-402 区域解析语义（`supportedLocalesOf` 与 `resolvedOptions().locale`）。`Intl.DateTimeFormat` 与 `Intl.DisplayNames` 仅内嵌**英语** CLDR 48.0 数据并如实报告英语区域（`"en"` / `"en-US"`），不再静默回显不支持的非英语标签；日历与数字系统固定为公历/拉丁数字（`gregory`/`latn`）；`Intl.NumberFormat`/`PluralRules`/`RelativeTimeFormat`/`ListFormat` 仅报告并格式化内置 CLDR 主要语言子集，其余语言回退为 `"en-US"`；`Intl.Collator`/`Locale`/`DurationFormat` 为确定性英语近似实现，不含 ICU 排序表。详见[国际化差异清单](docs/gaps.md#internationalization)。
+- **大型多文件 CLI 建议先预打包：** 首页启动数据（冷启 `6.9 ms` / 热 `.qbc` `3.4 ms`）基于紧凑入口；打包期字节码预编译（`--precompile`，`fast`/`balanced` 默认开启、`--compression max` 默认关闭）已可在不写入磁盘的前提下消除冷启动 JS 解析开销，但对包含 100+ 未合并文件的多文件 CLI，在 `thinpack pack` 前先用 `esbuild`、`rolldown` 或 `tsdown` 预打包仍能进一步降低逐文件模块解析开销并减小产物体积。
 - 依赖外部平台二进制的 npm CLI（如 `typescript@7.x`）无法打包为自包含 JS 可执行文件。
 - 重计算/重正则吞吐或需要完整 ICU `Intl` 请选 **Bun `--compile`** / **Node.js SEA**；依赖旧版 V8/NAN 或非 Linux 原生扩展请选 **`@yao-pkg/pkg`**（或 Node.js SEA）。
 

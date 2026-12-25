@@ -38,33 +38,36 @@ usage are documented in the [runtime reference](reference.md).
   promises directly even without a memory value change, while cross-thread
   wakes are observed via shared-memory value changes
   (`crates/thinpack-engine/src/rquickjs/bootstrap.js`).
-- `WebAssembly` is backed by `crates/thinpack-wasm` and a dynamically loaded
-  WAMR 2.4.6 shared library built from pinned upstream sources with a single
-  host-side `wasm_table_grow` patch (`scripts/link-kit/wamr/table-grow.patch`);
-  no WAMR C code is linked into runtime templates. References to the
-  `WebAssembly` global select the `wasm` capability, and `thinpack pack` embeds
-  the kit's WAMR library only for those apps. The packed runtime materializes
-  it in a private cache file before `dlopen`, falling back across candidate
-  cache directories (`THINPACK_CACHE`, `XDG_CACHE_HOME`/`HOME`, and a private
-  per-user temporary directory) if a mountpoint rejects execution (for example
-  `noexec`); `THINPACK_WAMR_LIB`, a library next to the executable, or the
-  platform loader path can override or supply it. The static musl distribution
-  cannot load a shared library, so packing a WebAssembly app for musl reports
-  that limitation. Without a compatible library, WebAssembly operations fail
-  with a runtime-unavailable error listing all tried locations plus
-  `THINPACK_WAMR_LIB`/`THINPACK_CACHE` hints while the `WebAssembly` object and
-  standalone `Memory`/`Global`/`Table` still exist (`crates/thinpack-wasm/src/ffi.rs`).
-- WAMR wasm-c-api limits remain: host-side `Memory.grow` (`wasm_memory_grow`)
-  remains an upstream stub returning `false` (Wasm `memory.grow`/`table.grow`
-  opcodes inside modules work, and host-side `Table.grow` is supported through
-  `scripts/link-kit/wamr/table-grow.patch` with non-null initializers applied
-  via `wasm_table_set`), imported memories/tables are rejected, imported globals
-  are snapshotted, `v128`/`funcref` call/global marshalling is absent, and
-  compile errors are generic (`crates/thinpack-wasm/README.md`). Trap stack
-  frames are captured via `wasm_trap_trace` / `wasm_frame_*` and attached to
-  `WebAssembly.RuntimeError`.
-- `node:http` and undici's client use the pure-JavaScript HTTP/1.1 parser in
-  `node:thinpack/internal/llhttp` instead of Node's llhttp binding. Header and
+- `WebAssembly` is backed by `crates/thinpack-wasm` and WAMR 2.4.6 built from
+  pinned upstream sources with Thinpack's three minimal host-side patches
+  (`scripts/link-kit/wamr/table-grow.patch`, `memory-grow.patch`, and
+  `memory-import.patch`). Link-kit builds on all 7 targets — including **static
+  Linux musl** — build WAMR as a static archive (`inputs/libiwasm.a`,
+  `static-wamr`). References to the `WebAssembly` global (or `--with wasm`)
+  select the `wasm` capability; when `wasm` is unselected, linker section GC
+  eliminates `libiwasm.a` completely (0 bytes added). When `wasm` is selected,
+  `libiwasm.a` is statically linked directly into the packed executable with
+  **no runtime `.so`/`.dylib`/`.dll` extraction** to
+  `$HOME/.cache/thinpack/wasm/`, so WebAssembly works on both static musl
+  targets and `noexec` mounts. Dynamic loading (`dynamic-wamr`,
+  `THINPACK_WAMR_LIB`, or legacy dynamic kits extracting to `<cache>/wasm/`)
+  remains as a fallback for local dev/cargo builds without `static-wamr`
+  (`crates/thinpack-wasm/src/ffi.rs`).
+- WAMR wasm-c-api limits: host-side `WebAssembly.Memory.grow()`, imported
+  `WebAssembly.Memory` (host-created `new WebAssembly.Memory(...)` or
+  re-exported linear memories), host-side `WebAssembly.Table.grow()`, and trap
+  stack frames (`wasm_trap_trace` / `wasm_frame_*` attached to
+  `WebAssembly.RuntimeError`) are all supported via Thinpack's three patches
+  (`memory-grow.patch`, `memory-import.patch`, `table-grow.patch`). Remaining
+  limits are: imported `WebAssembly.Table` is rejected, imported globals are
+  numeric-only and snapshotted at instantiation, `v128`/`funcref` call and
+  global marshalling is absent (`funcref` table get/set works), and compile
+  errors are generic (`crates/thinpack-wasm/README.md`).
+- `node:http` uses the incremental, streaming Rust HTTP/1.1 parser built on
+  `httparse` in `crates/node/builtins/src/http/parser.rs` (wrapped by
+  `node:thinpack/internal/llhttp` via Rust ops) instead of Node's C `llhttp`
+  binding, while `fetch` uses the native Rust HTTP/1.1 + `tokio-rustls` client
+  (`crates/node/fetch`) with `httparse` head parsing directly. Header and
   request deadlines on `http.Server` use direct per-request timers rather than
   Node's sampled `connectionsCheckingInterval`; the option is validated and
   stored but does not control sampling
@@ -72,44 +75,52 @@ usage are documented in the [runtime reference](reference.md).
 
 ## Internationalization
 
-- **No full ICU data, no `Temporal`, and non-English formatting falls back to
-  English in several APIs.** QuickJS-NG ships without ICU:
-  - `Intl.DateTimeFormat` and `Intl.DisplayNames` embed **English-only** CLDR
-    48.0 data: non-English locales return English month, weekday, era,
-    day-period, and display names/patterns while preserving the requested locale
-    tag.
+- **Optional capability (`[modules.intl]`), no full ICU data, no `Temporal`,
+  and honest ECMA-402 locale resolution.** QuickJS-NG ships without ICU, and
+  `Intl` (`crates/node/intl`, `thinpack-node-intl`) is linked only when `Intl`
+  is referenced or locale-sensitive prototype methods (`toLocaleString`,
+  `toLocaleDateString`, `toLocaleTimeString`, `localeCompare`) are called with
+  arguments (or `--with intl`). Constructors follow ECMA-402 §9.2
+  `ResolveLocale` and `supportedLocalesOf` honestly instead of silently echoing
+  unsupported non-English locale tags while formatting in English:
+  - `Intl.DateTimeFormat`, `Intl.DisplayNames`, `Intl.Collator`,
+    `Intl.Segmenter`, and `Intl.DurationFormat` accept only English (`en` /
+    `en-*`) locales in `supportedLocalesOf`, and resolve unsupported locales to
+    `"en-US"` (or `"en"` when `"en"` is requested) in
+    `resolvedOptions().locale`.
   - Calendars and numbering systems always format as Gregorian/Latin
     (`gregory`/`latn`), even when non-Gregorian calendars or non-Latin numbering
     systems are accepted and echoed in `resolvedOptions()`.
-  - `Intl.NumberFormat`, `Intl.RelativeTimeFormat`, and `Intl.ListFormat`
-    bundle data only for a fixed set of major locales and fall back to English
-    patterns for all other locales.
+  - `Intl.NumberFormat`, `Intl.PluralRules`, `Intl.RelativeTimeFormat`, and
+    `Intl.ListFormat` filter `supportedLocalesOf` to their actual bundled CLDR
+    locales and fall back cleanly across preference lists (resolving to
+    `"en-US"` when no requested locale is bundled).
   - `Intl.Collator`, `Intl.Locale`, and `Intl.DurationFormat` are deterministic
     English approximations without ICU collation tables (locale-specific sorting
     such as Swedish, German, or CJK collation order does not match Node/ICU).
-- `Intl.DateTimeFormat` is implemented by the fallback in
-  `crates/thinpack-rt/src/bootstrap/intl_fallback.js` with Jiff-backed IANA
-  transitions/default-zone lookup (`crates/thinpack-rt/src/intl.rs`) and
-  embedded CLDR 48.0 English formatting/name data
-  (`crates/thinpack-rt/src/bootstrap/intl_cldr.js`). IANA and fixed-offset zones,
-  DST/half-hour offsets, host default time zone and `TZ`, requested components,
-  `formatToParts`, `resolvedOptions`, hour cycles, fractional seconds,
-  date/time styles and `timeZoneName` `short`/`long`/`shortOffset`/`longOffset`
-  (plus generic styles) match Node 26 for the English data. Generic zone names
-  follow CLDR metazone data rather than ICU region fallback for every zone, and
-  historical metazone changes are not modeled. `formatRange`/`formatRangeToParts`
-  and the `dayPeriod` component option are implemented for English CLDR 48.0
-  data.
+- `Intl.DateTimeFormat` is implemented in `crates/node/intl/src/intl_fallback.js`
+  with Jiff-backed IANA transitions/default-zone lookup
+  (`crates/node/intl/src/ops.rs`) and embedded CLDR 48.0 English
+  formatting/name data (`crates/node/intl/src/intl_cldr.js`). IANA and
+  fixed-offset zones, DST/half-hour offsets, host default time zone and `TZ`,
+  requested components, `formatToParts`, `resolvedOptions`, hour cycles,
+  fractional seconds, date/time styles and `timeZoneName`
+  `short`/`long`/`shortOffset`/`longOffset` (plus generic styles) match Node 26
+  for the English data. Generic zone names follow CLDR metazone data rather than
+  ICU region fallback for every zone, and historical metazone changes are not
+  modeled. `formatRange`/`formatRangeToParts` and the `dayPeriod` component
+  option are implemented for English CLDR 48.0 data.
 - `Intl.DisplayNames` is backed by embedded CLDR 48.0 English display names
-  (`crates/thinpack-rt/src/bootstrap/intl_display_names.js`) and matches Node
-  26 for `of()`/`resolvedOptions()` and its `type`, `style`, `fallback` and
-  `languageDisplay` options in English; non-English locales still use English
-  names while preserving the requested locale tag.
+  (`crates/node/intl/src/intl_display_names.js`) and matches Node 26 for
+  `of()`/`resolvedOptions()` and its `type`, `style`, `fallback` and
+  `languageDisplay` options in English; unsupported non-English locales fall
+  back honestly to `"en-US"` in `resolvedOptions().locale`.
 - `Intl.NumberFormat`, `Intl.PluralRules`, `Intl.RelativeTimeFormat`,
   `Intl.Segmenter`, and `Intl.ListFormat` implement ECMA-402 semantics matching
-  Node 26.13.1 / CLDR 48.0 in `crates/thinpack-rt/src/bootstrap/intl_fallback.js`
-  across bundled major locales (falling back to English patterns for unbundled
-  locales while preserving the requested locale tag):
+  Node 26.13.1 / CLDR 48.0 in `crates/node/intl/src/intl_fallback.js` (filtering
+  `supportedLocalesOf` honestly against each constructor's supported locale set
+  — English-only for `Segmenter`, bundled major locales for the other four — and
+  falling back to `"en-US"` for unbundled locales):
   - `Intl.NumberFormat`: decimal, percent, currency (ISO 4217 minor-unit digits,
     `symbol`/`narrowSymbol`/`code`/`name`, `currencySign`), single and compound
     units, `compact`/`scientific`/`engineering` notation, all 9 rounding modes,
@@ -136,33 +147,54 @@ usage are documented in the [runtime reference](reference.md).
   APIs rather than data-backed ICU output.
 - `Intl.supportedValuesOf` supports all six ECMA-402 keys (`calendar`,
   `collation`, `currency`, `numberingSystem`, `timeZone`, `unit`) in
-  `crates/thinpack-rt/src/bootstrap/intl_fallback.js`, returning the exact
-  sorted arrays matching Node 26.13.1 (18 calendars, 12 collations, 162 active
-  ISO 4217 currencies, 78 numbering systems, 418 canonical IANA location zones,
-  and 45 ECMA-402 sanctioned single units). `Intl.DateTimeFormat`,
+  `crates/node/intl/src/intl_fallback.js`, returning the exact sorted arrays
+  matching Node 26.13.1 (18 calendars, 12 collations, 162 active ISO 4217
+  currencies, 78 numbering systems, 418 canonical IANA location zones, and 45
+  ECMA-402 sanctioned single units). `Intl.DateTimeFormat`,
   `Intl.NumberFormat`, and `Intl.Collator` accept and validate these option
   values (and reflect them in `resolvedOptions()`), while calendar/numbering
   system output stays Gregorian/Latin (`gregory`/`latn`), unbundled locales fall
-  back to English patterns, and collation stays a deterministic approximation
-  without full ICU data.
+  back to `"en-US"`, and collation stays a deterministic approximation without
+  full ICU data.
 
 ## Globals
 
-- `EventSource` is implemented over `fetch` (`crates/node/builtins/src/fetch/event_source.js`)
-  and follows Node's flag gate: it is hidden by default and exposed when
-  `--experimental-eventsource` is enabled in `NODE_OPTIONS` or `process.execArgv`
-  (`crates/node/builtins/src/fetch/fetch_globals.js`).
+- `EventSource` is implemented over native Rust `fetch`
+  (`crates/node/fetch/src/event_source.js`) and follows Node's flag gate: it is
+  hidden by default and exposed when `--experimental-eventsource` is enabled in
+  `NODE_OPTIONS` or `process.execArgv`
+  (`crates/node/fetch/src/fetch_globals.js`).
 - `navigator` exposes Node 26's `userAgent`, `platform`, `language`,
   `languages`, `hardwareConcurrency` and the Web Locks API (`navigator.locks`,
   per-isolate); the default language follows POSIX `LC_ALL`/`LC_MESSAGES`/`LANG`
   without ICU locale aliases (`crates/thinpack-rt/src/bootstrap/startup.js`,
   `crates/thinpack-rt/src/bootstrap/locks.js`).
-- `fetch`, `Headers`, `Request`, `Response`, `FormData` and `WebSocket` use
-  Node's vendored undici bundle; `MessageEvent`, `CloseEvent` and `ErrorEvent`
-  and `reportError` come from the shared event globals. Their underlying
-  `net`, `tls`, `zlib` and stream behavior still follows the limits on this page
-  (`crates/node/builtins/src/fetch/vendor/undici.js`,
-  `crates/thinpack-rt/src/bootstrap/event_globals.js`).
+- `fetch`, `Headers`, `Request`, `Response`, and `FormData` are backed by
+  `crates/node/fetch` (`thinpack-node-fetch`): a native Rust pooled async
+  HTTP/1.1 + `tokio-rustls` client (native root certs + `NODE_EXTRA_CA_CERTS`,
+  keep-alive pool with stale-connection retry, strict CRLF `httparse` head
+  parsing, chunked/`Content-Length`/EOF framing, streaming request upload and
+  response reads, stacked `gzip`/`deflate`/`deflate-raw`/`br` decompression,
+  redirect loop with cross-origin credential stripping, env proxy support,
+  `AbortSignal` cancellation, and optional lazy `node:http2` fallback) behind a
+  thin WHATWG Fetch JS veneer (`crates/node/fetch/src/client.rs`,
+  `decompress.rs`, `fetch.js`). It does not require `node:http`, `node:net`,
+  `node:tls`, `node:zlib`, `async_hooks`, or `diagnostics_channel`.
+- `WebSocket` is split into its own `[modules.websocket]` capability and
+  implemented as a self-contained RFC 6455 + WHATWG client over `node:net`,
+  `node:tls`, and `node:crypto` (with optional `permessage-deflate` via
+  `node:zlib` when linked) (`crates/node/builtins/src/websocket/websocket.js`).
+  `MessageEvent`, `CloseEvent`, `ErrorEvent`, and `reportError` come from the
+  shared event globals (`crates/thinpack-rt/src/bootstrap/event_globals.js`).
+- `structuredClone` (and worker/`v8` `serialize`/`deserialize`) supports
+  built-in `Error` subclasses (`Error`, `EvalError`, `RangeError`,
+  `ReferenceError`, `SyntaxError`, `TypeError`, `URIError`, `AggregateError`)
+  and `DOMException` (preserving `name`, `message`, `stack`, `cause`, `errors`,
+  and cyclic references), transferable `ArrayBuffer`s, and in-process
+  `SharedArrayBuffer`s; cross-process `SharedArrayBuffer`, `WebAssembly.Module`
+  transfer, and host objects without caller `deserializers` remain unsupported
+  (`crates/thinpack-engine/src/rquickjs/structured_clone.rs`,
+  `crates/thinpack-engine/src/rquickjs/core_facade.js`).
 - `Blob` parts are read through a JS reader. Memory parts answer synchronously
   and File parts use async fs reads; `setWakeup` stores and validates Node's
   callback, but pulls are delivered through the JS callback path rather than a
@@ -266,7 +298,12 @@ usage are documented in the [runtime reference](reference.md).
   (`crates/node/fs/src/ops/path.rs`).
 - The VFS mount `/__thinpack__` is read-only: `fs` reads it while writes return
   `EROFS`; anything outside `/__thinpack__` goes to the host file system,
-  including modules the app computes at run time.
+  including modules the app computes at run time. Packed symbolic links (such as
+  pnpm/monorepo workspace links) are preserved as virtual symlink records in
+  `/__thinpack__` and exposed through `node:fs` `lstat`, `readlink`, `realpath`,
+  `stat`, and `readdir(..., { withFileTypes: true })` (`isSymbolicLink()`) with
+  consistent virtual `ino` values (`crates/thinpack-vfs/src/lib.rs`,
+  `crates/node/fs/src/virtual_mount.rs`).
 
 ## Native addons
 
@@ -309,15 +346,21 @@ usage are documented in the [runtime reference](reference.md).
   the same pack-time rejection; explicit `--asset` entries are not
   symbol-inspected. A missing imported symbol fails the shared-library load
   loudly instead of returning a stub.
-- Every QuickJS link kind exports the canonical symbol list in
-  `crates/thinpack-napi/napi-symbols.txt`: Linux ELF link kits pass
-  `--export-dynamic-symbol`, macOS kits pass `-exported_symbol`, and Windows GNU
-  PE kits pass COFF `/export`; link-kit builders and `xtask napi-exports`
-  validate the exports. Static musl executables cannot `dlopen` shared
-  libraries, so Node-API addons are unsupported on that distribution. Linux
-  runtime loading is exercised locally; macOS and Windows export configuration
-  is build-validated, while native addon execution on those platforms still
-  requires platform verification.
+- Node-API support is capability-gated behind `[modules.napi]`
+  (`crates/node/builtins/src/napi/mod.rs`, `crates/thinpack-napi`): unless `.node`
+  files, `process.dlopen`, dynamic addon loader packages (`node-gyp-build`,
+  `node-pre-gyp`, `@mapbox/node-pre-gyp`, `bindings`, `require-addon`,
+  `prebuild-install`), or `--with napi` select `napi`, **zero** dynamic `napi_*`
+  / `node_api_*` symbols are exported by the packed executable. When `napi` is
+  selected, `thinpack-link` passes the canonical symbol list from
+  `crates/thinpack-napi/napi-symbols.txt`: Linux GNU ELF passes
+  `--export-dynamic-symbol`, macOS passes `-exported_symbol`, and Windows GNU PE
+  passes COFF `/export`; link-kit builders and `xtask napi-exports` validate the
+  exports. Static musl executables cannot `dlopen` shared libraries, so Node-API
+  addons are unsupported on that distribution. Linux runtime loading is
+  exercised locally; macOS and Windows export configuration is build-validated,
+  while native addon execution on those platforms still requires platform
+  verification.
 - Node-API async contexts and callback scopes are tracked for API validation
   but are not wired to `async_hooks`, and `napi_fatal_exception` surfaces as a
   pending exception on the next callback instead of Node's fatal-exception
@@ -325,11 +368,16 @@ usage are documented in the [runtime reference](reference.md).
 
 ## Modules and module resolution
 
-- The resolver keeps lexical paths (Node's `--preserve-symlinks` behavior)
-  instead of canonicalizing symlinks. `__dirname`, `require.resolve` and a
-  linked package's own dependency lookup see the link location, and two
-  specifiers that reach the same real file through different links remain
-  distinct modules (`crates/thinpack-resolve/src/lib.rs`).
+- Module resolution canonicalizes symbolic links by default (matching Node.js
+  without `--preserve-symlinks`), so pnpm and monorepo symlinked packages
+  resolve to their canonical paths, share a single module cache entry, and
+  resolve sibling/peer dependencies from their real location
+  (`crates/thinpack-resolve/src/lib.rs`). Canonical targets reached outside the
+  project root are mounted under `/__thinpack__/.thinpack-external/...`, while
+  symbolic links are preserved as VFS symlink records in the payload
+  (`crates/thinpack-analyze/src/payload.rs`, `crates/thinpack-vfs/src/lib.rs`).
+  Node's `--preserve-symlinks` / `--preserve-symlinks-main` CLI flags are not
+  implemented.
 - Runtime `require` hooks and custom module-path injection are unsupported. The
   analyzer and loader use Node's standard resolution over the project tree and
   payload; mutations to `Module._resolveFilename`, `Module.wrap`, or
@@ -375,9 +423,9 @@ usage are documented in the [runtime reference](reference.md).
 - `http.setGlobalProxyFromEnv` and `NODE_USE_ENV_PROXY=1` / `--use-env-proxy`
   route HTTP and HTTPS client requests through `HTTP_PROXY`/`HTTPS_PROXY`
   (including HTTPS `CONNECT` tunneling and `NO_PROXY` matching). `node:http`'s
-  lazy `WebSocket` export is available only when the `fetch` capability that
-  owns undici is packed; `CloseEvent`, `MessageEvent`, `websocketMask` and
-  `websocketUnmask` are always available
+  lazy `WebSocket` export is available only when the `websocket` capability
+  (`[modules.websocket]`) is packed; `CloseEvent`, `MessageEvent`,
+  `websocketMask` and `websocketUnmask` are always available
   (`crates/node/builtins/src/http/http.js`, `crates/node/builtins/src/https/https.js`).
 - `dgram` implements the asynchronous and synchronous socket APIs, `bind({ fd })`
   on Unix, block lists and the `udp.socket` diagnostics channel. Bound UDP
@@ -397,12 +445,22 @@ usage are documented in the [runtime reference](reference.md).
     (`147`), `napi` (`10`), `uv` (`1.52.1`).
   - Capability-gated (13 fields — present only when the matching capability is
     linked): `amaro` (`ts_strip`), `ares` (`dns`), `brotli` / `zlib` / `zstd`
-    (`zlib`), `libffi` (`ffi`), `llhttp` (`http`), `ncrypto` / `openssl`
-    (`crypto`), `nghttp2` (`http2`), `sqlite` (`sqlite`), `undici` (`fetch`),
-    `v8` (`v8`).
+    (`zlib`), `libffi` (`ffi`), `llhttp` (`http` compatibility marker),
+    `ncrypto` / `openssl` (`crypto`), `nghttp2` (`http2`), `sqlite` (`sqlite`),
+    `undici` (`fetch` compatibility marker), `v8` (`v8`).
   - Omitted absent or Node-internal subsystems (14): `icu`, `cldr`, `tz`,
     `unicode`, `uvwasi`, `nghttp3`, `ngtcp2`, `acorn`, `ada`, `lief`, `merve`,
     `nbytes`, `simdjson`, `simdutf`.
+- `process.execPath` (and `process.argv[0]`) resolves via
+  `std::env::current_exe()` (falling back to raw OS `argv[0]` only on error),
+  while `process.argv0` preserves the original raw OS `argv[0]`
+  (`crates/node/process/src/ops/mod.rs`, `crates/node/process/src/process.js`).
+- `process.nextTick` drains on a dedicated engine-hooked queue strictly ahead of
+  Promise microtasks (`queueMicrotask` / `.then`), preserving
+  `AsyncLocalStorage` / `async_hooks` `TickObject` context across ticks and
+  re-arming remaining ticks if a callback throws
+  (`crates/node/process/src/process.js`,
+  `crates/thinpack-engine/src/rquickjs/mod.rs`).
 - `process.report` implements `getReport()`, `writeReport()` and the
   `directory`, `filename`, `compact`, `excludeNetwork`, `excludeEnv`, `signal`,
   `reportOnFatalError`, `reportOnSignal` and `reportOnUncaughtException`
@@ -504,27 +562,29 @@ usage are documented in the [runtime reference](reference.md).
   still fails with `EROFS`. Shell command lines (`options.shell`, `exec` and
   `execSync`) are not rewritten and still resolve `/__thinpack__` on the host
   (`crates/thinpack-child/src/payload.rs`).
-- A packed executable treats OS arguments as app arguments except for Node's
-  file-as-script dispatch: when the first argument (or the argument after a
-  leading `--` option separator) names an existing JavaScript file in the
-  payload (`/__thinpack__/...`), the runtime executes that script as the main
-  module with `process.argv = [execPath, scriptPath, ...args]`. Extensionless script paths
-  resolve to `.js`, `.json`, or `.node` in Node's order while `process.argv[1]`
-  keeps the path the caller wrote. A packed process that spawns
-  `process.execPath` with a JavaScript file argument (including
-  `child_process.spawn`, `spawnSync`, `execFile*` and commander external
-  subcommand launchers) is marked by `child_process` and may also dispatch to an
-  existing host script path; direct invocation with a host JavaScript path keeps
-  it as an app argument. Node CLI options such as `--require`, `--import`,
-  `--loader` or `--experimental-loader` are still not interpreted, while
-  `--env-file`/`--env-file-if-exists` in `NODE_OPTIONS` and self-spawns carrying
-  `-v`/`--version`, `-e`/`--eval`, `-p`/`--print` and `--input-type` are
-  supported. A CLI that unconditionally re-executes `process.execPath` with
-  preload options (such as packed `tsx`) cannot bootstrap its loader this way.
-  `child_process.spawn` marks self-executions carrying those options; one
-  generation is allowed, while a nested self-re-exec chain fails before the app
-  runs (`crates/node/child-process/src/child_process.js`,
-  `crates/thinpack-rt/src/runtime.rs`).
+- Packed executables are isolated from host `NODE_OPTIONS` and external script
+  hijacking:
+  - Direct external invocations treat every OS argument as an application
+    argument — even if `argv[1]` names a `/__thinpack__/...` payload file or a
+    host JavaScript file, it is passed verbatim to the packed entry module and
+    never dispatched as an alternate script (`crates/thinpack-rt/src/self_exec.rs`).
+  - Standalone packed executables ignore host `NODE_OPTIONS` for runtime startup
+    and `--env-file` / `--env-file-if-exists` loading (matching Node.js SEA
+    isolation), including across self-spawned children
+    (`crates/thinpack-rt/src/dotenv.rs`, `crates/thinpack-rt/src/runtime.rs`).
+  - Internal self-spawns marked by `child_process` (`child_process.spawn`,
+    `spawnSync`, `execFile*` targeting `process.execPath`, including commander
+    external subcommand launchers) support Node's file-as-script dispatch (for
+    both `/__thinpack__/...` and host scripts, including `-- script.js` and
+    extensionless `.js`/`.json`/`.node` resolution) and safe runtime flags:
+    `-v`/`--version`, `-e`/`--eval`, `-p`/`--print`, `--input-type`, and
+    `--env-file`/`--env-file-if-exists` (`child_process.fork` `execArgv` also
+    loads `--env-file`/`--env-file-if-exists`). Preload options such as
+    `--require`, `--import`, `--loader`, or `--experimental-loader` are not
+    interpreted; one self-exec generation carrying them is allowed, while a
+    nested self-re-exec chain fails before the app runs
+    (`crates/node/child-process/src/child_process.js`,
+    `crates/thinpack-rt/src/self_exec.rs`, `crates/thinpack-rt/src/runtime.rs`).
 
 ## Worker threads
 
