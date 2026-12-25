@@ -96,4 +96,5 @@ pub fn init() -> Extension {
         .op(op_thinpack_monotonic_now_ms())
         .op(op_thinpack_monotonic_now_ns())
         .op(op_thinpack_time_origin_ms())
+        .op(crate::internal_env::op_thinpack_internal_env())
 }

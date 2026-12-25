@@ -218,7 +218,7 @@ mod tests {
     };
 
     use super::{Runtime, file_url, path_from_url, spawn_blocking};
-    use crate::{BuiltinSources, io};
+    use crate::{BuiltinSources, internal_env, io, js_string_literal};
 
     #[derive(Debug)]
     struct SeedMarker(u32);
@@ -519,6 +519,43 @@ if (typeof ns1 !== "bigint" || typeof ns2 !== "bigint" || ns2 < ns1) {
 "#,
             )
             .expect("clock ops work");
+    }
+
+    #[test]
+    fn io_extension_exposes_internal_env_names_matching_rust_constants() {
+        let mut runtime = runtime_with_loader(vec![io::init()], Rc::new(NoopModuleLoader));
+        let script = format!(
+            r#"
+const env = globalThis.__thinpack.core.ops.op_thinpack_internal_env();
+const expected = {{
+  forkEntry: {fork_entry},
+  forkArgv0: {fork_argv0},
+  forkExecArgv: {fork_exec_argv},
+  nodeQuery: {node_query},
+  selfExec: {self_exec},
+  selfScript: {self_script},
+}};
+const actualKeys = Object.keys(env).sort();
+const expectedKeys = Object.keys(expected).sort();
+if (actualKeys.join(",") !== expectedKeys.join(",")) {{
+  throw new Error(`key mismatch: ${{actualKeys.join(",")}} !== ${{expectedKeys.join(",")}}`);
+}}
+for (const key of expectedKeys) {{
+  if (env[key] !== expected[key]) {{
+    throw new Error(`value mismatch for ${{key}}: ${{env[key]}} !== ${{expected[key]}}`);
+  }}
+}}
+"#,
+            fork_entry = js_string_literal(internal_env::FORK_ENTRY),
+            fork_argv0 = js_string_literal(internal_env::FORK_ARGV0),
+            fork_exec_argv = js_string_literal(internal_env::FORK_EXEC_ARGV),
+            node_query = js_string_literal(internal_env::NODE_QUERY),
+            self_exec = js_string_literal(internal_env::SELF_EXEC),
+            self_script = js_string_literal(internal_env::SELF_SCRIPT),
+        );
+        runtime
+            .execute_script("<internal-env-ops>", &script)
+            .expect("internal env op matches Rust constants");
     }
 
     #[test]

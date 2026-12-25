@@ -6,7 +6,7 @@ use serde::Deserialize;
 use thinpack_caps::Module;
 use thinpack_pack::{Backend, MACHO_PAYLOAD_SECTION, MACHO_PAYLOAD_SEGMENT};
 
-use crate::{KIT_FORMAT, Platform, Target};
+use crate::{Error, KIT_FORMAT, Platform, Target, VersionMismatch};
 
 #[derive(Debug, Deserialize)]
 pub struct KitManifest {
@@ -49,12 +49,12 @@ impl Linker {
     /// # Errors
     ///
     /// Returns an error if the kit's `link.args` or host linker cannot be used.
-    pub fn command(self, request: &LinkRequest<'_>) -> Result<Command, String> {
+    pub fn command(self, request: &LinkRequest<'_>) -> Result<Command, Error> {
         let args = fs::read_to_string(request.target_kit.join("link.args")).map_err(|error| {
-            format!(
-                "{}: cannot read link.args: {error}",
-                request.target_kit.display()
-            )
+            Error::ReadLinkArgs {
+                kit: request.target_kit.to_path_buf(),
+                message: error.to_string(),
+            }
         })?;
         let lld = || {
             request
@@ -85,10 +85,7 @@ impl Linker {
             }
         };
         if !executable.is_file() {
-            return Err(format!(
-                "{}: missing host linker (install a complete Thinpack distribution)",
-                executable.display()
-            ));
+            return Err(Error::MissingHostLinker { path: executable });
         }
         let mut command = Command::new(&executable);
         command.current_dir(request.target_kit).env_clear();
@@ -125,10 +122,15 @@ impl KitManifest {
     /// # Errors
     ///
     /// Returns an error if the file cannot be read or the JSON is invalid.
-    pub fn load(path: &Path) -> Result<Self, String> {
-        let bytes = fs::read(path).map_err(|error| format!("{}: {error}", path.display()))?;
-        serde_json::from_slice(&bytes)
-            .map_err(|error| format!("{}: invalid link kit manifest: {error}", path.display()))
+    pub fn load(path: &Path) -> Result<Self, Error> {
+        let bytes = fs::read(path).map_err(|error| Error::Io {
+            path: path.to_path_buf(),
+            message: error.to_string(),
+        })?;
+        serde_json::from_slice(&bytes).map_err(|error| Error::InvalidManifest {
+            path: path.to_path_buf(),
+            message: error.to_string(),
+        })
     }
 
     #[must_use]
@@ -147,18 +149,18 @@ impl KitManifest {
         requested: Option<Backend>,
         cli_version: &str,
         expected_template_api: &str,
-    ) -> Result<Backend, String> {
+    ) -> Result<Backend, Error> {
         if self.format != KIT_FORMAT {
-            return Err(format!(
-                "unsupported link kit format {} (expected {KIT_FORMAT})",
-                self.format
-            ));
+            return Err(Error::UnsupportedFormat {
+                found: self.format,
+                expected: KIT_FORMAT,
+            });
         }
         if self.target != target.triple {
-            return Err(format!(
-                "unsupported link kit target {} (expected {})",
-                self.target, target.triple
-            ));
+            return Err(Error::UnsupportedTarget {
+                found: self.target.clone(),
+                expected: target.triple,
+            });
         }
         let supported_abi = match target.platform {
             Platform::Gnu => self
@@ -171,13 +173,15 @@ impl KitManifest {
             Platform::GnuPe => self.abi == "gnu-pe-ucrt",
         };
         if !supported_abi {
-            return Err(format!(
-                "unsupported link kit ABI {} for {}",
-                self.abi, target.triple
-            ));
+            return Err(Error::UnsupportedAbi {
+                abi: self.abi.clone(),
+                target: target.triple,
+            });
         }
         if target.platform != Platform::Musl && matches!(self.linker, Linker::GnuLd) {
-            return Err(format!("unsupported link kit linker for {}", target.triple));
+            return Err(Error::UnsupportedLinker {
+                target: target.triple,
+            });
         }
         #[cfg(all(target_os = "linux", target_env = "gnu"))]
         if Target::current() == Some(target)
@@ -185,34 +189,36 @@ impl KitManifest {
         {
             let glibc = glibc_version();
             if version_pair(glibc) < version_pair(minimum) {
-                return Err(format!(
-                    "link kit requires glibc {minimum} or later (host has {glibc})"
-                ));
+                return Err(Error::UnsupportedGlibc {
+                    required: minimum.to_owned(),
+                    host: glibc,
+                });
             }
         }
         let backend = Backend::parse(&self.backend)
             .filter(|backend| target.supports(*backend))
-            .ok_or_else(|| {
-                format!(
-                    "unsupported link kit backend {} for {}",
-                    self.backend, target.triple
-                )
+            .ok_or_else(|| Error::UnsupportedBackend {
+                backend: self.backend.clone(),
+                target: target.triple,
             })?;
         if let Some(wanted) = requested
             && wanted != backend
         {
-            return Err(format!(
-                "link kit uses {backend}, but --backend {wanted} was requested"
-            ));
+            return Err(Error::BackendMismatch {
+                kit: backend,
+                requested: wanted,
+            });
         }
         if self.version != cli_version || self.template_api != expected_template_api {
-            return Err(format!(
-                "link kit is Thinpack {} / template API {}; expected {cli_version} / {expected_template_api}",
-                self.version, self.template_api
-            ));
+            return Err(Error::VersionMismatch(Box::new(VersionMismatch {
+                found_version: self.version.clone(),
+                found_template_api: self.template_api.clone(),
+                expected_version: cli_version.to_owned(),
+                expected_template_api: expected_template_api.to_owned(),
+            })));
         }
         if self.id.len() != 64 || !self.id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-            return Err("invalid link kit ID (expected 64 hexadecimal digits)".to_owned());
+            return Err(Error::InvalidKitId);
         }
         Ok(backend)
     }
@@ -220,17 +226,14 @@ impl KitManifest {
     /// # Errors
     ///
     /// Returns an error listing the required modules absent from the kit.
-    pub fn check_modules(&self, required: &[&Module]) -> Result<(), String> {
-        let missing: Vec<&str> = required
+    pub fn check_modules(&self, required: &[&Module]) -> Result<(), Error> {
+        let missing: Vec<&'static str> = required
             .iter()
             .map(|module| module.name)
             .filter(|name| !self.modules.iter().any(|module| module == name))
             .collect();
         if !missing.is_empty() {
-            return Err(format!(
-                "link kit is missing capabilities: {}",
-                missing.join(", ")
-            ));
+            return Err(Error::MissingCapabilities(missing));
         }
         Ok(())
     }
@@ -254,7 +257,22 @@ fn glibc_version() -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use super::version_pair;
+    use super::{KitManifest, Linker, version_pair};
+    use crate::{Error, KIT_FORMAT, Target, VersionMismatch};
+
+    fn sample_manifest() -> KitManifest {
+        KitManifest {
+            format: KIT_FORMAT,
+            target: "x86_64-apple-darwin".to_owned(),
+            abi: "darwin".to_owned(),
+            backend: "quickjs".to_owned(),
+            version: "0.8.10".to_owned(),
+            template_api: "2".to_owned(),
+            id: "a".repeat(64),
+            modules: vec!["fs".to_owned()],
+            linker: Linker::Lld,
+        }
+    }
 
     #[test]
     fn version_pair_parses_two_and_three_component_versions() {
@@ -264,5 +282,70 @@ mod tests {
         assert_eq!(version_pair("2"), None);
         assert_eq!(version_pair("2.foo"), None);
         assert_eq!(version_pair(""), None);
+    }
+
+    #[test]
+    fn validate_and_check_modules_return_typed_errors_with_expected_messages() {
+        let darwin = Target::parse("x86_64-apple-darwin").expect("darwin target");
+        let mut manifest = sample_manifest();
+        manifest.format = KIT_FORMAT + 1;
+        let error = manifest
+            .validate(darwin, None, "0.8.10", "2")
+            .expect_err("format mismatch");
+        assert_eq!(
+            error,
+            Error::UnsupportedFormat {
+                found: KIT_FORMAT + 1,
+                expected: KIT_FORMAT,
+            }
+        );
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "unsupported link kit format {} (expected {KIT_FORMAT})",
+                KIT_FORMAT + 1
+            )
+        );
+
+        let mut manifest = sample_manifest();
+        manifest.version = "0.8.9".to_owned();
+        let error = manifest
+            .validate(darwin, None, "0.8.10", "2")
+            .expect_err("version mismatch");
+        assert_eq!(
+            error,
+            Error::VersionMismatch(Box::new(VersionMismatch {
+                found_version: "0.8.9".to_owned(),
+                found_template_api: "2".to_owned(),
+                expected_version: "0.8.10".to_owned(),
+                expected_template_api: "2".to_owned(),
+            }))
+        );
+        assert_eq!(
+            error.to_string(),
+            "link kit is Thinpack 0.8.9 / template API 2; expected 0.8.10 / 2"
+        );
+
+        let mut manifest = sample_manifest();
+        manifest.id = "short".to_owned();
+        let error = manifest
+            .validate(darwin, None, "0.8.10", "2")
+            .expect_err("invalid kit id");
+        assert_eq!(error, Error::InvalidKitId);
+        assert_eq!(
+            error.to_string(),
+            "invalid link kit ID (expected 64 hexadecimal digits)"
+        );
+
+        let manifest = sample_manifest();
+        let required = [
+            thinpack_caps::module("fs").expect("fs module"),
+            thinpack_caps::module("path").expect("path module"),
+        ];
+        let error = manifest
+            .check_modules(&required)
+            .expect_err("missing capability");
+        assert_eq!(error, Error::MissingCapabilities(vec!["path"]));
+        assert_eq!(error.to_string(), "link kit is missing capabilities: path");
     }
 }

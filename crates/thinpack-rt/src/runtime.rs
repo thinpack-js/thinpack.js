@@ -3,6 +3,7 @@ use std::process::ExitCode;
 use std::rc::Rc;
 use std::sync::Arc;
 
+use thinpack_core::internal_env;
 use thinpack_core::worker::{WorkerContext, WorkerEntry};
 use thinpack_core::{
     Assets, BACKEND, BuiltinSources, Error, Invocation, IsMainIsolate, IsolateInputs, Runtime,
@@ -61,13 +62,6 @@ fn validate_pack(pack: &Pack) -> Result<(), String> {
 
 /// Matches `process.version` in `crates/node/process/src/process.js`.
 pub(crate) const NODE_VERSION: &str = "v26.13.1";
-/// Environment keys the packed runtime consumes and removes before user code runs.
-const FORK_ENTRY_ENV: &str = "THINPACK_INTERNAL_FORK_ENTRY";
-const FORK_ARGV0_ENV: &str = "THINPACK_INTERNAL_FORK_ARGV0";
-const FORK_EXEC_ARGV_ENV: &str = "THINPACK_INTERNAL_FORK_EXEC_ARGV";
-const NODE_QUERY_ENV: &str = "THINPACK_INTERNAL_NODE_QUERY";
-const SELF_EXEC_ENV: &str = "THINPACK_INTERNAL_SELF_EXEC";
-const SELF_SCRIPT_ENV: &str = "THINPACK_INTERNAL_SELF_SCRIPT";
 /// One self-exec carrying Node CLI options is indistinguishable from an app's
 /// own leading `--require`/`--import` option; a second nested one is re-execution
 /// and is rejected before the app can spawn again.
@@ -88,27 +82,24 @@ fn take_startup_env() -> StartupEnv {
     // to run a different module. Read the request before the pack is validated
     // and remove it so user code never observes the runtime's internal variables.
     let env = StartupEnv {
-        fork_entry: std::env::var_os(FORK_ENTRY_ENV).map(PathBuf::from),
-        fork_argv0: std::env::var(FORK_ARGV0_ENV).ok(),
-        fork_exec_argv: std::env::var(FORK_EXEC_ARGV_ENV)
+        fork_entry: std::env::var_os(internal_env::FORK_ENTRY).map(PathBuf::from),
+        fork_argv0: std::env::var(internal_env::FORK_ARGV0).ok(),
+        fork_exec_argv: std::env::var(internal_env::FORK_EXEC_ARGV)
             .ok()
             .map_or_default(|value| value.split('\0').map(str::to_owned).collect()),
-        node_query: std::env::var(NODE_QUERY_ENV).ok(),
+        node_query: std::env::var(internal_env::NODE_QUERY).ok(),
         node_options: std::env::var("NODE_OPTIONS").ok(),
-        self_script: std::env::var_os(SELF_SCRIPT_ENV).is_some(),
-        self_exec_depth: std::env::var(SELF_EXEC_ENV)
+        self_script: std::env::var_os(internal_env::SELF_SCRIPT).is_some(),
+        self_exec_depth: std::env::var(internal_env::SELF_EXEC)
             .ok()
             .and_then(|value| value.parse().ok())
             .unwrap_or(0),
     };
     // SAFETY: startup is single-threaded and no user code has run yet.
     unsafe {
-        std::env::remove_var(FORK_ENTRY_ENV);
-        std::env::remove_var(FORK_ARGV0_ENV);
-        std::env::remove_var(FORK_EXEC_ARGV_ENV);
-        std::env::remove_var(NODE_QUERY_ENV);
-        std::env::remove_var(SELF_EXEC_ENV);
-        std::env::remove_var(SELF_SCRIPT_ENV);
+        for key in internal_env::ALL {
+            std::env::remove_var(key);
+        }
     }
     env
 }

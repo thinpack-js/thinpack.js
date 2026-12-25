@@ -10,6 +10,7 @@ mod counter;
 mod error;
 #[cfg(unix)]
 pub mod fd;
+pub mod internal_env;
 pub mod io;
 mod isolate;
 mod process;

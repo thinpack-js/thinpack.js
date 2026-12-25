@@ -10,8 +10,10 @@ use object::{
 use thinpack_caps::Module;
 use thinpack_pack::Backend;
 
+mod error;
 mod manifest;
 
+pub use error::{Error, VersionMismatch};
 pub use manifest::{KitManifest, LinkRequest, Linker};
 
 pub const KIT_FORMAT: u32 = 3;
@@ -183,21 +185,23 @@ impl Target {
     /// # Errors
     ///
     /// Returns an error when the file cannot be read or parsed, or describes another target.
-    pub fn validate_binary(self, path: &Path) -> Result<(), String> {
-        let cached = ReadCache::new(
-            File::open(path).map_err(|error| format!("{}: {error}", path.display()))?,
-        );
-        let file = object::File::parse(&cached)
-            .map_err(|error| format!("{}: cannot parse linked binary: {error}", path.display()))?;
+    pub fn validate_binary(self, path: &Path) -> Result<(), Error> {
+        let cached = ReadCache::new(File::open(path).map_err(|error| Error::Io {
+            path: path.to_path_buf(),
+            message: error.to_string(),
+        })?);
+        let file = object::File::parse(&cached).map_err(|error| Error::ParseBinary {
+            path: path.to_path_buf(),
+            message: error.to_string(),
+        })?;
         if file.format() != self.executable_format() || file.architecture() != self.architecture {
-            return Err(format!(
-                "{}: linked binary is {:?} {:?}, expected {:?} {:?}",
-                path.display(),
-                file.format(),
-                file.architecture(),
-                self.executable_format(),
-                self.architecture,
-            ));
+            return Err(Error::BinaryTargetMismatch {
+                path: path.to_path_buf(),
+                actual_format: file.format(),
+                actual_architecture: file.architecture(),
+                expected_format: self.executable_format(),
+                expected_architecture: self.architecture,
+            });
         }
         Ok(())
     }
@@ -298,7 +302,7 @@ mod tests {
 
     use object::{Object as _, ObjectSection as _, ObjectSymbol as _, RelocationTarget};
 
-    use super::{Target, selection};
+    use super::{Error, Target, selection};
 
     #[test]
     fn pe_targets_use_coff_inputs_and_pe_executables() {
@@ -332,7 +336,11 @@ mod tests {
         let error = other
             .validate_binary(&executable)
             .expect_err("another target must not match the test binary");
-        assert!(error.contains("expected"), "{error}");
+        assert!(
+            matches!(error, Error::BinaryTargetMismatch { .. }),
+            "{error}"
+        );
+        assert!(error.to_string().contains("expected"), "{error}");
     }
 
     #[test]

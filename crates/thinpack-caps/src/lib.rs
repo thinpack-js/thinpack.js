@@ -1,9 +1,27 @@
 mod table;
 
 use std::collections::{BTreeSet, HashMap};
+use std::fmt;
 use std::sync::OnceLock;
 
 pub use table::{LINK_LAYERS, MODULES, Module};
+
+/// Failure while resolving capability modules.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Error {
+    /// A requested module name is not in the capability catalog.
+    UnknownModule(String),
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UnknownModule(name) => write!(formatter, "unknown module `{name}`"),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
 
 #[must_use]
 pub fn module(name: &str) -> Option<&'static Module> {
@@ -123,8 +141,8 @@ fn index_modules(
 
 /// # Errors
 ///
-/// Returns the name of a module that has no entry in the capability table.
-pub fn closure(roots: &[String]) -> Result<Vec<&'static Module>, String> {
+/// Returns [`Error::UnknownModule`] when a module has no entry in the capability table.
+pub fn closure(roots: &[String]) -> Result<Vec<&'static Module>, Error> {
     closure_excluding(roots, &[])
 }
 
@@ -133,16 +151,16 @@ pub fn closure(roots: &[String]) -> Result<Vec<&'static Module>, String> {
 ///
 /// # Errors
 ///
-/// Returns the name of a module that has no entry in the capability table.
+/// Returns [`Error::UnknownModule`] when a module has no entry in the capability table.
 pub fn closure_excluding(
     roots: &[String],
     excluded: &[String],
-) -> Result<Vec<&'static Module>, String> {
+) -> Result<Vec<&'static Module>, Error> {
     let mut included: BTreeSet<&'static str> = BTreeSet::default();
     let mut pending: Vec<&str> = roots.iter().map(String::as_str).collect();
 
     while let Some(name) = pending.pop() {
-        let module = module(name).ok_or_else(|| format!("unknown module `{name}`"))?;
+        let module = module(name).ok_or_else(|| Error::UnknownModule(name.to_owned()))?;
         if excluded.iter().any(|skipped| skipped == module.name) {
             continue;
         }
@@ -183,8 +201,8 @@ pub fn capabilities_hash(names: &[&str]) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::{
-        MODULES, capabilities_hash, closure_excluding, is_node_builtin, module, module_builtins,
-        module_for_builtin, module_for_specifier, module_of_specifier,
+        Error, MODULES, capabilities_hash, closure_excluding, is_node_builtin, module,
+        module_builtins, module_for_builtin, module_for_specifier, module_of_specifier,
     };
 
     #[test]
@@ -251,7 +269,10 @@ mod tests {
         assert!(without_tls.iter().any(|m| m.name == "http"));
         assert!(!without_tls.iter().any(|m| m.name == "tls"));
 
-        assert!(closure_excluding(&["nonexistent".to_owned()], &[]).is_err());
+        let error =
+            closure_excluding(&["nonexistent".to_owned()], &[]).expect_err("unknown module fails");
+        assert_eq!(error, Error::UnknownModule("nonexistent".to_owned()));
+        assert_eq!(error.to_string(), "unknown module `nonexistent`");
     }
 
     #[test]

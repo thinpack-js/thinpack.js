@@ -7,9 +7,14 @@
     signalName,
   } = require("node:thinpack/internal/child_process");
   const ipc = require("node:thinpack/internal/child_process/channel");
-  const NODE_QUERY_ENV = "THINPACK_INTERNAL_NODE_QUERY";
-  const SELF_EXEC_ENV = "THINPACK_INTERNAL_SELF_EXEC";
-  const SELF_SCRIPT_ENV = "THINPACK_INTERNAL_SELF_SCRIPT";
+  const {
+    forkEntry: FORK_ENTRY_ENV,
+    forkArgv0: FORK_ARGV0_ENV,
+    forkExecArgv: FORK_EXEC_ARGV_ENV,
+    nodeQuery: NODE_QUERY_ENV,
+    selfExec: SELF_EXEC_ENV,
+    selfScript: SELF_SCRIPT_ENV,
+  } = Object.freeze(ops.op_thinpack_internal_env());
   const NODE_PRELOAD_OPTIONS = new Set([
     "-r",
     "--require",
@@ -60,7 +65,7 @@
     String(command) === process.execPath &&
     args.length === 1 &&
     String(args[0]) === "--v8-options" &&
-    (options.env || process.env).THINPACK_INTERNAL_FORK_ENTRY === undefined
+    (options.env || process.env)[FORK_ENTRY_ENV] === undefined
       ? "--v8-options"
       : null;
 
@@ -86,7 +91,7 @@
       options.shell ||
       !ops.op_loader_is_packed() ||
       String(command) !== process.execPath ||
-      (options.env ?? process.env).THINPACK_INTERNAL_FORK_ENTRY !== undefined
+      (options.env ?? process.env)[FORK_ENTRY_ENV] !== undefined
     ) {
       return null;
     }
@@ -122,7 +127,7 @@
     ops.op_loader_is_packed() &&
     String(command) === process.execPath &&
     hasSelfExecTarget(args) &&
-    (options.env ?? process.env).THINPACK_INTERNAL_FORK_ENTRY === undefined;
+    (options.env ?? process.env)[FORK_ENTRY_ENV] === undefined;
 
   const withInternalEnv = (options, query, depth, script) => {
     if (query === null && depth === null && !script) return options;
@@ -450,12 +455,12 @@
       // builds `process.argv` from the hidden invocation. Its OS arguments are
       // therefore only the user arguments after the module path.
       spawnArgs = forkArgs;
-      childEnv.THINPACK_INTERNAL_FORK_ENTRY = resolvedEntry;
+      childEnv[FORK_ENTRY_ENV] = resolvedEntry;
       if (forkOptions.argv0 !== undefined) {
-        childEnv.THINPACK_INTERNAL_FORK_ARGV0 = String(forkOptions.argv0);
+        childEnv[FORK_ARGV0_ENV] = String(forkOptions.argv0);
       }
       if (execArgv.length > 0) {
-        childEnv.THINPACK_INTERNAL_FORK_EXEC_ARGV = execArgv.join("\0");
+        childEnv[FORK_EXEC_ARGV_ENV] = execArgv.join("\0");
       }
     } else {
       spawnArgs = [...execArgv, resolvedEntry, ...forkArgs];
