@@ -12,16 +12,20 @@ pub(crate) const OPS: &[OpDecl] = &[
 /// Resolves a `fork` module path against `cwd` (or the current directory)
 /// with Node's lexical normalization, without touching the file system.
 ///
-/// A packed payload is rooted at the POSIX `/app` path on every platform. Win32
-/// path resolution would rebase `/app/worker.cjs` onto the current drive
-/// (`C:\app\worker.cjs`), which the virtual file system never holds, so payload
-/// paths keep their POSIX spelling.
+/// A packed payload is rooted at the POSIX `/__thinpack__` path on every
+/// platform. Win32 path resolution would rebase `/__thinpack__/worker.cjs` onto
+/// the current drive (`C:\__thinpack__\worker.cjs`), which the virtual file
+/// system never holds, so payload paths keep their POSIX spelling.
 #[op2]
 #[string]
 fn op_child_resolve_entry(#[string] entry: &str, #[string] cwd: &str, packed: bool) -> String {
+    resolve_entry(entry, cwd, packed)
+}
+
+fn resolve_entry(entry: &str, cwd: &str, packed: bool) -> String {
     if packed && entry.starts_with('/') {
         let normalized = normalize_posix(entry);
-        if normalized == "/app" || normalized.starts_with("/app/") {
+        if thinpack_vfs::is_virtual_path(&normalized) {
             return normalized;
         }
     }
@@ -150,4 +154,20 @@ fn op_child_spawn_sync(
         OpValue::Bytes(completed.stderr),
         OpValue::Array(extra),
     ]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_entry;
+
+    #[test]
+    fn resolve_entry_preserves_virtual_root_without_intercepting_app() {
+        assert_eq!(
+            resolve_entry("/__thinpack__/sub/../worker.cjs", "", true),
+            "/__thinpack__/worker.cjs"
+        );
+        assert_eq!(resolve_entry("/__thinpack__", "", true), "/__thinpack__");
+        assert!(thinpack_vfs::is_virtual_path("/__thinpack__/worker.cjs"));
+        assert!(!thinpack_vfs::is_virtual_path("/app/worker.cjs"));
+    }
 }

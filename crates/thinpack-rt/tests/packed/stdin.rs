@@ -152,14 +152,18 @@ pub(super) fn run_test(test: &'static PullTest) -> Outcome {
         Ok(directory) => directory,
         Err(error) => return Outcome::Failed(format!("cannot create test directory: {error}")),
     };
-    let files = [("/app/main.js", test.source)];
-    let binary =
-        match build_packed_payload("/app/main.js", &files, test.capabilities, directory.path()) {
-            Ok(binary) => binary,
-            Err(error) => {
-                return Outcome::Failed(format!("cannot build packed test executable: {error}"));
-            }
-        };
+    let files = [("/__thinpack__/main.js", test.source)];
+    let binary = match build_packed_payload(
+        "/__thinpack__/main.js",
+        &files,
+        test.capabilities,
+        directory.path(),
+    ) {
+        Ok(binary) => binary,
+        Err(error) => {
+            return Outcome::Failed(format!("cannot build packed test executable: {error}"));
+        }
+    };
 
     let mut command = Command::new(binary);
     command

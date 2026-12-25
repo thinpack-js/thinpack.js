@@ -35,9 +35,11 @@ const MINIFIED_STARTUP_LIMIT: Duration = Duration::from_secs(3);
 const MINIFIED_STARTUP_LIMIT: Duration = Duration::from_secs(1);
 const STARTUP_MARKER: &str = "startup complete";
 const BYTECODE_CACHE_TEST_NAME: &str = "packed::bytecode-cache-env";
+const BYTECODE_CACHE_MANIFEST_TEST_NAME: &str = "packed::bytecode-cache-manifest-and-env";
 const PROCESS_ARGV_TEST_NAME: &str = "packed::process-argv";
 const SELF_EXEC_GUARD_TEST_NAME: &str = "packed::self-exec-guard";
 const SELF_SCRIPT_TEST_NAME: &str = "packed::self-spawn-script";
+const VFS_APP_DIRECT_ARGV_TEST_NAME: &str = "packed::vfs-app-direct-argv";
 const SELF_EXEC_GUARD_ERROR: &[&str] = &["nested self-re-exec", "Node CLI options"];
 
 struct PackedTest {
@@ -322,6 +324,9 @@ fn run_test(test: &PackedTest) -> super::Outcome {
     if test.name == BYTECODE_CACHE_TEST_NAME {
         return run_bytecode_cache_test(&binary, directory.path());
     }
+    if test.name == BYTECODE_CACHE_MANIFEST_TEST_NAME {
+        return run_bytecode_cache_manifest_test(test, &binary, directory.path());
+    }
     if test.name == PROCESS_ARGV_TEST_NAME {
         return run_process_argv_test(&binary, directory.path());
     }
@@ -330,6 +335,9 @@ fn run_test(test: &PackedTest) -> super::Outcome {
     }
     if test.name == SELF_SCRIPT_TEST_NAME {
         return run_self_script_test(&binary, directory.path());
+    }
+    if test.name == VFS_APP_DIRECT_ARGV_TEST_NAME {
+        return run_vfs_app_direct_argv_test(&binary, directory.path());
     }
     run_binary(&binary, directory.path(), test.error, None)
 }
@@ -391,7 +399,7 @@ fn run_self_script_test(binary: &Path, directory: &Path) -> super::Outcome {
     if let super::Outcome::Failed(report) = run_binary_with_args(
         binary,
         directory,
-        &["/app/sub.cjs", "direct"],
+        &["/__thinpack__/sub.cjs", "direct"],
         None,
         Some("SUB_RAN direct"),
     ) {
@@ -400,7 +408,7 @@ fn run_self_script_test(binary: &Path, directory: &Path) -> super::Outcome {
     if let super::Outcome::Failed(report) = run_binary_with_args(
         binary,
         directory,
-        &["--", "/app/sub.cjs", "direct-dash"],
+        &["--", "/__thinpack__/sub.cjs", "direct-dash"],
         None,
         Some("SUB_RAN direct-dash"),
     ) {
@@ -491,6 +499,152 @@ fn run_bytecode_cache_test(binary: &Path, directory: &Path) -> super::Outcome {
     }
 }
 
+fn run_vfs_app_direct_argv_test(binary: &Path, directory: &Path) -> super::Outcome {
+    if let super::Outcome::Failed(report) = run_binary_with_args(
+        binary,
+        directory,
+        &["/app/args.js", "--extra"],
+        None,
+        Some(r#"MAIN_ARGS ["/app/args.js","--extra"]"#),
+    ) {
+        return super::Outcome::Failed(format!("direct /app argument run failed:\n{report}"));
+    }
+    if let super::Outcome::Failed(report) = run_binary_with_args(
+        binary,
+        directory,
+        &["/__thinpack__/sub.cjs", "via-vfs"],
+        None,
+        Some(r#"SUB_RAN ["via-vfs"]"#),
+    ) {
+        return super::Outcome::Failed(format!(
+            "direct /__thinpack__ script dispatch failed:\n{report}"
+        ));
+    }
+    super::Outcome::Passed
+}
+
+fn run_bytecode_cache_manifest_test(
+    test: &PackedTest,
+    enabled_binary: &Path,
+    directory: &Path,
+) -> super::Outcome {
+    let disabled_dir = directory.join("disabled-bin");
+    if let Err(error) = fs::create_dir(&disabled_dir) {
+        return super::Outcome::Failed(format!("cannot create disabled-bin dir: {error}"));
+    }
+    let disabled_binary = match build_packed_payload_with_options(
+        test.entry,
+        test.files,
+        &[],
+        test.capabilities,
+        &disabled_dir,
+        false,
+    ) {
+        Ok(binary) => binary,
+        Err(error) => {
+            return super::Outcome::Failed(format!(
+                "cannot build no-bytecode-cache test executable: {error}"
+            ));
+        }
+    };
+
+    // 1. Manifest bytecode_cache=false leaves THINPACK_CACHE/bytecode untouched by default.
+    let cache_root = directory.join("cache-root");
+    let mut command = Command::new(&disabled_binary);
+    command
+        .current_dir(directory)
+        .env("THINPACK_CACHE", &cache_root)
+        .env_remove("THINPACK_BC_CACHE_DIR")
+        .env_remove("THINPACK_NO_BC_CACHE")
+        .stdin(Stdio::null());
+    if let super::Outcome::Failed(report) =
+        run_command(command, None, Some("manifest cache test ok"), None)
+    {
+        return super::Outcome::Failed(format!("disabled manifest default run failed:\n{report}"));
+    }
+    if cache_root.join("bytecode").exists() {
+        return super::Outcome::Failed(
+            "manifest bytecode_cache=false unexpectedly created THINPACK_CACHE/bytecode".to_owned(),
+        );
+    }
+
+    // 2. Explicit THINPACK_BC_CACHE_DIR overrides manifest bytecode_cache=false.
+    let explicit_dir = directory.join("explicit-bc");
+    if let Err(error) = fs::create_dir(&explicit_dir) {
+        return super::Outcome::Failed(format!("cannot create explicit-bc dir: {error}"));
+    }
+    let mut command = Command::new(&disabled_binary);
+    command
+        .current_dir(directory)
+        .env("THINPACK_CACHE", &cache_root)
+        .env("THINPACK_BC_CACHE_DIR", &explicit_dir)
+        .env_remove("THINPACK_NO_BC_CACHE")
+        .stdin(Stdio::null());
+    if let super::Outcome::Failed(report) =
+        run_command(command, None, Some("manifest cache test ok"), None)
+    {
+        return super::Outcome::Failed(format!("explicit override run failed:\n{report}"));
+    }
+    match cache_stamps(&explicit_dir) {
+        Ok(stamps) if !stamps.is_empty() => {}
+        Ok(_) => {
+            return super::Outcome::Failed(
+                "THINPACK_BC_CACHE_DIR did not write cache files when overriding manifest=false"
+                    .to_owned(),
+            );
+        }
+        Err(error) => {
+            return super::Outcome::Failed(format!("cannot read explicit-bc dir: {error}"));
+        }
+    }
+
+    check_no_bc_cache_env_flags(enabled_binary, directory)
+}
+
+fn check_no_bc_cache_env_flags(enabled_binary: &Path, directory: &Path) -> super::Outcome {
+    // 3. THINPACK_NO_BC_CACHE falsy values (0, false, off, no, "") do NOT disable caching;
+    //    truthy values (1) DO disable caching.
+    for (label, value, expect_files) in [
+        ("zero", "0", true),
+        ("false", "false", true),
+        ("off", "OFF", true),
+        ("no", "no", true),
+        ("empty", "", true),
+        ("one", "1", false),
+    ] {
+        let dir = directory.join(format!("flag-{label}"));
+        if let Err(error) = fs::create_dir(&dir) {
+            return super::Outcome::Failed(format!("cannot create {}: {error}", dir.display()));
+        }
+        let mut command = Command::new(enabled_binary);
+        command
+            .current_dir(directory)
+            .env("THINPACK_BC_CACHE_DIR", &dir)
+            .env("THINPACK_NO_BC_CACHE", value)
+            .stdin(Stdio::null());
+        if let super::Outcome::Failed(report) =
+            run_command(command, None, Some("manifest cache test ok"), None)
+        {
+            return super::Outcome::Failed(format!(
+                "THINPACK_NO_BC_CACHE={value:?} run failed:\n{report}"
+            ));
+        }
+        let populated = match cache_stamps(&dir) {
+            Ok(stamps) => !stamps.is_empty(),
+            Err(error) => {
+                return super::Outcome::Failed(format!("cannot read {}: {error}", dir.display()));
+            }
+        };
+        if populated != expect_files {
+            return super::Outcome::Failed(format!(
+                "THINPACK_NO_BC_CACHE={value:?}: expected cache populated={expect_files}, got {populated}"
+            ));
+        }
+    }
+
+    super::Outcome::Passed
+}
+
 fn run_startup_test(test: &StartupTest) -> super::Outcome {
     let directory = match TempDir::new(test.directory) {
         Ok(directory) => directory,
@@ -499,8 +653,9 @@ fn run_startup_test(test: &StartupTest) -> super::Outcome {
         }
     };
     let source = (test.source)();
-    let files = [("/app/main.js", source.as_str())];
-    let binary = match build_packed_payload("/app/main.js", &files, &[], directory.path()) {
+    let files = [("/__thinpack__/main.js", source.as_str())];
+    let binary = match build_packed_payload("/__thinpack__/main.js", &files, &[], directory.path())
+    {
         Ok(binary) => binary,
         Err(error) => {
             return super::Outcome::Failed(format!("cannot build packed test executable: {error}"));
@@ -559,6 +714,24 @@ fn build_packed_payload_with_assets(
     capability_roots: &[&str],
     directory: &Path,
 ) -> Result<PathBuf, Box<dyn std::error::Error>> {
+    build_packed_payload_with_options(
+        entry,
+        source_files,
+        asset_files,
+        capability_roots,
+        directory,
+        true,
+    )
+}
+
+fn build_packed_payload_with_options(
+    entry: &str,
+    source_files: &[(&str, &str)],
+    asset_files: &[(&str, &[u8])],
+    capability_roots: &[&str],
+    directory: &Path,
+    bytecode_cache: bool,
+) -> Result<PathBuf, Box<dyn std::error::Error>> {
     let runtime = Path::new(env!("CARGO_BIN_EXE_thinpack-rt"));
     let template = runtime_template(runtime)?;
     let mut blob = Vec::new();
@@ -595,6 +768,7 @@ fn build_packed_payload_with_assets(
         files,
         formats: Vec::new(),
         assets,
+        bytecode_cache,
     };
     #[cfg(windows)]
     let name = "packed-test.exe";

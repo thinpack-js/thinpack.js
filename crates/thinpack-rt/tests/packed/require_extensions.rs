@@ -12,7 +12,7 @@ use super::{TempDir, build_packed_payload, run_command};
 
 pub(super) const NAME: &str = "packed::require-extensions-delegate";
 const DIRECTORY: &str = "require-extensions-delegate";
-const ENTRY: &str = "/app/main.js";
+const ENTRY: &str = "/__thinpack__/main.js";
 const EXPECTED: &str = "widget ok";
 
 const FILES: &[(&str, &str)] = &[
@@ -88,8 +88,8 @@ require.extensions['.foo'] = (module, filename) => {
   module.exports = { kind: 'foo', filename };
 };
 const foo = require('./data.foo');
-const expectedFoo = __dirname === '/app'
-  ? '/app/data.foo'
+const expectedFoo = __dirname === '/__thinpack__'
+  ? '/__thinpack__/data.foo'
   : require('node:path').join(__dirname, 'data.foo');
 if (foo.kind !== 'foo' || foo.filename !== expectedFoo) {
   throw new Error(`unexpected .foo export: ${JSON.stringify(foo)}`);
@@ -104,20 +104,20 @@ console.log('widget ok');
 ",
     ),
     (
-        "/app/widget.js",
+        "/__thinpack__/widget.js",
         "module.exports = class Widget {\n  constructor(name) {\n    this.name = name;\n  }\n};\n",
     ),
     (
-        "/app/plain.js",
+        "/__thinpack__/plain.js",
         "#!/usr/bin/env node\nmodule.exports = class Plain {\n  constructor(name) {\n    this.name = name;\n  }\n};\n",
     ),
-    ("/app/own.js", "module.exports = 'from file';\n"),
-    ("/app/retry.js", "module.exports = 'from file';\n"),
+    ("/__thinpack__/own.js", "module.exports = 'from file';\n"),
+    ("/__thinpack__/retry.js", "module.exports = 'from file';\n"),
     (
-        "/app/data.foo",
+        "/__thinpack__/data.foo",
         "module.exports = 'the handler replaces this';\n",
     ),
-    ("/app/lib.js", "module.exports = 'compiled';\n"),
+    ("/__thinpack__/lib.js", "module.exports = 'compiled';\n"),
 ];
 
 pub(super) fn print_list(cli: &Cli) {
@@ -156,8 +156,8 @@ pub(super) fn run_test() -> Outcome {
 fn write_sources(directory: &Path) -> io::Result<()> {
     for &(path, source) in FILES {
         let relative = path
-            .strip_prefix("/app/")
-            .expect("packed fixture paths are rooted at /app");
+            .strip_prefix("/__thinpack__/")
+            .expect("packed fixture paths are rooted at /__thinpack__");
         fs::write(directory.join(relative), source)?;
     }
     Ok(())

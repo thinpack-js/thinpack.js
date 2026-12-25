@@ -262,7 +262,7 @@ mod tests {
         }
 
         fn read_cow(&self, path: &str) -> Option<Cow<'_, [u8]>> {
-            if path != "/app/data.txt" {
+            if path != "/__thinpack__/data.txt" {
                 return None;
             }
             self.reads.fetch_add(1, Ordering::Relaxed);
@@ -274,7 +274,7 @@ mod tests {
         }
 
         fn stat(&self, path: &str) -> Option<VirtualStat> {
-            (path == "/app/data.txt").then_some(VirtualStat {
+            (path == "/__thinpack__/data.txt").then_some(VirtualStat {
                 len: 13,
                 is_file: true,
                 is_dir: false,
@@ -293,7 +293,9 @@ mod tests {
             owned: false,
         });
         let mount = VirtualMount::new(borrowed_files.clone());
-        let fd = mount.open("/app/data.txt").expect("open virtual file");
+        let fd = mount
+            .open("/__thinpack__/data.txt")
+            .expect("open virtual file");
         assert_eq!(borrowed_files.reads.load(Ordering::Relaxed), 0);
         assert_eq!(mount.len(fd), Some(13));
 
@@ -308,7 +310,9 @@ mod tests {
             owned: true,
         });
         let owned_mount = VirtualMount::new(owned_files.clone());
-        let fd2 = owned_mount.open("/app/data.txt").expect("open owned");
+        let fd2 = owned_mount
+            .open("/__thinpack__/data.txt")
+            .expect("open owned");
         assert_eq!(owned_files.reads.load(Ordering::Relaxed), 0);
         assert_eq!(
             owned_mount.read_slice_vec(fd2, 5, -1.0).as_deref(),

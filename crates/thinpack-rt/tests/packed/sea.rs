@@ -7,7 +7,7 @@ use super::{TempDir, build_packed_payload_with_assets, run_binary};
 
 pub(super) const NAME: &str = "packed::sea-with-assets";
 const DIRECTORY: &str = "sea-with-assets";
-const ENTRY: &str = "/app/main.js";
+const ENTRY: &str = "/__thinpack__/main.js";
 
 const FILES: &[(&str, &str)] = &[(
     ENTRY,

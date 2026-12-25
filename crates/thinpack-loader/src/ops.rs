@@ -31,6 +31,7 @@ pub(crate) const OPS: &[OpDecl] = &[
     op_thinpack_self_exec_depth(),
     op_thinpack_is_main_isolate(),
     op_loader_is_packed(),
+    op_loader_virtual_root(),
     op_require_target(),
     op_require_source(),
     op_require_source_bytes(),
@@ -101,6 +102,12 @@ fn op_thinpack_is_main_isolate(state: &OpState) -> bool {
 #[op2]
 fn op_loader_is_packed(state: &OpState) -> bool {
     matches!(state.borrow::<ModuleFs>(), ModuleFs::Packed(_))
+}
+
+#[op2]
+#[string]
+fn op_loader_virtual_root() -> String {
+    thinpack_vfs::ROOT.to_owned()
 }
 
 #[op2]
@@ -208,11 +215,12 @@ fn resolve_required_file(
     )
 }
 
-/// Windows `path.resolve("/app/...")` prepends the current drive. In a packed
-/// runtime `/app` is the virtual payload root on every platform, so map those
-/// drive-rooted paths back to the drive-less `/app/...` namespace.
+/// Windows `path.resolve("/__thinpack__/...")` prepends the current drive. In a
+/// packed runtime `/__thinpack__` is the virtual payload root on every platform,
+/// so map those drive-rooted paths back to the drive-less `/__thinpack__/...`
+/// namespace.
 #[cfg(any(windows, test))]
-fn windows_drive_rooted_app_path(specifier: &str) -> Option<String> {
+fn windows_drive_rooted_payload_path(specifier: &str) -> Option<String> {
     let bytes = specifier.as_bytes();
     if bytes.first().is_none_or(|b| !b.is_ascii_alphabetic()) || bytes.get(1) != Some(&b':') {
         return None;
@@ -223,7 +231,7 @@ fn windows_drive_rooted_app_path(specifier: &str) -> Option<String> {
 #[cfg(windows)]
 fn normalize_packed_specifier<'a>(fs: &ModuleFs, specifier: &'a str) -> Cow<'a, str> {
     if matches!(fs, ModuleFs::Packed(_))
-        && let Some(path) = windows_drive_rooted_app_path(specifier)
+        && let Some(path) = windows_drive_rooted_payload_path(specifier)
     {
         return Cow::Owned(path);
     }
@@ -314,7 +322,7 @@ fn op_module_lookup_paths(
         let packed = fs.is_packed(&directory);
         for path in thinpack_resolve::node_module_paths(&directory) {
             let path = path.display().to_string();
-            // The lookup includes /node_modules above the /app mount.
+            // The lookup includes /node_modules above the /__thinpack__ mount.
             let path = if packed { posix_separators(path) } else { path };
             reply.push('\0');
             reply.push_str(&path);
@@ -425,8 +433,8 @@ fn absolute(path: &Path) -> PathBuf {
 }
 
 /// The base directory a `require.resolve` search path names. Payload paths stay
-/// rooted at `/app` on every platform; relative host paths resolve against the
-/// cwd, as they do in Node.
+/// rooted at `/__thinpack__` on every platform; relative host paths resolve
+/// against the cwd, as they do in Node.
 fn search_path(path: &str) -> PathBuf {
     let native = Path::new(path);
     if native.is_absolute() || path.starts_with('/') {
@@ -891,20 +899,30 @@ fn op_transform_large_scope_source(#[string] source: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::windows_drive_rooted_app_path;
+    use super::windows_drive_rooted_payload_path;
 
     #[test]
-    fn windows_drive_rooted_virtual_app_paths_are_remapped() {
+    fn windows_drive_rooted_virtual_payload_paths_are_remapped() {
         assert_eq!(
-            windows_drive_rooted_app_path(r"C:\app\cmds\hello.js").as_deref(),
-            Some("/app/cmds/hello.js")
+            windows_drive_rooted_payload_path(r"C:\__thinpack__\cmds\hello.js").as_deref(),
+            Some("/__thinpack__/cmds/hello.js")
         );
         assert_eq!(
-            windows_drive_rooted_app_path("d:/APP/main.js").as_deref(),
-            Some("/app/main.js")
+            windows_drive_rooted_payload_path("d:/__THINPACK__/main.js").as_deref(),
+            Some("/__thinpack__/main.js")
         );
-        assert_eq!(windows_drive_rooted_app_path(r"C:\application\x.js"), None);
-        assert_eq!(windows_drive_rooted_app_path(r"C:\tmp\app\x.js"), None);
-        assert_eq!(windows_drive_rooted_app_path("/app/main.js"), None);
+        assert_eq!(
+            windows_drive_rooted_payload_path(r"C:\__thinpack__extra\x.js"),
+            None
+        );
+        assert_eq!(
+            windows_drive_rooted_payload_path(r"C:\tmp\__thinpack__\x.js"),
+            None
+        );
+        assert_eq!(windows_drive_rooted_payload_path(r"C:\app\main.js"), None);
+        assert_eq!(
+            windows_drive_rooted_payload_path("/__thinpack__/main.js"),
+            None
+        );
     }
 }

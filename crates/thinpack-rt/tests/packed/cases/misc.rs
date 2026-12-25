@@ -4,9 +4,9 @@ pub(super) const TESTS: &[PackedTest] = &[
     PackedTest {
         name: "packed::text-encoder",
         directory: "text-encoder",
-        entry: "/app/main.js",
+        entry: "/__thinpack__/main.js",
         files: &[(
-            "/app/main.js",
+            "/__thinpack__/main.js",
             r"
 const assert = require('node:assert/strict');
 const encoder = new TextEncoder();
@@ -24,10 +24,10 @@ for (const text of ['', 'abc\0é中😀\ud800', 'a'.repeat(2 ** 20), 'a'.repeat(
     PackedTest {
         name: "packed::unicode-sets-regexp",
         directory: "unicode-sets-regexp",
-        entry: "/app/main.mjs",
+        entry: "/__thinpack__/main.mjs",
         files: &[
             (
-                "/app/main.mjs",
+                "/__thinpack__/main.mjs",
                 r"
 import assert from 'node:assert/strict';
 import cjs from './literal.cjs';
@@ -43,11 +43,11 @@ assert.throws(() => new RegExp('[--]', 'v'), SyntaxError);
 ",
             ),
             (
-                "/app/literal.cjs",
+                "/__thinpack__/literal.cjs",
                 "module.exports = /-256(?:color)?$/iv.test('-256');\n",
             ),
             (
-                "/app/literal.mjs",
+                "/__thinpack__/literal.mjs",
                 "export default /-256(?:color)?$/iv.test('-256');\n",
             ),
         ],
@@ -57,9 +57,9 @@ assert.throws(() => new RegExp('[--]', 'v'), SyntaxError);
     PackedTest {
         name: "packed::regexp-legacy-statics",
         directory: "regexp-legacy-statics",
-        entry: "/app/main.js",
+        entry: "/__thinpack__/main.js",
         files: &[(
-            "/app/main.js",
+            "/__thinpack__/main.js",
             r#"
 const assert = require('node:assert/strict');
 
@@ -123,25 +123,25 @@ assert.equal(RegExp.$1, 'a');
     PackedTest {
         name: "packed::error-paths",
         directory: "error-paths",
-        entry: "/app/main.js",
+        entry: "/__thinpack__/main.js",
         files: &[
             (
-                "/app/main.js",
+                "/__thinpack__/main.js",
                 r"
 const assert = require('node:assert/strict');
 
 // Resolver errors name the path the payload records, not a host rendering of it.
 assert.throws(
-  () => require('/app/native.node'),
+  () => require('/__thinpack__/native.node'),
   (error) => {
-    assert.match(error.message, /\/app\/native\.node/);
+    assert.match(error.message, /\/__thinpack__\/native\.node/);
     assert.doesNotMatch(error.message, /\\/);
     return true;
   },
 );
 ",
             ),
-            ("/app/native.node", ""),
+            ("/__thinpack__/native.node", ""),
         ],
         capabilities: &["assert"],
         error: None,
@@ -149,9 +149,9 @@ assert.throws(
     PackedTest {
         name: "packed::lexical-scope-lookup-semantics",
         directory: "lexical-scope-lookup-semantics",
-        entry: "/app/main.js",
+        entry: "/__thinpack__/main.js",
         files: &[(
-            "/app/main.js",
+            "/__thinpack__/main.js",
             r"
 const captured = (() => {
   const value = 'outer';
@@ -198,9 +198,9 @@ if (compileScoped(nested)() !== 31) throw new Error('empty scope outer lookup fa
     PackedTest {
         name: "packed::ffi-dlopen",
         directory: "ffi-dlopen",
-        entry: "/app/main.js",
+        entry: "/__thinpack__/main.js",
         files: &[(
-            "/app/main.js",
+            "/__thinpack__/main.js",
             r"
 const assert = require('node:assert/strict');
 const ffi = require('node:ffi');
@@ -225,9 +225,9 @@ lib.close();
     PackedTest {
         name: "packed::util-diff-without-assert",
         directory: "util-diff-without-assert",
-        entry: "/app/main.js",
+        entry: "/__thinpack__/main.js",
         files: &[(
-            "/app/main.js",
+            "/__thinpack__/main.js",
             r"
 // `util.diff` uses the private myers_diff helper. The helper is registered by
 // the always-linked internals extension, so a template selected with `util`
@@ -272,9 +272,9 @@ check(diff('foo', 'foo'), []);
     PackedTest {
         name: "packed::esm-entry-listeners",
         directory: "esm-entry-listeners",
-        entry: "/app/main.mjs",
+        entry: "/__thinpack__/main.mjs",
         files: &[(
-            "/app/main.mjs",
+            "/__thinpack__/main.mjs",
             r"
 import assert from 'node:assert/strict';
 const seen = [];
@@ -296,9 +296,9 @@ throw new Error('top');
     PackedTest {
         name: "packed::rejection-raw-reasons",
         directory: "rejection-raw-reasons",
-        entry: "/app/main.js",
+        entry: "/__thinpack__/main.js",
         files: &[(
-            "/app/main.js",
+            "/__thinpack__/main.js",
             r"
 const assert = require('node:assert/strict');
 const seen = [];
@@ -322,9 +322,9 @@ setTimeout(() => {
     PackedTest {
         name: "packed::events-async-resource",
         directory: "events-async-resource",
-        entry: "/app/main.js",
+        entry: "/__thinpack__/main.js",
         files: &[(
-            "/app/main.js",
+            "/__thinpack__/main.js",
             r"
 const assert = require('node:assert/strict');
 const { EventEmitterAsyncResource } = require('node:events');
@@ -349,9 +349,9 @@ console.log('events async resource ok');
     PackedTest {
         name: "packed::stream-finished-async-context",
         directory: "stream-finished-async-context",
-        entry: "/app/main.js",
+        entry: "/__thinpack__/main.js",
         files: &[(
-            "/app/main.js",
+            "/__thinpack__/main.js",
             r"
 const assert = require('node:assert/strict');
 const domain = require('node:domain');
@@ -374,9 +374,9 @@ active.run(() => {
     PackedTest {
         name: "packed::domain",
         directory: "domain",
-        entry: "/app/main.js",
+        entry: "/__thinpack__/main.js",
         files: &[(
-            "/app/main.js",
+            "/__thinpack__/main.js",
             r"const assert = require('node:assert/strict');
 const domain = require('node:domain');
 const d = domain.create();
@@ -397,9 +397,9 @@ console.log('domain ok');
     PackedTest {
         name: "packed::globals-encoding-and-blob-slice",
         directory: "globals-encoding-and-blob-slice",
-        entry: "/app/main.js",
+        entry: "/__thinpack__/main.js",
         files: &[(
-            "/app/main.js",
+            "/__thinpack__/main.js",
             r"
 const assert = require('node:assert/strict');
 const {
@@ -458,9 +458,9 @@ assert.ok(singleByte.every((byte) => byte === 0x5a));
     PackedTest {
         name: "packed::textdecoder-legacy-encodings",
         directory: "textdecoder-legacy-encodings",
-        entry: "/app/main.js",
+        entry: "/__thinpack__/main.js",
         files: &[(
-            "/app/main.js",
+            "/__thinpack__/main.js",
             r"
 const assert = require('node:assert/strict');
 
@@ -611,9 +611,9 @@ console.log('legacy textdecoder ok');
     PackedTest {
         name: "packed::sqlite-multi-row-types",
         directory: "sqlite-multi-row-types",
-        entry: "/app/main.js",
+        entry: "/__thinpack__/main.js",
         files: &[(
-            "/app/main.js",
+            "/__thinpack__/main.js",
             r"
 const assert = require('node:assert/strict');
 const { DatabaseSync } = require('node:sqlite');
@@ -687,9 +687,9 @@ console.log('sqlite rows and types ok');
     PackedTest {
         name: "packed::string-decoder-chunk-splits",
         directory: "string-decoder-chunk-splits",
-        entry: "/app/main.js",
+        entry: "/__thinpack__/main.js",
         files: &[(
-            "/app/main.js",
+            "/__thinpack__/main.js",
             r"
 const assert = require('node:assert/strict');
 const { Buffer } = require('node:buffer');
@@ -730,9 +730,9 @@ console.log('string decoder chunk splits ok');
     PackedTest {
         name: "packed::v8-serializer-surface",
         directory: "v8-serializer-surface",
-        entry: "/app/main.cjs",
+        entry: "/__thinpack__/main.cjs",
         files: &[(
-            "/app/main.cjs",
+            "/__thinpack__/main.cjs",
             r"
 const assert = require('node:assert/strict');
 const v8 = require('node:v8');
@@ -770,9 +770,9 @@ console.log('v8 serializer ok');
     PackedTest {
         name: "packed::buffer-esm-exports",
         directory: "buffer-esm-exports",
-        entry: "/app/main.mjs",
+        entry: "/__thinpack__/main.mjs",
         files: &[(
-            "/app/main.mjs",
+            "/__thinpack__/main.mjs",
             r"
 import assert from 'node:assert/strict';
 import {
@@ -800,9 +800,9 @@ console.log('buffer esm exports ok');
     PackedTest {
         name: "packed::util-aborted",
         directory: "util-aborted",
-        entry: "/app/main.mjs",
+        entry: "/__thinpack__/main.mjs",
         files: &[(
-            "/app/main.mjs",
+            "/__thinpack__/main.mjs",
             r"
 import assert from 'node:assert/strict';
 import { aborted } from 'node:util';
@@ -834,9 +834,9 @@ console.log('util aborted ok');
     PackedTest {
         name: "packed::timers-promises-scheduler",
         directory: "timers-promises-scheduler",
-        entry: "/app/main.mjs",
+        entry: "/__thinpack__/main.mjs",
         files: &[(
-            "/app/main.mjs",
+            "/__thinpack__/main.mjs",
             r"
 import assert from 'node:assert/strict';
 import { scheduler } from 'node:timers/promises';
@@ -853,9 +853,9 @@ console.log('timers promises scheduler ok');
     PackedTest {
         name: "packed::perf-hooks-histogram",
         directory: "perf-hooks-histogram",
-        entry: "/app/main.mjs",
+        entry: "/__thinpack__/main.mjs",
         files: &[(
-            "/app/main.mjs",
+            "/__thinpack__/main.mjs",
             r"
 import assert from 'node:assert/strict';
 import {
@@ -898,9 +898,9 @@ console.log('perf hooks histogram ok');
     PackedTest {
         name: "packed::v8-heap-statistics",
         directory: "v8-heap-statistics",
-        entry: "/app/main.js",
+        entry: "/__thinpack__/main.js",
         files: &[(
-            "/app/main.js",
+            "/__thinpack__/main.js",
             r"
 const assert = require('node:assert/strict');
 const v8 = require('node:v8');
@@ -941,9 +941,9 @@ console.log('v8 heap statistics ok');
     PackedTest {
         name: "packed::domain-async",
         directory: "domain-async",
-        entry: "/app/main.js",
+        entry: "/__thinpack__/main.js",
         files: &[(
-            "/app/main.js",
+            "/__thinpack__/main.js",
             r"
 const assert = require('node:assert/strict');
 const domain = require('node:domain');
@@ -997,9 +997,9 @@ setTimeout(() => {
     PackedTest {
         name: "packed::async-hooks-destroy-deferred",
         directory: "async-hooks-destroy-deferred",
-        entry: "/app/main.js",
+        entry: "/__thinpack__/main.js",
         files: &[(
-            "/app/main.js",
+            "/__thinpack__/main.js",
             r"
 const assert = require('node:assert/strict');
 const { AsyncResource, createHook } = require('node:async_hooks');
@@ -1054,9 +1054,9 @@ setImmediate(() => {
     PackedTest {
         name: "packed::v8-heap-snapshot",
         directory: "v8-heap-snapshot",
-        entry: "/app/main.mjs",
+        entry: "/__thinpack__/main.mjs",
         files: &[(
-            "/app/main.mjs",
+            "/__thinpack__/main.mjs",
             r"
 import assert from 'node:assert/strict';
 import { getHeapSnapshot } from 'node:v8';
@@ -1086,9 +1086,9 @@ console.log('v8 heap snapshot ok');
     PackedTest {
         name: "packed::navigator-global",
         directory: "navigator-global",
-        entry: "/app/main.js",
+        entry: "/__thinpack__/main.js",
         files: &[(
-            "/app/main.js",
+            "/__thinpack__/main.js",
             r"
 'use strict';
 const assert = require('node:assert/strict');
@@ -1186,9 +1186,9 @@ console.log('navigator global ok');
     PackedTest {
         name: "packed::inspector-promises",
         directory: "inspector-promises",
-        entry: "/app/main.mjs",
+        entry: "/__thinpack__/main.mjs",
         files: &[(
-            "/app/main.mjs",
+            "/__thinpack__/main.mjs",
             r"
 import assert from 'node:assert/strict';
 import inspectorPromises, {
@@ -1233,9 +1233,9 @@ console.log('inspector promises ok');
     PackedTest {
         name: "packed::intl-format-range-and-day-period",
         directory: "intl-format-range-and-day-period",
-        entry: "/app/main.cjs",
+        entry: "/__thinpack__/main.cjs",
         files: &[(
-            "/app/main.cjs",
+            "/__thinpack__/main.cjs",
             r"
 const assert = require('node:assert/strict');
 
@@ -1271,9 +1271,9 @@ console.log('intl formatRange and dayPeriod ok');
     PackedTest {
         name: "packed::web-locks-and-domain-events",
         directory: "web-locks-and-domain-events",
-        entry: "/app/main.cjs",
+        entry: "/__thinpack__/main.cjs",
         files: &[(
-            "/app/main.cjs",
+            "/__thinpack__/main.cjs",
             r"
 const assert = require('node:assert/strict');
 const { EventEmitter } = require('node:events');

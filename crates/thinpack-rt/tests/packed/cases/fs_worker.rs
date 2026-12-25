@@ -1,18 +1,18 @@
-use super::super::PackedTest;
+use super::super::{BYTECODE_CACHE_MANIFEST_TEST_NAME, PackedTest, VFS_APP_DIRECT_ARGV_TEST_NAME};
 
 pub(super) const TESTS: &[PackedTest] = &[
     PackedTest {
         name: "packed::stat-mode-birthtime",
         directory: "stat-mode-birthtime",
-        entry: "/app/main.js",
+        entry: "/__thinpack__/main.js",
         files: &[(
-            "/app/main.js",
+            "/__thinpack__/main.js",
             r"
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 
-const directoryStats = fs.statSync('/app');
-const fileStats = fs.statSync('/app/main.js');
+const directoryStats = fs.statSync('/__thinpack__');
+const fileStats = fs.statSync('/__thinpack__/main.js');
 assert.deepEqual(
   {
     directoryMode: directoryStats.mode,
@@ -31,10 +31,10 @@ assert.deepEqual(
     PackedTest {
         name: "packed::worker-vfs",
         directory: "worker-vfs",
-        entry: "/app/main.js",
+        entry: "/__thinpack__/main.js",
         files: &[
             (
-                "/app/main.js",
+                "/__thinpack__/main.js",
                 r"
 const assert = require('node:assert/strict');
 const { Worker } = require('node:worker_threads');
@@ -63,8 +63,8 @@ const runWorker = (specifier) => new Promise((resolve, reject) => {
 });
 
 Promise.all([
-  runWorker('/app/worker.js'),
-  runWorker(new URL('file:///app/worker.js')),
+  runWorker('/__thinpack__/worker.js'),
+  runWorker(new URL('file:///__thinpack__/worker.js')),
 ]).catch((error) => {
   console.error(error);
   process.exitCode = 1;
@@ -72,13 +72,13 @@ Promise.all([
 ",
             ),
             (
-                "/app/worker.js",
+                "/__thinpack__/worker.js",
                 r"
 const { parentPort } = require('node:worker_threads');
 const assert = require('node:assert/strict');
 
-assert.equal(__dirname, '/app');
-assert.equal(require.resolve('./worker.js'), '/app/worker.js');
+assert.equal(__dirname, '/__thinpack__');
+assert.equal(require.resolve('./worker.js'), '/__thinpack__/worker.js');
 parentPort.postMessage('worker loaded from the packed VFS');
 ",
             ),
@@ -89,17 +89,17 @@ parentPort.postMessage('worker loaded from the packed VFS');
     PackedTest {
         name: "packed::worker-relative-url",
         directory: "worker-relative-url",
-        entry: "/app/main.mjs",
+        entry: "/__thinpack__/main.mjs",
         files: &[
             (
-                "/app/main.mjs",
+                "/__thinpack__/main.mjs",
                 r"
 import assert from 'node:assert/strict';
 import { Worker } from 'node:worker_threads';
 import { URL } from 'node:url';
 
 // The imported URL must not be the writable global.
-globalThis.URL = function () { return 'file:///app/not-used.mjs'; };
+globalThis.URL = function () { return 'file:///__thinpack__/not-used.mjs'; };
 
 const worker = new Worker(new URL('./worker.mjs', import.meta.url));
 worker.once('error', (error) => {
@@ -114,7 +114,7 @@ worker.once('exit', (code) => {
 ",
             ),
             (
-                "/app/worker.mjs",
+                "/__thinpack__/worker.mjs",
                 r"
 import { parentPort } from 'node:worker_threads';
 import { helper } from './helper.mjs';
@@ -123,7 +123,7 @@ parentPort.postMessage(helper);
 ",
             ),
             (
-                "/app/helper.mjs",
+                "/__thinpack__/helper.mjs",
                 "export const helper = 'relative worker ok';\n",
             ),
         ],
@@ -133,9 +133,9 @@ parentPort.postMessage(helper);
     PackedTest {
         name: "packed::worker-missing-entry-code",
         directory: "worker-missing-entry-code",
-        entry: "/app/main.js",
+        entry: "/__thinpack__/main.js",
         files: &[(
-            "/app/main.js",
+            "/__thinpack__/main.js",
             r#"
 const { Worker } = require('node:worker_threads');
 
@@ -158,15 +158,15 @@ worker.on('exit', (code) => {
     PackedTest {
         name: "packed::worker-error-message-control",
         directory: "worker-error-message-control",
-        entry: "/app/main.js",
+        entry: "/__thinpack__/main.js",
         files: &[
             (
-                "/app/main.js",
+                "/__thinpack__/main.js",
                 r"
 const { Worker } = require('node:worker_threads');
 
 const events = [];
-const worker = new Worker('/app/worker.js');
+const worker = new Worker('/__thinpack__/worker.js');
 worker.on('error', (error) => events.push(['error', error.message, error.code ?? null]));
 worker.on('exit', (code) => {
   events.push(['exit', code]);
@@ -183,7 +183,7 @@ worker.on('exit', (code) => {
 ",
             ),
             (
-                "/app/worker.js",
+                "/__thinpack__/worker.js",
                 r"
 throw new Error('worker\u0000message');
 ",
@@ -195,17 +195,17 @@ throw new Error('worker\u0000message');
     PackedTest {
         name: "packed::fs-main-and-worker-mount",
         directory: "fs-main-and-worker-mount",
-        entry: "/app/main.js",
+        entry: "/__thinpack__/main.js",
         files: &[
             (
-                "/app/main.js",
+                "/__thinpack__/main.js",
                 r"
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const { Worker } = require('node:worker_threads');
 
-assert.equal(fs.readFileSync('/app/data.txt', 'utf8'), 'packed\n');
-const worker = new Worker('/app/worker.js');
+assert.equal(fs.readFileSync('/__thinpack__/data.txt', 'utf8'), 'packed\n');
+const worker = new Worker('/__thinpack__/worker.js');
 worker.once('error', (error) => {
   throw error;
 });
@@ -218,74 +218,86 @@ worker.once('exit', (code) => {
 ",
             ),
             (
-                "/app/worker.js",
+                "/__thinpack__/worker.js",
                 r"
 const fs = require('node:fs');
 const { parentPort } = require('node:worker_threads');
 
 parentPort.postMessage({
-  contents: fs.readFileSync('/app/data.txt', 'utf8'),
-  size: fs.statSync('/app/data.txt').size,
+  contents: fs.readFileSync('/__thinpack__/data.txt', 'utf8'),
+  size: fs.statSync('/__thinpack__/data.txt').size,
 });
 ",
             ),
-            ("/app/data.txt", "packed\n"),
+            ("/__thinpack__/data.txt", "packed\n"),
         ],
         capabilities: &["assert", "fs", "worker_threads"],
         error: None,
     },
-    // Paths under `/app` are classified lexically as payload paths even when
+    // Paths under `/__thinpack__` are classified lexically as payload paths even when
     // the requested entry is absent, so they never fall through to host files.
     PackedTest {
         name: "packed::fs-virtual-root-boundary",
         directory: "fs-virtual-root-boundary",
-        entry: "/app/main.mjs",
+        entry: "/__thinpack__/main.mjs",
         files: &[
             (
-                "/app/main.mjs",
+                "/__thinpack__/main.mjs",
                 r"
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const missingCode = (run, code) => assert.throws(run, { code });
 
-assert.equal(fs.existsSync('/app/data.txt'), true);
-assert.equal(fs.existsSync('/app/missing'), false);
-assert.equal(fs.existsSync('/app/missing/../data.txt'), false);
+assert.equal(fileURLToPath('file:///__thinpack__/data.txt'), '/__thinpack__/data.txt');
+assert.equal(pathToFileURL('/__thinpack__/data.txt').href, 'file:///__thinpack__/data.txt');
+assert.equal(fs.existsSync('/__thinpack__/data.txt'), true);
+assert.equal(fs.existsSync('/__thinpack__/missing'), false);
+assert.equal(fs.existsSync('/__thinpack__/missing/../data.txt'), false);
 
-missingCode(() => fs.readFileSync('/app/missing'), 'ENOENT');
-missingCode(() => fs.statSync('/app/missing'), 'ENOENT');
-missingCode(() => fs.lstatSync('/app/missing'), 'ENOENT');
-missingCode(() => fs.accessSync('/app/missing'), 'ENOENT');
-missingCode(() => fs.readdirSync('/app/missing'), 'ENOENT');
-missingCode(() => fs.readlinkSync('/app/missing'), 'ENOENT');
-missingCode(() => fs.realpathSync('/app/missing'), 'ENOENT');
-missingCode(() => fs.readFileSync('/app/missing/../data.txt'), 'ENOENT');
-assert.equal(fs.readFileSync('/app/sub/../data.txt', 'utf8'), 'payload\n');
-assert.equal(fs.readFileSync(path.join('/app/sub', '..', 'data.txt'), 'utf8'), 'payload\n');
-assert.equal(fs.readFileSync(`${'/app/sub'}/../data.txt`, 'utf8'), 'payload\n');
+// `/app` is a normal host path namespace, never shadowed by the packed VFS.
+assert.throws(
+  () => fs.writeFileSync('/app/__thinpack_nonexistent_dir__/probe.txt', 'host'),
+  (error) => error.code !== 'EROFS',
+);
+if (fs.existsSync('/app/data.txt')) {
+  assert.notEqual(fs.readFileSync('/app/data.txt', 'utf8'), 'payload\n');
+}
 
-missingCode(() => fs.writeFileSync('/app/new.txt', 'nope'), 'EROFS');
-missingCode(() => fs.writeFileSync('/app/data.txt', 'nope'), 'EROFS');
-missingCode(() => fs.openSync('/app/new.txt', 'w'), 'EROFS');
-missingCode(() => fs.openSync('/app/data.txt', 'r+'), 'EROFS');
-missingCode(() => fs.appendFileSync('/app/data.txt', 'nope'), 'EROFS');
-missingCode(() => fs.mkdirSync('/app/newdir'), 'EROFS');
-missingCode(() => fs.mkdirSync('/app/newdir', { recursive: true }), 'EROFS');
-missingCode(() => fs.mkdirSync('/app/data.txt'), 'EEXIST');
-missingCode(() => fs.rmdirSync('/app/newdir'), 'EROFS');
-missingCode(() => fs.rmSync('/app/missing', { force: true }), 'EROFS');
-missingCode(() => fs.unlinkSync('/app/missing'), 'EROFS');
-missingCode(() => fs.chmodSync('/app/data.txt', 0o600), 'EROFS');
-missingCode(() => fs.utimesSync('/app/data.txt', 1, 1), 'EROFS');
-missingCode(() => fs.symlinkSync('/tmp', '/app/link'), 'EROFS');
-missingCode(() => fs.mkdtempSync('/app/tmp-'), 'EROFS');
-missingCode(() => fs.statfsSync('/app/missing'), 'ENOENT');
-assert.equal(typeof fs.statfsSync('/app').bsize, 'number');
-missingCode(() => fs.watch('/app/data.txt'), 'ENOTSUP');
-assert.equal(fs.existsSync('/app/new.txt'), false);
+missingCode(() => fs.readFileSync('/__thinpack__/missing'), 'ENOENT');
+missingCode(() => fs.statSync('/__thinpack__/missing'), 'ENOENT');
+missingCode(() => fs.lstatSync('/__thinpack__/missing'), 'ENOENT');
+missingCode(() => fs.accessSync('/__thinpack__/missing'), 'ENOENT');
+missingCode(() => fs.readdirSync('/__thinpack__/missing'), 'ENOENT');
+missingCode(() => fs.readlinkSync('/__thinpack__/missing'), 'ENOENT');
+missingCode(() => fs.realpathSync('/__thinpack__/missing'), 'ENOENT');
+missingCode(() => fs.readFileSync('/__thinpack__/missing/../data.txt'), 'ENOENT');
+assert.equal(fs.readFileSync('/__thinpack__/sub/../data.txt', 'utf8'), 'payload\n');
+assert.equal(fs.readFileSync(path.join('/__thinpack__/sub', '..', 'data.txt'), 'utf8'), 'payload\n');
+assert.equal(fs.readFileSync(`${'/__thinpack__/sub'}/../data.txt`, 'utf8'), 'payload\n');
+
+missingCode(() => fs.writeFileSync('/__thinpack__/new.txt', 'nope'), 'EROFS');
+missingCode(() => fs.writeFileSync('/__thinpack__/data.txt', 'nope'), 'EROFS');
+missingCode(() => fs.openSync('/__thinpack__/new.txt', 'w'), 'EROFS');
+missingCode(() => fs.openSync('/__thinpack__/data.txt', 'r+'), 'EROFS');
+missingCode(() => fs.appendFileSync('/__thinpack__/data.txt', 'nope'), 'EROFS');
+missingCode(() => fs.mkdirSync('/__thinpack__/newdir'), 'EROFS');
+missingCode(() => fs.mkdirSync('/__thinpack__/newdir', { recursive: true }), 'EROFS');
+missingCode(() => fs.mkdirSync('/__thinpack__/data.txt'), 'EEXIST');
+missingCode(() => fs.rmdirSync('/__thinpack__/newdir'), 'EROFS');
+missingCode(() => fs.rmSync('/__thinpack__/missing', { force: true }), 'EROFS');
+missingCode(() => fs.unlinkSync('/__thinpack__/missing'), 'EROFS');
+missingCode(() => fs.chmodSync('/__thinpack__/data.txt', 0o600), 'EROFS');
+missingCode(() => fs.utimesSync('/__thinpack__/data.txt', 1, 1), 'EROFS');
+missingCode(() => fs.symlinkSync('/tmp', '/__thinpack__/link'), 'EROFS');
+missingCode(() => fs.mkdtempSync('/__thinpack__/tmp-'), 'EROFS');
+missingCode(() => fs.statfsSync('/__thinpack__/missing'), 'ENOENT');
+assert.equal(typeof fs.statfsSync('/__thinpack__').bsize, 'number');
+missingCode(() => fs.watch('/__thinpack__/data.txt'), 'ENOTSUP');
+assert.equal(fs.existsSync('/__thinpack__/new.txt'), false);
 
 const hostDir = fs.mkdtempSync(path.join(os.tmpdir(), 'thinpack-fs-boundary-'));
 try {
@@ -294,14 +306,14 @@ try {
   assert.equal(fs.readFileSync(hostFile, 'utf8'), 'host\n');
   assert.equal(fs.statSync(hostFile).size, 5);
   const copied = path.join(hostDir, 'copied.txt');
-  fs.copyFileSync('/app/data.txt', copied);
+  fs.copyFileSync('/__thinpack__/data.txt', copied);
   assert.equal(fs.readFileSync(copied, 'utf8'), 'payload\n');
-  missingCode(() => fs.copyFileSync('/app/missing', copied), 'ENOENT');
-  missingCode(() => fs.copyFileSync('/app/data.txt', '/app/copied.txt'), 'EROFS');
-  missingCode(() => fs.linkSync('/app/data.txt', path.join(hostDir, 'hard')), 'EROFS');
-  missingCode(() => fs.linkSync(hostFile, '/app/hard'), 'EROFS');
-  missingCode(() => fs.renameSync('/app/data.txt', copied), 'EROFS');
-  missingCode(() => fs.renameSync(hostFile, '/app/moved.txt'), 'EROFS');
+  missingCode(() => fs.copyFileSync('/__thinpack__/missing', copied), 'ENOENT');
+  missingCode(() => fs.copyFileSync('/__thinpack__/data.txt', '/__thinpack__/copied.txt'), 'EROFS');
+  missingCode(() => fs.linkSync('/__thinpack__/data.txt', path.join(hostDir, 'hard')), 'EROFS');
+  missingCode(() => fs.linkSync(hostFile, '/__thinpack__/hard'), 'EROFS');
+  missingCode(() => fs.renameSync('/__thinpack__/data.txt', copied), 'EROFS');
+  missingCode(() => fs.renameSync(hostFile, '/__thinpack__/moved.txt'), 'EROFS');
   const renamed = path.join(hostDir, 'renamed.txt');
   fs.renameSync(hostFile, renamed);
   assert.equal(fs.existsSync(hostFile), false);
@@ -309,12 +321,12 @@ try {
   fs.rmSync(path.join(hostDir, 'subdir'), { recursive: true });
   fs.unlinkSync(renamed);
 
-  await assert.rejects(fs.promises.readFile('/app/missing'), { code: 'ENOENT' });
-  await assert.rejects(fs.promises.stat('/app/missing'), { code: 'ENOENT' });
-  await assert.rejects(fs.promises.writeFile('/app/new.txt', 'nope'), { code: 'EROFS' });
-  await assert.rejects(fs.promises.open('/app/data.txt', 'r+'), { code: 'EROFS' });
-  await assert.rejects(fs.promises.mkdir('/app/newdir'), { code: 'EROFS' });
-  await assert.rejects(fs.promises.rm('/app/missing', { force: true }), { code: 'EROFS' });
+  await assert.rejects(fs.promises.readFile('/__thinpack__/missing'), { code: 'ENOENT' });
+  await assert.rejects(fs.promises.stat('/__thinpack__/missing'), { code: 'ENOENT' });
+  await assert.rejects(fs.promises.writeFile('/__thinpack__/new.txt', 'nope'), { code: 'EROFS' });
+  await assert.rejects(fs.promises.open('/__thinpack__/data.txt', 'r+'), { code: 'EROFS' });
+  await assert.rejects(fs.promises.mkdir('/__thinpack__/newdir'), { code: 'EROFS' });
+  await assert.rejects(fs.promises.rm('/__thinpack__/missing', { force: true }), { code: 'EROFS' });
   const hostAsync = path.join(hostDir, 'async.txt');
   await fs.promises.writeFile(hostAsync, 'async\n');
   assert.equal(await fs.promises.readFile(hostAsync, 'utf8'), 'async\n');
@@ -326,8 +338,8 @@ try {
 console.log('fs virtual root boundary ok');
 ",
             ),
-            ("/app/data.txt", "payload\n"),
-            ("/app/sub/keep.txt", "keep\n"),
+            ("/__thinpack__/data.txt", "payload\n"),
+            ("/__thinpack__/sub/keep.txt", "keep\n"),
         ],
         capabilities: &["assert", "fs", "os"],
         error: None,
@@ -335,24 +347,24 @@ console.log('fs virtual root boundary ok');
     PackedTest {
         name: "packed::fs-open-as-blob",
         directory: "fs-open-as-blob",
-        entry: "/app/main.js",
+        entry: "/__thinpack__/main.js",
         files: &[
             (
-                "/app/main.js",
+                "/__thinpack__/main.js",
                 r"const assert = require('node:assert/strict');
 const { Blob } = require('node:buffer');
 const fs = require('node:fs');
 (async () => {
-  const blob = fs.openAsBlobSync('/app/data.txt', { type: 'text/plain' });
+  const blob = fs.openAsBlobSync('/__thinpack__/data.txt', { type: 'text/plain' });
   assert.ok(blob instanceof Blob);
   assert.equal(blob.size, 8);
   assert.equal(blob.type, 'text/plain');
   assert.equal(await blob.text(), 'payload\n');
-  assert.equal(await fs.openAsBlob('/app/data.txt').then((value) => value.text()), 'payload\n');
-  assert.throws(() => fs.openAsBlobSync('/app/missing'), {
+  assert.equal(await fs.openAsBlob('/__thinpack__/data.txt').then((value) => value.text()), 'payload\n');
+  assert.throws(() => fs.openAsBlobSync('/__thinpack__/missing'), {
     code: 'ENOENT',
     syscall: 'stat',
-    path: '/app/missing',
+    path: '/__thinpack__/missing',
   });
   console.log('packed fs openAsBlob ok');
 })().catch((error) => {
@@ -361,7 +373,7 @@ const fs = require('node:fs');
 });
 ",
             ),
-            ("/app/data.txt", "payload\n"),
+            ("/__thinpack__/data.txt", "payload\n"),
         ],
         capabilities: &["assert", "buffer", "fs"],
         error: None,
@@ -369,9 +381,9 @@ const fs = require('node:fs');
     PackedTest {
         name: "packed::fs-watch-callback-unref",
         directory: "fs-watch-callback-unref",
-        entry: "/app/main.js",
+        entry: "/__thinpack__/main.js",
         files: &[(
-            "/app/main.js",
+            "/__thinpack__/main.js",
             r"
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -416,10 +428,10 @@ fs.writeFileSync(file, 'watched');
     PackedTest {
         name: "packed::worker-esm-eval",
         directory: "worker-esm-eval",
-        entry: "/app/main.js",
+        entry: "/__thinpack__/main.js",
         files: &[
             (
-                "/app/main.js",
+                "/__thinpack__/main.js",
                 r"
 const assert = require('node:assert/strict');
 const { Worker } = require('node:worker_threads');
@@ -428,7 +440,7 @@ const events = [];
 const worker = new Worker(
   `
     import { parentPort } from 'node:worker_threads';
-    import { helper } from '/app/helper.mjs';
+    import { helper } from '/__thinpack__/helper.mjs';
     parentPort.postMessage(helper);
   `,
   { eval: true, type: 'module' },
@@ -446,7 +458,7 @@ worker.on('exit', (code) => {
 ",
             ),
             (
-                "/app/helper.mjs",
+                "/__thinpack__/helper.mjs",
                 "export const helper = 'from-helper';
 ",
             ),
@@ -457,15 +469,15 @@ worker.on('exit', (code) => {
     PackedTest {
         name: "packed::worker-message-terminate-lifecycle",
         directory: "worker-message-terminate-lifecycle",
-        entry: "/app/main.js",
+        entry: "/__thinpack__/main.js",
         files: &[
             (
-                "/app/main.js",
+                "/__thinpack__/main.js",
                 r"
 const assert = require('node:assert/strict');
 const { Worker } = require('node:worker_threads');
 
-const worker = new Worker('/app/worker.js');
+const worker = new Worker('/__thinpack__/worker.js');
 worker.once('error', (error) => {
   console.error(error);
   process.exitCode = 1;
@@ -486,7 +498,7 @@ worker.postMessage({ text: 'roundtrip', sequence: 17 });
 ",
             ),
             (
-                "/app/worker.js",
+                "/__thinpack__/worker.js",
                 r"
 const { parentPort } = require('node:worker_threads');
 parentPort.on('message', (message) => parentPort.postMessage({ echo: message }));
@@ -499,10 +511,10 @@ parentPort.on('message', (message) => parentPort.postMessage({ echo: message }))
     PackedTest {
         name: "packed::worker-transferred-message-port",
         directory: "worker-transferred-message-port",
-        entry: "/app/main.mjs",
+        entry: "/__thinpack__/main.mjs",
         files: &[
             (
-                "/app/main.mjs",
+                "/__thinpack__/main.mjs",
                 r"
 import assert from 'node:assert/strict';
 import {
@@ -533,7 +545,7 @@ console.log('worker transferred message port ok');
 ",
             ),
             (
-                "/app/worker.mjs",
+                "/__thinpack__/worker.mjs",
                 r"
 import { parentPort } from 'node:worker_threads';
 
@@ -552,9 +564,9 @@ parentPort.on('message', ({ signal, port }) => {
     PackedTest {
         name: "packed::worker-eval-auto-esm",
         directory: "worker-eval-auto-esm",
-        entry: "/app/main.cjs",
+        entry: "/__thinpack__/main.cjs",
         files: &[(
-            "/app/main.cjs",
+            "/__thinpack__/main.cjs",
             r"
 const assert = require('node:assert/strict');
 const { Worker } = require('node:worker_threads');
@@ -590,6 +602,39 @@ const { Worker } = require('node:worker_threads');
 ",
         )],
         capabilities: &["assert", "worker_threads"],
+        error: None,
+    },
+    PackedTest {
+        name: VFS_APP_DIRECT_ARGV_TEST_NAME,
+        directory: "vfs-app-direct-argv",
+        entry: "/__thinpack__/main.cjs",
+        files: &[
+            (
+                "/__thinpack__/main.cjs",
+                "console.log('MAIN_ARGS', JSON.stringify(process.argv.slice(2)));\n",
+            ),
+            (
+                "/__thinpack__/sub.cjs",
+                "console.log('SUB_RAN', JSON.stringify(process.argv.slice(2)));\n",
+            ),
+        ],
+        capabilities: &[],
+        error: None,
+    },
+    PackedTest {
+        name: BYTECODE_CACHE_MANIFEST_TEST_NAME,
+        directory: "bytecode-cache-manifest-and-env",
+        entry: "/__thinpack__/main.cjs",
+        files: &[
+            (
+                "/__thinpack__/main.cjs",
+                "const helper = require('./helper.cjs');\n\
+                 if (helper.value !== 42) throw new Error('bad helper');\n\
+                 console.log('manifest cache test ok');\n",
+            ),
+            ("/__thinpack__/helper.cjs", "exports.value = 42;\n"),
+        ],
+        capabilities: &[],
         error: None,
     },
 ];

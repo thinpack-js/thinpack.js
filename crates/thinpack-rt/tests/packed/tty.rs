@@ -90,8 +90,8 @@ fn attempt(test: &TtyTest) -> Result<(), String> {
     let directory = TempDir::new(test.directory)
         .map_err(|error| format!("cannot create test directory: {error}"))?;
     let source = format!("{SETUP}{}", test.epilogue);
-    let files = [("/app/main.js", source.as_str())];
-    let binary = build_packed_payload("/app/main.js", &files, &[], directory.path())
+    let files = [("/__thinpack__/main.js", source.as_str())];
+    let binary = build_packed_payload("/__thinpack__/main.js", &files, &[], directory.path())
         .map_err(|error| format!("cannot build packed test executable: {error}"))?;
 
     let (master, slave, inspect) = open_terminal()?;

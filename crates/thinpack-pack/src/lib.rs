@@ -17,11 +17,9 @@ pub use chunked::{compress_brotli, compress_chunked, try_compress_brotli, try_co
 
 pub const MAGIC: u64 = u64::from_le_bytes(*b"THINPACK");
 
-pub const FORMAT_VERSION: u32 = 7;
-
-/// Payload format version 6 used un-prefixed solid Brotli streams and is still
-/// readable so existing artifacts remain usable.
-const LEGACY_FORMAT_VERSION: u32 = 6;
+/// Payload format version 8 moves the VFS root to `/__thinpack__` and adds a
+/// 1-byte manifest flags field (starting with `bytecode_cache`).
+pub const FORMAT_VERSION: u32 = 8;
 
 /// Maximum uncompressed payload blob length accepted by solid and unchunked
 /// writers and readers.
@@ -220,7 +218,7 @@ impl Backend {
 
 impl fmt::Display for Backend {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(self.name())
+        formatter.pad(self.name())
     }
 }
 
@@ -230,6 +228,11 @@ pub struct Template {
     pub backend: Backend,
     pub capabilities_hash: u64,
 }
+
+/// Manifest flag bit indicating that packed executables enable on-disk `.qbc`
+/// bytecode caching by default.
+const MANIFEST_FLAG_BYTECODE_CACHE: u8 = 1 << 0;
+const MANIFEST_KNOWN_FLAGS: u8 = MANIFEST_FLAG_BYTECODE_CACHE;
 
 #[derive(Clone, Debug)]
 pub struct Manifest {
@@ -241,6 +244,8 @@ pub struct Manifest {
     pub files: Vec<FileRecord>,
     pub formats: Vec<FormatRecord>,
     pub assets: Vec<AssetRecord>,
+    /// Whether packed executables enable on-disk `.qbc` bytecode caching by default.
+    pub bytecode_cache: bool,
 }
 
 /// Minimum encoded byte sizes used to cap upfront `Vec::with_capacity`
@@ -280,7 +285,8 @@ impl Manifest {
         for asset in &self.assets {
             total += 2 + asset.key.len() + 8 + 4;
         }
-        total
+        // Format version 8: 1-byte manifest flags field.
+        total + 1
     }
 
     /// # Errors
@@ -319,6 +325,12 @@ impl Manifest {
             bytes.extend_from_slice(&asset.offset.to_le_bytes());
             bytes.extend_from_slice(&asset.length.to_le_bytes());
         }
+        let flags = if self.bytecode_cache {
+            MANIFEST_FLAG_BYTECODE_CACHE
+        } else {
+            0
+        };
+        bytes.push(flags);
         Ok(bytes)
     }
 
@@ -386,6 +398,14 @@ impl Manifest {
             });
         }
 
+        let flags = reader.byte()?;
+        if flags & !MANIFEST_KNOWN_FLAGS != 0 {
+            return Err(Error::Invalid(format!(
+                "unknown manifest flags {flags:#04x}"
+            )));
+        }
+        let bytecode_cache = (flags & MANIFEST_FLAG_BYTECODE_CACHE) != 0;
+
         if reader.index != bytes.len() {
             return Err(Error::Invalid("trailing manifest bytes".to_owned()));
         }
@@ -397,6 +417,7 @@ impl Manifest {
             files,
             formats,
             assets,
+            bytecode_cache,
         })
     }
 }
@@ -957,7 +978,7 @@ fn read_trailer_payload_location(
     file.seek(SeekFrom::Start(trailer_start))
         .and_then(|_| file.read_exact(&mut trailer))
         .map_err(|error| io_error(&error))?;
-    let Some(payload_len) = trailer_payload_len(&trailer) else {
+    let Some(payload_len) = parse_trailer(&trailer)? else {
         return Ok(None);
     };
     let start = trailer_start
@@ -1040,16 +1061,28 @@ fn split_payload(payload: &[u8]) -> Result<(PayloadCompression, &[u8], &[u8]), E
     Ok((compression, manifest_bytes, blob_bytes))
 }
 
+fn parse_trailer(trailer: &[u8]) -> Result<Option<u64>, Error> {
+    if trailer.len() != TRAILER_LEN {
+        return Ok(None);
+    }
+    let length = u64::from_le_bytes(trailer[0..8].try_into().expect("8 bytes"));
+    let magic = u64::from_le_bytes(trailer[8..16].try_into().expect("8 bytes"));
+    if magic != MAGIC {
+        return Ok(None);
+    }
+    let version = u32::from_le_bytes(trailer[16..20].try_into().expect("4 bytes"));
+    if version != FORMAT_VERSION {
+        return Err(Error::Invalid(format!(
+            "unsupported payload format version {version} (expected {FORMAT_VERSION}); \
+             re-pack the application with the matching thinpack version"
+        )));
+    }
+    Ok(Some(length))
+}
+
 #[must_use]
 pub fn trailer_payload_len(trailer: &[u8]) -> Option<u64> {
-    if trailer.len() != TRAILER_LEN {
-        return None;
-    }
-    let length = u64::from_le_bytes(trailer[0..8].try_into().ok()?);
-    let magic = u64::from_le_bytes(trailer[8..16].try_into().ok()?);
-    let version = u32::from_le_bytes(trailer[16..20].try_into().ok()?);
-    (magic == MAGIC && (LEGACY_FORMAT_VERSION..=FORMAT_VERSION).contains(&version))
-        .then_some(length)
+    parse_trailer(trailer).ok().flatten()
 }
 
 #[derive(Debug)]
@@ -1140,7 +1173,7 @@ mod tests {
     #[cfg(feature = "encode")]
     fn manifest() -> Manifest {
         Manifest {
-            entry: "/app/main.js".to_owned(),
+            entry: "/__thinpack__/main.js".to_owned(),
             capabilities: vec!["console".to_owned(), "process".to_owned()],
             conditions: Vec::new(),
             template: Template {
@@ -1151,12 +1184,12 @@ mod tests {
             formats: Vec::new(),
             files: vec![
                 FileRecord {
-                    path: "/app/main.js".to_owned(),
+                    path: "/__thinpack__/main.js".to_owned(),
                     offset: 0,
                     length: 4,
                 },
                 FileRecord {
-                    path: "/app/package.json".to_owned(),
+                    path: "/__thinpack__/package.json".to_owned(),
                     offset: 4,
                     length: 2,
                 },
@@ -1166,6 +1199,7 @@ mod tests {
                 offset: 6,
                 length: 5,
             }],
+            bytecode_cache: true,
         }
     }
 
@@ -1175,12 +1209,38 @@ mod tests {
         let manifest = manifest();
         let payload = assemble(&manifest, b"main{}hello", Compression::None).unwrap();
         let pack = Pack::read(&payload).unwrap();
-        assert_eq!(pack.manifest.entry, "/app/main.js");
+        assert_eq!(pack.manifest.entry, "/__thinpack__/main.js");
+        assert!(pack.manifest.bytecode_cache);
         let files = &pack.manifest.files;
         assert_eq!(pack.slice_of(&files[0]), Some(Cow::Borrowed(&b"main"[..])));
         assert_eq!(pack.slice_of(&files[1]), Some(Cow::Borrowed(&b"{}"[..])));
         assert_eq!(pack.asset("greeting"), Some(Cow::Borrowed(&b"hello"[..])));
         assert_eq!(pack.asset_keys().collect::<Vec<_>>(), vec!["greeting"]);
+
+        let mut no_cache = manifest;
+        no_cache.bytecode_cache = false;
+        let payload = assemble(&no_cache, b"main{}hello", Compression::None).unwrap();
+        let pack = Pack::read(&payload).unwrap();
+        assert!(!pack.manifest.bytecode_cache);
+    }
+
+    #[cfg(feature = "encode")]
+    #[test]
+    fn manifest_rejects_unknown_flags() {
+        let mut bytes = manifest().encode().expect("manifest fits the format");
+        *bytes.last_mut().expect("flags byte") = 0x80;
+        let error = Manifest::decode(&bytes)
+            .expect_err("unknown manifest flags must be rejected")
+            .to_string();
+        assert!(error.contains("unknown manifest flags"), "{error}");
+    }
+
+    #[test]
+    fn backend_display_honors_width_and_alignment() {
+        assert_eq!(format!("{}", Backend::QuickJs), "quickjs");
+        assert_eq!(format!("{:<8}", Backend::QuickJs), "quickjs ");
+        assert_eq!(format!("{:>8}", Backend::QuickJs), " quickjs");
+        assert_eq!(format!("{:.5}", Backend::QuickJs), "quick");
     }
 
     #[cfg(feature = "encode")]
@@ -1295,9 +1355,20 @@ mod tests {
         assert!(trailer_payload_len(b"short").is_none());
         assert!(trailer_payload_len(&[0u8; TRAILER_LEN]).is_none());
 
-        let mut legacy = trailer.to_vec();
-        legacy[16..20].copy_from_slice(&LEGACY_FORMAT_VERSION.to_le_bytes());
-        assert_eq!(trailer_payload_len(&legacy), Some(payload.len() as u64));
+        for mismatched_version in [6u32, 7u32, FORMAT_VERSION + 1] {
+            let mut mismatched = trailer.to_vec();
+            mismatched[16..20].copy_from_slice(&mismatched_version.to_le_bytes());
+            assert!(trailer_payload_len(&mismatched).is_none());
+            let error = parse_trailer(&mismatched)
+                .expect_err("mismatched format version must return an error")
+                .to_string();
+            assert!(
+                error.contains(&format!(
+                    "unsupported payload format version {mismatched_version} (expected {FORMAT_VERSION})"
+                )),
+                "{error}"
+            );
+        }
     }
 
     #[cfg(feature = "encode")]

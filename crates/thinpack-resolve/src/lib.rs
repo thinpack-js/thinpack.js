@@ -13,6 +13,28 @@ use rustc_hash::FxHashMap;
 
 pub use package::{is_optional_dependency, package_name};
 
+/// The virtual root a packed payload is mounted at at run time.
+///
+/// Uses a collision-resistant namespace rather than `/app` so packed binaries
+/// running inside container working directories (such as `WORKDIR /app`) do not
+/// shadow host files.
+pub const VIRTUAL_ROOT: &str = "/__thinpack__";
+
+/// The single path segment naming [`VIRTUAL_ROOT`] without its leading `/`.
+pub const VIRTUAL_ROOT_SEGMENT: &str = "__thinpack__";
+
+const _: () = {
+    let root = VIRTUAL_ROOT.as_bytes();
+    let seg = VIRTUAL_ROOT_SEGMENT.as_bytes();
+    assert!(root.len() == seg.len() + 1);
+    assert!(root[0] == b'/');
+    let mut i = 0;
+    while i < seg.len() {
+        assert!(root[i + 1] == seg[i]);
+        i += 1;
+    }
+};
+
 /// Classification of a file-system path returned by a single metadata probe.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EntryKind {

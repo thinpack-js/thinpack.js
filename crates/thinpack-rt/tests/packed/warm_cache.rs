@@ -10,7 +10,7 @@ use super::{TempDir, build_packed_payload, run_command};
 
 pub(super) const NAME: &str = "packed::warm-cache-argv";
 
-const ENTRY: &str = "/app/main.mjs";
+const ENTRY: &str = "/__thinpack__/main.mjs";
 const FILES: &[(&str, &str)] = &[
     (
         ENTRY,
@@ -23,7 +23,10 @@ fs.writeFileSync('ran-marker', JSON.stringify(process.argv.slice(2)));
 console.log('APP RAN', JSON.stringify(process.argv.slice(2)));
 ",
     ),
-    ("/app/lib.cjs", "globalThis.__warmCacheLib = true;\n"),
+    (
+        "/__thinpack__/lib.cjs",
+        "globalThis.__warmCacheLib = true;\n",
+    ),
 ];
 
 pub(super) fn print_list(cli: &Cli) {

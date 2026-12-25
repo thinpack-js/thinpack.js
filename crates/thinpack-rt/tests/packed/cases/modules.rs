@@ -2,51 +2,99 @@ use super::super::PackedTest;
 
 const LARGE_ESM_FILES: &[(&str, &str)] = &[
     (
-        "/app/main.mjs",
+        "/__thinpack__/main.mjs",
         "import { total } from './esm/registry.mjs';\nif (total !== 120) throw new Error(`unexpected total: ${total}`);\n",
     ),
     (
-        "/app/main-error.mjs",
+        "/__thinpack__/main-error.mjs",
         "import { total } from './esm/registry.mjs';\nimport './esm/missing-export.mjs';\nif (total !== 120) throw new Error(`unexpected total: ${total}`);\n",
     ),
     (
-        "/app/esm/registry.mjs",
+        "/__thinpack__/esm/registry.mjs",
         "import { groupA } from './groups/a.mjs';\nimport { groupB } from './groups/b.mjs';\nimport { groupC } from './groups/c.mjs';\nimport { groupD } from './groups/d.mjs';\nexport const total = groupA + groupB + groupC + groupD;\n",
     ),
     (
-        "/app/esm/groups/a.mjs",
+        "/__thinpack__/esm/groups/a.mjs",
         "import { part00 } from '../parts/part-00.mjs';\nimport { part01 } from '../parts/part-01.mjs';\nimport { part02 } from '../parts/part-02.mjs';\nimport { part03 } from '../parts/part-03.mjs';\nexport const groupA = part00 + part01 + part02 + part03;\n",
     ),
     (
-        "/app/esm/groups/b.mjs",
+        "/__thinpack__/esm/groups/b.mjs",
         "import { part04 } from '../parts/part-04.mjs';\nimport { part05 } from '../parts/part-05.mjs';\nimport { part06 } from '../parts/part-06.mjs';\nimport { part07 } from '../parts/part-07.mjs';\nexport const groupB = part04 + part05 + part06 + part07;\n",
     ),
     (
-        "/app/esm/groups/c.mjs",
+        "/__thinpack__/esm/groups/c.mjs",
         "import { part08 } from '../parts/part-08.mjs';\nimport { part09 } from '../parts/part-09.mjs';\nimport { part10 } from '../parts/part-10.mjs';\nimport { part11 } from '../parts/part-11.mjs';\nexport const groupC = part08 + part09 + part10 + part11;\n",
     ),
     (
-        "/app/esm/groups/d.mjs",
+        "/__thinpack__/esm/groups/d.mjs",
         "import { part12 } from '../parts/part-12.mjs';\nimport { part13 } from '../parts/part-13.mjs';\nimport { part14 } from '../parts/part-14.mjs';\nimport { part15 } from '../parts/part-15.mjs';\nexport const groupD = part12 + part13 + part14 + part15;\n",
     ),
-    ("/app/esm/parts/part-00.mjs", "export const part00 = 0;\n"),
-    ("/app/esm/parts/part-01.mjs", "export const part01 = 1;\n"),
-    ("/app/esm/parts/part-02.mjs", "export const part02 = 2;\n"),
-    ("/app/esm/parts/part-03.mjs", "export const part03 = 3;\n"),
-    ("/app/esm/parts/part-04.mjs", "export const part04 = 4;\n"),
-    ("/app/esm/parts/part-05.mjs", "export const part05 = 5;\n"),
-    ("/app/esm/parts/part-06.mjs", "export const part06 = 6;\n"),
-    ("/app/esm/parts/part-07.mjs", "export const part07 = 7;\n"),
-    ("/app/esm/parts/part-08.mjs", "export const part08 = 8;\n"),
-    ("/app/esm/parts/part-09.mjs", "export const part09 = 9;\n"),
-    ("/app/esm/parts/part-10.mjs", "export const part10 = 10;\n"),
-    ("/app/esm/parts/part-11.mjs", "export const part11 = 11;\n"),
-    ("/app/esm/parts/part-12.mjs", "export const part12 = 12;\n"),
-    ("/app/esm/parts/part-13.mjs", "export const part13 = 13;\n"),
-    ("/app/esm/parts/part-14.mjs", "export const part14 = 14;\n"),
-    ("/app/esm/parts/part-15.mjs", "export const part15 = 15;\n"),
     (
-        "/app/esm/missing-export.mjs",
+        "/__thinpack__/esm/parts/part-00.mjs",
+        "export const part00 = 0;\n",
+    ),
+    (
+        "/__thinpack__/esm/parts/part-01.mjs",
+        "export const part01 = 1;\n",
+    ),
+    (
+        "/__thinpack__/esm/parts/part-02.mjs",
+        "export const part02 = 2;\n",
+    ),
+    (
+        "/__thinpack__/esm/parts/part-03.mjs",
+        "export const part03 = 3;\n",
+    ),
+    (
+        "/__thinpack__/esm/parts/part-04.mjs",
+        "export const part04 = 4;\n",
+    ),
+    (
+        "/__thinpack__/esm/parts/part-05.mjs",
+        "export const part05 = 5;\n",
+    ),
+    (
+        "/__thinpack__/esm/parts/part-06.mjs",
+        "export const part06 = 6;\n",
+    ),
+    (
+        "/__thinpack__/esm/parts/part-07.mjs",
+        "export const part07 = 7;\n",
+    ),
+    (
+        "/__thinpack__/esm/parts/part-08.mjs",
+        "export const part08 = 8;\n",
+    ),
+    (
+        "/__thinpack__/esm/parts/part-09.mjs",
+        "export const part09 = 9;\n",
+    ),
+    (
+        "/__thinpack__/esm/parts/part-10.mjs",
+        "export const part10 = 10;\n",
+    ),
+    (
+        "/__thinpack__/esm/parts/part-11.mjs",
+        "export const part11 = 11;\n",
+    ),
+    (
+        "/__thinpack__/esm/parts/part-12.mjs",
+        "export const part12 = 12;\n",
+    ),
+    (
+        "/__thinpack__/esm/parts/part-13.mjs",
+        "export const part13 = 13;\n",
+    ),
+    (
+        "/__thinpack__/esm/parts/part-14.mjs",
+        "export const part14 = 14;\n",
+    ),
+    (
+        "/__thinpack__/esm/parts/part-15.mjs",
+        "export const part15 = 15;\n",
+    ),
+    (
+        "/__thinpack__/esm/missing-export.mjs",
         "// The error variant reaches the full graph before this deliberate link error.\nimport { missingPart } from './parts/part-15.mjs';\nexport const value = missingPart;\n",
     ),
 ];
@@ -55,9 +103,9 @@ pub(super) const TESTS: &[PackedTest] = &[
     PackedTest {
         name: "packed::module-paths",
         directory: "module-paths",
-        entry: "/app/main.js",
+        entry: "/__thinpack__/main.js",
         files: &[(
-            "/app/main.js",
+            "/__thinpack__/main.js",
             r"
 const assert = require('node:assert/strict');
 
@@ -68,13 +116,13 @@ assert.deepEqual(
     dirname: __dirname,
     filename: module.filename,
     relative: require.resolve('./main.js'),
-    absolute: require.resolve('/app/main.js'),
+    absolute: require.resolve('/__thinpack__/main.js'),
   },
   {
-    dirname: '/app',
-    filename: '/app/main.js',
-    relative: '/app/main.js',
-    absolute: '/app/main.js',
+    dirname: '/__thinpack__',
+    filename: '/__thinpack__/main.js',
+    relative: '/__thinpack__/main.js',
+    absolute: '/__thinpack__/main.js',
   },
 );
 
@@ -89,10 +137,10 @@ assert.notEqual(require.resolve.paths('node:missing'), null);
 
 // Relative requests look in their own directory; bare and absolute requests
 // walk node_modules to the root and then the global paths.
-assert.deepEqual(require.resolve.paths('./main.js'), ['/app']);
-assert.deepEqual(require.resolve.paths('../app/main.js'), ['/app']);
+assert.deepEqual(require.resolve.paths('./main.js'), ['/__thinpack__']);
+assert.deepEqual(require.resolve.paths('../__thinpack__/main.js'), ['/__thinpack__']);
 const lookup = require.resolve.paths('lodash');
-assert.deepEqual(lookup.slice(0, 2), ['/app/node_modules', '/node_modules']);
+assert.deepEqual(lookup.slice(0, 2), ['/__thinpack__/node_modules', '/node_modules']);
 assert.ok(lookup.length > 2);
 
 assert.throws(() => require.resolve.paths(), { code: 'ERR_INVALID_ARG_TYPE' });
@@ -105,9 +153,9 @@ assert.throws(() => require.resolve.paths(null), { code: 'ERR_INVALID_ARG_TYPE' 
     PackedTest {
         name: "packed::module-global-paths",
         directory: "module-global-paths",
-        entry: "/app/main.js",
+        entry: "/__thinpack__/main.js",
         files: &[(
-            "/app/main.js",
+            "/__thinpack__/main.js",
             r"
 const assert = require('node:assert/strict');
 const Module = require('node:module');
@@ -135,12 +183,12 @@ Module._initPaths();
 assert.deepEqual(Module.globalPaths, original);
 
 // createRequire scopes the lookup to the file it names.
-const custom = Module.createRequire('/app/sub/main.js');
-assert.deepEqual(custom.resolve.paths('./x'), ['/app/sub']);
-assert.deepEqual(custom.resolve.paths('../x'), ['/app/sub']);
+const custom = Module.createRequire('/__thinpack__/sub/main.js');
+assert.deepEqual(custom.resolve.paths('./x'), ['/__thinpack__/sub']);
+assert.deepEqual(custom.resolve.paths('../x'), ['/__thinpack__/sub']);
 assert.deepEqual(
   custom.resolve.paths('lodash').slice(0, 3),
-  ['/app/sub/node_modules', '/app/node_modules', '/node_modules'],
+  ['/__thinpack__/sub/node_modules', '/__thinpack__/node_modules', '/node_modules'],
 );
 assert.deepEqual(
   custom.resolve.paths('lodash').slice(-original.length),
@@ -158,15 +206,15 @@ console.log('module global paths ok');
     PackedTest {
         name: "packed::esm-js-in-module-package",
         directory: "esm-js-in-module-package",
-        entry: "/app/main.js",
+        entry: "/__thinpack__/main.js",
         files: &[
-            ("/app/package.json", r#"{"type": "module"}"#),
+            ("/__thinpack__/package.json", r#"{"type": "module"}"#),
             (
-                "/app/main.js",
+                "/__thinpack__/main.js",
                 "import { value } from './value.js';\n\
                  if (value !== 42) throw new Error(`unexpected value: ${value}`);\n",
             ),
-            ("/app/value.js", "export const value = 42;\n"),
+            ("/__thinpack__/value.js", "export const value = 42;\n"),
         ],
         capabilities: &[],
         error: None,
@@ -176,11 +224,11 @@ console.log('module global paths ok');
     PackedTest {
         name: "packed::typescript-module-formats",
         directory: "typescript-module-formats",
-        entry: "/app/main.ts",
+        entry: "/__thinpack__/main.ts",
         files: &[
-            ("/app/package.json", r#"{"type": "module"}"#),
+            ("/__thinpack__/package.json", r#"{"type": "module"}"#),
             (
-                "/app/main.ts",
+                "/__thinpack__/main.ts",
                 r"
 import { value } from './lib.mts';
 import legacy from './legacy.cts';
@@ -190,8 +238,11 @@ if (value !== 41 || legacy !== 1) {
 console.log('startup complete');
 ",
             ),
-            ("/app/lib.mts", "export const value         = 41;\n"),
-            ("/app/legacy.cts", "module.exports = 1;\n"),
+            (
+                "/__thinpack__/lib.mts",
+                "export const value         = 41;\n",
+            ),
+            ("/__thinpack__/legacy.cts", "module.exports = 1;\n"),
         ],
         capabilities: &[],
         error: None,
@@ -203,9 +254,9 @@ console.log('startup complete');
     PackedTest {
         name: "packed::host-typescript-diagnostic",
         directory: "host-typescript-diagnostic",
-        entry: "/app/main.mjs",
+        entry: "/__thinpack__/main.mjs",
         files: &[(
-            "/app/main.mjs",
+            "/__thinpack__/main.mjs",
             r"
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -240,28 +291,31 @@ console.log('startup complete');
     PackedTest {
         name: "packed::directory-main-outside-directory",
         directory: "directory-main-outside-directory",
-        entry: "/app/main.js",
+        entry: "/__thinpack__/main.js",
         files: &[
             (
-                "/app/main.js",
+                "/__thinpack__/main.js",
                 "const value = require('./lib');\n\
                  if (value !== 1) throw new Error(`unexpected value: ${value}`);\n",
             ),
-            ("/app/lib/package.json", r#"{"main": "../shared/entry.js"}"#),
-            ("/app/shared/entry.js", "module.exports = 1;\n"),
+            (
+                "/__thinpack__/lib/package.json",
+                r#"{"main": "../shared/entry.js"}"#,
+            ),
+            ("/__thinpack__/shared/entry.js", "module.exports = 1;\n"),
         ],
         capabilities: &[],
         error: None,
     },
-    // A packed app owns `/app`, but a path outside it is a real path on the
+    // A packed app owns `/__thinpack__`, but a path outside it is a real path on the
     // machine, as the `fs` module has always treated it: a tool that loads a
     // file the user already has (ESLint's project flat config) gets it.
     PackedTest {
         name: "packed::host-module-paths",
         directory: "host-module-paths",
-        entry: "/app/main.js",
+        entry: "/__thinpack__/main.js",
         files: &[(
-            "/app/main.js",
+            "/__thinpack__/main.js",
             r#"
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -289,7 +343,7 @@ fs.writeFileSync(
 const cjs = require(cjsConfig);
 assert.equal(cjs[0].rules['no-undef'], 'error');
 
-// A relative specifier in the payload still resolves inside `/app`, even when
+// A relative specifier in the payload still resolves inside `/__thinpack__`, even when
 // the working directory has a file with that name.
 fs.writeFileSync(path.join(directory, 'shadowed.cjs'), 'module.exports = 1;\n');
 assert.throws(() => require('./shadowed.cjs'), /Cannot find module '\.\/shadowed\.cjs'/);
@@ -317,9 +371,9 @@ import(`${pathToFileURL(esmConfig).href}?mtime=1`)
     PackedTest {
         name: "packed::commonjs-esm-diagnostic",
         directory: "commonjs-esm-diagnostic",
-        entry: "/app/main.js",
+        entry: "/__thinpack__/main.js",
         files: &[(
-            "/app/main.js",
+            "/__thinpack__/main.js",
             r"
 import { readFileSync } from 'node:fs';
 console.log(readFileSync);
@@ -327,31 +381,31 @@ console.log(readFileSync);
         )],
         capabilities: &[],
         error: Some(&[
-            "/app/main.js is loaded as CommonJS; if it is an ES module, rename it to .mjs \
+            "/__thinpack__/main.js is loaded as CommonJS; if it is an ES module, rename it to .mjs \
              or add \"type\": \"module\" to the nearest package.json.",
         ]),
     },
     PackedTest {
         name: "packed::commonjs-callsite-paths",
         directory: "commonjs-callsite-paths",
-        entry: "/app/main.js",
+        entry: "/__thinpack__/main.js",
         files: &[
             (
-                "/app/main.js",
+                "/__thinpack__/main.js",
                 r"
 const assert = require('node:assert/strict');
 const path = require('node:path');
 const { captureCallerFrame, getCallerFile } = require('./lib/caller.js');
 
 const frame = captureCallerFrame();
-assert.equal(frame.getFileName(), '/app/lib/caller.js');
+assert.equal(frame.getFileName(), '/__thinpack__/lib/caller.js');
 assert.equal(String(frame).includes('file:///'), false);
 
 const callerFile = getCallerFile();
-assert.equal(callerFile, '/app/main.js');
+assert.equal(callerFile, '/__thinpack__/main.js');
 
 // yargs.commandDir/get-caller-file derives the command directory from the
-// caller frame and resolves it. A file:// URL becomes a relative `file:/app`
+// caller frame and resolves it. A file:// URL becomes a relative `file:/__thinpack__`
 // path under cwd instead of the payload directory.
 const commandDir = path.resolve(path.dirname(callerFile), 'cmds');
 assert.equal(commandDir.startsWith('file:'), false);
@@ -359,11 +413,11 @@ assert.equal(require(path.join(commandDir, 'hello.js')).command, 'hello');
 
 (async () => {
   const esm = await import('./esm.mjs');
-  assert.equal(esm.esmFileName, 'file:///app/esm.mjs');
+  assert.equal(esm.esmFileName, 'file:///__thinpack__/esm.mjs');
   assert.equal(esm.default, 'esm-default');
   let esmError;
   try { esm.fail(); } catch (error) { esmError = error; }
-  assert.match(esmError.stack, /file:\/\/\/app\/esm\.mjs:\d+/);
+  assert.match(esmError.stack, /file:\/\/\/__thinpack__\/esm\.mjs:\d+/);
 
   // A Function-constructed dynamic import resolves relative to the CommonJS
   // module that created it, preserving Node's eval behavior for path frames.
@@ -377,7 +431,7 @@ assert.equal(require(path.join(commandDir, 'hello.js')).command, 'hello');
 ",
             ),
             (
-                "/app/lib/caller.js",
+                "/__thinpack__/lib/caller.js",
                 r"
 const getStack = () => {
   const previous = Error.prepareStackTrace;
@@ -405,9 +459,12 @@ exports.getCallerFile = () => {
 };
 ",
             ),
-            ("/app/cmds/hello.js", "exports.command = 'hello';\n"),
             (
-                "/app/esm.mjs",
+                "/__thinpack__/cmds/hello.js",
+                "exports.command = 'hello';\n",
+            ),
+            (
+                "/__thinpack__/esm.mjs",
                 r"
 const capture = () => {
   const previous = Error.prepareStackTrace;
@@ -433,10 +490,10 @@ export default 'esm-default';
     PackedTest {
         name: "packed::callsite-capture-stack",
         directory: "callsite-capture-stack",
-        entry: "/app/main.js",
+        entry: "/__thinpack__/main.js",
         files: &[
             (
-                "/app/main.js",
+                "/__thinpack__/main.js",
                 r"
 const assert = require('node:assert/strict');
 const {
@@ -450,25 +507,25 @@ const {
 // assumes the top frame is the current script rather than a null native frame
 // from the runtime's captureStackTrace wrapper.
 const frames = captureCallSites();
-assert.equal(frames[0].getFileName(), '/app/lib/bindings.js');
+assert.equal(frames[0].getFileName(), '/__thinpack__/lib/bindings.js');
 assert.equal(frames[0].getFunctionName(), 'captureCallSites');
 assert.equal(frames[0].isNative(), false);
 assert.equal(frames.some((frame) => frame.getFileName() === 'eval_script'), false);
-assert.equal(getCallerFile(), '/app/main.js');
+assert.equal(getCallerFile(), '/__thinpack__/main.js');
 
 const skipped = captureSkippingInner();
-assert.equal(skipped[0].getFileName(), '/app/lib/bindings.js');
+assert.equal(skipped[0].getFileName(), '/__thinpack__/lib/bindings.js');
 assert.equal(skipped[0].getFunctionName(), 'captureSkippingInner');
 
 const stringStack = captureStringStack();
 assert.equal(stringStack.startsWith('Error\n'), true);
 assert.equal(stringStack.includes('eval_script'), false);
-assert.equal(stringStack.includes('/app/lib/bindings.js'), true);
+assert.equal(stringStack.includes('/__thinpack__/lib/bindings.js'), true);
 console.log('callsite capture stack ok');
 ",
             ),
             (
-                "/app/lib/bindings.js",
+                "/__thinpack__/lib/bindings.js",
                 r"
 function captureCallSites() {
   const dummy = {};
@@ -545,7 +602,7 @@ exports.captureStringStack = captureStringStack;
     PackedTest {
         name: "packed::esm-large-bundle",
         directory: "esm-large-bundle",
-        entry: "/app/main.mjs",
+        entry: "/__thinpack__/main.mjs",
         files: LARGE_ESM_FILES,
         capabilities: &[],
         error: None,
@@ -553,40 +610,40 @@ exports.captureStringStack = captureStringStack;
     PackedTest {
         name: "packed::esm-large-link-error",
         directory: "esm-large-link-error",
-        entry: "/app/main-error.mjs",
+        entry: "/__thinpack__/main-error.mjs",
         files: LARGE_ESM_FILES,
         capabilities: &[],
         error: Some(&[
             "SyntaxError: The requested module './parts/part-15.mjs' does not provide an export named 'missingPart'",
-            "file:///app/esm/missing-export.mjs:2",
+            "file:///__thinpack__/esm/missing-export.mjs:2",
         ]),
     },
     PackedTest {
         name: "packed::esm-resolution-error",
         directory: "esm-resolution-error",
-        entry: "/app/main.mjs",
+        entry: "/__thinpack__/main.mjs",
         files: &[
-            ("/app/main.mjs", "import './importer.mjs';"),
-            ("/app/importer.mjs", "import './missing.mjs';"),
+            ("/__thinpack__/main.mjs", "import './importer.mjs';"),
+            ("/__thinpack__/importer.mjs", "import './missing.mjs';"),
         ],
         capabilities: &[],
         error: Some(&[
-            "Error [ERR_MODULE_NOT_FOUND]: Cannot find module '/app/missing.mjs' imported from /app/importer.mjs",
+            "Error [ERR_MODULE_NOT_FOUND]: Cannot find module '/__thinpack__/missing.mjs' imported from /__thinpack__/importer.mjs",
         ]),
     },
     PackedTest {
         name: "packed::esm-invalid-specifier-nul",
         directory: "esm-invalid-specifier-nul",
-        entry: "/app/main.mjs",
+        entry: "/__thinpack__/main.mjs",
         files: &[
             (
-                "/app/main.mjs",
+                "/__thinpack__/main.mjs",
                 r"
 import assert from 'node:assert/strict';
 
 for (const [specifier, location] of [
-  ['./raw.mjs', 'file:///app/raw.mjs:2'],
-  ['./escaped.mjs', 'file:///app/escaped.mjs:2'],
+  ['./raw.mjs', 'file:///__thinpack__/raw.mjs:2'],
+  ['./escaped.mjs', 'file:///__thinpack__/escaped.mjs:2'],
 ]) {
   await assert.rejects(import(specifier), (error) => {
     assert.ok(error instanceof SyntaxError);
@@ -598,11 +655,11 @@ for (const [specifier, location] of [
 ",
             ),
             (
-                "/app/raw.mjs",
+                "/__thinpack__/raw.mjs",
                 "// Keep the invalid import on line two.\nimport './dependency.mjs\0';",
             ),
             (
-                "/app/escaped.mjs",
+                "/__thinpack__/escaped.mjs",
                 r"// Keep the invalid import on line two.
 import './dependency.mjs\u0000';",
             ),
@@ -613,14 +670,14 @@ import './dependency.mjs\u0000';",
     PackedTest {
         name: "packed::esm-valid-undefined-package",
         directory: "esm-valid-undefined-package",
-        entry: "/app/main.mjs",
+        entry: "/__thinpack__/main.mjs",
         files: &[
             (
-                "/app/main.mjs",
+                "/__thinpack__/main.mjs",
                 "import value from 'undefined';\nif (value !== 'resolved package') throw new Error('wrong package value');\n",
             ),
             (
-                "/app/node_modules/undefined/index.js",
+                "/__thinpack__/node_modules/undefined/index.js",
                 "module.exports = 'resolved package';",
             ),
         ],
@@ -630,17 +687,17 @@ import './dependency.mjs\u0000';",
     PackedTest {
         name: "packed::esm-dynamic-resolution-error",
         directory: "esm-dynamic-resolution-error",
-        entry: "/app/main.mjs",
+        entry: "/__thinpack__/main.mjs",
         files: &[(
-            "/app/main.mjs",
+            "/__thinpack__/main.mjs",
             r#"
 import assert from 'node:assert/strict';
 
 await assert.rejects(import('./missing.mjs'), {
   name: 'Error',
   code: 'ERR_MODULE_NOT_FOUND',
-  message: "Cannot find module '/app/missing.mjs' imported from /app/main.mjs",
-  url: 'file:///app/missing.mjs',
+  message: "Cannot find module '/__thinpack__/missing.mjs' imported from /__thinpack__/main.mjs",
+  url: 'file:///__thinpack__/missing.mjs',
 });
 await assert.rejects(import('node:thinpack-missing'), {
   name: 'Error',
@@ -655,10 +712,10 @@ await assert.rejects(import('node:thinpack-missing'), {
     PackedTest {
         name: "packed::esm-dynamic-link-error",
         directory: "esm-dynamic-link-error",
-        entry: "/app/main.mjs",
+        entry: "/__thinpack__/main.mjs",
         files: &[
             (
-                "/app/main.mjs",
+                "/__thinpack__/main.mjs",
                 r#"
 import assert from 'node:assert/strict';
 
@@ -668,20 +725,20 @@ for (let i = 0; i < 2; i++) {
     assert.equal(error.message,
       "The requested module './dependency.mjs' does not provide an export named 'missing'");
     assert.equal(error.code, undefined);
-    assert.match(error.stack, /file:\/\/\/app\/importer\.mjs:1/);
+    assert.match(error.stack, /file:\/\/\/__thinpack__\/importer\.mjs:1/);
     return true;
   });
 }
 assert.equal(globalThis.dependencyEvaluated, undefined);
 "#,
             ),
-            ("/app/root.mjs", "import './importer.mjs';"),
+            ("/__thinpack__/root.mjs", "import './importer.mjs';"),
             (
-                "/app/importer.mjs",
+                "/__thinpack__/importer.mjs",
                 "import { missing } from './dependency.mjs';",
             ),
             (
-                "/app/dependency.mjs",
+                "/__thinpack__/dependency.mjs",
                 "globalThis.dependencyEvaluated = true; export const present = 1;",
             ),
         ],
@@ -691,10 +748,10 @@ assert.equal(globalThis.dependencyEvaluated, undefined);
     PackedTest {
         name: "packed::import-meta-main",
         directory: "import-meta-main",
-        entry: "/app/main.mjs",
+        entry: "/__thinpack__/main.mjs",
         files: &[
             (
-                "/app/main.mjs",
+                "/__thinpack__/main.mjs",
                 r"
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
@@ -707,27 +764,30 @@ assert.equal(nestedMain, false);
 const dynamic = await import('./dynamic.mjs');
 assert.equal(dynamic.main, false);
 
-const cjs = spawnSync(process.execPath, ['/app/cjs-entry.cjs'], { encoding: 'utf8' });
+const cjs = spawnSync(process.execPath, ['/__thinpack__/cjs-entry.cjs'], { encoding: 'utf8' });
 assert.equal(cjs.status, 0, cjs.stderr);
 assert.equal(cjs.stdout.trim(), 'import meta cjs entry ok');
 console.log('import meta main ok');
 ",
             ),
             (
-                "/app/dep.mjs",
+                "/__thinpack__/dep.mjs",
                 r"
 import { main as nestedMain } from './nested.mjs';
 export const depMain = import.meta.main;
 export { nestedMain };
 ",
             ),
-            ("/app/nested.mjs", "export const main = import.meta.main;\n"),
             (
-                "/app/dynamic.mjs",
+                "/__thinpack__/nested.mjs",
                 "export const main = import.meta.main;\n",
             ),
             (
-                "/app/cjs-entry.cjs",
+                "/__thinpack__/dynamic.mjs",
+                "export const main = import.meta.main;\n",
+            ),
+            (
+                "/__thinpack__/cjs-entry.cjs",
                 r"
 const assert = require('node:assert/strict');
 
@@ -749,10 +809,10 @@ import('./nested.mjs').then((module) => {
     PackedTest {
         name: "packed::import-meta-resolve",
         directory: "import-meta-resolve",
-        entry: "/app/main.mjs",
+        entry: "/__thinpack__/main.mjs",
         files: &[
             (
-                "/app/main.mjs",
+                "/__thinpack__/main.mjs",
                 r"
 import assert from 'node:assert/strict';
 
@@ -762,9 +822,9 @@ assert.equal(import.meta.resolve('/abs.js'), new URL('/abs.js', import.meta.url)
 assert.equal(import.meta.resolve('https://example.com/a.js'), 'https://example.com/a.js');
 assert.equal(import.meta.resolve('node:fs'), 'node:fs');
 assert.equal(import.meta.resolve('fs'), 'node:fs');
-assert.equal(import.meta.resolve('pkg'), 'file:///app/node_modules/pkg/index.js');
-assert.equal(import.meta.resolve('pkg/sub'), 'file:///app/node_modules/pkg/sub.js');
-assert.equal(import.meta.resolve('pkg/package.json'), 'file:///app/node_modules/pkg/package.json');
+assert.equal(import.meta.resolve('pkg'), 'file:///__thinpack__/node_modules/pkg/index.js');
+assert.equal(import.meta.resolve('pkg/sub'), 'file:///__thinpack__/node_modules/pkg/sub.js');
+assert.equal(import.meta.resolve('pkg/package.json'), 'file:///__thinpack__/node_modules/pkg/package.json');
 assert.throws(
   () => import.meta.resolve('pkg/private'),
   (error) => error.code === 'ERR_PACKAGE_PATH_NOT_EXPORTED',
@@ -776,14 +836,23 @@ assert.throws(
 console.log('import meta resolve ok');
 ",
             ),
-            ("/app/dep.mjs", "export {};\n"),
+            ("/__thinpack__/dep.mjs", "export {};\n"),
             (
-                "/app/node_modules/pkg/package.json",
+                "/__thinpack__/node_modules/pkg/package.json",
                 r#"{"name":"pkg","exports":{".":"./index.js","./sub":"./sub.js","./package.json":"./package.json"}}"#,
             ),
-            ("/app/node_modules/pkg/index.js", "export default 1;\n"),
-            ("/app/node_modules/pkg/sub.js", "export default 2;\n"),
-            ("/app/node_modules/pkg/private.js", "export default 3;\n"),
+            (
+                "/__thinpack__/node_modules/pkg/index.js",
+                "export default 1;\n",
+            ),
+            (
+                "/__thinpack__/node_modules/pkg/sub.js",
+                "export default 2;\n",
+            ),
+            (
+                "/__thinpack__/node_modules/pkg/private.js",
+                "export default 3;\n",
+            ),
         ],
         capabilities: &["assert"],
         error: None,
@@ -791,10 +860,10 @@ console.log('import meta resolve ok');
     PackedTest {
         name: "packed::esm-hook-awaits-io",
         directory: "esm-hook-awaits-io",
-        entry: "/app/main.mjs",
+        entry: "/__thinpack__/main.mjs",
         files: &[
             (
-                "/app/main.mjs",
+                "/__thinpack__/main.mjs",
                 r"
 import assert from 'node:assert/strict';
 import module from 'node:module';
@@ -805,13 +874,13 @@ console.log('async loader hooks ok');
 ",
             ),
             (
-                "/app/hooks.mjs",
+                "/__thinpack__/hooks.mjs",
                 r#"
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 
 // Reading the running executable is genuine pending disk I/O, unlike a virtual
-// `/app` read or an already-settled promise.
+// `/__thinpack__` read or an already-settled promise.
 const readHostFile = async () => {
   const handle = await fs.promises.open(process.execPath, 'r');
   try {
@@ -846,7 +915,10 @@ export async function load(url, context, nextLoad) {
 }
 "#,
             ),
-            ("/app/lib.mjs", "export const value = 'from the payload';\n"),
+            (
+                "/__thinpack__/lib.mjs",
+                "export const value = 'from the payload';\n",
+            ),
         ],
         capabilities: &["assert", "fs", "module"],
         error: None,
@@ -854,10 +926,10 @@ export async function load(url, context, nextLoad) {
     PackedTest {
         name: "packed::esm-register-require-stays-sync",
         directory: "esm-register-require-stays-sync",
-        entry: "/app/main.mjs",
+        entry: "/__thinpack__/main.mjs",
         files: &[
             (
-                "/app/main.mjs",
+                "/__thinpack__/main.mjs",
                 r"
 import assert from 'node:assert/strict';
 import { createRequire, register } from 'node:module';
@@ -868,7 +940,7 @@ assert.equal(require('./lib.mjs').value, 'plain');
 ",
             ),
             (
-                "/app/hooks.mjs",
+                "/__thinpack__/hooks.mjs",
                 r"
 async function fail() {
   throw new Error('async hook ran during require()');
@@ -877,7 +949,7 @@ async function fail() {
 export { fail as resolve, fail as load };
 ",
             ),
-            ("/app/lib.mjs", "export const value = 'plain';\n"),
+            ("/__thinpack__/lib.mjs", "export const value = 'plain';\n"),
         ],
         capabilities: &["assert", "module"],
         error: None,
@@ -885,10 +957,10 @@ export { fail as resolve, fail as load };
     PackedTest {
         name: "packed::esm-hook-error",
         directory: "esm-hook-error",
-        entry: "/app/main.mjs",
+        entry: "/__thinpack__/main.mjs",
         files: &[
             (
-                "/app/main.mjs",
+                "/__thinpack__/main.mjs",
                 r"
 import assert from 'node:assert/strict';
 import module from 'node:module';
@@ -901,13 +973,13 @@ await assert.rejects(import('./veto.mjs'), (error) => {
   assert.ok(error instanceof SyntaxError);
   assert.equal(error.code, undefined);
   assert.equal(error.message, 'the hook refused ./veto.mjs');
-  assert.match(error.stack, /\/app\/hooks\.mjs/);
+  assert.match(error.stack, /\/__thinpack__\/hooks\.mjs/);
   return true;
 });
 ",
             ),
             (
-                "/app/hooks.mjs",
+                "/__thinpack__/hooks.mjs",
                 r#"
 export function load(url, context, nextLoad) {
   if (url.endsWith('/lib.mjs')) {
@@ -922,8 +994,11 @@ export function resolve(specifier, context, nextResolve) {
 }
 "#,
             ),
-            ("/app/lib.mjs", "export const value = 'from the payload';\n"),
-            ("/app/veto.mjs", "export const value = 2;\n"),
+            (
+                "/__thinpack__/lib.mjs",
+                "export const value = 'from the payload';\n",
+            ),
+            ("/__thinpack__/veto.mjs", "export const value = 2;\n"),
         ],
         capabilities: &["assert", "module"],
         error: None,
@@ -931,9 +1006,9 @@ export function resolve(specifier, context, nextResolve) {
     PackedTest {
         name: "packed::require-resolve-errors",
         directory: "require-resolve-errors",
-        entry: "/app/main.js",
+        entry: "/__thinpack__/main.js",
         files: &[(
-            "/app/main.js",
+            "/__thinpack__/main.js",
             r"
 const assert = require('node:assert/strict');
 assert.throws(() => require.resolve('./missing'), (error) => {
@@ -950,34 +1025,34 @@ console.log('require.resolve errors ok');
     PackedTest {
         name: "packed::require-resolve-paths",
         directory: "require-resolve-paths",
-        entry: "/app/main.js",
+        entry: "/__thinpack__/main.js",
         files: &[
             (
-                "/app/main.js",
+                "/__thinpack__/main.js",
                 r"
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 
 // The ordinary lookup still uses the caller.
-assert.equal(require.resolve('caller-dep'), '/app/node_modules/caller-dep/index.js');
+assert.equal(require.resolve('caller-dep'), '/__thinpack__/node_modules/caller-dep/index.js');
 assert.equal(
   require.resolve('caller-dep', { paths: undefined }),
-  '/app/node_modules/caller-dep/index.js',
+  '/__thinpack__/node_modules/caller-dep/index.js',
 );
 
 // A supplied list replaces the caller's search paths and can point at the payload.
 assert.equal(
-  require.resolve('sub-dep', { paths: ['/app/sub'] }),
-  '/app/sub/node_modules/sub-dep/index.js',
+  require.resolve('sub-dep', { paths: ['/__thinpack__/sub'] }),
+  '/__thinpack__/sub/node_modules/sub-dep/index.js',
 );
 assert.equal(
-  require.resolve('sub-dep', { paths: ['/app/sub/../sub'] }),
-  '/app/sub/node_modules/sub-dep/index.js',
+  require.resolve('sub-dep', { paths: ['/__thinpack__/sub/../sub'] }),
+  '/__thinpack__/sub/node_modules/sub-dep/index.js',
 );
-assert.equal(require.resolve('./local.js', { paths: ['/app/sub'] }), '/app/sub/local.js');
+assert.equal(require.resolve('./local.js', { paths: ['/__thinpack__/sub'] }), '/__thinpack__/sub/local.js');
 
-// A host directory outside the payload is read from the machine, not /app.
+// A host directory outside the payload is read from the machine, not /__thinpack__.
 const host = process.cwd();
 const empty = path.join(host, 'empty');
 fs.mkdirSync(empty);
@@ -997,7 +1072,7 @@ assert.throws(() => require.resolve('caller-dep', { paths: [] }), { code: 'MODUL
 assert.throws(() => require.resolve('caller-dep', { paths: ['.'] }), { code: 'MODULE_NOT_FOUND' });
 
 assert.throws(
-  () => require.resolve('caller-dep', { paths: '/app/sub' }),
+  () => require.resolve('caller-dep', { paths: '/__thinpack__/sub' }),
   { code: 'ERR_INVALID_ARG_VALUE' },
 );
 assert.throws(
@@ -1010,33 +1085,33 @@ assert.throws(
 );
 // A bare request validates the whole list before resolving.
 assert.throws(
-  () => require.resolve('sub-dep', { paths: ['/app/sub', 5] }),
+  () => require.resolve('sub-dep', { paths: ['/__thinpack__/sub', 5] }),
   { code: 'ERR_INVALID_ARG_TYPE' },
 );
 // A relative request walks the list, so a later invalid entry is never read.
 assert.equal(
-  require.resolve('./local.js', { paths: ['/app/sub', 5] }),
-  '/app/sub/local.js',
+  require.resolve('./local.js', { paths: ['/__thinpack__/sub', 5] }),
+  '/__thinpack__/sub/local.js',
 );
 assert.throws(
-  () => require.resolve('./missing.js', { paths: ['/app/sub', 5] }),
+  () => require.resolve('./missing.js', { paths: ['/__thinpack__/sub', 5] }),
   { code: 'ERR_INVALID_ARG_TYPE' },
 );
 // Node returns a builtin before validating the options object.
-assert.equal(require.resolve('node:path', { paths: '/app/sub' }), 'node:path');
+assert.equal(require.resolve('node:path', { paths: '/__thinpack__/sub' }), 'node:path');
 assert.equal(require.resolve('node:path', { paths: [,] }), 'node:path');
 console.log('require.resolve paths ok');
 ",
             ),
             (
-                "/app/node_modules/caller-dep/index.js",
+                "/__thinpack__/node_modules/caller-dep/index.js",
                 "module.exports = 'caller';\n",
             ),
             (
-                "/app/sub/node_modules/sub-dep/index.js",
+                "/__thinpack__/sub/node_modules/sub-dep/index.js",
                 "module.exports = 'sub';\n",
             ),
-            ("/app/sub/local.js", "module.exports = 'local';\n"),
+            ("/__thinpack__/sub/local.js", "module.exports = 'local';\n"),
         ],
         capabilities: &["assert", "fs", "path"],
         error: None,
@@ -1044,10 +1119,10 @@ console.log('require.resolve paths ok');
     PackedTest {
         name: "packed::babel-config-resolution",
         directory: "babel-config-resolution",
-        entry: "/app/main.js",
+        entry: "/__thinpack__/main.js",
         files: &[
             (
-                "/app/main.js",
+                "/__thinpack__/main.js",
                 r"
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -1064,7 +1139,7 @@ fs.mkdirSync(emptyDir);
 fs.writeFileSync(path.join(configDir, '.babelrc'), 'config');
 assert.equal(
   require.resolve('packed-preset', { paths: [configDir] }),
-  '/app/node_modules/packed-preset/index.js',
+  '/__thinpack__/node_modules/packed-preset/index.js',
 );
 assert.throws(
   () => require.resolve('packed-preset', { paths: [emptyDir] }),
@@ -1074,7 +1149,7 @@ console.log('babel config resolution ok');
 ",
             ),
             (
-                "/app/node_modules/packed-preset/index.js",
+                "/__thinpack__/node_modules/packed-preset/index.js",
                 "module.exports = {};\n",
             ),
         ],
@@ -1084,10 +1159,10 @@ console.log('babel config resolution ok');
     PackedTest {
         name: "packed::module-parent",
         directory: "module-parent",
-        entry: "/app/main.js",
+        entry: "/__thinpack__/main.js",
         files: &[
             (
-                "/app/main.js",
+                "/__thinpack__/main.js",
                 r"
 const assert = require('node:assert/strict');
 assert.equal(module.parent, null);
@@ -1097,7 +1172,10 @@ assert.equal(require('./child.cjs').parent, module);
 console.log('module.parent ok');
 ",
             ),
-            ("/app/child.cjs", "exports.parent = module.parent;\n"),
+            (
+                "/__thinpack__/child.cjs",
+                "exports.parent = module.parent;\n",
+            ),
         ],
         capabilities: &["assert"],
         error: None,
@@ -1105,10 +1183,10 @@ console.log('module.parent ok');
     PackedTest {
         name: "packed::module-require",
         directory: "module-require",
-        entry: "/app/main.cjs",
+        entry: "/__thinpack__/main.cjs",
         files: &[
             (
-                "/app/main.cjs",
+                "/__thinpack__/main.cjs",
                 r"
 const assert = require('node:assert/strict');
 assert.equal(typeof module.require, 'function');
@@ -1122,12 +1200,12 @@ let missing;
 try { module.require('./missing.cjs'); } catch (error) { missing = error; }
 assert.equal(missing.code, 'MODULE_NOT_FOUND');
 assert.ok(missing.message.includes('Require stack:'));
-assert.ok(missing.message.includes('/app/main.cjs'));
+assert.ok(missing.message.includes('/__thinpack__/main.cjs'));
 console.log('module.require ok');
 ",
             ),
-            ("/app/child.cjs", "module.exports = 42;\n"),
-            ("/app/grandchild.cjs", "module.exports = 7;\n"),
+            ("/__thinpack__/child.cjs", "module.exports = 42;\n"),
+            ("/__thinpack__/grandchild.cjs", "module.exports = 7;\n"),
         ],
         capabilities: &["assert", "path"],
         error: None,
@@ -1135,10 +1213,10 @@ console.log('module.require ok');
     PackedTest {
         name: "packed::module-preload",
         directory: "module-preload",
-        entry: "/app/main.cjs",
+        entry: "/__thinpack__/main.cjs",
         files: &[
             (
-                "/app/main.cjs",
+                "/__thinpack__/main.cjs",
                 r"
 const assert = require('node:assert/strict');
 const Module = require('node:module');
@@ -1147,7 +1225,7 @@ Module._preloadModules(undefined);
 Module._preloadModules(null);
 Module._preloadModules('ignored');
 Module._preloadModules([]);
-Module._preloadModules(['/app/preload.cjs']);
+Module._preloadModules(['/__thinpack__/preload.cjs']);
 assert.equal(globalThis.__preloaded, 42);
 assert.throws(
   () => Module._preloadModules([7]),
@@ -1157,7 +1235,7 @@ console.log('module preload ok');
 ",
             ),
             (
-                "/app/preload.cjs",
+                "/__thinpack__/preload.cjs",
                 "globalThis.__preloaded = (globalThis.__preloaded ?? 0) + 42;\n",
             ),
         ],
@@ -1167,9 +1245,9 @@ console.log('module preload ok');
     PackedTest {
         name: "packed::module-run-main",
         directory: "module-run-main",
-        entry: "/app/main.cjs",
+        entry: "/__thinpack__/main.cjs",
         files: &[(
-            "/app/main.cjs",
+            "/__thinpack__/main.cjs",
             r"
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -1203,15 +1281,15 @@ console.log('module.runMain ok');
     PackedTest {
         name: "packed::module-compile",
         directory: "module-compile",
-        entry: "/app/main.js",
+        entry: "/__thinpack__/main.js",
         files: &[
             (
-                "/app/main.js",
+                "/__thinpack__/main.js",
                 r#"
 const assert = require('node:assert/strict');
 const Module = require('node:module');
 
-const filename = '/app/sub/generated.cjs';
+const filename = '/__thinpack__/sub/generated.cjs';
 const generated = new Module(filename, module);
 generated.filename = filename;
 const initial = generated.exports;
@@ -1225,8 +1303,8 @@ assert.equal(this, initial);
 assert.equal(module.exports, initial);
 assert.equal(require('./dep.cjs'), 42);
 assert.equal(require('./dep.cjs'), 42);
-assert.equal(require.cache['/app/sub/dep.cjs'].exports, 42);
-assert.equal(require.cache['/app/sub/generated.cjs'], undefined);
+assert.equal(require.cache['/__thinpack__/sub/dep.cjs'].exports, 42);
+assert.equal(require.cache['/__thinpack__/sub/generated.cjs'], undefined);
 module.exports = {
   value: require('./dep.cjs'),
   filename: __filename,
@@ -1243,16 +1321,16 @@ assert.equal(generated.compiledThisAfter, initial);
 assert.deepEqual(generated.exports, {
   value: 42,
   filename,
-  dirname: '/app/sub',
+  dirname: '/__thinpack__/sub',
   sameThis: true,
 });
 assert.equal(generated.loaded, false);
 assert.equal(Module._cache[filename], undefined);
-assert.equal(Module._cache['/app/sub/dep.cjs'].exports, 42);
+assert.equal(Module._cache['/__thinpack__/sub/dep.cjs'].exports, 42);
 console.log('module compile ok');
 "#,
             ),
-            ("/app/sub/dep.cjs", "module.exports = 42;\n"),
+            ("/__thinpack__/sub/dep.cjs", "module.exports = 42;\n"),
         ],
         capabilities: &["assert", "module"],
         error: None,
@@ -1260,10 +1338,10 @@ console.log('module compile ok');
     PackedTest {
         name: "packed::builtin-named-exports",
         directory: "builtin-named-exports",
-        entry: "/app/main.mjs",
+        entry: "/__thinpack__/main.mjs",
         files: &[
             (
-                "/app/main.mjs",
+                "/__thinpack__/main.mjs",
                 r"import { createRequire, register } from 'node:module';
 import { join, sep } from 'node:path';
 import { Readable } from 'node:stream';
@@ -1286,7 +1364,7 @@ console.log('builtin named exports ok');
 ",
             ),
             (
-                "/app/hooks.mjs",
+                "/__thinpack__/hooks.mjs",
                 "export function load(url, context, nextLoad) {\n  return nextLoad(url, context);\n}\n",
             ),
         ],
@@ -1296,10 +1374,10 @@ console.log('builtin named exports ok');
     PackedTest {
         name: "packed::fs-named-exports",
         directory: "fs-named-exports",
-        entry: "/app/main.mjs",
+        entry: "/__thinpack__/main.mjs",
         files: &[
             (
-                "/app/main.mjs",
+                "/__thinpack__/main.mjs",
                 r"import {
   Dir,
   FileReadStream,
@@ -1328,13 +1406,13 @@ if (typeof descriptor.get !== 'function' || 'value' in descriptor) {
   throw new Error('fs.promises is no longer a getter');
 }
 if (fs.promises !== promises) throw new Error('fs.promises differs from the named export');
-if ((await promises.readFile('/app/fixture.txt', 'utf8')).trim() !== 'fs named exports ok') {
+if ((await promises.readFile('/__thinpack__/fixture.txt', 'utf8')).trim() !== 'fs named exports ok') {
   throw new Error('fs.promises.readFile mismatch');
 }
 console.log('fs named exports ok');
 ",
             ),
-            ("/app/fixture.txt", "fs named exports ok\n"),
+            ("/__thinpack__/fixture.txt", "fs named exports ok\n"),
         ],
         capabilities: &["fs", "module"],
         error: None,
@@ -1342,9 +1420,9 @@ console.log('fs named exports ok');
     PackedTest {
         name: "packed::fs-named-exports-missing",
         directory: "fs-named-exports-missing",
-        entry: "/app/main.mjs",
+        entry: "/__thinpack__/main.mjs",
         files: &[(
-            "/app/main.mjs",
+            "/__thinpack__/main.mjs",
             "import { notAnExport } from 'node:fs';\nconsole.log(notAnExport);\n",
         )],
         capabilities: &["fs"],
@@ -1355,9 +1433,9 @@ console.log('fs named exports ok');
     PackedTest {
         name: "packed::util-named-exports",
         directory: "util-named-exports",
-        entry: "/app/main.mjs",
+        entry: "/__thinpack__/main.mjs",
         files: &[(
-            "/app/main.mjs",
+            "/__thinpack__/main.mjs",
             r"import util, { MIMEType, parseArgs } from 'node:util';
 import { createRequire } from 'node:module';
 const cjs = createRequire(import.meta.url)('node:util');
@@ -1374,15 +1452,18 @@ if (values.flag !== true) throw new Error('parseArgs mismatch');
     PackedTest {
         name: "packed::cjs-named-exports",
         directory: "cjs-named-exports",
-        entry: "/app/main.mjs",
+        entry: "/__thinpack__/main.mjs",
         files: &[
             (
-                "/app/main.mjs",
+                "/__thinpack__/main.mjs",
                 "import value, { a, b, c } from './lib.cjs';\nif (a !== 1 || b !== 2 || c !== 3 || value.default !== 4 || value['a-b'] !== 5 || value.class !== 6) throw new Error('named exports');\nconsole.log('cjs named exports ok');\n",
             ),
-            ("/app/lib.cjs", "module.exports = require('./inner.cjs');\n"),
             (
-                "/app/inner.cjs",
+                "/__thinpack__/lib.cjs",
+                "module.exports = require('./inner.cjs');\n",
+            ),
+            (
+                "/__thinpack__/inner.cjs",
                 "exports.a = 1;\nexports.b = 2;\nexports.c = 3;\nexports.default = 4;\nexports['a-b'] = 5;\nexports.class = 6;\n",
             ),
         ],
@@ -1392,10 +1473,10 @@ if (values.flag !== true) throw new Error('parseArgs mismatch');
     PackedTest {
         name: "packed::node-scheme-only-builtin-aliases",
         directory: "node-scheme-only-builtin-aliases",
-        entry: "/app/main.js",
+        entry: "/__thinpack__/main.js",
         files: &[
             (
-                "/app/main.js",
+                "/__thinpack__/main.js",
                 r"
 const assert = require('node:assert/strict');
 
@@ -1410,11 +1491,11 @@ console.log('node scheme only builtins ok');
 ",
             ),
             (
-                "/app/node_modules/sqlite/package.json",
+                "/__thinpack__/node_modules/sqlite/package.json",
                 r#"{ "name": "sqlite", "main": "index.js" }"#,
             ),
             (
-                "/app/node_modules/sqlite/index.js",
+                "/__thinpack__/node_modules/sqlite/index.js",
                 "module.exports = { name: 'npm-sqlite' };\n",
             ),
         ],
@@ -1424,22 +1505,22 @@ console.log('node scheme only builtins ok');
     PackedTest {
         name: "packed::esm-dynamic-import-after-tla-graph",
         directory: "esm-dynamic-import-after-tla-graph",
-        entry: "/app/main.mjs",
+        entry: "/__thinpack__/main.mjs",
         files: &[
             (
-                "/app/dep.mjs",
+                "/__thinpack__/dep.mjs",
                 "await Promise.resolve();\nexport const value = 7;\n",
             ),
             (
-                "/app/mid.mjs",
+                "/__thinpack__/mid.mjs",
                 "import { value } from './dep.mjs';\nexport const doubled = value * 2;\n",
             ),
             (
-                "/app/later.mjs",
+                "/__thinpack__/later.mjs",
                 "import { doubled } from './mid.mjs';\nexport const value = doubled;\n",
             ),
             (
-                "/app/main.mjs",
+                "/__thinpack__/main.mjs",
                 r"
 import assert from 'node:assert/strict';
 import { doubled } from './mid.mjs';
@@ -1458,10 +1539,10 @@ console.log('esm dynamic import tla graph ok');
     PackedTest {
         name: "packed::esm-hashbang-nested-require-hooks",
         directory: "esm-hashbang-nested-require-hooks",
-        entry: "/app/main.mjs",
+        entry: "/__thinpack__/main.mjs",
         files: &[
             (
-                "/app/main.mjs",
+                "/__thinpack__/main.mjs",
                 r"
 import assert from 'node:assert/strict';
 import Module from 'node:module';
@@ -1484,22 +1565,22 @@ console.log('esm hashbang nested require hooks ok');
 ",
             ),
             (
-                "/app/hooked.mjs",
+                "/__thinpack__/hooked.mjs",
                 "export const value = 'sync hook import';\n",
             ),
             (
-                "/app/hashbang.cjs",
+                "/__thinpack__/hashbang.cjs",
                 "#!/usr/bin/env node\nmodule.exports = 'hashbang loaded';\n",
             ),
             (
-                "/app/outer.cjs",
+                "/__thinpack__/outer.cjs",
                 "module.exports = require('./inner.cjs');\n",
             ),
             (
-                "/app/inner.cjs",
+                "/__thinpack__/inner.cjs",
                 "module.exports = require('./dep.mjs').value;\n",
             ),
-            ("/app/dep.mjs", "export const value = 42;\n"),
+            ("/__thinpack__/dep.mjs", "export const value = 42;\n"),
         ],
         capabilities: &["assert", "module"],
         error: None,
@@ -1507,9 +1588,9 @@ console.log('esm hashbang nested require hooks ok');
     PackedTest {
         name: "packed::module-source-map-surface",
         directory: "module-source-map-surface",
-        entry: "/app/main.mjs",
+        entry: "/__thinpack__/main.mjs",
         files: &[(
-            "/app/main.mjs",
+            "/__thinpack__/main.mjs",
             r"
 import assert from 'node:assert/strict';
 import {
@@ -1521,7 +1602,7 @@ import {
 } from 'node:module';
 assert.equal(typeof SourceMap, 'function');
 assert.equal(typeof findSourceMap, 'function');
-assert.equal(findSourceMap('file:///app/main.mjs'), undefined);
+assert.equal(findSourceMap('file:///__thinpack__/main.mjs'), undefined);
 assert.equal(findPackageJSON('node:path'), undefined);
 const map = new SourceMap({ version: 3, sources: [], names: [], mappings: '' });
 assert.deepEqual(map.payload, { version: 3, sources: [], names: [], mappings: '' });
@@ -1546,9 +1627,9 @@ console.log('module source maps ok');
     PackedTest {
         name: "packed::require-cache-excludes-builtins",
         directory: "require-cache-excludes-builtins",
-        entry: "/app/main.cjs",
+        entry: "/__thinpack__/main.cjs",
         files: &[(
-            "/app/main.cjs",
+            "/__thinpack__/main.cjs",
             r"
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -1557,7 +1638,7 @@ assert.equal('node:fs' in require.cache, false);
 assert.equal('fs' in require.cache, false);
 assert.equal('node:path' in require.cache, false);
 for (const key of Object.keys(require.cache)) {
-  assert.ok(key.startsWith('/app/'), key);
+  assert.ok(key.startsWith('/__thinpack__/'), key);
   delete require.cache[key];
 }
 assert.equal(require('node:fs'), fs);
@@ -1572,10 +1653,10 @@ console.log('builtin cache separation ok');
     PackedTest {
         name: "packed::module-named-exports",
         directory: "module-named-exports",
-        entry: "/app/main.mjs",
+        entry: "/__thinpack__/main.mjs",
         files: &[
             (
-                "/app/main.mjs",
+                "/__thinpack__/main.mjs",
                 r"
 import assert from 'node:assert/strict';
 import Module, {
@@ -1606,16 +1687,16 @@ assert.deepEqual({ ...constants.compileCacheStatus }, {
 assert.equal(_resolveLookupPaths('node:fs', {}), null);
 assert.deepEqual(_resolveLookupPaths('./sibling.js', {}), ['.']);
 assert.deepEqual(
-  _resolveLookupPaths('./sibling.js', { id: '/app/main.mjs', filename: '/app/main.mjs' }),
-  ['/app'],
+  _resolveLookupPaths('./sibling.js', { id: '/__thinpack__/main.mjs', filename: '/__thinpack__/main.mjs' }),
+  ['/__thinpack__'],
 );
-const lookup = _resolveLookupPaths('lodash', { id: '/app/sub/main.cjs', filename: '/app/sub/main.cjs' });
+const lookup = _resolveLookupPaths('lodash', { id: '/__thinpack__/sub/main.cjs', filename: '/__thinpack__/sub/main.cjs' });
 assert.ok(Array.isArray(lookup));
-assert.equal(lookup[0], '/app/sub/node_modules');
+assert.equal(lookup[0], '/__thinpack__/sub/node_modules');
 
-assert.equal(_findPath('./fixture.cjs', ['/app']), '/app/fixture.cjs');
-assert.equal(_findPath('/app/fixture.cjs', []), '/app/fixture.cjs');
-assert.equal(_findPath('./missing.cjs', ['/app']), false);
+assert.equal(_findPath('./fixture.cjs', ['/__thinpack__']), '/__thinpack__/fixture.cjs');
+assert.equal(_findPath('/__thinpack__/fixture.cjs', []), '/__thinpack__/fixture.cjs');
+assert.equal(_findPath('./missing.cjs', ['/__thinpack__']), false);
 assert.equal(_findPath('./fixture.cjs', []), false);
 assert.ok(Object.keys(_pathCache).length > 0);
 assert.throws(() => _findPath('./fixture.cjs', [7]), { code: 'ERR_INVALID_ARG_TYPE' });
@@ -1649,7 +1730,7 @@ try {
 console.log('module named exports ok');
 ",
             ),
-            ("/app/fixture.cjs", "module.exports = 42;\n"),
+            ("/__thinpack__/fixture.cjs", "module.exports = 42;\n"),
         ],
         capabilities: &["assert", "module", "ts_strip"],
         error: None,
@@ -1657,10 +1738,10 @@ console.log('module named exports ok');
     PackedTest {
         name: "packed::require-esm-esmodule-interop",
         directory: "require-esm-esmodule-interop",
-        entry: "/app/main.cjs",
+        entry: "/__thinpack__/main.cjs",
         files: &[
             (
-                "/app/main.cjs",
+                "/__thinpack__/main.cjs",
                 r"
 const assert = require('node:assert/strict');
 
@@ -1699,7 +1780,7 @@ console.log('require(esm) esModule interop ok');
 ",
             ),
             (
-                "/app/env-paths.mjs",
+                "/__thinpack__/env-paths.mjs",
                 r"
 export let count = 0;
 export function bump() { count += 1; }
@@ -1707,13 +1788,13 @@ export const named = 'named';
 export default function envPaths(name) { return '/tmp/' + name; }
 ",
             ),
-            ("/app/no-default.mjs", "export const value = 7;\n"),
+            ("/__thinpack__/no-default.mjs", "export const value = 7;\n"),
             (
-                "/app/override.mjs",
+                "/__thinpack__/override.mjs",
                 "export const __esModule = false;\nexport default 3;\n",
             ),
             (
-                "/app/direct.mjs",
+                "/__thinpack__/direct.mjs",
                 "const value = { answer: 9 };\nexport { value as 'module.exports' };\nexport default 1;\n",
             ),
         ],
@@ -1723,38 +1804,38 @@ export default function envPaths(name) { return '/tmp/' + name; }
     PackedTest {
         name: "packed::uncaught-exception-formatting",
         directory: "uncaught-exception-formatting",
-        entry: "/app/main.js",
+        entry: "/__thinpack__/main.js",
         files: &[
             (
-                "/app/main.js",
+                "/__thinpack__/main.js",
                 r#"
 const assert = require('node:assert/strict');
 const { spawnSync } = require('node:child_process');
 
-const cjs = spawnSync(process.execPath, ['/app/boom.js'], { encoding: 'utf8' });
+const cjs = spawnSync(process.execPath, ['/__thinpack__/boom.js'], { encoding: 'utf8' });
 assert.notEqual(cjs.status, 0);
 assert.equal(cjs.stderr.split('Error: boom').length - 1, 1, cjs.stderr);
 assert.match(
   cjs.stderr,
-  /^\/app\/boom\.js:1\nthrow new Error\("boom"\)\n {10}\^\n\nError: boom\n    at Object\.<anonymous> \(\/app\/boom\.js:1:11\)\n$/,
+  /^\/__thinpack__\/boom\.js:1\nthrow new Error\("boom"\)\n {10}\^\n\nError: boom\n    at Object\.<anonymous> \(\/__thinpack__\/boom\.js:1:11\)\n$/,
   cjs.stderr,
 );
 
-const indented = spawnSync(process.execPath, ['/app/indented.js'], { encoding: 'utf8' });
+const indented = spawnSync(process.execPath, ['/__thinpack__/indented.js'], { encoding: 'utf8' });
 assert.notEqual(indented.status, 0);
 assert.equal(indented.stderr.split('Error: indented').length - 1, 1, indented.stderr);
 assert.match(
   indented.stderr,
-  /^\/app\/indented\.js:2\n\t  throw new Error\("indented"\)\n\t {12}\^\n\nError: indented\n    at Object\.<anonymous> \(\/app\/indented\.js:2:14\)\n$/,
+  /^\/__thinpack__\/indented\.js:2\n\t  throw new Error\("indented"\)\n\t {12}\^\n\nError: indented\n    at Object\.<anonymous> \(\/__thinpack__\/indented\.js:2:14\)\n$/,
   indented.stderr,
 );
 
-const esm = spawnSync(process.execPath, ['/app/boom.mjs'], { encoding: 'utf8' });
+const esm = spawnSync(process.execPath, ['/__thinpack__/boom.mjs'], { encoding: 'utf8' });
 assert.notEqual(esm.status, 0);
 assert.equal(esm.stderr.split('Error: esm boom').length - 1, 1, esm.stderr);
 assert.match(
   esm.stderr,
-  /^file:\/\/\/app\/boom\.mjs:1\nthrow new Error\("esm boom"\)\n {10}\^\n\nError: esm boom\n    at <anonymous> \(file:\/\/\/app\/boom\.mjs:1:11\)\n$/,
+  /^file:\/\/\/__thinpack__\/boom\.mjs:1\nthrow new Error\("esm boom"\)\n {10}\^\n\nError: esm boom\n    at <anonymous> \(file:\/\/\/__thinpack__\/boom\.mjs:1:11\)\n$/,
   esm.stderr,
 );
 
@@ -1844,22 +1925,22 @@ assert.match(
 );
 
 // SyntaxError renders source line + caret with no internal loader/engine frames.
-const syn = spawnSync(process.execPath, ['/app/syn.js'], { encoding: 'utf8' });
+const syn = spawnSync(process.execPath, ['/__thinpack__/syn.js'], { encoding: 'utf8' });
 assert.notEqual(syn.status, 0);
-assert.match(syn.stderr, /^\/app\/syn\.js:2\nconst x = ;\n {10}\^\n\nSyntaxError:/, syn.stderr);
+assert.match(syn.stderr, /^\/__thinpack__\/syn\.js:2\nconst x = ;\n {10}\^\n\nSyntaxError:/, syn.stderr);
 assert.equal(syn.stderr.includes('thinpack:loader'), false, syn.stderr);
 assert.equal(syn.stderr.includes('thinpack:engine/'), false, syn.stderr);
 
 console.log('uncaught exception formatting ok');
 "#,
             ),
-            ("/app/boom.js", "throw new Error(\"boom\")\n"),
+            ("/__thinpack__/boom.js", "throw new Error(\"boom\")\n"),
             (
-                "/app/indented.js",
+                "/__thinpack__/indented.js",
                 "const ok = true;\n\t  throw new Error(\"indented\")\n",
             ),
-            ("/app/boom.mjs", "throw new Error(\"esm boom\")\n"),
-            ("/app/syn.js", "const a = 1;\nconst x = ;\n"),
+            ("/__thinpack__/boom.mjs", "throw new Error(\"esm boom\")\n"),
+            ("/__thinpack__/syn.js", "const a = 1;\nconst x = ;\n"),
         ],
         capabilities: &["assert", "buffer", "child_process"],
         error: None,

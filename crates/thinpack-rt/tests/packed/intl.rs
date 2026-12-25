@@ -360,8 +360,8 @@ pub(super) fn run_test(test: &IntlTest) -> Outcome {
 fn build(directory: &str, source: &str) -> Result<(TempDir, std::path::PathBuf), String> {
     let temp = TempDir::new(directory)
         .map_err(|error| format!("cannot create test directory: {error}"))?;
-    let files = [("/app/main.js", source)];
-    let binary = build_packed_payload("/app/main.js", &files, &["assert"], temp.path())
+    let files = [("/__thinpack__/main.js", source)];
+    let binary = build_packed_payload("/__thinpack__/main.js", &files, &["assert"], temp.path())
         .map_err(|error| format!("cannot build packed test executable: {error}"))?;
     Ok((temp, binary))
 }
