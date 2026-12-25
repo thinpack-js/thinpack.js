@@ -30,7 +30,10 @@ walkdir.workspace = true
 libc = "0.2"
 
 [dev-dependencies]
+flate2.workspace = true
 object = { workspace = true, features = ["elf", "macho", "write_std"] }
+sha2.workspace = true
+tar.workspace = true
 
 [lints]
 workspace = true

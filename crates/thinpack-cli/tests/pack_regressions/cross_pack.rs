@@ -1,9 +1,11 @@
 use std::fs;
+use std::path::Path;
 #[cfg(target_os = "macos")]
 use std::path::PathBuf;
+use std::process::Command;
 
 use super::support::{
-    TempDir, copy_cli, run_pack, write_fake_host_linker, write_fake_kit_manifest,
+    TempDir, copy_cli, run_pack, run_with_timeout, write_fake_host_linker, write_fake_kit_manifest,
     write_fake_kit_manifest_with_linker,
 };
 #[cfg(target_os = "macos")]
@@ -11,7 +13,6 @@ use super::support::{
     all_capability_names, ambient_capabilities, fake_runtime, run_pack_raw, run_warm,
     write_fake_link_kit,
 };
-
 use object::{Object as _, ObjectSection as _, ObjectSegment as _};
 
 #[test]
@@ -24,6 +25,9 @@ fn cross_pack_uses_an_explicit_target_kit_and_host_linker() {
     write_fake_host_linker(root);
     let kit = root.join("macos-kit");
     let target = cross_darwin_target();
+    let alias = thinpack_link::Target::parse(target)
+        .expect("supported Darwin target")
+        .short_name();
     write_fake_kit_manifest(
         &kit,
         &"c".repeat(64),
@@ -83,7 +87,7 @@ fn cross_pack_uses_an_explicit_target_kit_and_host_linker() {
         &entry,
         &[
             "--target",
-            target,
+            alias,
             "--link-kit",
             kit.to_str().expect("kit path is UTF-8"),
             "--output",
@@ -415,27 +419,209 @@ fn cross_pack_explains_how_to_obtain_a_missing_target_kit() {
     let entry = root.join("main.js");
     fs::write(&entry, "module.exports = 1;\n").expect("write entry");
     let target = cross_darwin_target();
+    let short = thinpack_link::Target::parse(target)
+        .expect("parse target")
+        .short_name();
 
-    let result = run_pack(&cli, root, &entry, &["--target", target]);
+    let result = run_pack(&cli, root, &entry, &["--target", short, "--offline"]);
     assert!(!result.status.success());
     let stderr = String::from_utf8_lossy(&result.stderr);
     assert!(
-        stderr.contains(&format!("cannot open link kit for {target}")),
+        stderr.contains(&format!("link kit for {target}")),
         "{stderr}"
     );
     assert!(
-        stderr.contains("--link-kit <extracted>/link-kit"),
+        stderr.contains(&format!("thinpack target add {short}")),
         "{stderr}"
     );
+    assert!(stderr.contains("--link-kit <dir>"), "{stderr}");
     assert!(
-        stderr.contains(&format!("link-kits{}{target}", std::path::MAIN_SEPARATOR)),
+        stderr.contains(thinpack_link::LINK_KIT_DOCS_URL),
         "{stderr}"
     );
-    assert!(stderr.contains("docs/link-kit.md"), "{stderr}");
     assert!(
         !stderr.contains("Install the matching Thinpack distribution."),
         "{stderr}"
     );
+
+    let win_result = run_pack(
+        &cli,
+        root,
+        &entry,
+        &["--target", "windows-x64", "--offline"],
+    );
+    assert!(!win_result.status.success());
+    let win_stderr = String::from_utf8_lossy(&win_result.stderr);
+    assert!(
+        win_stderr.contains("x86_64-pc-windows-gnullvm")
+            && win_stderr.contains("thinpack target add windows-x64")
+            && win_stderr.contains(thinpack_link::LINK_KIT_DOCS_URL),
+        "{win_stderr}"
+    );
+}
+
+fn write_standalone_kit_mirror(
+    root: &Path,
+    target: thinpack_link::Target,
+    version: &str,
+) -> String {
+    use std::fmt::Write as _;
+
+    use flate2::Compression as GzCompression;
+    use flate2::write::GzEncoder;
+    use sha2::{Digest as _, Sha256};
+
+    let sha256_hex = |bytes: &[u8]| {
+        let mut hasher = Sha256::new();
+        hasher.update(bytes);
+        let digest = hasher.finalize();
+        let mut hex = String::with_capacity(digest.len() * 2);
+        for byte in digest {
+            let _ = write!(hex, "{byte:02x}");
+        }
+        hex
+    };
+
+    let mirror = root.join("mirror");
+    fs::create_dir_all(&mirror).expect("create mirror dir");
+    let kit_src = root.join("kit-build");
+    write_fake_kit_manifest(
+        &kit_src,
+        &"0".repeat(64),
+        version,
+        "quickjs",
+        true,
+        target.triple,
+    );
+    let mut checksums = String::new();
+    for rel in ["link.args", "runtime-template"] {
+        let hash = sha256_hex(&fs::read(kit_src.join(rel)).expect("read kit file"));
+        let _ = writeln!(checksums, "{hash}  {rel}");
+    }
+    let kit_id = sha256_hex(checksums.as_bytes());
+    let mut manifest_json: serde_json::Value =
+        serde_json::from_slice(&fs::read(kit_src.join("kit.json")).expect("read kit.json"))
+            .expect("parse kit.json");
+    manifest_json["id"] = serde_json::Value::String(kit_id);
+    fs::write(
+        kit_src.join("kit.json"),
+        serde_json::to_vec_pretty(&manifest_json).expect("serialize kit.json"),
+    )
+    .expect("rewrite kit.json");
+    fs::write(kit_src.join("SHA256SUMS"), &checksums).expect("write kit SHA256SUMS");
+
+    let archive_name = thinpack_link::kit_fetch::kit_archive_name(version, target);
+    let archive_path = mirror.join(&archive_name);
+    {
+        let file = fs::File::create(&archive_path).expect("create archive");
+        let encoder = GzEncoder::new(file, GzCompression::fast());
+        let mut tar = tar::Builder::new(encoder);
+        for rel in ["kit.json", "SHA256SUMS", "link.args", "runtime-template"] {
+            tar.append_path_with_name(kit_src.join(rel), format!("link-kit/{rel}"))
+                .expect("append kit entry");
+        }
+        let encoder = tar.into_inner().expect("finish tar");
+        encoder.finish().expect("finish gzip");
+    }
+    let archive_sha = sha256_hex(&fs::read(&archive_path).expect("read archive"));
+    fs::write(
+        mirror.join("SHA256SUMS"),
+        format!("{archive_sha}  {archive_name}\n"),
+    )
+    .expect("write mirror SHA256SUMS");
+    format!("file://{}", mirror.display())
+}
+
+#[test]
+fn target_subcommands_manage_cached_kits_and_pack_auto_downloads_from_mirror() {
+    let directory = TempDir::new("target-subcommands-mirror");
+    let cli = copy_cli(&directory);
+    let root = directory.path();
+    let cache = root.join("cache");
+    let entry = root.join("main.js");
+    fs::write(&entry, "module.exports = 1;\n").expect("write entry");
+    write_fake_host_linker(root);
+
+    let target_triple = cross_darwin_target();
+    let target = thinpack_link::Target::parse(target_triple).expect("parse darwin target");
+    let short = target.short_name();
+    let version = env!("CARGO_PKG_VERSION");
+    let base_url = write_standalone_kit_mirror(root, target, version);
+
+    let run_cli = |args: &[&str]| {
+        let mut command = Command::new(&cli);
+        command
+            .current_dir(root)
+            .env("THINPACK_CACHE", &cache)
+            .env("THINPACK_BASE_URL", &base_url)
+            .args(args);
+        run_with_timeout(&mut command)
+    };
+
+    let listed = run_cli(&["target", "list"]);
+    assert!(
+        listed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&listed.stderr)
+    );
+    let list_stdout = String::from_utf8_lossy(&listed.stdout);
+    assert!(
+        list_stdout.contains(target_triple)
+            && list_stdout.contains(short)
+            && list_stdout.contains("not installed"),
+        "{list_stdout}"
+    );
+
+    let added = run_cli(&["target", "add", short]);
+    assert!(
+        added.status.success(),
+        "{}",
+        String::from_utf8_lossy(&added.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&added.stdout).contains(&format!("installed {target_triple}")),
+        "{}",
+        String::from_utf8_lossy(&added.stdout)
+    );
+
+    let listed_cached = run_cli(&["target", "list"]);
+    assert!(listed_cached.status.success());
+    assert!(
+        String::from_utf8_lossy(&listed_cached.stdout).contains("installed (cached)"),
+        "{}",
+        String::from_utf8_lossy(&listed_cached.stdout)
+    );
+
+    let removed = run_cli(&["target", "remove", short]);
+    assert!(
+        removed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&removed.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&removed.stdout).contains(&format!("removed {target_triple}")),
+        "{}",
+        String::from_utf8_lossy(&removed.stdout)
+    );
+
+    let output = root.join("auto-fetched-darwin");
+    let packed = run_cli(&[
+        "pack",
+        entry.to_str().expect("entry UTF-8"),
+        "--target",
+        short,
+        "-o",
+        output.to_str().expect("output UTF-8"),
+    ]);
+    assert!(
+        packed.status.success(),
+        "auto-download cross pack failed:\n{}",
+        String::from_utf8_lossy(&packed.stderr)
+    );
+    let pack = thinpack_pack::read_manifest_from_executable(&output)
+        .expect("read auto-fetched Mach-O manifest")
+        .expect("auto-fetched Mach-O carries payload");
+    assert_eq!(pack.entry, "/__thinpack__/main.js");
 }
 
 #[cfg(target_os = "macos")]
@@ -445,11 +631,11 @@ fn quickjs_darwin_distribution_pack_caches_runtime_and_reuses_it() {
     assert_eq!(
         fs::read_to_string(fixture.kit.join("link.log")).expect("read linker log"),
         "bare\n",
-        "cold QuickJS pack should link and cache the payloadless runtime template once"
+        "cold QuickJS pack on Darwin should link and cache the bare runtime template once"
     );
     assert!(
         fixture.link_cache().join("thinpack-rt").is_file(),
-        "cold distribution pack did not cache the linked runtime"
+        "cold distribution pack did not cache the Darwin runtime template"
     );
 
     let artifact_pack = thinpack_pack::read_from_executable(&fixture.output)
@@ -465,24 +651,25 @@ fn quickjs_darwin_distribution_pack_caches_runtime_and_reuses_it() {
         thinpack_pack::Backend::QuickJs
     );
 
+    let second_output = fixture.output.with_file_name("packed-app-second");
     let second = run_pack_raw(
         &fixture.cli,
         fixture.directory.path(),
         &fixture.directory.path().join("main.cjs"),
         &[
             "--output",
-            fixture.output.to_str().expect("output path is UTF-8"),
+            second_output.to_str().expect("output path is UTF-8"),
         ],
     );
     assert!(
         second.status.success(),
-        "second pack failed:\n{}",
+        "second Darwin pack failed:\n{}",
         String::from_utf8_lossy(&second.stderr)
     );
     assert_eq!(
-        fs::read_to_string(fixture.kit.join("link.log")).expect("read linker log after repeat"),
+        fs::read_to_string(fixture.kit.join("link.log")).expect("read linker log after warm pack"),
         "bare\n",
-        "repeat pack on Darwin must reuse the cached runtime template without relinking"
+        "warm Darwin pack must reuse the cached runtime template without relinking"
     );
 }
 
@@ -498,7 +685,7 @@ fn quickjs_darwin_distribution_warm_cache_reuses_cached_runtime() {
     );
     assert!(
         fixture.link_cache().join("thinpack-rt").is_file(),
-        "warm-cache did not preserve the cached standalone runtime"
+        "pack did not store the standalone runtime"
     );
     fs::remove_dir_all(&fixture.kit).expect("remove distribution kit after warming");
     fixture.assert_warm_cache();

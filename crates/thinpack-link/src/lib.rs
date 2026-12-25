@@ -1,3 +1,4 @@
+use std::fmt;
 use std::fs::File;
 use std::path::Path;
 
@@ -11,9 +12,14 @@ use thinpack_caps::Module;
 use thinpack_pack::Backend;
 
 mod error;
+pub mod kit_fetch;
 mod manifest;
 
 pub use error::{Error, VersionMismatch};
+pub use kit_fetch::{
+    AddKitResult, FetchConfig, FetchEvent, InstallStatus, InstalledKit, KitFetchError, KitLocation,
+    LINK_KIT_DOCS_URL, RemoveKitResult, TargetStatus,
+};
 pub use manifest::{KitManifest, LinkRequest, Linker};
 
 pub const KIT_FORMAT: u32 = 3;
@@ -80,9 +86,62 @@ impl Target {
         }
     }
 
+    /// Parse a canonical Rust target triple or ergonomic short alias (case-insensitive, trimmed).
     #[must_use]
-    pub fn parse(triple: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|target| target.triple == triple)
+    pub fn parse(input: &str) -> Option<Self> {
+        let normalized = input.trim();
+        if normalized.is_empty() {
+            return None;
+        }
+        Self::ALL.into_iter().find(|target| {
+            target.triple.eq_ignore_ascii_case(normalized)
+                || target
+                    .aliases()
+                    .iter()
+                    .any(|alias| alias.eq_ignore_ascii_case(normalized))
+        })
+    }
+
+    /// Canonical short alias for this target (e.g. `linux-x64`, `darwin-arm64`, `windows-x64`).
+    #[must_use]
+    pub const fn short_name(self) -> &'static str {
+        match (self.platform, self.architecture) {
+            (Platform::Gnu, Architecture::X86_64) => "linux-x64",
+            (Platform::Gnu, Architecture::Aarch64) => "linux-arm64",
+            (Platform::Musl, Architecture::X86_64) => "linux-x64-musl",
+            (Platform::Musl, Architecture::Aarch64) => "linux-arm64-musl",
+            (Platform::Darwin, Architecture::X86_64) => "darwin-x64",
+            (Platform::Darwin, Architecture::Aarch64) => "darwin-arm64",
+            (Platform::GnuPe, Architecture::X86_64) => "windows-x64",
+            _ => self.triple,
+        }
+    }
+
+    /// Accepted aliases for this target (excluding the canonical Rust triple), with
+    /// [`Self::short_name`] first.
+    #[must_use]
+    pub const fn aliases(self) -> &'static [&'static str] {
+        match (self.platform, self.architecture) {
+            (Platform::Gnu, Architecture::X86_64) => &["linux-x64"],
+            (Platform::Gnu, Architecture::Aarch64) => &["linux-arm64"],
+            (Platform::Musl, Architecture::X86_64) => &["linux-x64-musl"],
+            (Platform::Musl, Architecture::Aarch64) => &["linux-arm64-musl"],
+            (Platform::Darwin, Architecture::X86_64) => &["darwin-x64", "macos-x64"],
+            (Platform::Darwin, Architecture::Aarch64) => &["darwin-arm64", "macos-arm64"],
+            (Platform::GnuPe, Architecture::X86_64) => &["windows-x64", "x86_64-pc-windows-msvc"],
+            _ => &[],
+        }
+    }
+
+    /// Format an actionable diagnostic listing all supported canonical triples and aliases.
+    #[must_use]
+    pub fn unsupported_target_message(value: &str) -> String {
+        let supported = Self::ALL
+            .iter()
+            .map(|target| format!("{} ({})", target.triple, target.aliases().join(", ")))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!("unsupported target `{value}`; expected one of: {supported}")
     }
 
     #[must_use]
@@ -217,6 +276,12 @@ impl Target {
     }
 }
 
+impl fmt::Display for Target {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.pad(self.triple)
+    }
+}
+
 /// Emit the native object defining the runtime's `THINPACK_LINK_REGISTRY` symbol.
 ///
 /// Its little-endian 64-bit count is followed immediately by one pointer per opaque
@@ -310,6 +375,97 @@ mod tests {
         assert_eq!(windows.object_format(), object::BinaryFormat::Coff);
         assert_eq!(windows.executable_format(), object::BinaryFormat::Pe);
         assert_eq!(windows.executable_suffix(), ".exe");
+    }
+
+    #[test]
+    fn target_parse_accepts_canonical_triples_and_ergonomic_aliases() {
+        let cases = [
+            ("x86_64-unknown-linux-gnu", "x86_64-unknown-linux-gnu"),
+            ("linux-x64", "x86_64-unknown-linux-gnu"),
+            ("  LINUX-X64  ", "x86_64-unknown-linux-gnu"),
+            ("aarch64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"),
+            ("linux-arm64", "aarch64-unknown-linux-gnu"),
+            ("Linux-Arm64", "aarch64-unknown-linux-gnu"),
+            ("x86_64-unknown-linux-musl", "x86_64-unknown-linux-musl"),
+            ("linux-x64-musl", "x86_64-unknown-linux-musl"),
+            ("aarch64-unknown-linux-musl", "aarch64-unknown-linux-musl"),
+            ("linux-arm64-musl", "aarch64-unknown-linux-musl"),
+            ("x86_64-apple-darwin", "x86_64-apple-darwin"),
+            ("darwin-x64", "x86_64-apple-darwin"),
+            ("macos-x64", "x86_64-apple-darwin"),
+            ("  MacOS-X64\t", "x86_64-apple-darwin"),
+            ("aarch64-apple-darwin", "aarch64-apple-darwin"),
+            ("darwin-arm64", "aarch64-apple-darwin"),
+            ("macos-arm64", "aarch64-apple-darwin"),
+            ("AARCH64-APPLE-DARWIN", "aarch64-apple-darwin"),
+            ("x86_64-pc-windows-gnullvm", "x86_64-pc-windows-gnullvm"),
+            ("x86_64-pc-windows-msvc", "x86_64-pc-windows-gnullvm"),
+            ("windows-x64", "x86_64-pc-windows-gnullvm"),
+            ("  Windows-X64\n", "x86_64-pc-windows-gnullvm"),
+        ];
+
+        for (input, expected_triple) in cases {
+            let parsed = Target::parse(input)
+                .unwrap_or_else(|| panic!("expected `{input}` to parse as {expected_triple}"));
+            assert_eq!(parsed.triple, expected_triple, "input `{input}`");
+        }
+    }
+
+    #[test]
+    fn target_short_name_and_aliases_round_trip_and_are_unique() {
+        let mut seen = std::collections::HashSet::new();
+        for target in Target::ALL {
+            let short = target.short_name();
+            let aliases = target.aliases();
+            assert_eq!(
+                aliases.first().copied(),
+                Some(short),
+                "{}: short_name must be the first alias",
+                target.triple
+            );
+            assert_eq!(Target::parse(target.triple), Some(target));
+            assert_eq!(Target::parse(short), Some(target));
+            assert!(
+                seen.insert(target.triple),
+                "duplicate triple {}",
+                target.triple
+            );
+            for &alias in aliases {
+                assert_eq!(Target::parse(alias), Some(target), "alias {alias}");
+                assert!(seen.insert(alias), "duplicate alias {alias}");
+            }
+            assert_eq!(target.to_string(), target.triple);
+        }
+    }
+
+    #[test]
+    fn invalid_targets_return_none_and_format_actionable_diagnostics() {
+        for invalid in [
+            "",
+            "   ",
+            "unknown-target",
+            "windows-arm64",
+            "linux",
+            "darwin",
+            "x86_64-linux-gnu",
+            "win64",
+        ] {
+            assert_eq!(
+                Target::parse(invalid),
+                None,
+                "unexpectedly parsed `{invalid}`"
+            );
+        }
+
+        let message = Target::unsupported_target_message("win64");
+        assert!(message.contains("unsupported target `win64`"), "{message}");
+        for target in Target::ALL {
+            assert!(message.contains(target.triple), "{message}");
+            assert!(message.contains(target.short_name()), "{message}");
+            for &alias in target.aliases() {
+                assert!(message.contains(alias), "{message}");
+            }
+        }
     }
 
     #[test]

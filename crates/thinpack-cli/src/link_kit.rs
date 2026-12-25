@@ -6,7 +6,7 @@ use std::time::Instant;
 
 use anyhow::{Context as _, Result, anyhow, bail};
 use thinpack_caps::Module;
-use thinpack_link::{KitManifest, LinkRequest, Linker, Platform, Target};
+use thinpack_link::{FetchConfig, FetchEvent, KitManifest, LinkRequest, Linker, Platform, Target};
 use thinpack_pack::{Backend, TEMPLATE_API};
 
 use crate::secure_cache;
@@ -85,7 +85,34 @@ pub(crate) fn resolve_target(requested: Option<Target>, kit: Option<&Path>) -> R
     host_target()
 }
 
-fn locate_kit(target: Target, explicit: Option<&Path>) -> Result<PathBuf> {
+pub(crate) fn exe_dir() -> Option<PathBuf> {
+    executable_dir().ok()
+}
+
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "human-readable MiB size display tolerates f64 precision on byte counts"
+)]
+pub(crate) fn format_mib(bytes: u64) -> String {
+    format!("{:.1} MiB", bytes as f64 / 1_048_576.0)
+}
+
+pub(crate) fn report_fetch_event(event: &FetchEvent<'_>) {
+    match *event {
+        FetchEvent::Downloading { archive, .. } => {
+            let _ = writeln!(io::stderr(), "thinpack: downloading {archive}...");
+        }
+        FetchEvent::Installed { archive, bytes, .. } => {
+            let _ = writeln!(
+                io::stderr(),
+                "thinpack: installed {archive} ({})",
+                format_mib(bytes)
+            );
+        }
+    }
+}
+
+fn locate_kit(target: Target, explicit: Option<&Path>, offline: bool) -> Result<PathBuf> {
     if let Some(root) = explicit {
         return root
             .canonicalize()
@@ -98,11 +125,27 @@ fn locate_kit(target: Target, explicit: Option<&Path>) -> Result<PathBuf> {
     } else {
         directory.join("link-kits").join(target.triple)
     };
-    if Target::current() == Some(target) || preferred.is_dir() {
+    if preferred.is_dir() {
         return preferred
             .canonicalize()
             .with_context(|| format!("{}: cannot open link kit", preferred.display()))
             .map_err(install_hint);
+    }
+    if Target::current() == Some(target) {
+        if let Ok(cache_root) = thinpack_secure_fs::cache_root()
+            && let Some(cached) =
+                thinpack_link::kit_fetch::find_cached_kit(&cache_root, VERSION, target)
+        {
+            return cached
+                .canonicalize()
+                .with_context(|| format!("{}: cannot open link kit", cached.display()))
+                .map_err(install_hint);
+        }
+        return Err(anyhow!(
+            "{}: cannot open link kit\n{}",
+            preferred.display(),
+            thinpack_link::kit_fetch::missing_kit_diagnostic(target, None, offline),
+        ));
     }
     let adjacent = directory.join("link-kit");
     if adjacent.is_dir()
@@ -114,22 +157,25 @@ fn locate_kit(target: Target, explicit: Option<&Path>) -> Result<PathBuf> {
             .with_context(|| format!("{}: cannot open link kit", adjacent.display()))
             .map_err(install_hint);
     }
-    Err(anyhow!(
-        "{}: cannot open link kit for {}\n\
-         Download and extract the Thinpack release archive for {}, then re-run with \
-         `--link-kit <extracted>/link-kit` (or copy its `link-kit/` directory to `{}{}`).\n\
-         See docs/link-kit.md for cross-compiling instructions.",
-        preferred.display(),
-        target.triple,
-        target.triple,
-        preferred.display(),
-        std::path::MAIN_SEPARATOR,
-    ))
+    let cache_root = thinpack_secure_fs::cache_root()?;
+    let config = FetchConfig::from_env(cache_root, VERSION, offline);
+    let fetched = thinpack_link::kit_fetch::ensure_kit_with_reporter(&config, target, |event| {
+        report_fetch_event(&event);
+    })
+    .map_err(anyhow::Error::msg)?;
+    fetched
+        .canonicalize()
+        .with_context(|| format!("{}: cannot open link kit", fetched.display()))
 }
 
 impl Kit {
-    fn load(target: Target, backend: Option<Backend>, explicit: Option<&Path>) -> Result<Self> {
-        let root = locate_kit(target, explicit)?;
+    fn load(
+        target: Target,
+        backend: Option<Backend>,
+        explicit: Option<&Path>,
+        offline: bool,
+    ) -> Result<Self> {
+        let root = locate_kit(target, explicit, offline)?;
         let path = root.join("kit.json");
         let manifest = KitManifest::load(&path)
             .map_err(anyhow::Error::msg)
@@ -227,9 +273,10 @@ impl Selection {
         target: Target,
         backend: Option<Backend>,
         explicit_kit: Option<&Path>,
+        offline: bool,
         required: &[&'static Module],
     ) -> Result<Self> {
-        let kit = Kit::load(target, backend, explicit_kit)?;
+        let kit = Kit::load(target, backend, explicit_kit, offline)?;
         kit.select(required)
     }
 
@@ -237,7 +284,7 @@ impl Selection {
         backend: Option<Backend>,
         required: &[&'static Module],
     ) -> Result<Self> {
-        Self::open(host_target()?, backend, None, required)
+        Self::open(host_target()?, backend, None, false, required)
     }
 
     /// The WAMR shared library bundled with this target kit, or an explicit override.
@@ -430,7 +477,7 @@ pub(crate) fn resolve_artifact(
                 .ok_or_else(|| anyhow!("artifact requires unknown capability `{name}`"))
         })
         .collect::<Result<Vec<_>>>()?;
-    let selection = Selection::open(host, Some(target.backend), None, &modules)?;
+    let selection = Selection::open(host, Some(target.backend), None, false, &modules)?;
     if !selection.info.matches_target(target) {
         bail!(
             "link kit selection has capabilities hash {:016x}; the artifact requires {:016x}",

@@ -521,7 +521,7 @@ fn analysis_invocation(args: &[&str]) -> Option<AnalysisInvocation> {
     while let Some(&arg) = args.next() {
         match arg {
             "--list-capabilities" => lists_capabilities = true,
-            "--no-bytecode-cache" => {}
+            "--no-bytecode-cache" | "--offline" => {}
             "-o" | "--output" => output = Some(PathBuf::from(args.next()?)),
             "--compression" => {
                 let value = *args.next()?;

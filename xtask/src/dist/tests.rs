@@ -9,7 +9,7 @@ use crate::build;
 use super::elf::{
     glibc_requirement_from_bytes, parse_glibc_requirement, parse_version, version_text,
 };
-use super::{Config, HashingWriter, distribution_files};
+use super::{Config, HashingWriter, archive, distribution_files, kit_archive, release_metadata};
 
 #[test]
 fn windows_archive_keeps_the_published_asset_label() {
@@ -27,7 +27,88 @@ fn windows_archive_keeps_the_published_asset_label() {
             "-x86_64-pc-windows-msvc"
         ),
     );
+    assert_eq!(
+        config.kit_stem(),
+        concat!(
+            "thinpack-link-kit-",
+            env!("CARGO_PKG_VERSION"),
+            "-x86_64-pc-windows-gnullvm"
+        ),
+    );
     assert_eq!(config.file_name("thinpack", true), "thinpack.exe");
+}
+
+#[test]
+fn standalone_kit_archive_contains_only_link_kit_and_records_metadata() {
+    let dir = tempfile::tempdir().unwrap();
+    let stage = dir.path().join("stage");
+    let out = dir.path().join("out");
+    fs::create_dir_all(stage.join("link-kit/inputs")).unwrap();
+    fs::create_dir_all(stage.join("host/bin")).unwrap();
+    fs::write(stage.join("LICENSE"), "MIT").unwrap();
+    fs::write(stage.join("README.md"), "# thinpack").unwrap();
+    fs::write(stage.join("thinpack"), "cli-binary").unwrap();
+    fs::write(stage.join("host/bin/lld"), "host-lld").unwrap();
+    fs::write(stage.join("link-kit/kit.json"), "{}").unwrap();
+    fs::write(stage.join("link-kit/link.args"), "-pie\n").unwrap();
+    fs::write(stage.join("link-kit/inputs/a.o"), "obj").unwrap();
+
+    let config = Config {
+        backend: Backend::QuickJs,
+        target: "aarch64-apple-darwin".to_owned(),
+        out: out.clone(),
+        skip_verify: true,
+    };
+    let files = distribution_files(&stage).unwrap();
+    let full = archive(&config, &stage, &files).unwrap();
+    let kit = kit_archive(&config, &stage, &files).unwrap();
+    let metadata_path = release_metadata(&config, &full.path, &kit.path, None).unwrap();
+
+    let kit_name = format!(
+        "thinpack-link-kit-{}-aarch64-apple-darwin.tar.gz",
+        env!("CARGO_PKG_VERSION")
+    );
+    assert_eq!(
+        kit.path.file_name().and_then(|name| name.to_str()),
+        Some(kit_name.as_str())
+    );
+    assert_eq!(kit.sha256, build::sha256_file(&kit.path).unwrap());
+    assert_eq!(
+        fs::read_to_string(out.join(format!("{kit_name}.sha256"))).unwrap(),
+        format!("{}  {kit_name}\n", kit.sha256)
+    );
+
+    let reader = flate2::read::GzDecoder::new(File::open(&kit.path).unwrap());
+    let mut tar = tar::Archive::new(reader);
+    let entries: Vec<String> = tar
+        .entries()
+        .unwrap()
+        .map(|entry| {
+            let entry = entry.unwrap();
+            assert_eq!(entry.header().mode().unwrap(), 0o644);
+            entry.path().unwrap().to_string_lossy().into_owned()
+        })
+        .collect();
+    assert_eq!(
+        entries,
+        vec![
+            "link-kit/inputs/a.o",
+            "link-kit/kit.json",
+            "link-kit/link.args",
+        ]
+    );
+
+    let metadata: toml::Value =
+        toml::from_str(&fs::read_to_string(&metadata_path).unwrap()).unwrap();
+    let assets = metadata["asset"].as_array().unwrap();
+    assert_eq!(assets.len(), 1);
+    assert_eq!(
+        assets[0]["archive"].as_str(),
+        full.path.file_name().and_then(|name| name.to_str())
+    );
+    assert_eq!(assets[0]["link_kit"].as_str(), Some(kit_name.as_str()));
+    assert_eq!(assets[0]["target"].as_str(), Some("aarch64-apple-darwin"));
+    assert_eq!(assets[0]["backend"].as_str(), Some("quickjs"));
 }
 
 #[test]
@@ -562,13 +643,19 @@ mod installer {
             let mut sums = String::new();
             for (target, min_glibc) in assets {
                 let archive = format!("thinpack-{VERSION}-{target}.tar.gz");
+                let link_kit = format!("thinpack-link-kit-{VERSION}-{target}.tar.gz");
                 self.archive(&archive, target, legacy);
+                self.kit_archive(&link_kit, target);
                 let digest = build::sha256_file(&self.assets.join(&archive)).expect("digest");
+                let kit_digest =
+                    build::sha256_file(&self.assets.join(&link_kit)).expect("kit digest");
                 let _ = writeln!(sums, "{digest}  {archive}");
+                let _ = writeln!(sums, "{kit_digest}  {link_kit}");
                 manifest.push_str(
                     &toml::to_string(&Release {
                         asset: [Asset {
                             archive,
+                            link_kit,
                             backend: "quickjs",
                             target: (*target).to_owned(),
                             min_glibc: min_glibc.map(ToOwned::to_owned),
@@ -613,6 +700,25 @@ mod installer {
                 .expect("finish the tarball")
                 .finish()
                 .expect("compress the tarball");
+        }
+
+        fn kit_archive(&self, archive: &str, marker: &str) {
+            let encoder = GzEncoder::new(
+                File::create(self.assets.join(archive)).expect("create the kit archive"),
+                Compression::fast(),
+            );
+            let mut tar = Builder::new(encoder);
+            let mut header = Header::new_ustar();
+            header.set_entry_type(EntryType::Regular);
+            header.set_size(marker.len() as u64);
+            header.set_mode(0o644);
+            header.set_cksum();
+            tar.append_data(&mut header, "link-kit/kit.json", marker.as_bytes())
+                .expect("append kit file");
+            tar.into_inner()
+                .expect("finish the kit tarball")
+                .finish()
+                .expect("compress the kit tarball");
         }
 
         /// Runs the installer and returns the marker it installed.

@@ -12,7 +12,7 @@ use std::process::ExitCode;
 use clap::Parser as _;
 use clap::error::ErrorKind;
 #[cfg(test)]
-use object as _;
+use {flate2 as _, object as _, sha2 as _, tar as _};
 
 use crate::options::{Cli, Command};
 
@@ -45,6 +45,7 @@ fn main() -> ExitCode {
         Command::WarmCache(args) => commands::warm_cache_command(&args.packed)
             .map(|code| ExitCode::from(u8::try_from(code).unwrap_or(1))),
         Command::Templates => commands::templates_command().map(|()| ExitCode::SUCCESS),
+        Command::Target(args) => commands::target_command(args).map(|()| ExitCode::SUCCESS),
         Command::Capabilities => {
             for module in thinpack_caps::MODULES {
                 println!("{}", module.name);

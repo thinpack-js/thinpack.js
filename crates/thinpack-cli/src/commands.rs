@@ -6,7 +6,7 @@ use anyhow::{Context as _, Result, anyhow};
 use crate::bundle;
 use crate::capabilities::{analyze_entry, print_capabilities, with_analysis_error_hint};
 use crate::link_kit::{self, Selection};
-use crate::options::{CommonOptions, PackOptions};
+use crate::options::{CommonOptions, PackOptions, TargetArgs, TargetCommand};
 use crate::templates;
 
 pub(crate) fn pack_command(mut options: PackOptions) -> Result<()> {
@@ -156,6 +156,103 @@ pub(crate) fn templates_command() -> Result<()> {
             cached.info.capabilities.len(),
             path.display()
         );
+    }
+    Ok(())
+}
+
+pub(crate) fn target_command(args: TargetArgs) -> Result<()> {
+    let cache_root = thinpack_secure_fs::cache_root()?;
+    let version = env!("CARGO_PKG_VERSION");
+    match args.command {
+        TargetCommand::List => {
+            let exe_dir = link_kit::exe_dir();
+            let statuses =
+                thinpack_link::kit_fetch::list_targets(&cache_root, version, exe_dir.as_deref());
+            let target_width = statuses
+                .iter()
+                .map(|status| status.target.triple.len())
+                .max()
+                .unwrap_or(6)
+                .max("target".len());
+            let alias_strings: Vec<String> = statuses
+                .iter()
+                .map(|status| status.target.aliases().join(", "))
+                .collect();
+            let alias_width = alias_strings
+                .iter()
+                .map(String::len)
+                .max()
+                .unwrap_or(7)
+                .max("aliases".len());
+            println!(
+                "{:<target_width$}  {:<alias_width$}  status",
+                "target", "aliases"
+            );
+            for (status, aliases) in statuses.iter().zip(&alias_strings) {
+                let state = match (&status.installed, status.is_host) {
+                    (Some(kit), true) => match kit.location {
+                        thinpack_link::KitLocation::Bundled => "installed (host, bundled)",
+                        thinpack_link::KitLocation::Cached => "installed (host, cached)",
+                    },
+                    (Some(kit), false) => match kit.location {
+                        thinpack_link::KitLocation::Bundled => "installed (bundled)",
+                        thinpack_link::KitLocation::Cached => "installed (cached)",
+                    },
+                    (None, true) => "not installed (host)",
+                    (None, false) => "not installed",
+                };
+                println!(
+                    "{:<target_width$}  {:<alias_width$}  {state}",
+                    status.target.triple, aliases
+                );
+            }
+        }
+        TargetCommand::Add(add) => {
+            let config = thinpack_link::FetchConfig::from_env(cache_root, version, add.offline);
+            let result =
+                thinpack_link::kit_fetch::add_kit_with_reporter(&config, add.target, |event| {
+                    link_kit::report_fetch_event(&event);
+                })
+                .map_err(anyhow::Error::msg)?;
+            match result.status {
+                thinpack_link::InstallStatus::AlreadyCached => {
+                    println!(
+                        "{} ({}) is already installed at {}",
+                        add.target.triple,
+                        add.target.short_name(),
+                        result.path.display()
+                    );
+                }
+                thinpack_link::InstallStatus::Downloaded { archive, bytes } => {
+                    println!(
+                        "installed {} ({archive}, {}) -> {}",
+                        add.target.triple,
+                        link_kit::format_mib(bytes),
+                        result.path.display()
+                    );
+                }
+            }
+        }
+        TargetCommand::Remove(remove) => {
+            let result = thinpack_link::kit_fetch::remove_kit(&cache_root, version, remove.target)
+                .map_err(anyhow::Error::msg)?;
+            match result {
+                thinpack_link::RemoveKitResult::Removed(path) => {
+                    println!(
+                        "removed {} link kit ({})",
+                        remove.target.triple,
+                        path.display()
+                    );
+                }
+                thinpack_link::RemoveKitResult::NotInstalled(path) => {
+                    println!(
+                        "{} link kit is not installed in cache ({})",
+                        remove.target.triple,
+                        path.display()
+                    );
+                }
+            }
+        }
     }
     Ok(())
 }

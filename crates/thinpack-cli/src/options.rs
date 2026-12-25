@@ -36,8 +36,44 @@ pub(crate) enum Command {
     WarmCache(WarmCacheArgs),
     /// List cached runtime templates.
     Templates,
+    /// Manage cross-compilation target link kits (`list`, `add`, `remove`).
+    Target(TargetArgs),
     /// List the capability modules supported by this CLI.
     Capabilities,
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct TargetArgs {
+    #[command(subcommand)]
+    pub command: TargetCommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum TargetCommand {
+    /// List supported cross-pack targets, aliases, and install status.
+    List,
+    /// Download and cache a standalone target link kit.
+    Add(TargetAddArgs),
+    /// Remove a cached target link kit.
+    Remove(TargetRemoveArgs),
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct TargetAddArgs {
+    /// Target triple or alias (e.g. `linux-x64`, `darwin-arm64`, `windows-x64`).
+    #[arg(value_name = "target", value_parser = parse_target)]
+    pub target: Target,
+
+    /// Fail instead of downloading from the network.
+    #[arg(long)]
+    pub offline: bool,
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct TargetRemoveArgs {
+    /// Target triple or alias (e.g. `linux-x64`, `darwin-arm64`, `windows-x64`).
+    #[arg(value_name = "target", value_parser = parse_target)]
+    pub target: Target,
 }
 
 #[derive(Debug, Args)]
@@ -109,13 +145,17 @@ pub(crate) struct PackArgs {
     #[arg(long, value_name = "path")]
     pub include: Vec<PathBuf>,
 
-    /// Target platform triple (defaults to the host).
-    #[arg(long, value_name = "triple", value_parser = parse_target)]
+    /// Target platform triple or alias (e.g. `linux-x64`, `darwin-arm64`, `windows-x64`).
+    #[arg(long, value_name = "target", value_parser = parse_target)]
     pub target: Option<Target>,
 
-    /// Link kit directory for the target (defaults to the adjacent kit or link-kits/<triple>).
+    /// Link kit directory for the target (defaults to the adjacent kit, link-kits/<triple>, or cached kit).
     #[arg(long, value_name = "path")]
     pub link_kit: Option<PathBuf>,
+
+    /// Disable automatic downloading of missing cross-target link kits.
+    #[arg(long)]
+    pub offline: bool,
 
     /// Print the derived capability set and exit.
     #[arg(long)]
@@ -164,6 +204,7 @@ pub(crate) struct PackOptions {
     pub include: Vec<PathBuf>,
     pub target: Option<Target>,
     pub link_kit: Option<PathBuf>,
+    pub offline: bool,
     pub list_capabilities: bool,
     pub no_bytecode_cache: bool,
 }
@@ -213,6 +254,7 @@ impl PackArgs {
             include: self.include,
             target: self.target,
             link_kit: self.link_kit,
+            offline: self.offline,
             list_capabilities: self.list_capabilities,
             no_bytecode_cache: self.no_bytecode_cache,
         }
@@ -253,14 +295,7 @@ fn parse_backend(value: &str) -> Result<Backend, String> {
 }
 
 fn parse_target(value: &str) -> Result<Target, String> {
-    Target::parse(value).ok_or_else(|| {
-        let supported = Target::ALL
-            .iter()
-            .map(|target| target.triple)
-            .collect::<Vec<_>>()
-            .join(", ");
-        format!("unsupported target `{value}`; expected one of {supported}")
-    })
+    Target::parse(value).ok_or_else(|| Target::unsupported_target_message(value))
 }
 
 fn parse_module_list(value: &str) -> Result<ModuleList, String> {
@@ -389,6 +424,7 @@ mod tests {
             "aarch64-apple-darwin",
             "--link-kit",
             "kits/macos",
+            "--offline",
         ])
         .expect("parse cross target");
         let Command::Pack(args) = cli.command else {
@@ -400,6 +436,53 @@ mod tests {
             Some("aarch64-apple-darwin")
         );
         assert_eq!(options.link_kit, Some(PathBuf::from("kits/macos")));
+        assert!(options.offline);
+
+        for (alias, expected) in [
+            ("linux-x64", "x86_64-unknown-linux-gnu"),
+            ("linux-arm64", "aarch64-unknown-linux-gnu"),
+            ("linux-x64-musl", "x86_64-unknown-linux-musl"),
+            ("darwin-arm64", "aarch64-apple-darwin"),
+            ("macos-x64", "x86_64-apple-darwin"),
+            ("windows-x64", "x86_64-pc-windows-gnullvm"),
+            ("x86_64-pc-windows-msvc", "x86_64-pc-windows-gnullvm"),
+        ] {
+            let cli = parse(&["pack", "app.js", "--target", alias]).expect("parse target alias");
+            let Command::Pack(args) = cli.command else {
+                panic!("expected pack subcommand");
+            };
+            assert_eq!(
+                args.into_options().target.map(|target| target.triple),
+                Some(expected)
+            );
+        }
+
+        let cli = parse(&["target", "list"]).expect("parse target list");
+        assert!(matches!(
+            cli.command,
+            Command::Target(TargetArgs {
+                command: TargetCommand::List
+            })
+        ));
+
+        let cli = parse(&["target", "add", "linux-x64", "--offline"]).expect("parse target add");
+        let Command::Target(TargetArgs {
+            command: TargetCommand::Add(add),
+        }) = cli.command
+        else {
+            panic!("expected target add subcommand");
+        };
+        assert_eq!(add.target.triple, "x86_64-unknown-linux-gnu");
+        assert!(add.offline);
+
+        let cli = parse(&["target", "remove", "darwin-arm64"]).expect("parse target remove");
+        let Command::Target(TargetArgs {
+            command: TargetCommand::Remove(remove),
+        }) = cli.command
+        else {
+            panic!("expected target remove subcommand");
+        };
+        assert_eq!(remove.target.triple, "aarch64-apple-darwin");
 
         let err =
             parse(&["pack", "app.js", "--target", "unknown-target"]).expect_err("unknown target");

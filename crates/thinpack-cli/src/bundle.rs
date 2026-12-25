@@ -29,6 +29,7 @@ impl Runtime {
             target,
             options.common.backend,
             options.link_kit.as_deref(),
+            options.offline,
             required,
         )?;
         let wasm_library = selected.wasm_library();

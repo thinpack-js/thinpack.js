@@ -138,7 +138,9 @@ jobs:
         run: |
           set -euo pipefail
           scratch=$(mktemp -d)
-          tar -xzf dist/*.tar.gz -C "$scratch"
+          archives=(dist/thinpack-[0-9]*.tar.gz)
+          test "${#archives[@]}" -eq 1
+          tar -xzf "${archives[0]}" -C "$scratch"
           bundle=$(find "$scratch" -mindepth 1 -maxdepth 1 -type d)
           export THINPACK_CACHE="$scratch/cache"
           "$bundle/thinpack" --version
@@ -146,6 +148,14 @@ jobs:
           output=$("$scratch/hello")
           grep -Fq 'answer: 42' <<<"$output"
           grep -Fq 'microtask completed' <<<"$output"
+          kit_archives=(dist/thinpack-link-kit-*.tar.gz)
+          test "${#kit_archives[@]}" -eq 1
+          kit_scratch="$scratch/kit-check"
+          mkdir -p "$kit_scratch"
+          tar -xzf "${kit_archives[0]}" -C "$kit_scratch"
+          test -f "$kit_scratch/link-kit/kit.json"
+          test ! -e "$kit_scratch/host"
+          test ! -e "$kit_scratch/thinpack"
 
       - name: Smoke test the native archive (Windows)
         if: runner.os == 'Windows'
@@ -153,7 +163,9 @@ jobs:
         run: |
           $scratch = Join-Path $env:RUNNER_TEMP 'thinpack-native-smoke'
           New-Item -ItemType Directory -Force $scratch | Out-Null
-          $archive = Get-ChildItem -Path dist -Filter '*.tar.gz' | Select-Object -First 1
+          $archives = @(Get-ChildItem -Path dist -Filter 'thinpack-*.tar.gz' | Where-Object { $_.Name -notlike 'thinpack-link-kit-*' })
+          if ($archives.Count -ne 1) { throw "expected one CLI archive, found $($archives.Count)" }
+          $archive = $archives[0]
           tar -xzf $archive.FullName -C $scratch
           $bundle = Get-ChildItem -Path $scratch -Directory | Select-Object -First 1
           $thinpack = Join-Path $bundle.FullName 'thinpack.exe'
@@ -166,6 +178,17 @@ jobs:
           $output = (& $hello) -join "`n"
           if ($LASTEXITCODE -ne 0 -or $output -notmatch 'answer: 42' -or $output -notmatch 'microtask completed') {
             throw "unexpected hello output: $output"
+          }
+          $kitArchives = @(Get-ChildItem -Path dist -Filter 'thinpack-link-kit-*.tar.gz')
+          if ($kitArchives.Count -ne 1) { throw "expected one link-kit archive, found $($kitArchives.Count)" }
+          $kitScratch = Join-Path $scratch 'kit-check'
+          New-Item -ItemType Directory -Force $kitScratch | Out-Null
+          tar -xzf $kitArchives[0].FullName -C $kitScratch
+          if (-not (Test-Path (Join-Path $kitScratch 'link-kit/kit.json'))) {
+            throw 'standalone link-kit archive is missing link-kit/kit.json'
+          }
+          if ((Test-Path (Join-Path $kitScratch 'host')) -or (Test-Path (Join-Path $kitScratch 'thinpack.exe'))) {
+            throw 'standalone link-kit archive must not include host/ or thinpack.exe'
           }
 
       - uses: actions/upload-artifact@v7
@@ -288,16 +311,20 @@ jobs:
           combinations = set()
           for asset in assets:
               archive = asset["archive"]
-              assert pathlib.Path(archive).is_file(), f"{archive} is listed but not published"
-              assert pathlib.Path(archive + ".sha256").is_file(), f"{archive} has no checksum"
+              link_kit = asset["link_kit"]
+              for filename in (archive, link_kit):
+                  assert pathlib.Path(filename).is_file(), f"{filename} is listed but not published"
+                  assert pathlib.Path(filename + ".sha256").is_file(), f"{filename} has no checksum"
+                  listed.add(filename)
+              assert link_kit.startswith("thinpack-link-kit-") and link_kit.endswith(f"-{asset['target']}.tar.gz"), asset
               assert asset["backend"] == "quickjs", asset
               assert asset["target"].endswith("-linux-gnu") == ("min_glibc" in asset), asset
-              listed.add(archive)
               combinations.add((asset["target"], asset["backend"]))
-          assert len(assets) == len(listed) == len(combinations) == 7, assets
+          assert len(assets) == len(combinations) == 7, assets
+          assert len(listed) == 14, listed
           shipped = {path.name for path in pathlib.Path(".").glob("*.tar.gz")}
           assert listed == shipped, f"listed {sorted(listed)}, published {sorted(shipped)}"
-          print(f"{len(listed)} archives, one metadata table each")
+          print(f"{len(assets)} targets, {len(listed)} archives (distributions + standalone link kits)")
           PY
 
       - name: Checksums
