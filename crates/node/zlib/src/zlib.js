@@ -5,6 +5,7 @@
   const { zlib: constants } = require("node:thinpack/internal/constants");
 
   const { ops } = globalThis.__thinpack.core;
+  const EMPTY_BYTES = new Uint8Array(0);
   const wrap = (bytes) => Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const levelOf = (options) => {
     if (typeof options === "number") return options;
@@ -119,6 +120,7 @@
     #chunkSize;
     #flushFlag;
     #finishFlushFlag;
+    #defaultFinishFlushFlag;
     #defaultFullFlushFlag;
     #streamId = null;
     #closed = false;
@@ -147,6 +149,7 @@
         config.max,
         config.defaultFinishFlush,
       );
+      this.#defaultFinishFlushFlag = config.defaultFinishFlush;
       this.#defaultFullFlushFlag = config.defaultFullFlush;
       // Node's zlib streams carry an internal sync handle; minizlib (used by
       // minipass-fetch and tar) calls `_processChunk` and expects a
@@ -167,8 +170,8 @@
     }
 
     #enqueueOutput(bytes, callback) {
-      const buffer = wrap(bytes);
-      if (buffer.length > 0) {
+      if (bytes.byteLength > 0) {
+        const buffer = wrap(bytes);
         for (let offset = 0; offset < buffer.length; offset += this.#chunkSize) {
           this.#pendingOutput.push(
             buffer.subarray(offset, Math.min(offset + this.#chunkSize, buffer.length)),
@@ -222,7 +225,7 @@
       promise.then(
         (bytes) => {
           try {
-            this.#enqueueOutput(bytes, () => callback());
+            this.#enqueueOutput(bytes, callback);
           } catch (error) {
             callback(error);
           }
@@ -243,7 +246,7 @@
       ops.op_zlib_stream_finish_async(id, this.#finishFlushFlag).then(
         (bytes) => {
           try {
-            this.#enqueueOutput(bytes, () => callback());
+            this.#enqueueOutput(bytes, callback);
           } catch (error) {
             callback(error);
           }
@@ -288,21 +291,19 @@
     _processChunk(chunk, flushFlag) {
       if (this.#closed) throw closedError();
       const id = this.#ensureStream();
-      const data = chunk === undefined
-        ? Buffer.alloc(0)
-        : toNativeBytes(chunk);
-      const config = flushConfig(this.#format);
+      const data = chunk === undefined ? EMPTY_BYTES : toNativeBytes(chunk);
       const effectiveFlush = flushFlag === undefined ? this.#finishFlushFlag : flushFlag;
-      const shouldFinish = flushFlag === undefined || effectiveFlush === config.defaultFinishFlush;
+      const shouldFinish = flushFlag === undefined ||
+        effectiveFlush === this.#defaultFinishFlushFlag;
       try {
         if (shouldFinish) {
           this.#streamId = null;
-          const head = data.length > 0
-            ? wrap(ops.op_zlib_stream_write(id, data, this.#flushFlag))
-            : null;
-          const tail = wrap(ops.op_zlib_stream_finish(id, effectiveFlush));
-          if (head === null || head.length === 0) return tail;
-          return tail.length === 0 ? head : Buffer.concat([head, tail]);
+          if (data.byteLength === 0) {
+            return wrap(ops.op_zlib_stream_finish(id, effectiveFlush));
+          }
+          return wrap(
+            ops.op_zlib_stream_write_finish(id, data, this.#flushFlag, effectiveFlush),
+          );
         }
         return wrap(ops.op_zlib_stream_write(id, data, effectiveFlush));
       } catch (error) {
@@ -429,9 +430,7 @@
     let id;
     try {
       id = ops.op_zlib_stream_create(format, ...parameters(format, options));
-      const head = wrap(ops.op_zlib_stream_write(id, input, flush));
-      const tail = wrap(ops.op_zlib_stream_finish(id, finishFlush));
-      return head.length === 0 ? tail : tail.length === 0 ? head : Buffer.concat([head, tail]);
+      return wrap(ops.op_zlib_stream_write_finish(id, input, flush, finishFlush));
     } catch (error) {
       if (id !== undefined) ops.op_zlib_stream_destroy(id);
       throw opError(error);
@@ -477,18 +476,18 @@
       complete(promise, callback);
       return;
     }
-    const run = async () => {
-      const input = toNativeBytes(data);
-      const id = ops.op_zlib_stream_create(format, ...parameters(format, options));
-      try {
-        const head = wrap(await ops.op_zlib_stream_write_async(id, input, flush));
-        const tail = wrap(await ops.op_zlib_stream_finish_async(id, finishFlush));
-        return head.length === 0 ? tail : tail.length === 0 ? head : Buffer.concat([head, tail]);
-      } finally {
-        ops.op_zlib_stream_destroy(id);
-      }
-    };
-    complete(run(), callback);
+    const input = toNativeBytes(data);
+    let id;
+    let promise;
+    try {
+      id = ops.op_zlib_stream_create(format, ...parameters(format, options));
+      promise = ops.op_zlib_stream_write_finish_async(id, input, flush, finishFlush);
+    } catch (error) {
+      if (id !== undefined) ops.op_zlib_stream_destroy(id);
+      queueMicrotask(() => callback(opError(error)));
+      return;
+    }
+    complete(promise, callback);
   };
 
   const stream = (Ctor) => (options) => new Ctor(options);

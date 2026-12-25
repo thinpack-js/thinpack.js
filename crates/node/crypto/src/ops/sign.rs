@@ -1,13 +1,30 @@
+use getrandom::SysRng;
+use pkcs8::DecodePrivateKey as _;
+use ring::digest as ring_digest;
 use ring::rand::SystemRandom;
 use ring::signature;
-use rsa::Pkcs1v15Sign;
-use sha1::Sha1;
-use sha2::{Digest as _, Sha224};
+use rsa::{Pkcs1v15Sign, Pss};
+use sha2::{Digest as _, Sha224, Sha256, Sha384, Sha512};
+use spki::DecodePublicKey as _;
 use subtle::ConstantTimeEq as _;
-use thinpack_ops::{JsErrorBox, op2};
+use thinpack_ops::{JsErrorBox, OpState, op2};
 
 use super::keys::PssRestrictions;
-use super::{ShaDigest, blocking, hash, keys, rsa_cipher};
+use super::{
+    RingSha1, RingSha256, RingSha384, RingSha512, ShaDigest, blocking, hash, keys, rsa_cipher,
+};
+
+/// RFC 8017 §9.2 `DigestInfo` DER prefix for SHA-1 (`1.3.14.3.2.26`).
+const SHA1_DIGEST_INFO_PREFIX: [u8; 15] = [
+    0x30, 0x21, 0x30, 0x09, 0x06, 0x05, 0x2b, 0x0e, 0x03, 0x02, 0x1a, 0x05, 0x00, 0x04, 0x14,
+];
+
+fn pkcs1v15_sha1() -> Pkcs1v15Sign {
+    Pkcs1v15Sign {
+        hash_len: Some(20),
+        prefix: Box::from(SHA1_DIGEST_INFO_PREFIX),
+    }
+}
 
 const RSA_PKCS1_PSS_PADDING: i32 = 6;
 const RSA_PSS_SALTLEN_DIGEST: i32 = -1;
@@ -159,11 +176,84 @@ fn resolve_pss_verify_params(
     }
 }
 
-/// RFC 8017 §9.1.1 EMSA-PSS-ENCODE + RSA signature primitive, supporting arbitrary digest/MGF1
-/// pairs and salt lengths that `ring::signature` does not expose.
-fn sign_rsa_pss(
+fn pss_sign_with_crate(
+    key: &rsa::PrivateKey,
+    req_hash: ShaDigest,
+    salt_len: usize,
+    m_hash: &[u8],
+) -> Result<Vec<u8>, JsErrorBox> {
+    let mut rng = SysRng;
+    let map_err = |error| JsErrorBox::coded("ERR_CRYPTO_SIGN", error);
+    match req_hash {
+        ShaDigest::Sha1 => key
+            .sign_with_rng(
+                &mut rng,
+                Pss::<RingSha1>::new_blinded_with_salt(salt_len),
+                m_hash,
+            )
+            .map_err(map_err),
+        ShaDigest::Sha224 => key
+            .sign_with_rng(
+                &mut rng,
+                Pss::<Sha224>::new_blinded_with_salt(salt_len),
+                m_hash,
+            )
+            .map_err(map_err),
+        ShaDigest::Sha256 => key
+            .sign_with_rng(
+                &mut rng,
+                Pss::<RingSha256>::new_blinded_with_salt(salt_len),
+                m_hash,
+            )
+            .map_err(map_err),
+        ShaDigest::Sha384 => key
+            .sign_with_rng(
+                &mut rng,
+                Pss::<RingSha384>::new_blinded_with_salt(salt_len),
+                m_hash,
+            )
+            .map_err(map_err),
+        ShaDigest::Sha512 => key
+            .sign_with_rng(
+                &mut rng,
+                Pss::<RingSha512>::new_blinded_with_salt(salt_len),
+                m_hash,
+            )
+            .map_err(map_err),
+    }
+}
+
+fn pss_verify_with_crate(
+    key: &rsa::PublicKey,
+    req_hash: ShaDigest,
+    salt_len: Option<usize>,
+    m_hash: &[u8],
+    sig: &[u8],
+) -> bool {
+    macro_rules! verify_with {
+        ($digest:ty) => {{
+            let scheme = Pss {
+                blinded: true,
+                digest: <$digest>::default(),
+                salt_len,
+            };
+            key.verify(scheme, m_hash, sig).is_ok()
+        }};
+    }
+    match req_hash {
+        ShaDigest::Sha1 => verify_with!(RingSha1),
+        ShaDigest::Sha224 => verify_with!(Sha224),
+        ShaDigest::Sha256 => verify_with!(RingSha256),
+        ShaDigest::Sha384 => verify_with!(RingSha384),
+        ShaDigest::Sha512 => verify_with!(RingSha512),
+    }
+}
+
+/// RFC 8017 §9.1.1 EMSA-PSS-ENCODE + RSA signature primitive over a precomputed digest.
+/// Delegates standard same-digest PSS directly to `rsa::Pss` and retains cross-MGF1 support.
+fn sign_rsa_pss_prehash(
     key_der: &[u8],
-    data: &[u8],
+    m_hash: &[u8],
     req_hash: ShaDigest,
     padding: Option<i32>,
     req_salt: Option<i32>,
@@ -176,7 +266,10 @@ fn sign_rsa_pss(
     let (mgf1_hash, salt_len) =
         resolve_pss_sign_params(req_hash, restrictions, req_salt, max_salt)?;
 
-    let m_hash = hash::hash(req_hash.as_str(), data)?;
+    if mgf1_hash == req_hash {
+        return pss_sign_with_crate(&key, req_hash, salt_len, m_hash);
+    }
+
     let mut salt = vec![0u8; salt_len];
     if salt_len > 0 {
         super::fill_random(&mut salt)?;
@@ -184,30 +277,40 @@ fn sign_rsa_pss(
 
     let mut m_prime = Vec::with_capacity(8 + h_len + salt_len);
     m_prime.extend_from_slice(&[0u8; 8]);
-    m_prime.extend_from_slice(&m_hash);
+    m_prime.extend_from_slice(m_hash);
     m_prime.extend_from_slice(&salt);
     let h = hash::hash(req_hash.as_str(), &m_prime)?;
 
     let db_len = em_len - h_len - 1;
-    let mut db = vec![0u8; db_len];
-    db[db_len - salt_len - 1] = 0x01;
-    db[db_len - salt_len..].copy_from_slice(&salt);
-    rsa_cipher::mgf1_xor(&mut db, &h, mgf1_hash.as_str())?;
-    db[0] &= msb_mask;
-
     let mut encoded = vec![0u8; k];
     let offset = k - em_len;
-    encoded[offset..offset + db_len].copy_from_slice(&db);
+    let db = &mut encoded[offset..offset + db_len];
+    db[db_len - salt_len - 1] = 0x01;
+    db[db_len - salt_len..].copy_from_slice(&salt);
+    rsa_cipher::mgf1_xor(db, &h, mgf1_hash.as_str())?;
+    db[0] &= msb_mask;
     encoded[offset + db_len..offset + db_len + h_len].copy_from_slice(&h);
     encoded[k - 1] = 0xbc;
     rsa_cipher::private_transform(&key, &encoded)
 }
 
-/// RFC 8017 §9.1.2 EMSA-PSS-VERIFY with key restriction enforcement.
-fn verify_rsa_pss(
+fn sign_rsa_pss(
+    key_der: &[u8],
+    data: &[u8],
+    req_hash: ShaDigest,
+    padding: Option<i32>,
+    req_salt: Option<i32>,
+) -> Result<Vec<u8>, JsErrorBox> {
+    check_pss_padding(padding)?;
+    let m_hash = hash::hash(req_hash.as_str(), data)?;
+    sign_rsa_pss_prehash(key_der, &m_hash, req_hash, padding, req_salt)
+}
+
+/// RFC 8017 §9.1.2 EMSA-PSS-VERIFY with key restriction enforcement over a precomputed digest.
+fn verify_rsa_pss_prehash(
     key_der: &[u8],
     sig: &[u8],
-    data: &[u8],
+    m_hash: &[u8],
     req_hash: ShaDigest,
     padding: Option<i32>,
     req_salt: Option<i32>,
@@ -215,6 +318,24 @@ fn verify_rsa_pss(
     check_pss_padding(padding)?;
     let (key, restrictions) = keys::rsa_public_key_pss(key_der)?;
     let (mgf1_hash, salt_rule) = resolve_pss_verify_params(req_hash, restrictions, req_salt)?;
+    if mgf1_hash == req_hash {
+        match salt_rule {
+            VerifySalt::Exact(expected) => {
+                return Ok(pss_verify_with_crate(
+                    &key,
+                    req_hash,
+                    Some(expected),
+                    m_hash,
+                    sig,
+                ));
+            }
+            VerifySalt::Min(0) => {
+                return Ok(pss_verify_with_crate(&key, req_hash, None, m_hash, sig));
+            }
+            VerifySalt::Min(_) => {}
+        }
+    }
+
     let (k, em_len, msb_mask) = pss_dimensions(&key);
     let h_len = req_hash.digest_len();
     if sig.len() != k || em_len < h_len + 2 {
@@ -225,26 +346,25 @@ fn verify_rsa_pss(
     {
         return Ok(false);
     }
-    let Ok(full_em) = rsa_cipher::public_transform(&key, sig) else {
+    let Ok(mut full_em) = rsa_cipher::public_transform(&key, sig) else {
         return Ok(false);
     };
     let offset = k - em_len;
     if full_em[..offset].iter().any(|&byte| byte != 0) {
         return Ok(false);
     }
-    let em = &full_em[offset..];
+    let em = &mut full_em[offset..];
     if em[em_len - 1] != 0xbc {
         return Ok(false);
     }
     let db_len = em_len - h_len - 1;
-    let masked_db = &em[..db_len];
-    let h = &em[db_len..db_len + h_len];
-    if masked_db[0] & !msb_mask != 0 {
+    let (db, tail) = em.split_at_mut(db_len);
+    let h = &tail[..h_len];
+    if db[0] & !msb_mask != 0 {
         return Ok(false);
     }
 
-    let mut db = masked_db.to_vec();
-    rsa_cipher::mgf1_xor(&mut db, h, mgf1_hash.as_str())?;
+    rsa_cipher::mgf1_xor(db, h, mgf1_hash.as_str())?;
     db[0] &= msb_mask;
     let Some(separator) = db.iter().position(|&byte| byte != 0) else {
         return Ok(false);
@@ -261,13 +381,25 @@ fn verify_rsa_pss(
         return Ok(false);
     }
 
-    let m_hash = hash::hash(req_hash.as_str(), data)?;
     let mut m_prime = Vec::with_capacity(8 + h_len + salt.len());
     m_prime.extend_from_slice(&[0u8; 8]);
-    m_prime.extend_from_slice(&m_hash);
+    m_prime.extend_from_slice(m_hash);
     m_prime.extend_from_slice(salt);
     let expected_h = hash::hash(req_hash.as_str(), &m_prime)?;
     Ok(bool::from(h.ct_eq(&expected_h)))
+}
+
+fn verify_rsa_pss(
+    key_der: &[u8],
+    sig: &[u8],
+    data: &[u8],
+    req_hash: ShaDigest,
+    padding: Option<i32>,
+    req_salt: Option<i32>,
+) -> Result<bool, JsErrorBox> {
+    check_pss_padding(padding)?;
+    let m_hash = hash::hash(req_hash.as_str(), data)?;
+    verify_rsa_pss_prehash(key_der, sig, &m_hash, req_hash, padding, req_salt)
 }
 
 fn sign_rsa(
@@ -326,7 +458,10 @@ fn sign(
         return sign_rsa_pss(key, data, req_hash, padding, salt_length);
     }
     match algorithm {
-        "rsa-sha1" => return sign_rsa_pkcs1(key, &Sha1::digest(data), Pkcs1v15Sign::new::<Sha1>()),
+        "rsa-sha1" => {
+            let digest = ring_digest::digest(&ring_digest::SHA1_FOR_LEGACY_USE_ONLY, data);
+            return sign_rsa_pkcs1(key, digest.as_ref(), pkcs1v15_sha1());
+        }
         "rsa-sha224" => {
             return sign_rsa_pkcs1(key, &Sha224::digest(data), Pkcs1v15Sign::new::<Sha224>());
         }
@@ -370,12 +505,8 @@ fn verify(algorithm: &str, key: &[u8], signature: &[u8], data: &[u8]) -> Result<
     reject_unsupported_ec(algorithm)?;
     match algorithm {
         "rsa-sha1" => {
-            return verify_rsa_pkcs1(
-                key,
-                &Sha1::digest(data),
-                signature,
-                Pkcs1v15Sign::new::<Sha1>(),
-            );
+            let digest = ring_digest::digest(&ring_digest::SHA1_FOR_LEGACY_USE_ONLY, data);
+            return verify_rsa_pkcs1(key, digest.as_ref(), signature, pkcs1v15_sha1());
         }
         "rsa-sha224" => {
             return verify_rsa_pkcs1(
@@ -407,6 +538,131 @@ fn verify(algorithm: &str, key: &[u8], signature: &[u8], data: &[u8]) -> Result<
     Ok(signature::UnparsedPublicKey::new(algorithm, key)
         .verify(data, signature)
         .is_ok())
+}
+
+fn sign_prehash(
+    algorithm: &str,
+    key: &[u8],
+    digest: &[u8],
+    padding: Option<i32>,
+    salt_length: Option<i32>,
+) -> Result<Vec<u8>, JsErrorBox> {
+    if let Some(req_hash) = pss_digest(algorithm) {
+        return sign_rsa_pss_prehash(key, digest, req_hash, padding, salt_length);
+    }
+    reject_unsupported_ec(algorithm)?;
+    match algorithm {
+        "rsa-sha1" => sign_rsa_pkcs1(key, digest, pkcs1v15_sha1()),
+        "rsa-sha224" => sign_rsa_pkcs1(key, digest, Pkcs1v15Sign::new::<Sha224>()),
+        "rsa-sha256" => sign_rsa_pkcs1(key, digest, Pkcs1v15Sign::new::<Sha256>()),
+        "rsa-sha384" => sign_rsa_pkcs1(key, digest, Pkcs1v15Sign::new::<Sha384>()),
+        "rsa-sha512" => sign_rsa_pkcs1(key, digest, Pkcs1v15Sign::new::<Sha512>()),
+        "ecdsa-p256-sha256" => {
+            use p256::ecdsa::signature::hazmat::PrehashSigner as _;
+            let normalized = super::keys::normalize_private_key_der(key)?;
+            let key = normalized.as_deref().unwrap_or(key);
+            let signing_key = p256::ecdsa::SigningKey::from_pkcs8_der(key)
+                .map_err(|error| JsErrorBox::coded("ERR_CRYPTO_INVALID_KEY", error))?;
+            let sig: p256::ecdsa::DerSignature = signing_key
+                .sign_prehash(digest)
+                .map_err(|error| JsErrorBox::coded("ERR_CRYPTO_SIGN", error))?;
+            Ok(sig.as_bytes().to_vec())
+        }
+        "ecdsa-p384-sha384" => {
+            use p384::ecdsa::signature::hazmat::PrehashSigner as _;
+            let normalized = super::keys::normalize_private_key_der(key)?;
+            let key = normalized.as_deref().unwrap_or(key);
+            let signing_key = p384::ecdsa::SigningKey::from_pkcs8_der(key)
+                .map_err(|error| JsErrorBox::coded("ERR_CRYPTO_INVALID_KEY", error))?;
+            let sig: p384::ecdsa::DerSignature = signing_key
+                .sign_prehash(digest)
+                .map_err(|error| JsErrorBox::coded("ERR_CRYPTO_SIGN", error))?;
+            Ok(sig.as_bytes().to_vec())
+        }
+        other => Err(JsErrorBox::coded(
+            "ERR_CRYPTO_SIGN",
+            format!("unsupported algorithm {other}"),
+        )),
+    }
+}
+
+fn verify_prehash(
+    algorithm: &str,
+    key: &[u8],
+    signature: &[u8],
+    digest: &[u8],
+    padding: Option<i32>,
+    salt_length: Option<i32>,
+) -> Result<bool, JsErrorBox> {
+    if let Some(req_hash) = pss_digest(algorithm) {
+        return verify_rsa_pss_prehash(key, signature, digest, req_hash, padding, salt_length);
+    }
+    reject_unsupported_ec(algorithm)?;
+    match algorithm {
+        "rsa-sha1" => verify_rsa_pkcs1(key, digest, signature, pkcs1v15_sha1()),
+        "rsa-sha224" => verify_rsa_pkcs1(key, digest, signature, Pkcs1v15Sign::new::<Sha224>()),
+        "rsa-sha256" => verify_rsa_pkcs1(key, digest, signature, Pkcs1v15Sign::new::<Sha256>()),
+        "rsa-sha384" => verify_rsa_pkcs1(key, digest, signature, Pkcs1v15Sign::new::<Sha384>()),
+        "rsa-sha512" => verify_rsa_pkcs1(key, digest, signature, Pkcs1v15Sign::new::<Sha512>()),
+        "ecdsa-p256-sha256" => {
+            use p256::ecdsa::signature::hazmat::PrehashVerifier as _;
+            let verifying_key = p256::ecdsa::VerifyingKey::from_sec1_bytes(key)
+                .or_else(|_| p256::ecdsa::VerifyingKey::from_public_key_der(key))
+                .map_err(|error| JsErrorBox::coded("ERR_CRYPTO_INVALID_KEY", error))?;
+            if let Ok(der_sig) = p256::ecdsa::DerSignature::from_bytes(signature)
+                && verifying_key.verify_prehash(digest, &der_sig).is_ok()
+            {
+                return Ok(true);
+            }
+            Ok(p256::ecdsa::Signature::from_slice(signature)
+                .is_ok_and(|raw_sig| verifying_key.verify_prehash(digest, &raw_sig).is_ok()))
+        }
+        "ecdsa-p384-sha384" => {
+            use p384::ecdsa::signature::hazmat::PrehashVerifier as _;
+            let verifying_key = p384::ecdsa::VerifyingKey::from_sec1_bytes(key)
+                .or_else(|_| p384::ecdsa::VerifyingKey::from_public_key_der(key))
+                .map_err(|error| JsErrorBox::coded("ERR_CRYPTO_INVALID_KEY", error))?;
+            if let Ok(der_sig) = p384::ecdsa::DerSignature::from_bytes(signature)
+                && verifying_key.verify_prehash(digest, &der_sig).is_ok()
+            {
+                return Ok(true);
+            }
+            Ok(p384::ecdsa::Signature::from_slice(signature)
+                .is_ok_and(|raw_sig| verifying_key.verify_prehash(digest, &raw_sig).is_ok()))
+        }
+        other => Err(JsErrorBox::coded(
+            "ERR_CRYPTO_VERIFY",
+            format!("unsupported algorithm {other}"),
+        )),
+    }
+}
+
+#[op2]
+#[buffer]
+pub(super) fn op_crypto_sign_digest(
+    state: &mut OpState,
+    #[string] algorithm: &str,
+    #[buffer] key: &[u8],
+    #[smi] hash_id: u32,
+    padding: Option<i32>,
+    salt_length: Option<i32>,
+) -> Result<Vec<u8>, JsErrorBox> {
+    let digest = hash::take_digest(state, hash_id)?;
+    sign_prehash(algorithm, key, &digest, padding, salt_length)
+}
+
+#[op2]
+pub(super) fn op_crypto_verify_digest(
+    state: &mut OpState,
+    #[string] algorithm: &str,
+    #[buffer] key: &[u8],
+    #[buffer] signature: &[u8],
+    #[smi] hash_id: u32,
+    padding: Option<i32>,
+    salt_length: Option<i32>,
+) -> Result<bool, JsErrorBox> {
+    let digest = hash::take_digest(state, hash_id)?;
+    verify_prehash(algorithm, key, signature, &digest, padding, salt_length)
 }
 
 #[op2]

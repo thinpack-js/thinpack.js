@@ -502,13 +502,8 @@
     return buffer;
   };
 
-  const randomUUID = () => {
-    const bytes = ops.op_crypto_random(16);
-    bytes[6] = (bytes[6] & 0x0f) | 0x40;
-    bytes[8] = (bytes[8] & 0x3f) | 0x80;
-    const hex = ops.op_binding_hex_slice(bytes);
-    return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
-  };
+  const EMPTY_BYTES = new Uint8Array(0);
+  const randomUUID = () => ops.op_crypto_random_uuid();
 
   const timingSafeEqual = (left, right) => {
     if (left.byteLength !== right.byteLength) {
@@ -550,46 +545,56 @@
     for (const mode of ["gcm", "cbc", "ctr"]) CIPHERS.push(`aes-${bits}-${mode}`);
   }
 
-  const cipherCall = (operation, ...args) => {
-    try {
-      return operation(...args);
-    } catch (error) {
-      throw opFailure(error);
-    }
-  };
-
-  const cipherOp = (operation, ...args) => wrapBytes(cipherCall(operation, ...args));
-
   const invalidCipherState = (operation) => cipherFailure(
     "ERR_CRYPTO_INVALID_STATE",
     operation === undefined ? "Invalid state" : `Invalid state for operation ${operation}`,
   );
 
+  const cipherFinalizer = new FinalizationRegistry((id) => {
+    ops.op_crypto_cipher_destroy(id);
+  });
+
   // Mirrors Node.js lib/internal/crypto/cipher.js `CipherBase` update/final/setAAD/
-  // setAutoPadding/getAuthTag semantics, with a native streaming state machine.
-  class Cipheriv extends Transform {
+  // setAutoPadding semantics over a shared native streaming state machine.
+  class CipherBase extends Transform {
     #spec;
     #stateId;
-    #tag = null;
     #finalized = false;
     #autoPadding = true;
 
-    constructor(algorithm, key, iv, options = {}) {
+    constructor(algorithm, key, iv, options, isEncrypt) {
       super();
       this.#spec = cipherSpec(algorithm);
       const keyBytes = prepareSecretKey(key);
       const ivBytes = decode(iv);
       checkCipherParams(this.#spec, keyBytes, ivBytes);
       if (options?.authTagLength !== undefined && options.authTagLength !== 16) {
-        throw notImplemented("crypto.createCipheriv with authTagLength != 16");
+        const api = isEncrypt ? "createCipheriv" : "createDecipheriv";
+        throw notImplemented(`crypto.${api} with authTagLength != 16`);
       }
-      this.#stateId = cipherCall(
-        ops.op_crypto_cipher_create,
-        `aes-${this.#spec.bits}-${this.#spec.mode}`,
-        keyBytes,
-        ivBytes,
-        1,
-      );
+      try {
+        this.#stateId = ops.op_crypto_cipher_create(
+          `aes-${this.#spec.bits}-${this.#spec.mode}`,
+          keyBytes,
+          ivBytes,
+          isEncrypt ? 1 : 0,
+        );
+      } catch (error) {
+        throw opFailure(error);
+      }
+      cipherFinalizer.register(this, this.#stateId, this);
+    }
+
+    _mode() {
+      return this.#spec.mode;
+    }
+
+    _isFinalized() {
+      return this.#finalized;
+    }
+
+    _stateId() {
+      return this.#stateId;
     }
 
     _transform(chunk, encoding, callback) {
@@ -613,7 +618,12 @@
     }
 
     _destroy(error, callback) {
-      ops.op_crypto_cipher_destroy(this.#stateId);
+      if (this.#stateId !== null) {
+        const id = this.#stateId;
+        this.#stateId = null;
+        cipherFinalizer.unregister(this);
+        ops.op_crypto_cipher_destroy(id);
+      }
       callback(error);
     }
 
@@ -621,12 +631,16 @@
       if (this.#finalized) {
         throw new Error("Trying to add data in unsupported state");
       }
-      const result = cipherOp(
-        ops.op_crypto_cipher_update,
-        this.#stateId,
-        decode(data, inputEncoding),
-        this.#autoPadding ? 1 : 0,
-      );
+      let result;
+      try {
+        result = wrapBytes(ops.op_crypto_cipher_update(
+          this.#stateId,
+          decode(data, inputEncoding),
+          this.#autoPadding ? 1 : 0,
+        ));
+      } catch (error) {
+        throw opFailure(error);
+      }
       return output(result, outputEncoding);
     }
 
@@ -646,16 +660,31 @@
       return this;
     }
 
-    final(outputEncoding) {
+    _finishRaw() {
       if (this.#finalized) throw invalidCipherState();
       this.#finalized = true;
-      const result = cipherOp(
-        ops.op_crypto_cipher_final,
-        this.#stateId,
-        this.#autoPadding ? 1 : 0,
-      );
+      const id = this.#stateId;
+      this.#stateId = null;
+      cipherFinalizer.unregister(this);
+      try {
+        return wrapBytes(ops.op_crypto_cipher_final(id, this.#autoPadding ? 1 : 0));
+      } catch (error) {
+        throw opFailure(error);
+      }
+    }
+  }
+
+  class Cipheriv extends CipherBase {
+    #tag = null;
+
+    constructor(algorithm, key, iv, options = {}) {
+      super(algorithm, key, iv, options, true);
+    }
+
+    final(outputEncoding) {
+      const result = this._finishRaw();
       let ciphertext = result;
-      if (this.#spec.mode === "gcm") {
+      if (this._mode() === "gcm") {
         this.#tag = result.subarray(result.length - 16);
         ciphertext = result.subarray(0, result.length - 16);
       }
@@ -663,91 +692,24 @@
     }
 
     getAuthTag() {
-      if (this.#spec.mode !== "gcm" || !this.#finalized || this.#tag === null) {
+      if (this._mode() !== "gcm" || !this._isFinalized() || this.#tag === null) {
         throw invalidCipherState("getAuthTag");
       }
       return Buffer.from(this.#tag);
     }
   }
 
-  // Node.js lib/internal/crypto/cipher.js `Decipheriv` counterpart.
-  class Decipheriv extends Transform {
-    #spec;
-    #stateId;
+  class Decipheriv extends CipherBase {
     #tagSet = false;
-    #finalized = false;
-    #autoPadding = true;
 
     constructor(algorithm, key, iv, options = {}) {
-      super();
-      this.#spec = cipherSpec(algorithm);
-      const keyBytes = prepareSecretKey(key);
-      const ivBytes = decode(iv);
-      checkCipherParams(this.#spec, keyBytes, ivBytes);
-      if (options?.authTagLength !== undefined && options.authTagLength !== 16) {
-        throw notImplemented("crypto.createDecipheriv with authTagLength != 16");
-      }
-      this.#stateId = cipherCall(
-        ops.op_crypto_cipher_create,
-        `aes-${this.#spec.bits}-${this.#spec.mode}`,
-        keyBytes,
-        ivBytes,
-        0,
-      );
-    }
-
-    _transform(chunk, encoding, callback) {
-      try {
-        const result = this.update(chunk, encoding);
-        if (result.length > 0) this.push(result);
-        callback();
-      } catch (error) {
-        callback(error);
-      }
-    }
-
-    _flush(callback) {
-      try {
-        const result = this.final();
-        if (result.length > 0) this.push(result);
-        callback();
-      } catch (error) {
-        callback(error);
-      }
-    }
-
-    _destroy(error, callback) {
-      ops.op_crypto_cipher_destroy(this.#stateId);
-      callback(error);
-    }
-
-    update(data, inputEncoding, outputEncoding) {
-      if (this.#finalized) {
-        throw new Error("Trying to add data in unsupported state");
-      }
-      const result = cipherOp(
-        ops.op_crypto_cipher_update,
-        this.#stateId,
-        decode(data, inputEncoding),
-        this.#autoPadding ? 1 : 0,
-      );
-      return output(result, outputEncoding);
-    }
-
-    setAAD(data) {
-      if (this.#finalized) throw invalidCipherState("setAAD");
-      try {
-        ops.op_crypto_cipher_set_aad(this.#stateId, decode(data));
-      } catch (error) {
-        throw opFailure(error);
-      }
-      return this;
+      super(algorithm, key, iv, options, false);
     }
 
     setAuthTag(tag) {
-      if (this.#finalized) throw invalidCipherState("setAuthTag");
+      if (this._isFinalized()) throw invalidCipherState("setAuthTag");
       try {
-        ops.op_crypto_cipher_set_tag(this.#stateId, decode(tag));
+        ops.op_crypto_cipher_set_tag(this._stateId(), decode(tag));
       } catch (error) {
         throw opFailure(error);
       }
@@ -755,24 +717,12 @@
       return this;
     }
 
-    setAutoPadding(value = true) {
-      if (this.#finalized) throw invalidCipherState("setAutoPadding");
-      this.#autoPadding = Boolean(value);
-      return this;
-    }
-
     final(outputEncoding) {
-      if (this.#finalized) throw invalidCipherState();
-      this.#finalized = true;
-      if (this.#spec.mode === "gcm" && !this.#tagSet) {
+      if (this._isFinalized()) throw invalidCipherState();
+      if (this._mode() === "gcm" && !this.#tagSet) {
         throw cipherFailure("ERR_CRYPTO_INVALID_AUTH_TAG", "Auth tag is required");
       }
-      const result = cipherOp(
-        ops.op_crypto_cipher_final,
-        this.#stateId,
-        this.#autoPadding ? 1 : 0,
-      );
-      return output(result, outputEncoding);
+      return output(this._finishRaw(), outputEncoding);
     }
   }
 
@@ -969,42 +919,78 @@
 
   class Sign {
     #digest;
-    #chunks = [];
+    #stateId = null;
 
     constructor(algorithm) {
       this.#digest = signDigest(algorithm);
     }
 
     update(data, inputEncoding) {
-      this.#chunks.push(decode(data, inputEncoding));
+      if (this.#stateId === null) {
+        this.#stateId = ops.op_crypto_hash_create(this.#digest);
+        hashFinalizer.register(this, this.#stateId, this);
+      }
+      ops.op_crypto_hash_update(this.#stateId, decode(data, inputEncoding));
       return this;
     }
 
     sign(key, outputEncoding) {
-      const signature = signData(this.#digest, Buffer.concat(this.#chunks), key);
+      if (this.#stateId === null) {
+        return output(signData(this.#digest, EMPTY_BYTES, key), outputEncoding);
+      }
+      const info = signKeyInfo(key);
+      const algorithm = signingOperation(this.#digest, info);
+      const id = this.#stateId;
+      this.#stateId = null;
+      hashFinalizer.unregister(this);
+      let signature;
+      try {
+        signature = wrapBytes(
+          ops.op_crypto_sign_digest(algorithm, info.der, id, info.padding, info.saltLength),
+        );
+      } catch (error) {
+        throw opFailure(error);
+      }
       return output(signature, outputEncoding);
     }
   }
 
   class Verify {
     #digest;
-    #chunks = [];
+    #stateId = null;
 
     constructor(algorithm) {
       this.#digest = signDigest(algorithm);
     }
 
     update(data, inputEncoding) {
-      this.#chunks.push(decode(data, inputEncoding));
+      if (this.#stateId === null) {
+        this.#stateId = ops.op_crypto_hash_create(this.#digest);
+        hashFinalizer.register(this, this.#stateId, this);
+      }
+      ops.op_crypto_hash_update(this.#stateId, decode(data, inputEncoding));
       return this;
     }
 
     verify(key, signature, signatureEncoding) {
-      const data = Buffer.concat(this.#chunks);
       const bytes = typeof signature === "string" && signatureEncoding !== undefined
         ? Buffer.from(signature, signatureEncoding)
         : decode(signature, signatureEncoding);
-      return verifyData(this.#digest, data, key, bytes);
+      if (this.#stateId === null) {
+        return verifyData(this.#digest, EMPTY_BYTES, key, bytes);
+      }
+      const info = verifyKeyInfo(key);
+      const algorithm = signingOperation(this.#digest, info);
+      const id = this.#stateId;
+      this.#stateId = null;
+      hashFinalizer.unregister(this);
+      try {
+        return ops.op_crypto_verify_digest(
+          algorithm, info.der, bytes, id, info.padding, info.saltLength,
+        );
+      } catch (error) {
+        throw opFailure(error);
+      }
     }
   }
 
@@ -1372,8 +1358,8 @@
       const info = callX509Op(ops.op_crypto_x509_certificate, input);
       x509State.set(this, {
         info,
-        der: Buffer.from(info.raw),
-        spki: Buffer.from(info.spki),
+        der: wrapBytes(info.raw),
+        spki: wrapBytes(info.spki),
         pem: undefined,
         publicKey: undefined,
       });
@@ -1640,7 +1626,6 @@
               _kind: kind,
               _key: ringKey,
               _spki: spki,
-              _jwk: ops.op_crypto_export_jwk("public", spki),
             });
           }
           if (format === "pkcs8") {
@@ -1734,8 +1719,11 @@
           if (format === "spki" && key._spki) {
             return key._spki.buffer.slice(key._spki.byteOffset, key._spki.byteOffset + key._spki.byteLength);
           }
-          if (format === "jwk" && key._jwk) {
-            return { ...key._jwk };
+          if (format === "jwk") {
+            if (!key._jwk && key._spki) {
+              key._jwk = ops.op_crypto_export_jwk("public", key._spki);
+            }
+            if (key._jwk) return { ...key._jwk };
           }
           throw notImplemented(`crypto.subtle.exportKey(${format})`);
         },
@@ -1783,7 +1771,7 @@
           if (normalizeAlgorithm(name) !== "hmac") {
             throw notImplemented(`crypto.subtle.verify(${name})`);
           }
-          const candidate = toBytes(signature).slice();
+          const candidate = toBytes(signature);
           const expected = await ops.op_crypto_hmac_async(
             hmacHash(key, algorithm),
             key._key,
@@ -1805,7 +1793,7 @@
             if ((algorithm.tagLength ?? 128) !== 128) {
               throw notImplemented("crypto.subtle.encrypt(AES-GCM tagLength != 128)");
             }
-            const aad = algorithm.additionalData ? toBytes(algorithm.additionalData) : new Uint8Array();
+            const aad = algorithm.additionalData ? toBytes(algorithm.additionalData) : EMPTY_BYTES;
             const out = await ops.op_crypto_cipher_async(
               `aes-${bits}-gcm`, key._key, iv, aad, toBytes(data), 1, 0,
             );
@@ -1813,7 +1801,7 @@
           }
           if (name === "aescbc") {
             const out = await ops.op_crypto_cipher_async(
-              `aes-${bits}-cbc`, key._key, iv, new Uint8Array(), toBytes(data), 1, 1,
+              `aes-${bits}-cbc`, key._key, iv, EMPTY_BYTES, toBytes(data), 1, 1,
             );
             return asArrayBuffer(out);
           }
@@ -1834,7 +1822,7 @@
               if ((algorithm.tagLength ?? 128) !== 128) {
                 throw notImplemented("crypto.subtle.decrypt(AES-GCM tagLength != 128)");
               }
-              const aad = algorithm.additionalData ? toBytes(algorithm.additionalData) : new Uint8Array();
+              const aad = algorithm.additionalData ? toBytes(algorithm.additionalData) : EMPTY_BYTES;
               const out = await ops.op_crypto_cipher_async(
                 `aes-${bits}-gcm`, key._key, iv, aad, toBytes(data), 0, 0,
               );
@@ -1842,7 +1830,7 @@
             }
             if (name === "aescbc") {
               const out = await ops.op_crypto_cipher_async(
-                `aes-${bits}-cbc`, key._key, iv, new Uint8Array(), toBytes(data), 0, 1,
+                `aes-${bits}-cbc`, key._key, iv, EMPTY_BYTES, toBytes(data), 0, 1,
               );
               return asArrayBuffer(out);
             }

@@ -6,10 +6,10 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+thinpack-core.workspace = true
 thinpack-engine.workspace = true
 thinpack-js.workspace = true
 thinpack-ops.workspace = true
-tokio.workspace = true
 flate2.workspace = true
 crc32fast.workspace = true
 brotli = "9"

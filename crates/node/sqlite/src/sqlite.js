@@ -51,10 +51,9 @@
     SQLITE_COPY: 0,
     SQLITE_RECURSIVE: 33,
   };
-  const MAX_SAFE_INTEGER = 9007199254740991n;
-  const MIN_INT64 = -9223372036854775808n;
-  const MAX_INT64 = 9223372036854775807n;
   const ABSENT = 0xffffffff;
+  const EMPTY_PARAMS = Object.freeze([]);
+  const HAS_SAB = typeof SharedArrayBuffer === "function";
 
   const decoder = new TextDecoder();
 
@@ -89,17 +88,6 @@
     }
   };
 
-  const toNumber = (integer) => {
-    if (integer > MAX_SAFE_INTEGER || integer < -MAX_SAFE_INTEGER) {
-      const error = new RangeError(
-        "Value is too large to be represented as a JavaScript number: " + integer,
-      );
-      error.code = "ERR_OUT_OF_RANGE";
-      throw error;
-    }
-    return Number(integer);
-  };
-
   const booleanOption = (options, name, fallback) => {
     const value = options[name];
     if (value === undefined) return fallback;
@@ -131,22 +119,36 @@
       path,
     );
   };
+  const isBufferLike = (value) =>
+    ArrayBuffer.isView(value) || value instanceof ArrayBuffer ||
+    (HAS_SAB && value instanceof SharedArrayBuffer);
+
+  const normalizeBlob = (value) => {
+    if (!HAS_SAB || value === null || typeof value !== "object") return value;
+    if (value instanceof SharedArrayBuffer) return new Uint8Array(value).slice();
+    if (ArrayBuffer.isView(value) && value.buffer instanceof SharedArrayBuffer) {
+      return new Uint8Array(value.buffer, value.byteOffset, value.byteLength).slice();
+    }
+    return value;
+  };
+
+  const normalizeSharedBlobs = (parameters) => {
+    if (!HAS_SAB) return;
+    for (let index = 0; index < parameters.length; index += 1) {
+      const value = parameters[index];
+      if (value !== null && typeof value === "object") {
+        parameters[index] = normalizeBlob(value);
+      }
+    }
+  };
+
   const blobBytes = (value) => {
-    const shared = typeof SharedArrayBuffer === "function" &&
-      value.buffer instanceof SharedArrayBuffer;
+    const shared = HAS_SAB && value.buffer instanceof SharedArrayBuffer;
     if (ArrayBuffer.isView(value)) {
       const view = new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
       return shared ? view.slice() : view;
     }
     return new Uint8Array(value);
-  };
-
-  const unbindable = (index) => {
-    const error = new TypeError(
-      "Provided value cannot be bound to SQLite parameter " + index + ".",
-    );
-    error.code = "ERR_INVALID_ARG_TYPE";
-    return error;
   };
 
   const decodeColumns = (bytes) => {
@@ -330,6 +332,7 @@
     #allowBareNamedParameters;
     #allowUnknownNamedParameters;
     #parameters = null;
+    #allAnonymous = null;
     #bare = null;
     #columns = null;
     #parameterIndices = null;
@@ -354,38 +357,118 @@
     }
 
     all(...parameters) {
-      this.#execute(parameters);
-      return runOp(() => ops.op_sqlite_all(
-        this.#handle,
-        this.#rowOptions[READ_BIG_INTS],
-        this.#rowOptions[RETURN_ARRAYS],
-      ));
+      this.#requireStatement();
+      const readBigInts = this.#rowOptions[READ_BIG_INTS];
+      const returnArrays = this.#rowOptions[RETURN_ARRAYS];
+      if (parameters.length === 0) {
+        try {
+          return ops.op_sqlite_all(this.#handle, readBigInts, returnArrays, EMPTY_PARAMS, false);
+        } catch (error) {
+          throw sqliteError(error);
+        }
+      }
+      const first = parameters[0];
+      const isNamed = first !== null && typeof first === "object" && !isBufferLike(first);
+      if (!isNamed && this.#isAllAnonymous()) {
+        normalizeSharedBlobs(parameters);
+        try {
+          return ops.op_sqlite_all(this.#handle, readBigInts, returnArrays, parameters, false);
+        } catch (error) {
+          throw sqliteError(error);
+        }
+      }
+      const pairs = this.#buildIndexedPairs(parameters, isNamed);
+      try {
+        return ops.op_sqlite_all(this.#handle, readBigInts, returnArrays, pairs, true);
+      } catch (error) {
+        throw sqliteError(error);
+      }
     }
 
     get(...parameters) {
-      this.#execute(parameters);
-      const row = this.#advance();
-      this.#reset();
-      return row;
+      this.#requireStatement();
+      const readBigInts = this.#rowOptions[READ_BIG_INTS];
+      const returnArrays = this.#rowOptions[RETURN_ARRAYS];
+      if (parameters.length === 0) {
+        try {
+          return ops.op_sqlite_get(this.#handle, readBigInts, returnArrays, EMPTY_PARAMS, false);
+        } catch (error) {
+          throw sqliteError(error);
+        }
+      }
+      const first = parameters[0];
+      const isNamed = first !== null && typeof first === "object" && !isBufferLike(first);
+      if (!isNamed && this.#isAllAnonymous()) {
+        normalizeSharedBlobs(parameters);
+        try {
+          return ops.op_sqlite_get(this.#handle, readBigInts, returnArrays, parameters, false);
+        } catch (error) {
+          throw sqliteError(error);
+        }
+      }
+      const pairs = this.#buildIndexedPairs(parameters, isNamed);
+      try {
+        return ops.op_sqlite_get(this.#handle, readBigInts, returnArrays, pairs, true);
+      } catch (error) {
+        throw sqliteError(error);
+      }
     }
 
     run(...parameters) {
-      this.#execute(parameters);
-      let row = this.#advance();
-      while (row !== undefined) row = this.#advance();
-      const summary = runOp(() => ops.op_sqlite_changes(this.#handle));
-      const view = new DataView(summary.buffer, summary.byteOffset, summary.byteLength);
-      const changes = view.getBigInt64(0, true);
-      const lastInsertRowid = view.getBigInt64(8, true);
-      this.#reset();
-      return {
-        changes: this.#rowOptions[READ_BIG_INTS] ? changes : toNumber(changes),
-        lastInsertRowid: this.#rowOptions[READ_BIG_INTS] ? lastInsertRowid : toNumber(lastInsertRowid),
-      };
+      this.#requireStatement();
+      const readBigInts = this.#rowOptions[READ_BIG_INTS];
+      if (parameters.length === 0) {
+        try {
+          return ops.op_sqlite_run(this.#handle, readBigInts, EMPTY_PARAMS, false);
+        } catch (error) {
+          throw sqliteError(error);
+        }
+      }
+      const first = parameters[0];
+      const isNamed = first !== null && typeof first === "object" && !isBufferLike(first);
+      if (!isNamed && this.#isAllAnonymous()) {
+        normalizeSharedBlobs(parameters);
+        try {
+          return ops.op_sqlite_run(this.#handle, readBigInts, parameters, false);
+        } catch (error) {
+          throw sqliteError(error);
+        }
+      }
+      const pairs = this.#buildIndexedPairs(parameters, isNamed);
+      try {
+        return ops.op_sqlite_run(this.#handle, readBigInts, pairs, true);
+      } catch (error) {
+        throw sqliteError(error);
+      }
     }
 
     iterate(...parameters) {
-      this.#execute(parameters);
+      this.#requireStatement();
+      if (parameters.length === 0) {
+        try {
+          ops.op_sqlite_bind(this.#handle, EMPTY_PARAMS, false);
+        } catch (error) {
+          throw sqliteError(error);
+        }
+      } else {
+        const first = parameters[0];
+        const isNamed = first !== null && typeof first === "object" && !isBufferLike(first);
+        if (!isNamed && this.#isAllAnonymous()) {
+          normalizeSharedBlobs(parameters);
+          try {
+            ops.op_sqlite_bind(this.#handle, parameters, false);
+          } catch (error) {
+            throw sqliteError(error);
+          }
+        } else {
+          const pairs = this.#buildIndexedPairs(parameters, isNamed);
+          try {
+            ops.op_sqlite_bind(this.#handle, pairs, true);
+          } catch (error) {
+            throw sqliteError(error);
+          }
+        }
+      }
       let finished = false;
       const finish = () => {
         if (finished) return;
@@ -476,21 +559,39 @@
     }
 
     #reset() {
-      runOp(() => ops.op_sqlite_reset(this.#handle));
-    }
-
-    #execute(parameters) {
-      this.#requireStatement();
-      runOp(() => ops.op_sqlite_reset(this.#handle));
-      this.#bindParameters(parameters);
+      try {
+        ops.op_sqlite_reset(this.#handle);
+      } catch (error) {
+        throw sqliteError(error);
+      }
     }
 
     #advance() {
-      return runOp(() => ops.op_sqlite_step(
-        this.#handle,
-        this.#rowOptions[READ_BIG_INTS],
-        this.#rowOptions[RETURN_ARRAYS],
-      ));
+      try {
+        return ops.op_sqlite_step(
+          this.#handle,
+          this.#rowOptions[READ_BIG_INTS],
+          this.#rowOptions[RETURN_ARRAYS],
+        );
+      } catch (error) {
+        throw sqliteError(error);
+      }
+    }
+
+    #isAllAnonymous() {
+      if (this.#allAnonymous === null) {
+        const names = this.#parameterNames();
+        let all = true;
+        for (let index = 0; index < names.length; index += 1) {
+          const name = names[index];
+          if (name !== "" && name[0] !== "?") {
+            all = false;
+            break;
+          }
+        }
+        this.#allAnonymous = all;
+      }
+      return this.#allAnonymous;
     }
 
     #parameterNames() {
@@ -543,59 +644,35 @@
       const name = this.#bareNameMap().get(key);
       return name === undefined ? 0 : this.#parameterIndex(name);
     }
-    #bind(index, value) {
-      const handle = this.#handle;
-      const type = typeof value;
-      if (type === "number") {
-        runOp(() => ops.op_sqlite_bind_real(handle, index, value));
-      } else if (type === "string") {
-        runOp(() => ops.op_sqlite_bind_text(handle, index, value));
-      } else if (value === null || value === undefined) {
-        runOp(() => ops.op_sqlite_bind_null(handle, index));
-      } else if (ArrayBuffer.isView(value) || value instanceof ArrayBuffer ||
-          (typeof SharedArrayBuffer === "function" && value instanceof SharedArrayBuffer)) {
-        runOp(() => ops.op_sqlite_bind_blob(handle, index, blobBytes(value)));
-      } else if (type === "boolean") {
-        runOp(() => ops.op_sqlite_bind_integer(handle, index, value ? 1n : 0n));
-      } else if (type === "bigint") {
-        if (value < MIN_INT64 || value > MAX_INT64) {
-          throw invalidArgumentValue("BigInt value is too large to bind.");
-        }
-        runOp(() => ops.op_sqlite_bind_integer(handle, index, value));
-      } else {
-        throw unbindable(index);
-      }
-    }
-
-    #bindParameters(parameters) {
-      runOp(() => ops.op_sqlite_clear_bindings(this.#handle));
+    #buildIndexedPairs(parameters, isNamed) {
+      const pairs = [];
       let anonymousStart = 0;
-      const first = parameters[0];
-      if (first !== null && typeof first === "object" && !ArrayBuffer.isView(first) &&
-          !(first instanceof ArrayBuffer) &&
-          !(typeof SharedArrayBuffer === "function" && first instanceof SharedArrayBuffer)) {
+      if (isNamed) {
+        const first = parameters[0];
         for (const key of Object.getOwnPropertyNames(first)) {
           const index = this.#namedParameterIndex(key);
           if (index === 0) {
             if (this.#allowUnknownNamedParameters) continue;
             throw invalidState("Unknown named parameter '" + key + "'");
           }
-          this.#bind(index, first[key]);
+          pairs.push(index, normalizeBlob(first[key]));
         }
         anonymousStart = 1;
       }
-
-      const names = this.#parameterNames();
-      let anonymousIndex = 1;
-      for (let position = anonymousStart; position < parameters.length; position += 1) {
-        while (anonymousIndex <= names.length) {
-          const name = names[anonymousIndex - 1];
-          if (name === "" || name[0] === "?") break;
+      if (anonymousStart < parameters.length) {
+        const names = this.#parameterNames();
+        let anonymousIndex = 1;
+        for (let position = anonymousStart; position < parameters.length; position += 1) {
+          while (anonymousIndex <= names.length) {
+            const name = names[anonymousIndex - 1];
+            if (name === "" || name[0] === "?") break;
+            anonymousIndex += 1;
+          }
+          pairs.push(anonymousIndex, normalizeBlob(parameters[position]));
           anonymousIndex += 1;
         }
-        this.#bind(anonymousIndex, parameters[position]);
-        anonymousIndex += 1;
       }
+      return pairs;
     }
 
     #columnMetadata() {

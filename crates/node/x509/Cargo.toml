@@ -6,7 +6,6 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-base64ct.workspace = true
 der = { version = "0.8", features = ["alloc", "derive", "oid", "pem"] }
 ring = "0.17"
 thinpack-ops.workspace = true

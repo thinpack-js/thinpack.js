@@ -1,11 +1,11 @@
-use std::cell::RefCell;
 use std::rc::Rc;
 
 use libffi::middle::Cif;
 use libloading::Library;
 use rustc_hash::FxHashMap;
-use thinpack_engine::{OpState, OpValue};
-use thinpack_ops::{JsErrorBox, OpDecl, op2};
+use thinpack_engine::rquickjs::{Ctx, qjs};
+use thinpack_engine::{JsError, OpState, OpValue, SharedOpState};
+use thinpack_ops::{FromQjs, JsErrorBox, OpDecl, op2, qjs_arg};
 
 mod call;
 mod callback;
@@ -16,7 +16,7 @@ use callback::{CallbackEntry, op_ffi_close_callback, op_ffi_create_callback};
 use types::{FfiDefinition, FfiType, parse_signature};
 
 struct FfiFunction {
-    _library: Rc<Library>,
+    _library: Option<Rc<Library>>,
     address: usize,
     cif: Cif,
     parameters: Vec<FfiType>,
@@ -83,7 +83,7 @@ fn op_ffi_dlopen(
             })?;
         let address = *symbol as usize;
         resolved.push(Rc::new(FfiFunction {
-            _library: Rc::clone(&library),
+            _library: Some(Rc::clone(&library)),
             address,
             cif,
             parameters,
@@ -121,20 +121,25 @@ fn op_ffi_dlopen(
     ]))
 }
 
-#[op2]
+const fn op_ffi_call() -> OpDecl {
+    OpDecl::direct_sync_with_shared_state("op_ffi_call", op_ffi_call_impl)
+}
+
 #[expect(
     clippy::needless_pass_by_value,
-    reason = "op2 shared OpState and OpValue parameters must be owned by value"
+    reason = "DirectSyncSharedStateHandler requires owned SharedOpState"
 )]
-fn op_ffi_call(
-    state: Rc<RefCell<OpState>>,
-    #[smi] handle: u32,
-    arguments: OpValue,
-) -> Result<OpValue, JsErrorBox> {
-    let values = match &arguments {
-        OpValue::Array(items) => items.as_slice(),
-        _ => return Err(JsErrorBox::type_error("expected an argument array")),
-    };
+fn op_ffi_call_impl(
+    ctx: &Ctx<'_>,
+    state: SharedOpState,
+    args: &[qjs::JSValue],
+) -> Result<qjs::JSValue, JsError> {
+    let handle = u32::from_qjs(ctx, qjs_arg(args, 0))?;
+    let arguments = qjs_arg(args, 1);
+    // SAFETY: `JS_IsArray` only inspects the value tag and class.
+    if !unsafe { qjs::JS_IsArray(arguments) } {
+        return Err(JsError::type_error("expected an argument array"));
+    }
     // Clone the `Rc<FfiFunction>` and drop the `OpState` borrow before calling
     // into foreign code so re-entrant JS callbacks can safely invoke ops.
     let function = {
@@ -142,11 +147,11 @@ fn op_ffi_call(
             .borrow()
             .borrow::<FfiState>()
             .get_function(handle)
-            .ok_or_else(|| JsErrorBox::generic("FFI library is closed"))?
+            .ok_or_else(|| JsError::generic("FFI library is closed"))?
     };
-    let prepared = PreparedCall::new(&function.parameters, values)?;
+    let prepared = PreparedCall::new(ctx, &function.parameters, arguments)?;
     let ffi_args = prepared.ffi_args();
-    Ok(invoke_function(&function, &ffi_args))
+    invoke_function(ctx, &function, &ffi_args)
 }
 
 #[op2]

@@ -1,24 +1,23 @@
 //! AES-CBC/CTR/GCM cipher operations.
 //!
-//! Streaming states follow Node's `CipherBase` update/final chunk semantics (`lib/internal/crypto/cipher.js`,
-//! delegating padding and block handling to OpenSSL EVP in Node) over the `RustCrypto` `cbc`, `ctr`,
-//! `aes-gcm`, and `block-padding` crates. GCM auth state mirrors `aes-gcm`'s `init_ctr`/`compute_tag`.
+//! One-shot AES-128-GCM and AES-256-GCM (and single-chunk authenticated `Decipheriv` when the auth
+//! tag is set before `update`) run directly on `ring::aead` (`BoringSSL` AES-NI/CLMUL assembly).
+//! Streaming states follow Node's `CipherBase` update/final chunk semantics over `aes`, `cbc`,
+//! `ctr`, `ghash`, and `block-padding` with batched multi-block processing.
 
 use aes::cipher::block_padding::{NoPadding, Padding as _, Pkcs7};
 use aes::cipher::{
     BlockCipherDecrypt, BlockCipherEncrypt, BlockModeDecrypt, BlockModeEncrypt, KeyInit, KeyIvInit,
-    StreamCipher,
+    StreamCipher, StreamCipherSeek,
 };
-use aes_gcm::aead::AeadInOut;
-use aes_gcm::aead::consts::U12;
-use aes_gcm::{AesGcm, Nonce};
 use ghash::GHash;
 use ghash::universal_hash::UniversalHash;
+use ring::aead::{self, Aad, LessSafeKey, UnboundKey};
 use subtle::ConstantTimeEq as _;
 use thinpack_engine::ResourceId;
 use thinpack_ops::{JsErrorBox, OpState, op2};
 
-use super::blocking;
+use super::{ASYNC_INLINE_LIMIT, blocking};
 
 pub(super) fn cipher_error(code: &str) -> JsErrorBox {
     JsErrorBox::coded(code, "invalid cipher parameters")
@@ -58,6 +57,14 @@ fn parse_cipher_mode(algorithm: &str, key: &[u8]) -> Result<CipherMode, JsErrorB
     }
 }
 
+fn ring_gcm_algorithm(key_len: usize) -> Option<&'static aead::Algorithm> {
+    match key_len {
+        16 => Some(&aead::AES_128_GCM),
+        32 => Some(&aead::AES_256_GCM),
+        _ => None,
+    }
+}
+
 fn cipher_owned(
     algorithm: &str,
     key: &[u8],
@@ -69,22 +76,52 @@ fn cipher_owned(
 ) -> Result<Vec<u8>, JsErrorBox> {
     match parse_cipher_mode(algorithm, key)? {
         CipherMode::Gcm => {
-            let iv: &Nonce<U12> = iv
+            let iv_arr: [u8; 12] = iv
                 .try_into()
                 .map_err(|_| cipher_error("ERR_CRYPTO_INVALID_IVLEN"))?;
-            if encrypt {
-                data.reserve_exact(16);
-                gcm_encrypt_in_place(key, iv, aad, data)
-            } else {
-                if data.len() < 16 {
-                    return Err(cipher_error("ERR_CRYPTO_INVALID_AUTH_TAG"));
+            if let Some(alg) = ring_gcm_algorithm(key.len()) {
+                let unbound = UnboundKey::new(alg, key)
+                    .map_err(|_| cipher_error("ERR_CRYPTO_INVALID_KEYLEN"))?;
+                let less_safe = LessSafeKey::new(unbound);
+                let nonce = aead::Nonce::assume_unique_for_key(iv_arr);
+                if encrypt {
+                    data.reserve_exact(16);
+                    let tag = less_safe
+                        .seal_in_place_separate_tag(nonce, Aad::from(aad), &mut data)
+                        .map_err(|_| cipher_error("ERR_CRYPTO_BAD_DECRYPT"))?;
+                    data.extend_from_slice(tag.as_ref());
+                } else {
+                    if data.len() < 16 {
+                        return Err(cipher_error("ERR_CRYPTO_INVALID_AUTH_TAG"));
+                    }
+                    let plaintext_len = less_safe
+                        .open_in_place(nonce, Aad::from(aad), &mut data)
+                        .map_err(|_| cipher_error("ERR_CRYPTO_INVALID_AUTH_TAG"))?
+                        .len();
+                    data.truncate(plaintext_len);
                 }
-                let ciphertext_len = data.len() - 16;
-                let tag: [u8; 16] = data[ciphertext_len..]
-                    .try_into()
-                    .map_err(|_| cipher_error("ERR_CRYPTO_INVALID_AUTH_TAG"))?;
-                data.truncate(ciphertext_len);
-                gcm_decrypt_detached(key, iv, aad, data, &tag)
+                Ok(data)
+            } else {
+                // AES-192-GCM (not exposed by `ring::aead`).
+                let mut state = GcmState::new(key, &iv_arr, encrypt)?;
+                if !aad.is_empty() {
+                    state.set_aad(aad)?;
+                }
+                if encrypt {
+                    let mut out = state.update(&data);
+                    let tag = state.finalize()?;
+                    out.extend_from_slice(&tag);
+                    Ok(out)
+                } else {
+                    if data.len() < 16 {
+                        return Err(cipher_error("ERR_CRYPTO_INVALID_AUTH_TAG"));
+                    }
+                    let split = data.len() - 16;
+                    state.set_tag(&data[split..])?;
+                    let out = state.update(&data[..split]);
+                    let _ = state.finalize()?;
+                    Ok(out)
+                }
             }
         }
         CipherMode::Cbc => {
@@ -104,62 +141,6 @@ fn cipher_owned(
             ctr_apply_in_place(key, iv, data)
         }
     }
-}
-
-fn gcm_encrypt_in_place(
-    key: &[u8],
-    iv: &Nonce<U12>,
-    aad: &[u8],
-    mut output: Vec<u8>,
-) -> Result<Vec<u8>, JsErrorBox> {
-    macro_rules! run {
-        ($cipher:ty) => {{
-            let cipher = <$cipher>::new_from_slice(key)
-                .map_err(|_| cipher_error("ERR_CRYPTO_INVALID_KEYLEN"))?;
-            let tag = cipher
-                .encrypt_inout_detached(iv, aad, output.as_mut_slice().into())
-                .map_err(|_| cipher_error("ERR_CRYPTO_BAD_DECRYPT"))?;
-            output.extend_from_slice(&tag);
-        }};
-    }
-    match key.len() {
-        16 => run!(aes_gcm::Aes128Gcm),
-        24 => run!(AesGcm::<aes::Aes192, U12>),
-        32 => run!(aes_gcm::Aes256Gcm),
-        _ => return Err(cipher_error("ERR_CRYPTO_INVALID_KEYLEN")),
-    }
-    Ok(output)
-}
-
-fn gcm_decrypt_detached(
-    key: &[u8],
-    iv: &Nonce<U12>,
-    aad: &[u8],
-    mut output: Vec<u8>,
-    tag: &[u8],
-) -> Result<Vec<u8>, JsErrorBox> {
-    macro_rules! run {
-        ($cipher:ty) => {{
-            let cipher = <$cipher>::new_from_slice(key)
-                .map_err(|_| cipher_error("ERR_CRYPTO_INVALID_KEYLEN"))?;
-            cipher
-                .decrypt_inout_detached(
-                    iv,
-                    aad,
-                    output.as_mut_slice().into(),
-                    tag.try_into()
-                        .map_err(|_| cipher_error("ERR_CRYPTO_INVALID_AUTH_TAG"))?,
-                )
-                .map_err(|_| cipher_error("ERR_CRYPTO_INVALID_AUTH_TAG"))?;
-        }};
-    }
-    match key.len() {
-        16 => run!(aes_gcm::Aes128Gcm),
-        24 => run!(AesGcm::<aes::Aes192, U12>),
-        32 => run!(aes_gcm::Aes256Gcm),
-        _ => return Err(cipher_error("ERR_CRYPTO_INVALID_KEYLEN")),
-    }
-    Ok(output)
 }
 
 pub(super) fn cbc_encrypt(
@@ -246,6 +227,17 @@ pub(super) async fn op_crypto_cipher_async(
     #[smi] encrypt: u32,
     #[smi] padding: u32,
 ) -> Result<Vec<u8>, JsErrorBox> {
+    if data.len() <= ASYNC_INLINE_LIMIT && aad.len() <= ASYNC_INLINE_LIMIT {
+        return cipher_owned(
+            &algorithm,
+            &key,
+            &iv,
+            &aad,
+            data,
+            encrypt != 0,
+            padding != 0,
+        );
+    }
     blocking(move || {
         cipher_owned(
             &algorithm,
@@ -404,11 +396,13 @@ pub(super) fn op_crypto_cipher_destroy(state: &mut OpState, #[smi] id: u32) {
     let _ = state.remove_resource(ResourceId(id));
 }
 
-// Incremental GCM state mirroring RustCrypto aes-gcm `AesGcm::init_ctr` / `compute_tag`
-// (ghash + CTR primitives) for the streaming cipher ops.
+// Incremental GCM authenticator feeding aligned multi-block slices directly into
+// `GHash::update` so `polyval` uses its 4-block parallel PCLMULQDQ path with zero
+// intermediate `Vec` copies.
 struct GHashAccum {
     ghash: GHash,
-    pending: Vec<u8>,
+    pending: [u8; 16],
+    pending_len: usize,
 }
 
 impl GHashAccum {
@@ -417,7 +411,8 @@ impl GHashAccum {
         key.copy_from_slice(h);
         Self {
             ghash: GHash::new(&key),
-            pending: Vec::new(),
+            pending: [0u8; 16],
+            pending_len: 0,
         }
     }
 
@@ -425,25 +420,33 @@ impl GHashAccum {
         self.ghash.update_padded(data);
     }
 
-    fn update(&mut self, data: &[u8]) {
-        self.pending.extend_from_slice(data);
-        let full = self.pending.len() / 16 * 16;
-        if full == 0 {
-            return;
+    fn update(&mut self, mut data: &[u8]) {
+        if self.pending_len > 0 {
+            let take = (16 - self.pending_len).min(data.len());
+            self.pending[self.pending_len..self.pending_len + take].copy_from_slice(&data[..take]);
+            self.pending_len += take;
+            data = &data[take..];
+            if self.pending_len == 16 {
+                let block = ghash::Block::from(self.pending);
+                self.ghash.update(&[block]);
+                self.pending_len = 0;
+            }
         }
-        for chunk in self.pending[..full].as_chunks::<16>().0 {
-            let mut block = ghash::Block::default();
-            block.copy_from_slice(chunk);
-            self.ghash.update(&[block]);
+        let (chunks, remainder) = data.as_chunks::<16>();
+        if !chunks.is_empty() {
+            self.ghash
+                .update(ghash::Block::cast_slice_from_core(chunks));
         }
-        self.pending.drain(..full);
+        if !remainder.is_empty() {
+            self.pending[..remainder.len()].copy_from_slice(remainder);
+            self.pending_len = remainder.len();
+        }
     }
 
     fn finalize(mut self, aad_len: u64, ciphertext_len: u64) -> [u8; 16] {
-        if !self.pending.is_empty() {
-            let mut block = ghash::Block::default();
-            block[..self.pending.len()].copy_from_slice(&self.pending);
-            self.ghash.update(&[block]);
+        if self.pending_len > 0 {
+            self.pending[self.pending_len..].fill(0);
+            self.ghash.update(&[ghash::Block::from(self.pending)]);
         }
         let mut lengths = ghash::Block::default();
         lengths[..8].copy_from_slice(&aad_len.saturating_mul(8).to_be_bytes());
@@ -493,46 +496,93 @@ impl GcmCtr {
             Self::A256(cipher) => cipher.apply_keystream(data),
         }
     }
+
+    fn seek(&mut self, byte_offset: usize) {
+        match self {
+            Self::A128(cipher) => cipher.seek(byte_offset),
+            Self::A192(cipher) => cipher.seek(byte_offset),
+            Self::A256(cipher) => cipher.seek(byte_offset),
+        }
+    }
+}
+
+struct StreamingGcm {
+    ctr: GcmCtr,
+    ghash: GHashAccum,
+    mask: [u8; 16],
+    ciphertext_len: u64,
+    forced_invalid_tag: bool,
+}
+
+impl StreamingGcm {
+    fn new(key: &[u8], iv: &[u8; 12], aad: &[u8]) -> Self {
+        let mut h = [0u8; 16];
+        aes_encrypt_block(key, &mut h).expect("GCM key length validated at creation");
+        let mut mask = [0u8; 16];
+        let ctr = GcmCtr::new(key, iv, &mut mask).expect("GCM key/iv validated at creation");
+        let mut ghash = GHashAccum::new(&h);
+        if !aad.is_empty() {
+            ghash.update_padded(aad);
+        }
+        Self {
+            ctr,
+            ghash,
+            mask,
+            ciphertext_len: 0,
+            forced_invalid_tag: false,
+        }
+    }
+}
+
+enum GcmRuntime {
+    Pending,
+    RingVerified {
+        processed_len: usize,
+        verified_tag: [u8; 16],
+    },
+    Streaming(Box<StreamingGcm>),
 }
 
 struct GcmState {
     encrypt: bool,
-    ctr: GcmCtr,
-    ghash: GHashAccum,
-    mask: [u8; 16],
+    key: [u8; 32],
+    key_len: u8,
+    iv: [u8; 12],
     aad: Vec<u8>,
-    aad_applied: bool,
-    aad_len: u64,
-    ciphertext_len: u64,
     tag: Option<[u8; 16]>,
     started: bool,
+    runtime: GcmRuntime,
 }
 
 impl GcmState {
     fn new(key: &[u8], iv: &[u8], encrypt: bool) -> Result<Self, JsErrorBox> {
-        let mut h = [0u8; 16];
-        aes_encrypt_block(key, &mut h)?;
-        let mut mask = [0u8; 16];
-        let ctr = GcmCtr::new(key, iv, &mut mask)?;
+        if !matches!(key.len(), 16 | 24 | 32) {
+            return Err(cipher_error("ERR_CRYPTO_INVALID_KEYLEN"));
+        }
+        let iv_arr: [u8; 12] = iv
+            .try_into()
+            .map_err(|_| cipher_error("ERR_CRYPTO_INVALID_IVLEN"))?;
+        let mut key_buf = [0u8; 32];
+        key_buf[..key.len()].copy_from_slice(key);
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "AES key length is validated to be 16, 24, or 32"
+        )]
+        let key_len = key.len() as u8;
         Ok(Self {
             encrypt,
-            ctr,
-            ghash: GHashAccum::new(&h),
-            mask,
+            key: key_buf,
+            key_len,
+            iv: iv_arr,
             aad: Vec::new(),
-            aad_applied: false,
-            aad_len: 0,
-            ciphertext_len: 0,
             tag: None,
             started: false,
+            runtime: GcmRuntime::Pending,
         })
     }
 
-    fn apply_aad(&mut self) {
-        if !self.aad_applied {
-            self.ghash.update_padded(&self.aad);
-            self.aad_applied = true;
-        }
+    fn key_bytes(&self) -> &[u8] {
+        &self.key[..usize::from(self.key_len)]
     }
 
     fn set_aad(&mut self, aad: &[u8]) -> Result<(), JsErrorBox> {
@@ -540,7 +590,6 @@ impl GcmState {
             return Err(invalid_state("setAAD"));
         }
         self.aad.extend_from_slice(aad);
-        self.aad_len = u64::try_from(self.aad.len()).expect("AAD length fits in u64");
         Ok(())
     }
 
@@ -557,17 +606,65 @@ impl GcmState {
         Ok(())
     }
 
-    fn update(&mut self, data: &[u8]) -> Vec<u8> {
-        self.started = true;
-        self.apply_aad();
-        let mut output = data.to_vec();
-        self.ctr.apply(&mut output);
-        if self.encrypt {
-            self.ghash.update(&output);
-        } else {
-            self.ghash.update(data);
+    fn ensure_streaming(&mut self) -> &mut StreamingGcm {
+        match self.runtime {
+            GcmRuntime::Pending => {
+                let streaming = StreamingGcm::new(self.key_bytes(), &self.iv, &self.aad);
+                self.runtime = GcmRuntime::Streaming(Box::new(streaming));
+            }
+            GcmRuntime::RingVerified { processed_len, .. } => {
+                let mut streaming = StreamingGcm::new(self.key_bytes(), &self.iv, &self.aad);
+                streaming.ctr.seek(16 + processed_len);
+                streaming.forced_invalid_tag = true;
+                self.runtime = GcmRuntime::Streaming(Box::new(streaming));
+            }
+            GcmRuntime::Streaming(_) => {}
         }
-        self.ciphertext_len = self
+        match &mut self.runtime {
+            GcmRuntime::Streaming(streaming) => streaming,
+            _ => unreachable!("runtime transitioned to Streaming"),
+        }
+    }
+
+    fn update(&mut self, data: &[u8]) -> Vec<u8> {
+        if data.is_empty() {
+            self.started = true;
+            return Vec::new();
+        }
+        if !self.started
+            && !self.encrypt
+            && let (Some(alg), Some(tag)) =
+                (ring_gcm_algorithm(usize::from(self.key_len)), self.tag)
+        {
+            let unbound = UnboundKey::new(alg, self.key_bytes()).expect("valid AES key length");
+            let less_safe = LessSafeKey::new(unbound);
+            let nonce = aead::Nonce::assume_unique_for_key(self.iv);
+            let mut buffer = Vec::with_capacity(data.len() + 16);
+            buffer.extend_from_slice(data);
+            buffer.extend_from_slice(&tag);
+            if let Ok(plaintext) = less_safe.open_in_place(nonce, Aad::from(&self.aad), &mut buffer)
+            {
+                let len = plaintext.len();
+                buffer.truncate(len);
+                self.started = true;
+                self.runtime = GcmRuntime::RingVerified {
+                    processed_len: len,
+                    verified_tag: tag,
+                };
+                return buffer;
+            }
+        }
+        self.started = true;
+        let encrypt = self.encrypt;
+        let streaming = self.ensure_streaming();
+        let mut output = data.to_vec();
+        streaming.ctr.apply(&mut output);
+        if encrypt {
+            streaming.ghash.update(&output);
+        } else {
+            streaming.ghash.update(data);
+        }
+        streaming.ciphertext_len = streaming
             .ciphertext_len
             .saturating_add(u64::try_from(data.len()).expect("length fits in u64"));
         output
@@ -575,22 +672,67 @@ impl GcmState {
 
     fn finalize(mut self) -> Result<Vec<u8>, JsErrorBox> {
         self.started = true;
-        self.apply_aad();
-        let mut tag = self.ghash.finalize(self.aad_len, self.ciphertext_len);
-        for (byte, mask) in tag.iter_mut().zip(self.mask) {
-            *byte ^= mask;
-        }
-        if self.encrypt {
-            Ok(tag.to_vec())
-        } else {
-            let expected = self
-                .tag
-                .ok_or_else(|| cipher_error("ERR_CRYPTO_INVALID_AUTH_TAG"))?;
-            if !bool::from(tag.ct_eq(&expected)) {
-                return Err(cipher_error("ERR_CRYPTO_INVALID_AUTH_TAG"));
+        match self.runtime {
+            GcmRuntime::RingVerified { verified_tag, .. } => {
+                if self.tag == Some(verified_tag) {
+                    Ok(Vec::new())
+                } else {
+                    Err(cipher_error("ERR_CRYPTO_BAD_DECRYPT"))
+                }
             }
-            Ok(Vec::new())
+            GcmRuntime::Pending => {
+                if let Some(alg) = ring_gcm_algorithm(usize::from(self.key_len)) {
+                    let unbound =
+                        UnboundKey::new(alg, self.key_bytes()).expect("valid AES key length");
+                    let less_safe = LessSafeKey::new(unbound);
+                    let nonce = aead::Nonce::assume_unique_for_key(self.iv);
+                    if self.encrypt {
+                        let mut empty = [];
+                        let tag = less_safe
+                            .seal_in_place_separate_tag(nonce, Aad::from(&self.aad), &mut empty)
+                            .map_err(|_| cipher_error("ERR_CRYPTO_BAD_DECRYPT"))?;
+                        return Ok(tag.as_ref().to_vec());
+                    }
+                    let mut expected = self
+                        .tag
+                        .ok_or_else(|| cipher_error("ERR_CRYPTO_INVALID_AUTH_TAG"))?;
+                    less_safe
+                        .open_in_place(nonce, Aad::from(&self.aad), &mut expected)
+                        .map_err(|_| cipher_error("ERR_CRYPTO_INVALID_AUTH_TAG"))?;
+                    return Ok(Vec::new());
+                }
+                let streaming = StreamingGcm::new(self.key_bytes(), &self.iv, &self.aad);
+                finish_streaming_gcm(streaming, self.aad.len(), self.encrypt, self.tag)
+            }
+            GcmRuntime::Streaming(streaming) => {
+                finish_streaming_gcm(*streaming, self.aad.len(), self.encrypt, self.tag)
+            }
         }
+    }
+}
+
+fn finish_streaming_gcm(
+    streaming: StreamingGcm,
+    aad_len: usize,
+    encrypt: bool,
+    expected_tag: Option<[u8; 16]>,
+) -> Result<Vec<u8>, JsErrorBox> {
+    if streaming.forced_invalid_tag {
+        return Err(cipher_error("ERR_CRYPTO_INVALID_AUTH_TAG"));
+    }
+    let aad_len = u64::try_from(aad_len).expect("AAD length fits in u64");
+    let mut tag = streaming.ghash.finalize(aad_len, streaming.ciphertext_len);
+    for (byte, mask) in tag.iter_mut().zip(streaming.mask) {
+        *byte ^= mask;
+    }
+    if encrypt {
+        Ok(tag.to_vec())
+    } else {
+        let expected = expected_tag.ok_or_else(|| cipher_error("ERR_CRYPTO_INVALID_AUTH_TAG"))?;
+        if !bool::from(tag.ct_eq(&expected)) {
+            return Err(cipher_error("ERR_CRYPTO_INVALID_AUTH_TAG"));
+        }
+        Ok(Vec::new())
     }
 }
 
@@ -657,28 +799,20 @@ impl CtrState {
 
 fn cbc_encrypt_blocks<C>(cipher: &mut cbc::Encryptor<C>, data: &mut [u8])
 where
-    C: BlockCipherEncrypt,
-    cbc::Encryptor<C>: BlockModeEncrypt,
+    C: BlockCipherEncrypt<BlockSize = aes::cipher::consts::U16>,
+    cbc::Encryptor<C>: BlockModeEncrypt<BlockSize = aes::cipher::consts::U16>,
 {
-    for chunk in data.as_chunks_mut::<16>().0 {
-        let mut block = aes::cipher::Block::<cbc::Encryptor<C>>::default();
-        block.copy_from_slice(chunk);
-        cipher.encrypt_block(&mut block);
-        chunk.copy_from_slice(&block);
-    }
+    let chunks = data.as_chunks_mut::<16>().0;
+    cipher.encrypt_blocks(aes::cipher::Array::cast_slice_from_core_mut(chunks));
 }
 
 fn cbc_decrypt_blocks<C>(cipher: &mut cbc::Decryptor<C>, data: &mut [u8])
 where
-    C: BlockCipherDecrypt,
-    cbc::Decryptor<C>: BlockModeDecrypt,
+    C: BlockCipherDecrypt<BlockSize = aes::cipher::consts::U16>,
+    cbc::Decryptor<C>: BlockModeDecrypt<BlockSize = aes::cipher::consts::U16>,
 {
-    for chunk in data.as_chunks_mut::<16>().0 {
-        let mut block = aes::cipher::Block::<cbc::Decryptor<C>>::default();
-        block.copy_from_slice(chunk);
-        cipher.decrypt_block(&mut block);
-        chunk.copy_from_slice(&block);
-    }
+    let chunks = data.as_chunks_mut::<16>().0;
+    cipher.decrypt_blocks(aes::cipher::Array::cast_slice_from_core_mut(chunks));
 }
 
 enum CbcEncryptor {
@@ -717,39 +851,48 @@ impl CbcEncryptor {
 
 struct CbcEncryptState {
     cipher: CbcEncryptor,
-    pending: Vec<u8>,
+    pending: [u8; 16],
+    pending_len: usize,
 }
 
 impl CbcEncryptState {
     fn new(key: &[u8], iv: &[u8]) -> Result<Self, JsErrorBox> {
         Ok(Self {
             cipher: CbcEncryptor::new(key, iv)?,
-            pending: Vec::new(),
+            pending: [0u8; 16],
+            pending_len: 0,
         })
     }
 
     fn update(&mut self, data: &[u8]) -> Vec<u8> {
-        self.pending.extend_from_slice(data);
-        let full = self.pending.len() / 16 * 16;
+        let total = self.pending_len + data.len();
+        let full = total / 16 * 16;
         if full == 0 {
+            self.pending[self.pending_len..total].copy_from_slice(data);
+            self.pending_len = total;
             return Vec::new();
         }
-        let mut output = self.pending[..full].to_vec();
-        self.pending.drain(..full);
+        let mut output = Vec::with_capacity(full);
+        output.extend_from_slice(&self.pending[..self.pending_len]);
+        let from_data = full - self.pending_len;
+        output.extend_from_slice(&data[..from_data]);
+        let rem = &data[from_data..];
+        self.pending[..rem.len()].copy_from_slice(rem);
+        self.pending_len = rem.len();
         self.cipher.encrypt_blocks(&mut output);
         output
     }
 
     fn finalize(mut self, padding: bool) -> Result<Vec<u8>, JsErrorBox> {
         if !padding {
-            if !self.pending.is_empty() {
+            if self.pending_len != 0 {
                 return Err(cipher_error("ERR_OSSL_WRONG_FINAL_BLOCK_LENGTH"));
             }
             return Ok(Vec::new());
         }
         let mut block = aes::cipher::Block::<aes::Aes128>::default();
-        block[..self.pending.len()].copy_from_slice(&self.pending);
-        Pkcs7::pad(&mut block, self.pending.len());
+        block[..self.pending_len].copy_from_slice(&self.pending[..self.pending_len]);
+        Pkcs7::pad(&mut block, self.pending_len);
         let mut output = block.to_vec();
         self.cipher.encrypt_blocks(&mut output);
         Ok(output)
@@ -792,58 +935,65 @@ impl CbcDecryptor {
 
 struct CbcDecryptState {
     cipher: CbcDecryptor,
-    pending: Vec<u8>,
+    pending: [u8; 16],
+    pending_len: usize,
 }
 
 impl CbcDecryptState {
     fn new(key: &[u8], iv: &[u8]) -> Result<Self, JsErrorBox> {
         Ok(Self {
             cipher: CbcDecryptor::new(key, iv)?,
-            pending: Vec::new(),
+            pending: [0u8; 16],
+            pending_len: 0,
         })
     }
 
     fn update(&mut self, data: &[u8], padding: bool) -> Vec<u8> {
-        self.pending.extend_from_slice(data);
-        let len = self.pending.len();
-        let full = if padding && len.is_multiple_of(16) {
-            len.saturating_sub(16)
+        let total = self.pending_len + data.len();
+        let full = if padding && total.is_multiple_of(16) {
+            total.saturating_sub(16)
         } else {
-            len / 16 * 16
+            total / 16 * 16
         };
         if full == 0 {
+            self.pending[self.pending_len..total].copy_from_slice(data);
+            self.pending_len = total;
             return Vec::new();
         }
-        let mut output = self.pending[..full].to_vec();
-        self.pending.drain(..full);
+        let mut output = Vec::with_capacity(full);
+        output.extend_from_slice(&self.pending[..self.pending_len]);
+        let from_data = full - self.pending_len;
+        output.extend_from_slice(&data[..from_data]);
+        let rem = &data[from_data..];
+        self.pending[..rem.len()].copy_from_slice(rem);
+        self.pending_len = rem.len();
         self.cipher.decrypt_blocks(&mut output);
         output
     }
 
     fn finalize(mut self, padding: bool) -> Result<Vec<u8>, JsErrorBox> {
         if !padding {
-            if !self.pending.is_empty() {
+            if self.pending_len != 0 {
                 return Err(cipher_error("ERR_OSSL_WRONG_FINAL_BLOCK_LENGTH"));
             }
             return Ok(Vec::new());
         }
-        if self.pending.is_empty() || !self.pending.len().is_multiple_of(16) {
+        if self.pending_len != 16 {
             return Err(cipher_error("ERR_OSSL_WRONG_FINAL_BLOCK_LENGTH"));
         }
-        let mut output = self.pending;
+        let mut output = self.pending.to_vec();
         self.cipher.decrypt_blocks(&mut output);
-        let last = output.len() - 16;
         let mut block = aes::cipher::Block::<aes::Aes128>::default();
-        block.copy_from_slice(&output[last..]);
+        block.copy_from_slice(&output);
         let unpadded = Pkcs7::unpad(&block).map_err(|_| cipher_error("ERR_CRYPTO_BAD_DECRYPT"))?;
-        output.truncate(last + unpadded.len());
+        output.truncate(unpadded.len());
         Ok(output)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::cipher_owned;
+    use super::{GcmState, cipher_owned};
 
     #[test]
     fn gcm_and_ctr_roundtrip_owned() {
@@ -903,5 +1053,72 @@ mod tests {
         let plaintext = cipher_owned("aes-128-cbc", &key, &iv, &[], ciphertext, false, false)
             .expect("aligned no-padding decrypt");
         assert_eq!(plaintext, aligned);
+    }
+
+    #[test]
+    fn gcm_streaming_fast_path_chunked_and_tag_overwrite() {
+        let key = [0x42u8; 32];
+        let iv = [0x11u8; 12];
+        let aad = b"auth-header-extra-bytes";
+        let plaintext: Vec<u8> = (0..181_u8).collect();
+
+        // Multi-chunk encrypt with unaligned chunk boundaries exercising batched GHASH.
+        let mut enc = GcmState::new(&key, &iv, true).expect("enc");
+        enc.set_aad(aad).expect("aad");
+        let mut ct = Vec::new();
+        for slice in [
+            &plaintext[..1],
+            &plaintext[1..18],
+            &plaintext[18..81],
+            &plaintext[81..],
+        ] {
+            ct.extend(enc.update(slice));
+        }
+        let tag = enc.finalize().expect("enc final");
+        assert_eq!(tag.len(), 16);
+
+        // One-shot decrypt with tag pre-set hits ring::aead fast path.
+        let mut dec = GcmState::new(&key, &iv, false).expect("dec");
+        dec.set_aad(aad).expect("aad");
+        dec.set_tag(&tag).expect("tag");
+        let pt = dec.update(&ct);
+        assert_eq!(pt, plaintext);
+        assert!(dec.finalize().is_ok());
+
+        // Overwriting auth tag after ring fast-path update must fail finalize.
+        let mut dec_bad = GcmState::new(&key, &iv, false).expect("dec_bad");
+        dec_bad.set_aad(aad).expect("aad");
+        dec_bad.set_tag(&tag).expect("tag");
+        let _ = dec_bad.update(&ct);
+        let mut wrong_tag = tag.clone();
+        wrong_tag[0] ^= 0xff;
+        dec_bad.set_tag(&wrong_tag).expect("wrong tag");
+        assert!(dec_bad.finalize().is_err());
+
+        // Multi-chunk decrypt with tag pre-set falls back cleanly to streaming GCM.
+        let mut dec_stream = GcmState::new(&key, &iv, false).expect("dec_stream");
+        dec_stream.set_aad(aad).expect("aad");
+        dec_stream.set_tag(&tag).expect("tag");
+        let mut out = dec_stream.update(&[]);
+        out.extend(dec_stream.update(&ct[..37]));
+        out.extend(dec_stream.update(&ct[37..]));
+        assert!(dec_stream.finalize().is_ok());
+        assert_eq!(out, plaintext);
+
+        // AES-192-GCM (fallback without ring algorithm) roundtrip.
+        let key192 = [0x55u8; 24];
+        let sealed = cipher_owned(
+            "aes-192-gcm",
+            &key192,
+            &iv,
+            aad,
+            plaintext.clone(),
+            true,
+            false,
+        )
+        .expect("aes-192-gcm enc");
+        let opened = cipher_owned("aes-192-gcm", &key192, &iv, aad, sealed, false, false)
+            .expect("aes-192-gcm dec");
+        assert_eq!(opened, plaintext);
     }
 }

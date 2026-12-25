@@ -294,6 +294,102 @@ fn all_returns_object_and_array_rows_with_hoisted_columns() {
 }
 
 #[test]
+fn fused_run_and_get_bind_and_return_direct_js_values() {
+    let mut harness = Harness::new();
+    let db = harness.open_memory();
+    let sql = "CREATE TABLE items(id INTEGER PRIMARY KEY, label TEXT, raw BLOB)".to_owned();
+    assert_eq!(
+        harness.call("op_sqlite_exec", &[OpValue::Number(db), OpValue::Text(sql)]),
+        OpValue::Void
+    );
+
+    let OpValue::Number(insert_stmt) = harness.call(
+        "op_sqlite_prepare",
+        &[
+            OpValue::Number(db),
+            OpValue::Text("INSERT INTO items(label, raw) VALUES (?, ?)".to_owned()),
+            OpValue::Bool(false),
+        ],
+    ) else {
+        panic!("expected statement id");
+    };
+    assert_eq!(
+        harness.call(
+            "op_sqlite_run",
+            &[
+                OpValue::Number(insert_stmt),
+                OpValue::Bool(false),
+                OpValue::Array(vec![
+                    OpValue::Text("alpha".to_owned()),
+                    OpValue::Bytes(vec![1, 2, 3])
+                ]),
+                OpValue::Bool(false),
+            ],
+        ),
+        OpValue::Object(vec![
+            ("changes".to_owned(), OpValue::Number(1.0)),
+            ("lastInsertRowid".to_owned(), OpValue::Number(1.0)),
+        ])
+    );
+    assert_eq!(
+        harness.call(
+            "op_sqlite_run",
+            &[
+                OpValue::Number(insert_stmt),
+                OpValue::Bool(true),
+                OpValue::Array(vec![
+                    OpValue::Number(1.0),
+                    OpValue::Text("beta".to_owned()),
+                    OpValue::Number(2.0),
+                    OpValue::Bytes(vec![4, 5]),
+                ]),
+                OpValue::Bool(true),
+            ],
+        ),
+        OpValue::Object(vec![
+            ("changes".to_owned(), OpValue::BigInt("1".to_owned())),
+            (
+                "lastInsertRowid".to_owned(),
+                OpValue::BigInt("2".to_owned())
+            ),
+        ])
+    );
+
+    let OpValue::Number(select_stmt) = harness.call(
+        "op_sqlite_prepare",
+        &[
+            OpValue::Number(db),
+            OpValue::Text("SELECT id, label, raw FROM items WHERE id = ?".to_owned()),
+            OpValue::Bool(false),
+        ],
+    ) else {
+        panic!("expected statement id");
+    };
+    let get = |h: &mut Harness, id: f64| {
+        h.call(
+            "op_sqlite_get",
+            &[
+                OpValue::Number(select_stmt),
+                OpValue::Bool(false),
+                OpValue::Bool(false),
+                OpValue::Array(vec![OpValue::Number(id)]),
+                OpValue::Bool(false),
+            ],
+        )
+    };
+    assert_eq!(
+        get(&mut harness, 2.0),
+        OpValue::Object(vec![
+            ("id".to_owned(), OpValue::Number(2.0)),
+            ("label".to_owned(), OpValue::Text("beta".to_owned())),
+            ("raw".to_owned(), OpValue::Bytes(vec![4, 5])),
+        ])
+    );
+    assert_eq!(get(&mut harness, 99.0), OpValue::Void);
+    let _ = harness.call("op_sqlite_close", &[OpValue::Number(db)]);
+}
+
+#[test]
 fn serialize_deserialize_and_backup_handle_errors_cleanly() {
     let mut harness = Harness::new();
     let db = harness.open_memory();

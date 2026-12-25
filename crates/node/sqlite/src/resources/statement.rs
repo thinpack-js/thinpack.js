@@ -1,17 +1,24 @@
 use std::cell::RefCell;
 use std::ffi::{CStr, c_char, c_int, c_void};
+use std::marker::PhantomData;
+use std::mem::ManuallyDrop;
 use std::ptr;
 use std::rc::Rc;
 
-use rusqlite::ffi;
-use thinpack_engine::{OpState, OpValue};
-use thinpack_ops::{JsErrorBox, op2};
+use rusqlite::{Connection, ffi};
+use thinpack_engine::rquickjs::{Ctx, qjs};
+use thinpack_engine::{
+    JsError, OpDecl, OpState, SharedOpState, array_buffer_raw, data_view_raw, exception_details,
+    typed_array_raw_inner,
+};
+use thinpack_ops::{FromQjs, JsErrorBox, JsStrGuard, from_qjs_bigint, op2, qjs_arg};
 
 use super::{PreparedStatement, Resources};
 use crate::callbacks;
 use crate::errors::{check, connection_error, error};
 
 const MAX_SAFE_INTEGER: i64 = 9_007_199_254_740_991;
+const DEFINE_PROP_FLAGS: qjs::c_int = (qjs::JS_PROP_C_W_E | qjs::JS_PROP_THROW).cast_signed();
 
 /// Clears `PreparedStatement::busy` on drop so panics or early returns never
 /// leave a statement permanently locked.
@@ -30,6 +37,76 @@ impl Drop for BusyGuard<'_> {
             .get_mut(&self.id)
         {
             statement.busy = false;
+        }
+    }
+}
+
+/// Owned raw `QuickJS` value released automatically on drop unless unwrapped via `into_raw`.
+struct OwnedJsValue<'ctx> {
+    ctx: *mut qjs::JSContext,
+    raw: qjs::JSValue,
+    _ctx: PhantomData<&'ctx ()>,
+}
+
+impl OwnedJsValue<'_> {
+    const fn new(ctx: *mut qjs::JSContext, raw: qjs::JSValue) -> Self {
+        Self {
+            ctx,
+            raw,
+            _ctx: PhantomData,
+        }
+    }
+
+    fn into_raw(self) -> qjs::JSValue {
+        ManuallyDrop::new(self).raw
+    }
+}
+
+impl Drop for OwnedJsValue<'_> {
+    fn drop(&mut self) {
+        // SAFETY: `self.raw` is uniquely owned by this guard for `self.ctx`.
+        unsafe { qjs::JS_FreeValue(self.ctx, self.raw) };
+    }
+}
+
+/// Owned column-name `JSAtom` list cached once per query execution and freed on drop.
+struct OwnedAtoms<'ctx> {
+    ctx: *mut qjs::JSContext,
+    atoms: Vec<qjs::JSAtom>,
+    _ctx: PhantomData<&'ctx ()>,
+}
+
+impl<'ctx> OwnedAtoms<'ctx> {
+    fn for_statement(ctx: &'ctx Ctx<'_>, raw: *mut ffi::sqlite3_stmt) -> Result<Self, JsError> {
+        let count = column_count(raw);
+        let mut owned = Self {
+            ctx: ctx.as_raw().as_ptr(),
+            atoms: Vec::with_capacity(count),
+            _ctx: PhantomData,
+        };
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_possible_wrap,
+            reason = "column indices are bounded by SQLITE_MAX_COLUMN"
+        )]
+        for index in 0..count {
+            owned
+                .atoms
+                .push(column_name_atom(ctx, raw, index as c_int)?);
+        }
+        Ok(owned)
+    }
+
+    fn as_slice(&self) -> &[qjs::JSAtom] {
+        &self.atoms
+    }
+}
+
+impl Drop for OwnedAtoms<'_> {
+    fn drop(&mut self) {
+        for &atom in &self.atoms {
+            // SAFETY: each `atom` in `self.atoms` is owned by this guard for `self.ctx`.
+            unsafe { qjs::JS_FreeAtom(self.ctx, atom) };
         }
     }
 }
@@ -113,96 +190,75 @@ pub(super) fn op_sqlite_parameter_names(
     Ok(state.borrow::<Resources>().statement(id)?.parameter_names())
 }
 
-#[op2]
-pub(super) fn op_sqlite_clear_bindings(state: &OpState, #[smi] id: u32) -> Result<(), JsErrorBox> {
-    state.borrow::<Resources>().statement(id)?.clear_bindings();
-    Ok(())
+pub(super) const fn op_sqlite_bind() -> OpDecl {
+    OpDecl::direct_sync_with_shared_state("op_sqlite_bind", op_sqlite_bind_impl)
 }
 
-#[op2]
-pub(super) fn op_sqlite_bind_null(
-    state: &OpState,
-    #[smi] id: u32,
-    #[smi] index: u32,
-) -> Result<(), JsErrorBox> {
-    state.borrow::<Resources>().statement(id)?.bind_null(index)
+pub(super) const fn op_sqlite_step() -> OpDecl {
+    OpDecl::direct_sync_with_shared_state("op_sqlite_step", op_sqlite_step_impl)
 }
 
-#[op2]
-pub(super) fn op_sqlite_bind_integer(
-    state: &OpState,
-    #[smi] id: u32,
-    #[smi] index: u32,
-    #[bigint] value: i64,
-) -> Result<(), JsErrorBox> {
-    state
-        .borrow::<Resources>()
-        .statement(id)?
-        .bind_integer(index, value)
+pub(super) const fn op_sqlite_get() -> OpDecl {
+    OpDecl::direct_sync_with_shared_state("op_sqlite_get", op_sqlite_get_impl)
 }
 
-#[op2]
-pub(super) fn op_sqlite_bind_real(
-    state: &OpState,
-    #[smi] id: u32,
-    #[smi] index: u32,
-    value: f64,
-) -> Result<(), JsErrorBox> {
-    state
-        .borrow::<Resources>()
-        .statement(id)?
-        .bind_real(index, value)
+pub(super) const fn op_sqlite_all() -> OpDecl {
+    OpDecl::direct_sync_with_shared_state("op_sqlite_all", op_sqlite_all_impl)
 }
 
-#[op2]
-pub(super) fn op_sqlite_bind_text(
-    state: &OpState,
-    #[smi] id: u32,
-    #[smi] index: u32,
-    #[string] value: &str,
-) -> Result<(), JsErrorBox> {
-    state
-        .borrow::<Resources>()
-        .statement(id)?
-        .bind_text(index, value)
+pub(super) const fn op_sqlite_run() -> OpDecl {
+    OpDecl::direct_sync_with_shared_state("op_sqlite_run", op_sqlite_run_impl)
 }
 
-#[op2]
-pub(super) fn op_sqlite_bind_blob(
-    state: &OpState,
-    #[smi] id: u32,
-    #[smi] index: u32,
-    #[buffer] value: &[u8],
-) -> Result<(), JsErrorBox> {
-    state
-        .borrow::<Resources>()
-        .statement(id)?
-        .bind_blob(index, value)
+fn acquire_statement(
+    state: &SharedOpState,
+    id: u32,
+) -> Result<(*mut ffi::sqlite3_stmt, Rc<RefCell<Connection>>), JsError> {
+    let mut op_state = state.borrow_mut();
+    let statement = op_state
+        .borrow_mut::<Resources>()
+        .statement_mut(id)
+        .map_err(JsErrorBox::into_op_error)?;
+    if statement.busy {
+        return Err(
+            error("ERR_INVALID_STATE", "statement is already being executed").into_op_error(),
+        );
+    }
+    statement.busy = true;
+    Ok((statement.raw, Rc::clone(&statement.connection)))
 }
 
-#[op2]
 #[expect(
     clippy::needless_pass_by_value,
-    reason = "op2 shared OpState parameter must be owned by value"
+    reason = "DirectSyncSharedStateHandler requires owned SharedOpState"
 )]
-pub(super) fn op_sqlite_step(
-    state: Rc<RefCell<OpState>>,
-    #[smi] id: u32,
-    read_big_ints: bool,
-    as_arrays: bool,
-) -> Result<OpValue, JsErrorBox> {
-    let (raw, connection) = {
-        let mut op_state = state.borrow_mut();
-        let statement = op_state.borrow_mut::<Resources>().statement_mut(id)?;
-        if statement.busy {
-            return Err(error(
-                "ERR_INVALID_STATE",
-                "statement is already being executed",
-            ));
-        }
-        statement.busy = true;
-        (statement.raw, Rc::clone(&statement.connection))
-    };
+fn op_sqlite_bind_impl(
+    ctx: &Ctx<'_>,
+    state: SharedOpState,
+    args: &[qjs::JSValue],
+) -> Result<qjs::JSValue, JsError> {
+    let id = u32::from_qjs(ctx, qjs_arg(args, 0))?;
+    let bindings = qjs_arg(args, 1);
+    let indexed = bool::from_qjs(ctx, qjs_arg(args, 2))?;
+    let (raw, connection) = acquire_statement(&state, id)?;
+    let _busy = BusyGuard { state: &state, id };
+    bind_js_params(ctx, raw, &connection, bindings, indexed)?;
+    Ok(qjs::JS_UNDEFINED)
+}
+
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "DirectSyncSharedStateHandler requires owned SharedOpState"
+)]
+fn op_sqlite_step_impl(
+    ctx: &Ctx<'_>,
+    state: SharedOpState,
+    args: &[qjs::JSValue],
+) -> Result<qjs::JSValue, JsError> {
+    let id = u32::from_qjs(ctx, qjs_arg(args, 0))?;
+    let read_big_ints = bool::from_qjs(ctx, qjs_arg(args, 1))?;
+    let as_arrays = bool::from_qjs(ctx, qjs_arg(args, 2))?;
+    let (raw, connection) = acquire_statement(&state, id)?;
     let busy = BusyGuard { state: &state, id };
 
     let rc = {
@@ -213,45 +269,83 @@ pub(super) fn op_sqlite_step(
     };
 
     let outcome = match rc {
-        ffi::SQLITE_ROW => read_row(raw, read_big_ints, as_arrays),
-        ffi::SQLITE_DONE => Ok(OpValue::Void),
-        _ => Err(connection_error(&connection.borrow())),
+        ffi::SQLITE_ROW => read_single_row_qjs(ctx, raw, read_big_ints, as_arrays),
+        ffi::SQLITE_DONE => Ok(qjs::JS_UNDEFINED),
+        _ => Err(connection_error(&connection.borrow()).into_op_error()),
     };
     drop(busy);
-    match outcome {
-        Ok(row) => callbacks::finish(&state, None).map(|()| row),
-        Err(failure) => callbacks::finish(&state, Some(failure)).map(|()| OpValue::Void),
-    }
+    finish_qjs(ctx, &state, outcome)
 }
 
-#[op2]
 #[expect(
     clippy::needless_pass_by_value,
-    reason = "op2 shared OpState parameter must be owned by value"
+    reason = "DirectSyncSharedStateHandler requires owned SharedOpState"
 )]
-pub(super) fn op_sqlite_all(
-    state: Rc<RefCell<OpState>>,
-    #[smi] id: u32,
-    read_big_ints: bool,
-    as_arrays: bool,
-) -> Result<OpValue, JsErrorBox> {
-    let (raw, connection) = {
-        let mut op_state = state.borrow_mut();
-        let statement = op_state.borrow_mut::<Resources>().statement_mut(id)?;
-        if statement.busy {
-            return Err(error(
-                "ERR_INVALID_STATE",
-                "statement is already being executed",
-            ));
-        }
-        statement.busy = true;
-        (statement.raw, Rc::clone(&statement.connection))
-    };
+fn op_sqlite_get_impl(
+    ctx: &Ctx<'_>,
+    state: SharedOpState,
+    args: &[qjs::JSValue],
+) -> Result<qjs::JSValue, JsError> {
+    let id = u32::from_qjs(ctx, qjs_arg(args, 0))?;
+    let read_big_ints = bool::from_qjs(ctx, qjs_arg(args, 1))?;
+    let as_arrays = bool::from_qjs(ctx, qjs_arg(args, 2))?;
+    let (raw, connection) = acquire_statement(&state, id)?;
     let busy = BusyGuard { state: &state, id };
+    if args.len() >= 4 {
+        let indexed = args.len() >= 5 && bool::from_qjs(ctx, qjs_arg(args, 4))?;
+        bind_js_params(ctx, raw, &connection, qjs_arg(args, 3), indexed)?;
+    }
 
-    let mut rows = Vec::new();
-    let mut column_names: Option<Vec<String>> = None;
+    let rc = {
+        let _installed = callbacks::install(&state);
+        // SAFETY: `raw` is a live prepared statement; the busy flag keeps it
+        // from being finalized while stepping.
+        unsafe { ffi::sqlite3_step(raw) }
+    };
+
+    let outcome = match rc {
+        ffi::SQLITE_ROW => {
+            let row = read_single_row_qjs(ctx, raw, read_big_ints, as_arrays);
+            // SAFETY: `raw` is still alive and owned by `Resources`.
+            unsafe { ffi::sqlite3_reset(raw) };
+            row
+        }
+        ffi::SQLITE_DONE => {
+            // SAFETY: `raw` is still alive and owned by `Resources`.
+            unsafe { ffi::sqlite3_reset(raw) };
+            Ok(qjs::JS_UNDEFINED)
+        }
+        _ => Err(connection_error(&connection.borrow()).into_op_error()),
+    };
+    drop(busy);
+    finish_qjs(ctx, &state, outcome)
+}
+
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "DirectSyncSharedStateHandler requires owned SharedOpState"
+)]
+fn op_sqlite_all_impl(
+    ctx: &Ctx<'_>,
+    state: SharedOpState,
+    args: &[qjs::JSValue],
+) -> Result<qjs::JSValue, JsError> {
+    let id = u32::from_qjs(ctx, qjs_arg(args, 0))?;
+    let read_big_ints = bool::from_qjs(ctx, qjs_arg(args, 1))?;
+    let as_arrays = bool::from_qjs(ctx, qjs_arg(args, 2))?;
+    let (raw, connection) = acquire_statement(&state, id)?;
+    let busy = BusyGuard { state: &state, id };
+    if args.len() >= 4 {
+        let indexed = args.len() >= 5 && bool::from_qjs(ctx, qjs_arg(args, 4))?;
+        bind_js_params(ctx, raw, &connection, qjs_arg(args, 3), indexed)?;
+    }
+
+    let rows = new_array_raw(ctx)?;
+    let ctx_ptr = ctx.as_raw().as_ptr();
+    let mut column_atoms: Option<OwnedAtoms<'_>> = None;
     let mut count = 0usize;
+    let mut row_index: u32 = 0;
+
     let failure = {
         let _installed = callbacks::install(&state);
         loop {
@@ -260,33 +354,143 @@ pub(super) fn op_sqlite_all(
             match unsafe { ffi::sqlite3_step(raw) } {
                 ffi::SQLITE_ROW => {
                     let row = if as_arrays {
-                        if rows.is_empty() {
+                        if row_index == 0 {
                             count = column_count(raw);
                         }
-                        read_array_row(raw, count, read_big_ints)
+                        read_array_row_qjs(ctx, raw, count, read_big_ints)
                     } else {
-                        let names = column_names.get_or_insert_with(|| {
-                            let count = column_count(raw);
-                            (0..count).map(|index| column_name(raw, index)).collect()
-                        });
-                        read_object_row(raw, names, read_big_ints)
+                        let atoms = match &column_atoms {
+                            Some(atoms) => atoms.as_slice(),
+                            None => match OwnedAtoms::for_statement(ctx, raw) {
+                                Ok(atoms) => column_atoms.insert(atoms).as_slice(),
+                                Err(err) => break Some(err),
+                            },
+                        };
+                        read_object_row_qjs(ctx, raw, atoms, read_big_ints)
                     };
                     match row {
-                        Ok(row) => rows.push(row),
-                        Err(failure) => break Some(failure),
+                        Ok(row_val) => {
+                            // SAFETY: `ctx_ptr` is live, `rows.raw` is a live array in `ctx`,
+                            // and `JS_DefinePropertyValueUint32` unconditionally consumes `row_val`.
+                            if unsafe {
+                                qjs::JS_DefinePropertyValueUint32(
+                                    ctx_ptr,
+                                    rows.raw,
+                                    row_index,
+                                    row_val,
+                                    DEFINE_PROP_FLAGS,
+                                )
+                            } < 0
+                            {
+                                break Some(take_qjs_exception(ctx, "failed to append SQLite row"));
+                            }
+                            let Some(next) = row_index.checked_add(1) else {
+                                break Some(JsError::range_error("SQLite row count exceeds u32"));
+                            };
+                            row_index = next;
+                        }
+                        Err(err) => break Some(err),
                     }
                 }
                 ffi::SQLITE_DONE => break None,
-                _ => break Some(connection_error(&connection.borrow())),
+                _ => break Some(connection_error(&connection.borrow()).into_op_error()),
             }
         }
     };
+    drop(column_atoms);
     if failure.is_none() {
         // SAFETY: `raw` is still alive and owned by `Resources`.
         unsafe { ffi::sqlite3_reset(raw) };
     }
     drop(busy);
-    callbacks::finish(&state, failure).map(|()| OpValue::Array(rows))
+    if let Err(pending) = callbacks::finish(&state, None) {
+        return Err(pending.into_op_error());
+    }
+    if let Some(err) = failure {
+        return Err(err);
+    }
+    Ok(rows.into_raw())
+}
+
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "DirectSyncSharedStateHandler requires owned SharedOpState"
+)]
+fn op_sqlite_run_impl(
+    ctx: &Ctx<'_>,
+    state: SharedOpState,
+    args: &[qjs::JSValue],
+) -> Result<qjs::JSValue, JsError> {
+    let id = u32::from_qjs(ctx, qjs_arg(args, 0))?;
+    let read_big_ints = bool::from_qjs(ctx, qjs_arg(args, 1))?;
+    let (raw, connection) = acquire_statement(&state, id)?;
+    let busy = BusyGuard { state: &state, id };
+    if args.len() >= 3 {
+        let indexed = args.len() >= 4 && bool::from_qjs(ctx, qjs_arg(args, 3))?;
+        bind_js_params(ctx, raw, &connection, qjs_arg(args, 2), indexed)?;
+    }
+
+    let failure = {
+        let _installed = callbacks::install(&state);
+        loop {
+            // SAFETY: `raw` is a live prepared statement; the busy flag keeps it
+            // from being finalized while stepping.
+            match unsafe { ffi::sqlite3_step(raw) } {
+                ffi::SQLITE_ROW => {}
+                ffi::SQLITE_DONE => break None,
+                _ => break Some(connection_error(&connection.borrow())),
+            }
+        }
+    };
+
+    let summary = if failure.is_none() {
+        let (changes, last_insert_rowid) = {
+            let conn = connection.borrow();
+            #[expect(
+                clippy::cast_possible_wrap,
+                reason = "SQLite row change counts are non-negative signed 64-bit integers"
+            )]
+            (conn.changes() as i64, conn.last_insert_rowid())
+        };
+        // SAFETY: `raw` is still alive and owned by `Resources`.
+        unsafe { ffi::sqlite3_reset(raw) };
+        Some((changes, last_insert_rowid))
+    } else {
+        None
+    };
+    drop(busy);
+    callbacks::finish(&state, failure).map_err(JsErrorBox::into_op_error)?;
+    let (changes, last_insert_rowid) = summary.expect("summary set when failure is None");
+    build_run_result(ctx, changes, last_insert_rowid, read_big_ints)
+}
+
+fn finish_qjs(
+    ctx: &Ctx<'_>,
+    state: &SharedOpState,
+    outcome: Result<qjs::JSValue, JsError>,
+) -> Result<qjs::JSValue, JsError> {
+    if let Err(pending) = callbacks::finish(state, None) {
+        if let Ok(raw) = outcome {
+            // SAFETY: `raw` is an owned JSValue in `ctx` that will not be returned.
+            unsafe { qjs::JS_FreeValue(ctx.as_raw().as_ptr(), raw) };
+        }
+        return Err(pending.into_op_error());
+    }
+    outcome
+}
+
+fn build_run_result(
+    ctx: &Ctx<'_>,
+    changes: i64,
+    last_insert_rowid: i64,
+    read_big_ints: bool,
+) -> Result<qjs::JSValue, JsError> {
+    let result = new_object_raw(ctx)?;
+    let changes_val = integer_to_js(ctx, changes, read_big_ints)?;
+    define_prop_str(ctx, result.raw, "changes", changes_val)?;
+    let rowid_val = integer_to_js(ctx, last_insert_rowid, read_big_ints)?;
+    define_prop_str(ctx, result.raw, "lastInsertRowid", rowid_val)?;
+    Ok(result.into_raw())
 }
 
 #[op2]
@@ -306,22 +510,6 @@ pub(super) fn op_sqlite_columns(state: &OpState, #[smi] id: u32) -> Result<Box<[
         .statement(id)?
         .encode_columns()
         .into_boxed_slice())
-}
-
-#[op2]
-#[buffer]
-pub(super) fn op_sqlite_changes(state: &OpState, #[smi] id: u32) -> Result<Box<[u8]>, JsErrorBox> {
-    let statement = state.borrow::<Resources>().statement(id)?;
-    let conn = statement.connection.borrow();
-    let mut out = [0_u8; 16];
-    #[expect(
-        clippy::cast_possible_wrap,
-        reason = "SQLite row change counts are non-negative signed 64-bit integers"
-    )]
-    let changes = conn.changes() as i64;
-    out[..8].copy_from_slice(&changes.to_le_bytes());
-    out[8..].copy_from_slice(&conn.last_insert_rowid().to_le_bytes());
-    Ok(Box::from(out.as_slice()))
 }
 
 #[op2]
@@ -385,82 +573,6 @@ pub(super) fn op_sqlite_statement_reset_status(
 }
 
 impl PreparedStatement {
-    fn clear_bindings(&self) {
-        // SAFETY: `self.raw` is a live prepared statement and `&self` keeps the
-        // statement from being finalized during the call.
-        unsafe { ffi::sqlite3_clear_bindings(self.raw) };
-    }
-
-    #[expect(
-        clippy::cast_possible_wrap,
-        reason = "parameter indices arrive as `#[smi]` int32 op arguments"
-    )]
-    fn bind(
-        &self,
-        index: u32,
-        apply: impl FnOnce(*mut ffi::sqlite3_stmt, c_int) -> c_int,
-    ) -> Result<(), JsErrorBox> {
-        let rc = apply(self.raw, index as c_int);
-        check(rc, &self.connection.borrow())
-    }
-
-    fn bind_null(&self, index: u32) -> Result<(), JsErrorBox> {
-        self.bind(index, |raw, index| {
-            // SAFETY: `raw` is the statement's own handle and SQLite validates
-            // `index` against the parameter count.
-            unsafe { ffi::sqlite3_bind_null(raw, index) }
-        })
-    }
-
-    fn bind_integer(&self, index: u32, value: i64) -> Result<(), JsErrorBox> {
-        self.bind(index, |raw, index| {
-            // SAFETY: `raw` is the statement's own handle and SQLite validates
-            // `index` against the parameter count.
-            unsafe { ffi::sqlite3_bind_int64(raw, index, value) }
-        })
-    }
-
-    fn bind_real(&self, index: u32, value: f64) -> Result<(), JsErrorBox> {
-        self.bind(index, |raw, index| {
-            // SAFETY: `raw` is the statement's own handle and SQLite validates
-            // `index` against the parameter count.
-            unsafe { ffi::sqlite3_bind_double(raw, index, value) }
-        })
-    }
-
-    fn bind_text(&self, index: u32, value: &str) -> Result<(), JsErrorBox> {
-        self.bind(index, |raw, index| {
-            // SAFETY: `raw` is the statement's own handle, SQLite validates `index`,
-            // and SQLITE_TRANSIENT copies `value` before the call returns.
-            unsafe {
-                ffi::sqlite3_bind_text64(
-                    raw,
-                    index,
-                    value.as_ptr().cast::<c_char>(),
-                    value.len() as u64,
-                    ffi::SQLITE_TRANSIENT(),
-                    callbacks::UTF8,
-                )
-            }
-        })
-    }
-
-    fn bind_blob(&self, index: u32, value: &[u8]) -> Result<(), JsErrorBox> {
-        self.bind(index, |raw, index| {
-            // SAFETY: `raw` is the statement's own handle, SQLite validates `index`,
-            // and SQLITE_TRANSIENT copies `value` before the call returns.
-            unsafe {
-                ffi::sqlite3_bind_blob64(
-                    raw,
-                    index,
-                    value.as_ptr().cast::<c_void>(),
-                    value.len() as u64,
-                    ffi::SQLITE_TRANSIENT(),
-                )
-            }
-        })
-    }
-
     #[expect(
         clippy::cast_sign_loss,
         reason = "SQLite never reports a negative parameter count"
@@ -528,6 +640,244 @@ impl PreparedStatement {
     }
 }
 
+#[inline]
+fn value_tag(raw: qjs::JSValue) -> i32 {
+    // SAFETY: `JS_VALUE_GET_NORM_TAG` only inspects the value tag.
+    unsafe { qjs::JS_VALUE_GET_NORM_TAG(raw) }
+}
+
+fn take_qjs_exception(ctx: &Ctx<'_>, fallback: &'static str) -> JsError {
+    if ctx.has_exception() {
+        return exception_details(&ctx.catch());
+    }
+    JsError::generic(fallback)
+}
+
+fn new_object_raw<'ctx>(ctx: &'ctx Ctx<'_>) -> Result<OwnedJsValue<'ctx>, JsError> {
+    let ctx_ptr = ctx.as_raw().as_ptr();
+    // SAFETY: `ctx_ptr` is live and `JS_NewObject` returns an owned JSValue or exception.
+    let raw = unsafe { qjs::JS_NewObject(ctx_ptr) };
+    // SAFETY: `JS_IsException` only inspects the value tag.
+    if unsafe { qjs::JS_IsException(raw) } {
+        return Err(take_qjs_exception(ctx, "failed to allocate SQLite object"));
+    }
+    Ok(OwnedJsValue::new(ctx_ptr, raw))
+}
+
+fn new_array_raw<'ctx>(ctx: &'ctx Ctx<'_>) -> Result<OwnedJsValue<'ctx>, JsError> {
+    let ctx_ptr = ctx.as_raw().as_ptr();
+    // SAFETY: `ctx_ptr` is live and `JS_NewArray` returns an owned JSValue or exception.
+    let raw = unsafe { qjs::JS_NewArray(ctx_ptr) };
+    // SAFETY: `JS_IsException` only inspects the value tag.
+    if unsafe { qjs::JS_IsException(raw) } {
+        return Err(take_qjs_exception(ctx, "failed to allocate SQLite array"));
+    }
+    Ok(OwnedJsValue::new(ctx_ptr, raw))
+}
+
+fn get_property_uint32<'ctx>(
+    ctx: &'ctx Ctx<'_>,
+    array: qjs::JSValue,
+    index: u32,
+) -> Result<OwnedJsValue<'ctx>, JsError> {
+    let ctx_ptr = ctx.as_raw().as_ptr();
+    // SAFETY: `ctx_ptr` is live and `array` is a rooted object in `ctx`.
+    let raw = unsafe { qjs::JS_GetPropertyUint32(ctx_ptr, array, index) };
+    // SAFETY: `JS_IsException` only inspects the value tag.
+    if unsafe { qjs::JS_IsException(raw) } {
+        return Err(take_qjs_exception(
+            ctx,
+            "failed to read SQLite parameter element",
+        ));
+    }
+    Ok(OwnedJsValue::new(ctx_ptr, raw))
+}
+
+fn define_prop_str(
+    ctx: &Ctx<'_>,
+    object: qjs::JSValue,
+    key: &str,
+    value: qjs::JSValue,
+) -> Result<(), JsError> {
+    let ctx_ptr = ctx.as_raw().as_ptr();
+    let Ok(len) = qjs::size_t::try_from(key.len()) else {
+        // SAFETY: `value` is owned by this function and was not consumed.
+        unsafe { qjs::JS_FreeValue(ctx_ptr, value) };
+        return Err(JsError::generic("property name exceeds platform size_t"));
+    };
+    // SAFETY: `ctx_ptr` is live and `key` points to `len` valid UTF-8 bytes.
+    let atom = unsafe { qjs::JS_NewAtomLen(ctx_ptr, key.as_ptr().cast(), len) };
+    if atom == qjs::JS_ATOM_NULL {
+        // SAFETY: `value` is owned by this function and was not consumed.
+        unsafe { qjs::JS_FreeValue(ctx_ptr, value) };
+        return Err(take_qjs_exception(ctx, "failed to allocate property atom"));
+    }
+    // SAFETY: `ctx_ptr` is live, `object` is a live object in `ctx`, `atom` is live,
+    // and `JS_DefinePropertyValue` unconditionally consumes `value`.
+    let result =
+        unsafe { qjs::JS_DefinePropertyValue(ctx_ptr, object, atom, value, DEFINE_PROP_FLAGS) };
+    // SAFETY: `atom` is owned by this function and not consumed by `JS_DefinePropertyValue`.
+    unsafe { qjs::JS_FreeAtom(ctx_ptr, atom) };
+    if result < 0 {
+        return Err(take_qjs_exception(ctx, "failed to define SQLite property"));
+    }
+    Ok(())
+}
+
+fn bind_js_params(
+    ctx: &Ctx<'_>,
+    raw: *mut ffi::sqlite3_stmt,
+    connection: &Rc<RefCell<Connection>>,
+    bindings: qjs::JSValue,
+    indexed: bool,
+) -> Result<(), JsError> {
+    // SAFETY: `raw` is a live prepared statement guarded by `BusyGuard`.
+    unsafe {
+        ffi::sqlite3_reset(raw);
+        ffi::sqlite3_clear_bindings(raw);
+    }
+    // SAFETY: `JS_IsUndefined` and `JS_IsNull` only inspect the value tag.
+    if unsafe { qjs::JS_IsUndefined(bindings) || qjs::JS_IsNull(bindings) } {
+        return Ok(());
+    }
+    let mut len: i64 = 0;
+    // SAFETY: `ctx` is live and `bindings` is a rooted argument value.
+    if unsafe { qjs::JS_GetLength(ctx.as_raw().as_ptr(), bindings, &raw mut len) } < 0 {
+        return Err(take_qjs_exception(
+            ctx,
+            "failed to read SQLite parameter array length",
+        ));
+    }
+    let len = u32::try_from(len)
+        .map_err(|_| JsError::range_error("SQLite parameter array length out of range"))?;
+    if indexed {
+        let mut offset = 0_u32;
+        while offset + 1 < len {
+            let idx_val = get_property_uint32(ctx, bindings, offset)?;
+            let param_index = u32::from_qjs(ctx, idx_val.raw)?;
+            let val = get_property_uint32(ctx, bindings, offset + 1)?;
+            bind_js_value(ctx, raw, connection, param_index, val.raw)?;
+            offset += 2;
+        }
+    } else {
+        for offset in 0..len {
+            let val = get_property_uint32(ctx, bindings, offset)?;
+            let param_index = offset
+                .checked_add(1)
+                .ok_or_else(|| JsError::range_error("SQLite parameter index overflow"))?;
+            bind_js_value(ctx, raw, connection, param_index, val.raw)?;
+        }
+    }
+    Ok(())
+}
+
+#[expect(
+    clippy::cast_possible_wrap,
+    reason = "SQLite parameter indices fit in positive c_int"
+)]
+fn bind_js_value(
+    ctx: &Ctx<'_>,
+    raw: *mut ffi::sqlite3_stmt,
+    connection: &Rc<RefCell<Connection>>,
+    index: u32,
+    value: qjs::JSValue,
+) -> Result<(), JsError> {
+    let idx = index as c_int;
+    let rc = match value_tag(value) {
+        qjs::JS_TAG_INT => {
+            // SAFETY: tag verified as `JS_TAG_INT`; Node binds all JS numbers as doubles.
+            let number = f64::from(unsafe { qjs::JS_VALUE_GET_INT(value) });
+            // SAFETY: `raw` is a live prepared statement and SQLite validates `idx`.
+            unsafe { ffi::sqlite3_bind_double(raw, idx, number) }
+        }
+        qjs::JS_TAG_FLOAT64 => {
+            // SAFETY: tag verified as `JS_TAG_FLOAT64`.
+            let number = unsafe { qjs::JS_VALUE_GET_FLOAT64(value) };
+            // SAFETY: `raw` is a live prepared statement and SQLite validates `idx`.
+            unsafe { ffi::sqlite3_bind_double(raw, idx, number) }
+        }
+        qjs::JS_TAG_STRING | qjs::JS_TAG_STRING_ROPE => {
+            let text = JsStrGuard::from_qjs(ctx, value)?;
+            let s = text.as_str();
+            // SAFETY: `raw` is live, `s` is valid UTF-8 for the duration of the call,
+            // and `SQLITE_TRANSIENT` copies `s` before returning.
+            unsafe {
+                ffi::sqlite3_bind_text64(
+                    raw,
+                    idx,
+                    s.as_ptr().cast::<c_char>(),
+                    s.len() as u64,
+                    ffi::SQLITE_TRANSIENT(),
+                    callbacks::UTF8,
+                )
+            }
+        }
+        qjs::JS_TAG_NULL | qjs::JS_TAG_UNDEFINED => {
+            // SAFETY: `raw` is a live prepared statement and SQLite validates `idx`.
+            unsafe { ffi::sqlite3_bind_null(raw, idx) }
+        }
+        qjs::JS_TAG_BOOL => {
+            // SAFETY: tag verified as `JS_TAG_BOOL`.
+            let flag = unsafe { qjs::JS_VALUE_GET_BOOL(value) };
+            // SAFETY: `raw` is a live prepared statement and SQLite validates `idx`.
+            unsafe { ffi::sqlite3_bind_int64(raw, idx, i64::from(flag)) }
+        }
+        qjs::JS_TAG_BIG_INT | qjs::JS_TAG_SHORT_BIG_INT => {
+            let integer = from_qjs_bigint::<i64>(ctx, value).map_err(|_| {
+                JsError::type_error("BigInt value is too large to bind.")
+                    .with_property("code", "ERR_INVALID_ARG_VALUE")
+            })?;
+            // SAFETY: `raw` is a live prepared statement and SQLite validates `idx`.
+            unsafe { ffi::sqlite3_bind_int64(raw, idx, integer) }
+        }
+        qjs::JS_TAG_OBJECT => {
+            let Some(slice_ptr) = buffer_view_raw(ctx, value) else {
+                return Err(unbindable_error(index));
+            };
+            // SAFETY: `slice_ptr` points to the live backing bytes of the rooted JS
+            // ArrayBuffer/TypedArray/DataView for the duration of this call, and
+            // `SQLITE_TRANSIENT` copies them before returning.
+            let bytes = unsafe { slice_ptr.as_ref() };
+            // SAFETY: `raw` is live, `bytes` is valid for the call, and `SQLITE_TRANSIENT`
+            // copies before returning.
+            unsafe {
+                ffi::sqlite3_bind_blob64(
+                    raw,
+                    idx,
+                    bytes.as_ptr().cast::<c_void>(),
+                    bytes.len() as u64,
+                    ffi::SQLITE_TRANSIENT(),
+                )
+            }
+        }
+        _ => return Err(unbindable_error(index)),
+    };
+    check(rc, &connection.borrow()).map_err(JsErrorBox::into_op_error)
+}
+
+fn unbindable_error(index: u32) -> JsError {
+    JsError::type_error(format!(
+        "Provided value cannot be bound to SQLite parameter {index}."
+    ))
+    .with_property("code", "ERR_INVALID_ARG_TYPE")
+}
+
+fn buffer_view_raw(ctx: &Ctx<'_>, value: qjs::JSValue) -> Option<ptr::NonNull<[u8]>> {
+    // SAFETY: `JS_IsArrayBuffer` only inspects the class id of an object value.
+    if unsafe { qjs::JS_IsArrayBuffer(value) } {
+        return array_buffer_raw(ctx, value);
+    }
+    // SAFETY: `JS_GetTypedArrayType` only inspects the class id of an object value.
+    if unsafe { qjs::JS_GetTypedArrayType(value) } >= 0 {
+        return typed_array_raw_inner(ctx, value, false);
+    }
+    // SAFETY: `JS_IsDataView` only inspects the class id of an object value.
+    if unsafe { qjs::JS_IsDataView(value) } {
+        return data_view_raw(ctx, value, false);
+    }
+    None
+}
+
 #[expect(
     clippy::cast_sign_loss,
     reason = "SQLite never reports a negative column count"
@@ -549,26 +899,76 @@ fn column_name(raw: *mut ffi::sqlite3_stmt, index: usize) -> String {
     c_text(unsafe { ffi::sqlite3_column_name(raw, index as c_int) }).unwrap_or_default()
 }
 
+fn column_name_atom(
+    ctx: &Ctx<'_>,
+    raw: *mut ffi::sqlite3_stmt,
+    index: c_int,
+) -> Result<qjs::JSAtom, JsError> {
+    // SAFETY: `raw` is a live prepared statement and `index` is within its column count.
+    let pointer = unsafe { ffi::sqlite3_column_name(raw, index) };
+    let bytes = if pointer.is_null() {
+        &[][..]
+    } else {
+        // SAFETY: non-null SQLite column name is NUL-terminated while the statement lives.
+        unsafe { CStr::from_ptr(pointer) }.to_bytes()
+    };
+    let text = String::from_utf8_lossy(bytes);
+    let utf8 = text.as_bytes();
+    let len = qjs::size_t::try_from(utf8.len())
+        .map_err(|_| JsError::generic("column name length exceeds platform size_t"))?;
+    // SAFETY: `ctx` is live and `utf8` points to `len` valid UTF-8 bytes.
+    let atom = unsafe { qjs::JS_NewAtomLen(ctx.as_raw().as_ptr(), utf8.as_ptr().cast(), len) };
+    if atom == qjs::JS_ATOM_NULL {
+        return Err(take_qjs_exception(
+            ctx,
+            "failed to allocate SQLite column atom",
+        ));
+    }
+    Ok(atom)
+}
+
 #[expect(
     clippy::cast_possible_truncation,
     clippy::cast_possible_wrap,
     reason = "column indices are bounded by SQLITE_MAX_COLUMN"
 )]
-fn read_row(
+fn read_single_row_qjs(
+    ctx: &Ctx<'_>,
     raw: *mut ffi::sqlite3_stmt,
     read_big_ints: bool,
     as_arrays: bool,
-) -> Result<OpValue, JsErrorBox> {
+) -> Result<qjs::JSValue, JsError> {
     let count = column_count(raw);
     if as_arrays {
-        return read_array_row(raw, count, read_big_ints);
+        return read_array_row_qjs(ctx, raw, count, read_big_ints);
     }
-    let mut properties = Vec::with_capacity(count);
+    let object = new_object_raw(ctx)?;
+    let ctx_ptr = ctx.as_raw().as_ptr();
     for index in 0..count {
-        let value = column_value(raw, index as c_int, read_big_ints)?;
-        properties.push((column_name(raw, index), value));
+        let value = column_value_qjs(ctx, raw, index as c_int, read_big_ints)?;
+        let atom = match column_name_atom(ctx, raw, index as c_int) {
+            Ok(atom) => atom,
+            Err(err) => {
+                // SAFETY: `value` is owned here and was not consumed.
+                unsafe { qjs::JS_FreeValue(ctx_ptr, value) };
+                return Err(err);
+            }
+        };
+        // SAFETY: `ctx_ptr` is live, `object.raw` is a live object, `atom` is live,
+        // and `JS_DefinePropertyValue` unconditionally consumes `value`.
+        let result = unsafe {
+            qjs::JS_DefinePropertyValue(ctx_ptr, object.raw, atom, value, DEFINE_PROP_FLAGS)
+        };
+        // SAFETY: `atom` is owned here and not consumed by `JS_DefinePropertyValue`.
+        unsafe { qjs::JS_FreeAtom(ctx_ptr, atom) };
+        if result < 0 {
+            return Err(take_qjs_exception(
+                ctx,
+                "failed to define SQLite row property",
+            ));
+        }
     }
-    Ok(OpValue::Object(properties))
+    Ok(object.into_raw())
 }
 
 #[expect(
@@ -576,16 +976,32 @@ fn read_row(
     clippy::cast_possible_wrap,
     reason = "column indices are bounded by SQLITE_MAX_COLUMN"
 )]
-fn read_array_row(
+fn read_array_row_qjs(
+    ctx: &Ctx<'_>,
     raw: *mut ffi::sqlite3_stmt,
     count: usize,
     read_big_ints: bool,
-) -> Result<OpValue, JsErrorBox> {
-    let mut values = Vec::with_capacity(count);
+) -> Result<qjs::JSValue, JsError> {
+    let array = new_array_raw(ctx)?;
+    let ctx_ptr = ctx.as_raw().as_ptr();
     for index in 0..count {
-        values.push(column_value(raw, index as c_int, read_big_ints)?);
+        let value = column_value_qjs(ctx, raw, index as c_int, read_big_ints)?;
+        // SAFETY: `ctx_ptr` is live, `array.raw` is a live array, and
+        // `JS_DefinePropertyValueUint32` unconditionally consumes `value`.
+        if unsafe {
+            qjs::JS_DefinePropertyValueUint32(
+                ctx_ptr,
+                array.raw,
+                index as u32,
+                value,
+                DEFINE_PROP_FLAGS,
+            )
+        } < 0
+        {
+            return Err(take_qjs_exception(ctx, "failed to set SQLite row element"));
+        }
     }
-    Ok(OpValue::Array(values))
+    Ok(array.into_raw())
 }
 
 #[expect(
@@ -593,74 +1009,131 @@ fn read_array_row(
     clippy::cast_possible_wrap,
     reason = "column indices are bounded by SQLITE_MAX_COLUMN"
 )]
-fn read_object_row(
+fn read_object_row_qjs(
+    ctx: &Ctx<'_>,
     raw: *mut ffi::sqlite3_stmt,
-    column_names: &[String],
+    column_atoms: &[qjs::JSAtom],
     read_big_ints: bool,
-) -> Result<OpValue, JsErrorBox> {
-    let mut properties = Vec::with_capacity(column_names.len());
-    for (index, name) in column_names.iter().enumerate() {
-        let value = column_value(raw, index as c_int, read_big_ints)?;
-        properties.push((name.clone(), value));
+) -> Result<qjs::JSValue, JsError> {
+    let object = new_object_raw(ctx)?;
+    let ctx_ptr = ctx.as_raw().as_ptr();
+    for (index, &atom) in column_atoms.iter().enumerate() {
+        let value = column_value_qjs(ctx, raw, index as c_int, read_big_ints)?;
+        // SAFETY: `ctx_ptr` is live, `object.raw` is a live object, `atom` is owned by the
+        // caller's `OwnedAtoms`, and `JS_DefinePropertyValue` unconditionally consumes `value`.
+        if unsafe {
+            qjs::JS_DefinePropertyValue(ctx_ptr, object.raw, atom, value, DEFINE_PROP_FLAGS)
+        } < 0
+        {
+            return Err(take_qjs_exception(
+                ctx,
+                "failed to define SQLite row property",
+            ));
+        }
     }
-    Ok(OpValue::Object(properties))
+    Ok(object.into_raw())
 }
 
-fn column_value(
+fn integer_to_js(
+    ctx: &Ctx<'_>,
+    integer: i64,
+    read_big_ints: bool,
+) -> Result<qjs::JSValue, JsError> {
+    if read_big_ints {
+        // SAFETY: `ctx` is live and `JS_NewBigInt64` returns an owned JSValue or exception.
+        let val = unsafe { qjs::JS_NewBigInt64(ctx.as_raw().as_ptr(), integer) };
+        // SAFETY: `JS_IsException` only inspects the value tag.
+        if unsafe { qjs::JS_IsException(val) } {
+            return Err(take_qjs_exception(ctx, "failed to allocate SQLite BigInt"));
+        }
+        return Ok(val);
+    }
+    if let Ok(int) = i32::try_from(integer) {
+        return Ok(qjs::JS_MKVAL(qjs::JS_TAG_INT, int));
+    }
+    if !(-MAX_SAFE_INTEGER..=MAX_SAFE_INTEGER).contains(&integer) {
+        return Err(error(
+            "ERR_OUT_OF_RANGE",
+            &format!("Value is too large to be represented as a JavaScript number: {integer}"),
+        )
+        .into_op_error());
+    }
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "the integer is verified to be within the exact JS safe f64 range"
+    )]
+    Ok(qjs::JS_NewFloat64(integer as f64))
+}
+
+fn column_value_qjs(
+    ctx: &Ctx<'_>,
     raw: *mut ffi::sqlite3_stmt,
     column: c_int,
     read_big_ints: bool,
-) -> Result<OpValue, JsErrorBox> {
+) -> Result<qjs::JSValue, JsError> {
     // SAFETY: the statement is holding a live row and column is in bounds.
     let kind = unsafe { ffi::sqlite3_column_type(raw, column) };
-    let value = match kind {
+    match kind {
         ffi::SQLITE_INTEGER => {
             // SAFETY: same live row and column.
             let integer = unsafe { ffi::sqlite3_column_int64(raw, column) };
-            if read_big_ints {
-                OpValue::BigInt(integer.to_string())
-            } else {
-                if !(-MAX_SAFE_INTEGER..=MAX_SAFE_INTEGER).contains(&integer) {
-                    return Err(error(
-                        "ERR_OUT_OF_RANGE",
-                        &format!(
-                            "Value is too large to be represented as a JavaScript number: {integer}"
-                        ),
-                    ));
-                }
-                #[expect(
-                    clippy::cast_precision_loss,
-                    reason = "the integer is in the exact f64 range"
-                )]
-                OpValue::Number(integer as f64)
-            }
+            integer_to_js(ctx, integer, read_big_ints)
         }
         ffi::SQLITE_FLOAT => {
             // SAFETY: same live row and column.
-            OpValue::Number(unsafe { ffi::sqlite3_column_double(raw, column) })
+            Ok(qjs::JS_NewFloat64(unsafe {
+                ffi::sqlite3_column_double(raw, column)
+            }))
         }
         ffi::SQLITE_TEXT => {
             // SAFETY: these accesses borrow text from the live row until the
-            // statement advances. The bytes are copied before that can happen.
+            // statement advances. QuickJS copies the bytes immediately below.
             let bytes = unsafe {
                 let text = ffi::sqlite3_column_text(raw, column);
                 callbacks::slice(text, ffi::sqlite3_column_bytes(raw, column))
             };
             let bytes = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(bytes);
-            OpValue::Text(String::from_utf8_lossy(bytes).into_owned())
+            let text = String::from_utf8_lossy(bytes);
+            let utf8 = text.as_bytes();
+            let len = qjs::size_t::try_from(utf8.len())
+                .map_err(|_| JsError::generic("SQLite text length exceeds platform size_t"))?;
+            // SAFETY: `ctx` is live and `utf8` points to `len` valid UTF-8 bytes.
+            let val =
+                unsafe { qjs::JS_NewStringLen(ctx.as_raw().as_ptr(), utf8.as_ptr().cast(), len) };
+            // SAFETY: `JS_IsException` only inspects the value tag.
+            if unsafe { qjs::JS_IsException(val) } {
+                return Err(take_qjs_exception(ctx, "failed to allocate SQLite string"));
+            }
+            Ok(val)
         }
         ffi::SQLITE_BLOB => {
-            // SAFETY: these accesses borrow the blob from the current row,
-            // and the bytes are copied before the statement advances.
+            // SAFETY: these accesses borrow the blob from the current row, and
+            // `JS_NewUint8ArrayCopy` copies the bytes immediately into QuickJS.
             let bytes = unsafe {
                 let blob = ffi::sqlite3_column_blob(raw, column);
                 callbacks::slice(blob.cast(), ffi::sqlite3_column_bytes(raw, column))
             };
-            OpValue::Bytes(bytes.to_vec())
+            let len = qjs::size_t::try_from(bytes.len())
+                .map_err(|_| JsError::generic("SQLite blob length exceeds platform size_t"))?;
+            let ptr = if len == 0 {
+                ptr::null()
+            } else {
+                bytes.as_ptr()
+            };
+            // SAFETY: `ctx` is live and `ptr` is null for `len == 0` or points to `len`
+            // initialized bytes for the duration of the copy.
+            let val = unsafe { qjs::JS_NewUint8ArrayCopy(ctx.as_raw().as_ptr(), ptr, len) };
+            // SAFETY: `JS_IsException` only inspects the value tag.
+            if unsafe { qjs::JS_IsException(val) } {
+                return Err(take_qjs_exception(
+                    ctx,
+                    "failed to allocate SQLite blob Uint8Array",
+                ));
+            }
+            Ok(val)
         }
-        _ => OpValue::Null,
-    };
-    Ok(value)
+        _ => Ok(qjs::JS_NULL),
+    }
 }
 
 fn c_text(pointer: *const c_char) -> Option<String> {

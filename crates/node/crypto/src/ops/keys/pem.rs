@@ -4,6 +4,7 @@
 //! `PEM_ASN1_write_bio`, `PEM_do_header`) and `crypto/cipher_extra/derive_key.c`
 //! (`EVP_BytesToKey`) as invoked by Node's key export/import.
 
+use base64ct::{Base64, Encoding as _};
 use md5::{Digest as _, Md5};
 use thinpack_ops::JsErrorBox;
 
@@ -114,8 +115,8 @@ pub(super) fn pem_block(bytes: &[u8]) -> Result<PemBlock, JsErrorBox> {
         .ok_or_else(|| invalid_key("invalid PEM: missing post-encapsulation boundary"))?;
 
     // Legacy OpenSSL PEM encryption puts Proc-Type/DEK-Info headers between the pre-encapsulation
-    // boundary and a blank line (PEM_get_EVP_CIPHER_INFO). Strip them and let the RFC 7468 parser
-    // validate the boundaries and base64 body.
+    // boundary and a blank line (PEM_get_EVP_CIPHER_INFO). Strip them and decode the Base64 body
+    // directly with `base64ct` without rebuilding a synthetic PEM document.
     let mut headers = Vec::new();
     let mut body_start = begin + 1;
     while body_start < end {
@@ -130,22 +131,16 @@ pub(super) fn pem_block(bytes: &[u8]) -> Result<PemBlock, JsErrorBox> {
         headers.push((name.trim().to_owned(), value.trim().to_owned()));
         body_start += 1;
     }
-    let mut pem = format!("-----BEGIN {label}-----\n");
+    let body_len: usize = lines[body_start..end].iter().map(|line| line.len()).sum();
+    let mut body = String::with_capacity(body_len);
     for line in &lines[body_start..end] {
-        if !line.is_empty() {
-            pem.push_str(line);
-            pem.push('\n');
-        }
+        body.push_str(line);
     }
-    pem.push_str(&end_marker);
-    pem.push('\n');
-    let (decoded_label, der) = der::pem::decode_vec(pem.as_bytes())
-        .map_err(|error| invalid_key(format!("invalid PEM: {error}")))?;
-    if decoded_label != label {
-        return Err(invalid_key(
-            "invalid PEM: mismatched encapsulation boundaries",
-        ));
+    if body.is_empty() {
+        return Err(invalid_key("invalid PEM: empty Base64 body"));
     }
+    let der =
+        Base64::decode_vec(&body).map_err(|error| invalid_key(format!("invalid PEM: {error}")))?;
     Ok(PemBlock {
         label: label.to_owned(),
         headers,

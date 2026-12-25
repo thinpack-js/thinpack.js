@@ -67,12 +67,28 @@ pub(super) fn op_crypto_x509_check_issued(
     check_issued(der, other_der).map_err(certificate_error)
 }
 
-fn digest_oid_name(oid: &str) -> Option<&'static str> {
-    match oid {
-        "1.3.14.3.2.26" => Some("sha1"),
-        "2.16.840.1.101.3.4.2.1" => Some("sha256"),
-        "2.16.840.1.101.3.4.2.2" => Some("sha384"),
-        "2.16.840.1.101.3.4.2.3" => Some("sha512"),
+use der::asn1::ObjectIdentifier;
+
+const OID_SHA1: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.14.3.2.26");
+const OID_SHA256: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.16.840.1.101.3.4.2.1");
+const OID_SHA384: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.16.840.1.101.3.4.2.2");
+const OID_SHA512: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.16.840.1.101.3.4.2.3");
+
+const OID_RSA_ENCRYPTION: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.1.1");
+const OID_RSASSA_PSS: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.1.10");
+const OID_EC_PUBLIC_KEY: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.10045.2.1");
+const OID_ED25519: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.101.112");
+
+const OID_P256: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.10045.3.1.7");
+const OID_P384: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.132.0.34");
+const OID_P521: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.132.0.35");
+
+const fn digest_oid_name(oid: &ObjectIdentifier) -> Option<&'static str> {
+    match *oid {
+        OID_SHA1 => Some("sha1"),
+        OID_SHA256 => Some("sha256"),
+        OID_SHA384 => Some("sha384"),
+        OID_SHA512 => Some("sha512"),
         _ => None,
     }
 }
@@ -84,7 +100,7 @@ fn pss_algorithm(
         None | Some([]) => "sha1",
         Some(parameters) => {
             let params = pkcs1::RsaPssParamsOwned::try_from(parameters).ok()?;
-            digest_oid_name(&params.hash.oid.to_string())?
+            digest_oid_name(&params.hash.oid)?
         }
     };
     match hash {
@@ -121,13 +137,13 @@ fn ecdsa_digest_algorithm(signature_oid: &str) -> Option<&'static ring::digest::
 
 fn ecdsa_algorithm(
     signature_oid: &str,
-    curve_oid: &str,
+    curve_oid: &ObjectIdentifier,
 ) -> Option<&'static dyn signature::VerificationAlgorithm> {
-    match (curve_oid, signature_oid) {
-        ("1.2.840.10045.3.1.7", "1.2.840.10045.4.3.2") => Some(&signature::ECDSA_P256_SHA256_ASN1),
-        ("1.2.840.10045.3.1.7", "1.2.840.10045.4.3.3") => Some(&signature::ECDSA_P256_SHA384_ASN1),
-        ("1.3.132.0.34", "1.2.840.10045.4.3.2") => Some(&signature::ECDSA_P384_SHA256_ASN1),
-        ("1.3.132.0.34", "1.2.840.10045.4.3.3") => Some(&signature::ECDSA_P384_SHA384_ASN1),
+    match (*curve_oid, signature_oid) {
+        (OID_P256, "1.2.840.10045.4.3.2") => Some(&signature::ECDSA_P256_SHA256_ASN1),
+        (OID_P256, "1.2.840.10045.4.3.3") => Some(&signature::ECDSA_P256_SHA384_ASN1),
+        (OID_P384, "1.2.840.10045.4.3.2") => Some(&signature::ECDSA_P384_SHA256_ASN1),
+        (OID_P384, "1.2.840.10045.4.3.3") => Some(&signature::ECDSA_P384_SHA384_ASN1),
         _ => None,
     }
 }
@@ -153,22 +169,21 @@ fn verify_signature(der: &[u8], public_key_spki: &[u8]) -> Result<bool, JsErrorB
     let Ok(spki) = spki::SubjectPublicKeyInfoRef::try_from(public_key_spki) else {
         return Ok(false);
     };
-    let key_oid = spki.algorithm.oid.to_string();
     let key_bytes = spki.subject_public_key.raw_bytes();
-    let algorithm: Option<&'static dyn signature::VerificationAlgorithm> = match key_oid.as_str() {
-        "1.2.840.113549.1.1.1" | "1.2.840.113549.1.1.10" => rsa_algorithm(
+    let algorithm: Option<&'static dyn signature::VerificationAlgorithm> = match spki.algorithm.oid
+    {
+        OID_RSA_ENCRYPTION | OID_RSASSA_PSS => rsa_algorithm(
             &parts.signature_algorithm_oid,
             parts.signature_algorithm_parameters.as_deref(),
         ),
-        "1.2.840.10045.2.1" => {
+        OID_EC_PUBLIC_KEY => {
             let Some(parameters) = &spki.algorithm.parameters else {
                 return Ok(false);
             };
-            let Ok(curve) = parameters.decode_as::<der::asn1::ObjectIdentifier>() else {
+            let Ok(curve) = parameters.decode_as::<ObjectIdentifier>() else {
                 return Ok(false);
             };
-            let curve = curve.to_string();
-            if curve == "1.3.132.0.35" {
+            if curve == OID_P521 {
                 return Ok(verify_p521(
                     key_bytes,
                     &parts.signature_algorithm_oid,
@@ -178,7 +193,7 @@ fn verify_signature(der: &[u8], public_key_spki: &[u8]) -> Result<bool, JsErrorB
             }
             ecdsa_algorithm(&parts.signature_algorithm_oid, &curve)
         }
-        "1.3.101.112" => {
+        OID_ED25519 => {
             (parts.signature_algorithm_oid == "1.3.101.112").then_some(&signature::ED25519)
         }
         _ => None,

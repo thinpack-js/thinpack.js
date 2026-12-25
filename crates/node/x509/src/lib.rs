@@ -8,7 +8,6 @@
 use std::fmt::{self, Write as _};
 use std::net::IpAddr;
 
-use base64ct::{Base64, Encoding as _};
 use der::asn1::{Any, ObjectIdentifier, Uint};
 use der::{Decode as _, Encode as _, Sequence, Tag, Tagged as _};
 use ring::digest::{Algorithm, SHA1_FOR_LEGACY_USE_ONLY, SHA256, SHA512, digest};
@@ -182,30 +181,93 @@ struct RsaPublicKey {
     public_exponent: Uint,
 }
 
+const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
+
+const OID_C: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.4.6");
+const OID_ST: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.4.8");
+const OID_L: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.4.7");
+const OID_O: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.4.10");
+const OID_OU: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.4.11");
+const OID_CN: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.4.3");
+const OID_EMAIL_ADDRESS: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.9.1");
+const OID_SERIAL_NUMBER: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.4.5");
+const OID_STREET: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.4.9");
+const OID_TITLE: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.4.12");
+const OID_SN: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.4.4");
+const OID_GN: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.4.42");
+const OID_INITIALS: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.4.43");
+const OID_PSEUDONYM: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.4.65");
+const OID_DN_QUALIFIER: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.4.46");
+const OID_DESCRIPTION: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.4.13");
+const OID_BUSINESS_CATEGORY: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.4.15");
+const OID_POSTAL_CODE: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.4.17");
+const OID_NAME: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.4.41");
+const OID_ORG_IDENTIFIER: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.4.97");
+const OID_DC: ObjectIdentifier = ObjectIdentifier::new_unwrap("0.9.2342.19200300.100.1.25");
+const OID_UID: ObjectIdentifier = ObjectIdentifier::new_unwrap("0.9.2342.19200300.100.1.1");
+
+const OID_AD_OCSP: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.6.1.5.5.7.48.1");
+const OID_AD_CA_ISSUERS: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.6.1.5.5.7.48.2");
+
+const OID_RSA_ENCRYPTION: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.1.1");
+const OID_MD5_WITH_RSA: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.1.4");
+const OID_SHA1_WITH_RSA: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.1.5");
+const OID_RSASSA_PSS: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.1.10");
+const OID_SHA256_WITH_RSA: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.1.11");
+const OID_SHA384_WITH_RSA: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.1.12");
+const OID_SHA512_WITH_RSA: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.1.13");
+const OID_EC_PUBLIC_KEY: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.10045.2.1");
+const OID_ECDSA_SHA1: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.10045.4.1");
+const OID_ECDSA_SHA256: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.10045.4.3.2");
+const OID_ECDSA_SHA384: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.10045.4.3.3");
+const OID_ECDSA_SHA512: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.10045.4.3.4");
+const OID_ED25519: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.101.112");
+const OID_ED448: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.101.113");
+
+const OID_SECP224R1: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.132.0.33");
+const OID_PRIME256V1: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.10045.3.1.7");
+const OID_SECP384R1: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.132.0.34");
+const OID_SECP521R1: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.132.0.35");
+
 /// Encodes certificate DER as TLS' 72-column PEM without a trailing newline.
+///
+/// # Panics
+///
+/// Panics only if `der` exceeds the maximum size representable by PEM encoding.
 #[must_use]
 pub fn encode_pem(der: &[u8]) -> String {
-    let encoded = Base64::encode_string(der);
-    let mut output = String::with_capacity(encoded.len() + encoded.len() / 72 + 64);
-    output.push_str("-----BEGIN CERTIFICATE-----\n");
-    for line in encoded.as_bytes().chunks(72) {
-        for byte in line {
-            output.push(char::from(*byte));
-        }
-        output.push('\n');
+    if der.is_empty() {
+        return "-----BEGIN CERTIFICATE-----\n-----END CERTIFICATE-----".to_owned();
     }
-    output.push_str("-----END CERTIFICATE-----");
-    output
+    let capacity = der::pem::encoded_len("CERTIFICATE", der::pem::LineEnding::LF, der)
+        .unwrap_or_else(|_| der.len().saturating_mul(2).saturating_add(128));
+    let mut output = vec![0u8; capacity];
+    let mut encoder =
+        der::pem::Encoder::new_wrapped("CERTIFICATE", 72, der::pem::LineEnding::LF, &mut output)
+            .expect("PEM encoder buffer sized via encoded_len");
+    encoder.encode(der).expect("PEM encode fits buffer");
+    let written = encoder.finish().expect("PEM finish fits buffer");
+    output.truncate(written);
+    if output.last() == Some(&b'\n') {
+        output.pop();
+    }
+    String::from_utf8(output).expect("PEM output is valid ASCII")
+}
+
+fn push_hex_byte(output: &mut String, byte: u8) {
+    output.push(char::from(HEX_UPPER[usize::from(byte >> 4)]));
+    output.push(char::from(HEX_UPPER[usize::from(byte & 0x0f)]));
 }
 
 fn fingerprint(algorithm: &'static Algorithm, der: &[u8]) -> String {
     let bytes = digest(algorithm, der);
-    let mut output = String::with_capacity(bytes.as_ref().len() * 3);
-    for (index, byte) in bytes.as_ref().iter().enumerate() {
+    let slice = bytes.as_ref();
+    let mut output = String::with_capacity(slice.len().saturating_mul(3));
+    for (index, &byte) in slice.iter().enumerate() {
         if index != 0 {
             output.push(':');
         }
-        let _ = write!(output, "{byte:02X}");
+        push_hex_byte(&mut output, byte);
     }
     output
 }
@@ -214,8 +276,8 @@ fn fingerprint(algorithm: &'static Algorithm, der: &[u8]) -> String {
 #[must_use]
 pub fn format_hex(bytes: &[u8]) -> String {
     let mut output = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        let _ = write!(output, "{byte:02X}");
+    for &byte in bytes {
+        push_hex_byte(&mut output, byte);
     }
     output
 }
@@ -257,40 +319,48 @@ fn attribute_value_to_string(value: &Any) -> Option<String> {
     }
 }
 
-fn attribute_short_name(oid: &str) -> &str {
-    match oid {
-        "2.5.4.6" => "C",
-        "2.5.4.8" => "ST",
-        "2.5.4.7" => "L",
-        "2.5.4.10" => "O",
-        "2.5.4.11" => "OU",
-        "2.5.4.3" => "CN",
-        "1.2.840.113549.1.9.1" => "emailAddress",
-        "2.5.4.5" => "serialNumber",
-        "2.5.4.9" => "street",
-        "2.5.4.12" => "title",
-        "2.5.4.4" => "SN",
-        "2.5.4.42" => "GN",
-        "2.5.4.43" => "initials",
-        "2.5.4.65" => "pseudonym",
-        "2.5.4.46" => "dnQualifier",
-        "2.5.4.13" => "description",
-        "2.5.4.15" => "businessCategory",
-        "2.5.4.17" => "postalCode",
-        "2.5.4.41" => "name",
-        "2.5.4.97" => "organizationIdentifier",
-        "0.9.2342.19200300.100.1.25" => "DC",
-        "0.9.2342.19200300.100.1.1" => "UID",
-        other => other,
+const fn attribute_short_name(oid: &ObjectIdentifier) -> Option<&'static str> {
+    match *oid {
+        OID_C => Some("C"),
+        OID_ST => Some("ST"),
+        OID_L => Some("L"),
+        OID_O => Some("O"),
+        OID_OU => Some("OU"),
+        OID_CN => Some("CN"),
+        OID_EMAIL_ADDRESS => Some("emailAddress"),
+        OID_SERIAL_NUMBER => Some("serialNumber"),
+        OID_STREET => Some("street"),
+        OID_TITLE => Some("title"),
+        OID_SN => Some("SN"),
+        OID_GN => Some("GN"),
+        OID_INITIALS => Some("initials"),
+        OID_PSEUDONYM => Some("pseudonym"),
+        OID_DN_QUALIFIER => Some("dnQualifier"),
+        OID_DESCRIPTION => Some("description"),
+        OID_BUSINESS_CATEGORY => Some("businessCategory"),
+        OID_POSTAL_CODE => Some("postalCode"),
+        OID_NAME => Some("name"),
+        OID_ORG_IDENTIFIER => Some("organizationIdentifier"),
+        OID_DC => Some("DC"),
+        OID_UID => Some("UID"),
+        _ => None,
+    }
+}
+
+fn push_attribute_name(output: &mut String, oid: &ObjectIdentifier) {
+    if let Some(short) = attribute_short_name(oid) {
+        output.push_str(short);
+    } else {
+        let _ = write!(output, "{oid}");
     }
 }
 
 // OpenSSL's XN_FLAG_ONELINE-like multiline formatter (Node uses
 // `ASN1_STRFLGS_ESC_2253 | ASN1_STRFLGS_ESC_CTRL | UTF8_CONVERT |
 // XN_FLAG_SEP_MULTILINE | XN_FLAG_FN_SN`).
-fn escape_dn_value(value: &str) -> String {
+fn push_escaped_dn_value(output: &mut String, value: &str) {
     let last = value.len().saturating_sub(1);
-    let mut output = String::with_capacity(value.len());
+    output.reserve(value.len());
     for (index, ch) in value.char_indices() {
         match ch {
             ',' | '+' | '"' | '\\' | '<' | '>' | ';' => {
@@ -309,82 +379,85 @@ fn escape_dn_value(value: &str) -> String {
             other => output.push(other),
         }
     }
-    output
 }
 
 struct NameInfo {
     legacy: SubjectOrIssuer,
     text: String,
-    common_names: Vec<String>,
-    email_addresses: Vec<String>,
 }
 
 fn parse_name(name: &x509_cert::name::Name) -> NameInfo {
     let mut legacy = SubjectOrIssuer::default();
-    let mut lines = Vec::new();
-    let mut common_names = Vec::new();
-    let mut email_addresses = Vec::new();
+    let mut text = String::new();
     for rdn in name.iter_rdn() {
-        let mut entries = Vec::new();
+        let mut rdn_started = false;
         for attribute in rdn.iter() {
             let Some(value) = attribute_value_to_string(&attribute.value) else {
                 continue;
             };
-            let oid = attribute.oid.to_string();
-            match oid.as_str() {
-                "2.5.4.6" => legacy.c.push(value.clone()),
-                "2.5.4.8" => legacy.st.push(value.clone()),
-                "2.5.4.7" => legacy.l.push(value.clone()),
-                "2.5.4.10" => legacy.o.push(value.clone()),
-                "2.5.4.11" => legacy.ou.push(value.clone()),
-                "2.5.4.3" => {
-                    legacy.cn.push(value.clone());
-                    common_names.push(value.clone());
+            if rdn_started {
+                text.push_str(" + ");
+            } else {
+                if !text.is_empty() {
+                    text.push('\n');
                 }
-                "1.2.840.113549.1.9.1" => {
-                    legacy.email_address.push(value.clone());
-                    email_addresses.push(value.clone());
-                }
+                rdn_started = true;
+            }
+            push_attribute_name(&mut text, &attribute.oid);
+            text.push('=');
+            push_escaped_dn_value(&mut text, &value);
+            match attribute.oid {
+                OID_C => legacy.c.push(value),
+                OID_ST => legacy.st.push(value),
+                OID_L => legacy.l.push(value),
+                OID_O => legacy.o.push(value),
+                OID_OU => legacy.ou.push(value),
+                OID_CN => legacy.cn.push(value),
+                OID_EMAIL_ADDRESS => legacy.email_address.push(value),
                 _ => {}
             }
-            entries.push(format!(
-                "{}={}",
-                attribute_short_name(&oid),
-                escape_dn_value(&value)
-            ));
-        }
-        if !entries.is_empty() {
-            lines.push(entries.join(" + "));
         }
     }
-    NameInfo {
-        legacy,
-        text: lines.join("\n"),
-        common_names,
-        email_addresses,
+    NameInfo { legacy, text }
+}
+
+fn collect_subject_values(name: &x509_cert::name::Name, target: ObjectIdentifier) -> Vec<String> {
+    let mut values = Vec::new();
+    for rdn in name.iter_rdn() {
+        for attribute in rdn.iter() {
+            if attribute.oid == target
+                && let Some(value) = attribute_value_to_string(&attribute.value)
+            {
+                values.push(value);
+            }
+        }
     }
+    values
 }
 
 fn format_name_rfc2253(name: &x509_cert::name::Name) -> String {
     let rdns: Vec<_> = name.iter_rdn().collect();
-    let mut output = Vec::with_capacity(rdns.len());
+    let mut output = String::new();
     for rdn in rdns.into_iter().rev() {
-        let entries: Vec<String> = rdn
-            .iter()
-            .filter_map(|attribute| {
-                let value = attribute_value_to_string(&attribute.value)?;
-                Some(format!(
-                    "{}={}",
-                    attribute_short_name(&attribute.oid.to_string()),
-                    escape_dn_value(&value)
-                ))
-            })
-            .collect();
-        if !entries.is_empty() {
-            output.push(entries.join("+"));
+        let mut rdn_started = false;
+        for attribute in rdn.iter() {
+            let Some(value) = attribute_value_to_string(&attribute.value) else {
+                continue;
+            };
+            if rdn_started {
+                output.push('+');
+            } else {
+                if !output.is_empty() {
+                    output.push(',');
+                }
+                rdn_started = true;
+            }
+            push_attribute_name(&mut output, &attribute.oid);
+            output.push('=');
+            push_escaped_dn_value(&mut output, &value);
         }
     }
-    output.join(",")
+    output
 }
 
 fn format_time(time: &Time) -> String {
@@ -515,9 +588,9 @@ fn parse_info_access(certificate: &Certificate) -> InfoAccess {
     let mut entries = Vec::new();
     let mut grouped: Vec<(String, Vec<String>)> = Vec::new();
     for description in &access.0 {
-        let method = match description.access_method.to_string().as_str() {
-            "1.3.6.1.5.5.7.48.1" => "OCSP - URI",
-            "1.3.6.1.5.5.7.48.2" => "CA Issuers - URI",
+        let method = match description.access_method {
+            OID_AD_OCSP => "OCSP - URI",
+            OID_AD_CA_ISSUERS => "CA Issuers - URI",
             _ => continue,
         };
         let GeneralName::UniformResourceIdentifier(uri) = &description.access_location else {
@@ -548,20 +621,20 @@ fn parse_info_access(certificate: &Certificate) -> InfoAccess {
     }
 }
 
-fn signature_algorithm_name(oid: &str) -> Option<&'static str> {
-    match oid {
-        "1.2.840.113549.1.1.4" => Some("md5WithRSAEncryption"),
-        "1.2.840.113549.1.1.5" => Some("sha1WithRSAEncryption"),
-        "1.2.840.113549.1.1.11" => Some("sha256WithRSAEncryption"),
-        "1.2.840.113549.1.1.12" => Some("sha384WithRSAEncryption"),
-        "1.2.840.113549.1.1.13" => Some("sha512WithRSAEncryption"),
-        "1.2.840.113549.1.1.10" => Some("rsassaPss"),
-        "1.2.840.10045.4.1" => Some("ecdsa-with-SHA1"),
-        "1.2.840.10045.4.3.2" => Some("ecdsa-with-SHA256"),
-        "1.2.840.10045.4.3.3" => Some("ecdsa-with-SHA384"),
-        "1.2.840.10045.4.3.4" => Some("ecdsa-with-SHA512"),
-        "1.3.101.112" => Some("ED25519"),
-        "1.3.101.113" => Some("ED448"),
+const fn signature_algorithm_name(oid: &ObjectIdentifier) -> Option<&'static str> {
+    match *oid {
+        OID_MD5_WITH_RSA => Some("md5WithRSAEncryption"),
+        OID_SHA1_WITH_RSA => Some("sha1WithRSAEncryption"),
+        OID_SHA256_WITH_RSA => Some("sha256WithRSAEncryption"),
+        OID_SHA384_WITH_RSA => Some("sha384WithRSAEncryption"),
+        OID_SHA512_WITH_RSA => Some("sha512WithRSAEncryption"),
+        OID_RSASSA_PSS => Some("rsassaPss"),
+        OID_ECDSA_SHA1 => Some("ecdsa-with-SHA1"),
+        OID_ECDSA_SHA256 => Some("ecdsa-with-SHA256"),
+        OID_ECDSA_SHA384 => Some("ecdsa-with-SHA384"),
+        OID_ECDSA_SHA512 => Some("ecdsa-with-SHA512"),
+        OID_ED25519 => Some("ED25519"),
+        OID_ED448 => Some("ED448"),
         _ => None,
     }
 }
@@ -579,8 +652,8 @@ struct KeyInfo {
 // Adapted from Deno `x509.rs::extract_key_info`: RSA exposes the full SPKI DER
 // plus modulus/exponent; EC exposes the raw point, curve names and bit size.
 fn extract_key_info(spki: &x509_cert::spki::SubjectPublicKeyInfoOwned, spki_der: &[u8]) -> KeyInfo {
-    match spki.algorithm.oid.to_string().as_str() {
-        "1.2.840.113549.1.1.1" | "1.2.840.113549.1.1.10" => {
+    match spki.algorithm.oid {
+        OID_RSA_ENCRYPTION | OID_RSASSA_PSS => {
             let Ok(key) = RsaPublicKey::from_der(spki.subject_public_key.raw_bytes()) else {
                 return KeyInfo::default();
             };
@@ -609,7 +682,7 @@ fn extract_key_info(spki: &x509_cert::spki::SubjectPublicKeyInfoOwned, spki_der:
                 nist_curve: None,
             }
         }
-        "1.2.840.10045.2.1" => {
+        OID_EC_PUBLIC_KEY => {
             let mut info = KeyInfo {
                 pubkey: Some(spki.subject_public_key.raw_bytes().to_vec()),
                 ..KeyInfo::default()
@@ -620,29 +693,29 @@ fn extract_key_info(spki: &x509_cert::spki::SubjectPublicKeyInfoOwned, spki_der:
             let Ok(oid) = parameters.decode_as::<ObjectIdentifier>() else {
                 return info;
             };
-            match oid.to_string().as_str() {
-                "1.3.132.0.33" => {
+            match oid {
+                OID_SECP224R1 => {
                     info.asn1_curve = Some("secp224r1".to_owned());
                     info.nist_curve = Some("P-224".to_owned());
                     info.bits = Some(224);
                 }
-                "1.2.840.10045.3.1.7" => {
+                OID_PRIME256V1 => {
                     info.asn1_curve = Some("prime256v1".to_owned());
                     info.nist_curve = Some("P-256".to_owned());
                     info.bits = Some(256);
                 }
-                "1.3.132.0.34" => {
+                OID_SECP384R1 => {
                     info.asn1_curve = Some("secp384r1".to_owned());
                     info.nist_curve = Some("P-384".to_owned());
                     info.bits = Some(384);
                 }
-                "1.3.132.0.35" => {
+                OID_SECP521R1 => {
                     info.asn1_curve = Some("secp521r1".to_owned());
                     info.nist_curve = Some("P-521".to_owned());
                     info.bits = Some(521);
                 }
                 other => {
-                    info.asn1_curve = Some(other.to_owned());
+                    info.asn1_curve = Some(other.to_string());
                 }
             }
             info
@@ -715,7 +788,9 @@ pub fn parse_certificate(der: &[u8]) -> Result<CertificateInfo, Error> {
     let subject = parse_name(tbs.subject());
     let issuer = parse_name(tbs.issuer());
     let validity = tbs.validity();
-    let signature_algorithm_oid = certificate.signature_algorithm().oid.to_string();
+    let sig_oid = certificate.signature_algorithm().oid;
+    let signature_algorithm = signature_algorithm_name(&sig_oid).map(str::to_owned);
+    let signature_algorithm_oid = sig_oid.to_string();
     let mut serial = tbs.serial_number().as_bytes();
     while serial.len() > 1 && serial[0] == 0 {
         serial = &serial[1..];
@@ -748,7 +823,7 @@ pub fn parse_certificate(der: &[u8]) -> Result<CertificateInfo, Error> {
         valid_to_unix: unix_seconds(validity.not_after),
         key_usage,
         spki: spki_der.into(),
-        signature_algorithm: signature_algorithm_name(&signature_algorithm_oid).map(str::to_owned),
+        signature_algorithm,
         signature_algorithm_oid,
     })
 }
@@ -978,13 +1053,15 @@ fn host_matches(pattern: &str, subject: &str, flags: CheckFlags) -> bool {
 /// Returns an error when the certificate cannot be decoded.
 pub fn check_host(der: &[u8], name: &str, flags: CheckFlags) -> Result<Option<String>, Error> {
     let certificate = parse_der_certificate(der)?;
-    let alt_names = subject_alt_name_entries(&certificate);
+    let tbs = certificate.tbs_certificate();
     let mut san_present = false;
-    for entry in &alt_names {
-        if let AltNameEntry::Dns(pattern) = entry {
-            san_present = true;
-            if host_matches(pattern, name, flags) {
-                return Ok(Some(pattern.clone()));
+    if let Ok(Some((_, names))) = tbs.get_extension::<SubjectAltName>() {
+        for entry in &names.0 {
+            if let GeneralName::DnsName(pattern) = entry {
+                san_present = true;
+                if host_matches(pattern.as_str(), name, flags) {
+                    return Ok(Some(pattern.as_str().to_owned()));
+                }
             }
         }
     }
@@ -992,8 +1069,7 @@ pub fn check_host(der: &[u8], name: &str, flags: CheckFlags) -> Result<Option<St
     {
         return Ok(None);
     }
-    let subject = parse_name(certificate.tbs_certificate().subject());
-    for common_name in subject.common_names {
+    for common_name in collect_subject_values(tbs.subject(), OID_CN) {
         if host_matches(&common_name, name, flags) {
             return Ok(Some(common_name));
         }
@@ -1009,13 +1085,15 @@ pub fn check_host(der: &[u8], name: &str, flags: CheckFlags) -> Result<Option<St
 /// Returns an error when the certificate cannot be decoded.
 pub fn check_email(der: &[u8], email: &str, flags: CheckFlags) -> Result<bool, Error> {
     let certificate = parse_der_certificate(der)?;
-    let alt_names = subject_alt_name_entries(&certificate);
+    let tbs = certificate.tbs_certificate();
     let mut san_present = false;
-    for entry in &alt_names {
-        if let AltNameEntry::Email(pattern) = entry {
-            san_present = true;
-            if equal_email(pattern.as_bytes(), email.as_bytes()) {
-                return Ok(true);
+    if let Ok(Some((_, names))) = tbs.get_extension::<SubjectAltName>() {
+        for entry in &names.0 {
+            if let GeneralName::Rfc822Name(pattern) = entry {
+                san_present = true;
+                if equal_email(pattern.as_str().as_bytes(), email.as_bytes()) {
+                    return Ok(true);
+                }
             }
         }
     }
@@ -1023,9 +1101,7 @@ pub fn check_email(der: &[u8], email: &str, flags: CheckFlags) -> Result<bool, E
     {
         return Ok(false);
     }
-    let subject = parse_name(certificate.tbs_certificate().subject());
-    Ok(subject
-        .email_addresses
+    Ok(collect_subject_values(tbs.subject(), OID_EMAIL_ADDRESS)
         .iter()
         .any(|pattern| equal_email(pattern.as_bytes(), email.as_bytes())))
 }
@@ -1053,16 +1129,28 @@ pub fn check_ip(der: &[u8], ip: &str) -> Result<CheckIpResult, Error> {
     let Ok(address) = ip.parse::<IpAddr>() else {
         return Ok(CheckIpResult::InvalidName);
     };
-    let expected = match address {
-        IpAddr::V4(address) => address.octets().to_vec(),
-        IpAddr::V6(address) => address.octets().to_vec(),
+    let mut expected_buf = [0u8; 16];
+    let expected: &[u8] = match address {
+        IpAddr::V4(v4) => {
+            expected_buf[..4].copy_from_slice(&v4.octets());
+            &expected_buf[..4]
+        }
+        IpAddr::V6(v6) => {
+            expected_buf.copy_from_slice(&v6.octets());
+            &expected_buf
+        }
     };
     let certificate = parse_der_certificate(der)?;
-    for entry in subject_alt_name_entries(&certificate) {
-        if let AltNameEntry::Ip(bytes) = entry
-            && bytes == expected
-        {
-            return Ok(CheckIpResult::Match);
+    if let Ok(Some((_, names))) = certificate
+        .tbs_certificate()
+        .get_extension::<SubjectAltName>()
+    {
+        for entry in &names.0 {
+            if let GeneralName::IpAddress(bytes) = entry
+                && bytes.as_bytes() == expected
+            {
+                return Ok(CheckIpResult::Match);
+            }
         }
     }
     Ok(CheckIpResult::NoMatch)
@@ -1108,11 +1196,10 @@ pub fn check_issued(der: &[u8], other_der: &[u8]) -> Result<bool, Error> {
 
 #[cfg(test)]
 mod tests {
-    use base64ct::{Base64, Encoding as _};
-
     use super::{
         CheckFlags, CheckIpResult, SubjectMode, check_email, check_host, check_ip, check_issued,
-        parse_certificate, parse_certificate_input, signature_parts,
+        decode_pem_certificate, encode_pem, parse_certificate, parse_certificate_input,
+        signature_parts,
     };
 
     const SERVER_PEM: &[u8] = include_bytes!("../../../../tests/fixtures/tls/server.pem");
@@ -1235,7 +1322,10 @@ mod tests {
     #[test]
     fn accepts_pem_base64_with_any_line_width() {
         let der = decode_pem(SERVER_PEM);
-        let encoded = Base64::encode_string(&der);
+        let encoded: String = encode_pem(&der)
+            .lines()
+            .filter(|line| !line.starts_with("-----"))
+            .collect();
         for width in [64, 72, 76, 80] {
             let mut pem = String::from("-----BEGIN CERTIFICATE-----\r\n");
             for line in encoded.as_bytes().chunks(width) {
@@ -1249,11 +1339,8 @@ mod tests {
     }
 
     fn decode_pem(input: &[u8]) -> Vec<u8> {
-        let text = std::str::from_utf8(input).expect("pem text");
-        let body: String = text
-            .lines()
-            .filter(|line| !line.starts_with("-----"))
-            .collect();
-        Base64::decode_vec(body.as_str()).expect("base64")
+        decode_pem_certificate(input)
+            .expect("pem")
+            .expect("certificate block")
     }
 }

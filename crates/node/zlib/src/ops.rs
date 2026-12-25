@@ -16,7 +16,13 @@ use flate2::read::{DeflateDecoder as DeflateReadDecoder, ZlibDecoder as ZlibRead
 use flate2::write::{DeflateDecoder, GzDecoder, ZlibDecoder};
 use flate2::{Compress, Compression, FlushCompress, FlushDecompress, Status};
 use thinpack_engine::ResourceId;
-use thinpack_ops::{JsBuffer, JsErrorBox, OpDecl, OpState, op2};
+use thinpack_ops::{JsErrorBox, OpDecl, OpState, op2};
+
+/// Small async payloads run inline on the event-loop thread to avoid
+/// `spawn_blocking` dispatch overhead.
+const ASYNC_INLINE_LIMIT: usize = 4096;
+const MIN_STREAM_OUTPUT_CAP: usize = 4096;
+const MAX_STREAM_OUTPUT_CAP: usize = 65536;
 
 const Z_NO_FLUSH: u32 = 0;
 const Z_PARTIAL_FLUSH: u32 = 1;
@@ -44,6 +50,8 @@ pub(crate) const OPS: &[OpDecl] = &[
     op_zlib_stream_write_async(),
     op_zlib_stream_finish(),
     op_zlib_stream_finish_async(),
+    op_zlib_stream_write_finish(),
+    op_zlib_stream_write_finish_async(),
     op_zlib_stream_destroy(),
     op_zlib_crc32(),
 ];
@@ -75,21 +83,36 @@ fn op_zlib_transform(
 #[buffer]
 async fn op_zlib_transform_async(
     #[string] format: String,
-    #[buffer] data: JsBuffer,
+    #[buffer(copy)] data: Vec<u8>,
     #[smi] level: i32,
     #[smi] window: i32,
     #[smi] mode: i32,
 ) -> Result<Vec<u8>, JsErrorBox> {
-    let data = data.into_vec();
+    if data.len() <= ASYNC_INLINE_LIMIT {
+        return transform(&format, &data, level, window, mode);
+    }
     blocking(move || transform(&format, &data, level, window, mode)).await
 }
 
 async fn blocking<T: Send + 'static>(
     work: impl FnOnce() -> Result<T, JsErrorBox> + Send + 'static,
 ) -> Result<T, JsErrorBox> {
-    tokio::task::spawn_blocking(work)
+    thinpack_core::spawn_blocking(work)
         .await
-        .map_err(|error| zlib_error(std::io::Error::other(error)))?
+        .map_err(|error| zlib_error(io::Error::other(error)))?
+}
+
+/// Transfers `buf` out zero-copy when non-empty while replacing it with a
+/// capacity-sized buffer for the next streaming chunk; preserves existing
+/// capacity when empty.
+fn take_output_vec(buf: &mut Vec<u8>) -> Vec<u8> {
+    if buf.is_empty() {
+        return Vec::new();
+    }
+    let next_cap = buf
+        .len()
+        .clamp(MIN_STREAM_OUTPUT_CAP, MAX_STREAM_OUTPUT_CAP);
+    std::mem::replace(buf, Vec::with_capacity(next_cap))
 }
 
 fn transform(
@@ -272,7 +295,7 @@ struct GzipStream {
 impl GzipStream {
     fn new() -> Self {
         Self {
-            inner: GzDecoder::new(Vec::new()),
+            inner: GzDecoder::new(Vec::with_capacity(MIN_STREAM_OUTPUT_CAP)),
             padding: false,
         }
     }
@@ -308,7 +331,7 @@ impl GzipStream {
     }
 
     fn take_output(&mut self) -> Vec<u8> {
-        std::mem::take(self.inner.get_mut())
+        take_output_vec(self.inner.get_mut())
     }
 
     fn finish_stream(mut self) -> io::Result<Vec<u8>> {
@@ -378,7 +401,7 @@ struct FlateEncoder {
 
 impl FlateEncoder {
     fn new(format: FlateFormat, level: Compression) -> Self {
-        Self::with_capacity(format, level, 0)
+        Self::with_capacity(format, level, MIN_STREAM_OUTPUT_CAP)
     }
 
     fn with_capacity(format: FlateFormat, level: Compression, capacity: usize) -> Self {
@@ -426,7 +449,10 @@ impl FlateEncoder {
         loop {
             let before_in = self.compress.total_in();
             let before_out = self.compress.total_out();
-            self.output.reserve(4096);
+            self.output.reserve(
+                data.len()
+                    .clamp(MIN_STREAM_OUTPUT_CAP, MAX_STREAM_OUTPUT_CAP),
+            );
             let status = self
                 .compress
                 .compress_vec(data, &mut self.output, flush)
@@ -469,7 +495,7 @@ impl FlateEncoder {
     }
 
     fn take_output(&mut self) -> Vec<u8> {
-        std::mem::take(&mut self.output)
+        take_output_vec(&mut self.output)
     }
 
     fn finish(mut self, flush: FlushCompress) -> io::Result<Vec<u8>> {
@@ -507,34 +533,39 @@ impl StreamImpl {
                 clamp_level(),
             )))),
             "ungzip" => Ok(Self::Gunzip(GzipStream::new())),
-            "inflate" => Ok(Self::Inflate(ZlibDecoder::new(Vec::new()))),
-            "inflate-raw" => Ok(Self::InflateRaw(DeflateDecoder::new(Vec::new()))),
+            "inflate" => Ok(Self::Inflate(ZlibDecoder::new(Vec::with_capacity(
+                MIN_STREAM_OUTPUT_CAP,
+            )))),
+            "inflate-raw" => Ok(Self::InflateRaw(DeflateDecoder::new(Vec::with_capacity(
+                MIN_STREAM_OUTPUT_CAP,
+            )))),
             "unzip" => Ok(Self::Unzip(UnzipState::new())),
             "brotli" => Ok(Self::Brotli(Box::new(CompressorWriter::with_params(
-                Vec::new(),
+                Vec::with_capacity(MIN_STREAM_OUTPUT_CAP),
                 4096,
                 &encoder_params(level, window, mode),
             )))),
             "unbrotli" => Ok(Self::Unbrotli(Box::new(DecompressorWriter::new(
-                Vec::new(),
+                Vec::with_capacity(MIN_STREAM_OUTPUT_CAP),
                 4096,
             )))),
             "zstd" => Ok(Self::Zstd(
-                zstd::stream::write::Encoder::new(Vec::new(), level).map_err(zlib_error)?,
+                zstd::stream::write::Encoder::new(Vec::with_capacity(MIN_STREAM_OUTPUT_CAP), level)
+                    .map_err(zlib_error)?,
             )),
             "unzstd" => Ok(Self::Unzstd(
-                zstd::stream::write::Decoder::new(Vec::new()).map_err(zlib_error)?,
+                zstd::stream::write::Decoder::new(Vec::with_capacity(MIN_STREAM_OUTPUT_CAP))
+                    .map_err(zlib_error)?,
             )),
             other => Err(JsErrorBox::coded("ERR_ZLIB_UNKNOWN_FORMAT", other)),
         }
     }
 
-    fn write_and_flush(&mut self, data: &[u8], flush: u32) -> Result<Vec<u8>, JsErrorBox> {
+    fn write_into(&mut self, data: &[u8], flush: u32) -> Result<(), JsErrorBox> {
         match self {
             Self::Flate(encoder) => {
                 let fc = compress_flush(flush)?;
-                encoder.push(data, fc).map_err(zlib_error)?;
-                Ok(encoder.take_output())
+                encoder.push(data, fc).map_err(zlib_error)
             }
             Self::Gunzip(decoder) => {
                 let df = decompress_flush(flush)?;
@@ -542,7 +573,7 @@ impl StreamImpl {
                 if df != FlushDecompress::None {
                     decoder.flush_output().map_err(zlib_error)?;
                 }
-                Ok(decoder.take_output())
+                Ok(())
             }
             Self::Inflate(decoder) => {
                 let df = decompress_flush(flush)?;
@@ -550,7 +581,7 @@ impl StreamImpl {
                 if df != FlushDecompress::None {
                     decoder.flush().map_err(zlib_error)?;
                 }
-                Ok(std::mem::take(decoder.get_mut()))
+                Ok(())
             }
             Self::InflateRaw(decoder) => {
                 let df = decompress_flush(flush)?;
@@ -558,7 +589,7 @@ impl StreamImpl {
                 if df != FlushDecompress::None {
                     decoder.flush().map_err(zlib_error)?;
                 }
-                Ok(std::mem::take(decoder.get_mut()))
+                Ok(())
             }
             Self::Unzip(decoder) => {
                 let df = decompress_flush(flush)?;
@@ -566,7 +597,7 @@ impl StreamImpl {
                 if df != FlushDecompress::None {
                     decoder.flush().map_err(zlib_error)?;
                 }
-                Ok(decoder.take_output())
+                Ok(())
             }
             Self::Brotli(encoder) => {
                 if flush > BROTLI_OPERATION_FINISH {
@@ -576,7 +607,7 @@ impl StreamImpl {
                 if flush != BROTLI_OPERATION_PROCESS {
                     encoder.flush().map_err(zlib_error)?;
                 }
-                Ok(std::mem::take(encoder.get_mut()))
+                Ok(())
             }
             Self::Unbrotli(decoder) => {
                 if flush > BROTLI_OPERATION_FINISH {
@@ -586,7 +617,7 @@ impl StreamImpl {
                 if flush != BROTLI_OPERATION_PROCESS {
                     decoder.flush().map_err(zlib_error)?;
                 }
-                Ok(std::mem::take(decoder.get_mut()))
+                Ok(())
             }
             Self::Zstd(encoder) => {
                 if flush > ZSTD_E_END {
@@ -596,7 +627,7 @@ impl StreamImpl {
                 if flush != ZSTD_E_CONTINUE {
                     encoder.flush().map_err(zlib_error)?;
                 }
-                Ok(std::mem::take(encoder.get_mut()))
+                Ok(())
             }
             Self::Unzstd(decoder) => {
                 if flush > ZSTD_E_END {
@@ -606,9 +637,38 @@ impl StreamImpl {
                 if flush != ZSTD_E_CONTINUE {
                     decoder.flush().map_err(zlib_error)?;
                 }
-                Ok(std::mem::take(decoder.get_mut()))
+                Ok(())
             }
         }
+    }
+
+    fn take_output(&mut self) -> Vec<u8> {
+        match self {
+            Self::Flate(encoder) => encoder.take_output(),
+            Self::Gunzip(decoder) => decoder.take_output(),
+            Self::Inflate(decoder) => take_output_vec(decoder.get_mut()),
+            Self::InflateRaw(decoder) => take_output_vec(decoder.get_mut()),
+            Self::Unzip(decoder) => decoder.take_output(),
+            Self::Brotli(encoder) => take_output_vec(encoder.get_mut()),
+            Self::Unbrotli(decoder) => take_output_vec(decoder.get_mut()),
+            Self::Zstd(encoder) => take_output_vec(encoder.get_mut()),
+            Self::Unzstd(decoder) => take_output_vec(decoder.get_mut()),
+        }
+    }
+
+    fn write_and_flush(&mut self, data: &[u8], flush: u32) -> Result<Vec<u8>, JsErrorBox> {
+        self.write_into(data, flush)?;
+        Ok(self.take_output())
+    }
+
+    fn write_and_finish(
+        mut self,
+        data: &[u8],
+        flush: u32,
+        finish_flush: u32,
+    ) -> Result<Vec<u8>, JsErrorBox> {
+        self.write_into(data, flush)?;
+        self.finish(finish_flush)
     }
 
     fn finish(self, flush: u32) -> Result<Vec<u8>, JsErrorBox> {
@@ -748,7 +808,7 @@ impl UnzipState {
             self.inner = Some(if prefix.starts_with(&[0x1f, 0x8b]) {
                 UnzipInner::Gzip(GzipStream::new())
             } else {
-                UnzipInner::Deflate(ZlibDecoder::new(Vec::new()))
+                UnzipInner::Deflate(ZlibDecoder::new(Vec::with_capacity(MIN_STREAM_OUTPUT_CAP)))
             });
             return write_decoder(self.inner.as_mut().expect("inner set"), &prefix);
         }
@@ -768,7 +828,7 @@ impl UnzipState {
     fn take_output(&mut self) -> Vec<u8> {
         match &mut self.inner {
             Some(UnzipInner::Gzip(decoder)) => decoder.take_output(),
-            Some(UnzipInner::Deflate(decoder)) => std::mem::take(decoder.get_mut()),
+            Some(UnzipInner::Deflate(decoder)) => take_output_vec(decoder.get_mut()),
             None => Vec::new(),
         }
     }
@@ -791,23 +851,43 @@ impl UnzipState {
 
 struct ZlibStream {
     inner: Option<StreamImpl>,
+    pending_input: usize,
 }
 
 impl ZlibStream {
     fn new(format: &str, level: i32, window: i32, mode: i32) -> Result<Self, JsErrorBox> {
         Ok(Self {
             inner: Some(StreamImpl::new(format, level, window, mode)?),
+            pending_input: 0,
         })
     }
 
     fn write(&mut self, data: &[u8], flush: u32) -> Result<Vec<u8>, JsErrorBox> {
         let inner = self.inner.as_mut().ok_or_else(stream_closed)?;
-        inner.write_and_flush(data, flush)
+        let out = inner.write_and_flush(data, flush)?;
+        if out.is_empty() {
+            self.pending_input = self.pending_input.saturating_add(data.len());
+        } else {
+            self.pending_input = 0;
+        }
+        Ok(out)
     }
 
     fn finish(&mut self, flush: u32) -> Result<Vec<u8>, JsErrorBox> {
         let inner = self.inner.take().ok_or_else(stream_closed)?;
+        self.pending_input = 0;
         inner.finish(flush)
+    }
+
+    fn write_and_finish(
+        &mut self,
+        data: &[u8],
+        flush: u32,
+        finish_flush: u32,
+    ) -> Result<Vec<u8>, JsErrorBox> {
+        let inner = self.inner.take().ok_or_else(stream_closed)?;
+        self.pending_input = 0;
+        inner.write_and_finish(data, flush, finish_flush)
     }
 }
 
@@ -845,7 +925,7 @@ pub(super) fn op_zlib_stream_write(
 pub(super) async fn op_zlib_stream_write_async(
     state: Rc<RefCell<OpState>>,
     #[smi] id: u32,
-    #[buffer] data: JsBuffer,
+    #[buffer(copy)] data: Vec<u8>,
     #[smi] flush: u32,
 ) -> Result<Vec<u8>, JsErrorBox> {
     let stream = {
@@ -855,7 +935,10 @@ pub(super) async fn op_zlib_stream_write_async(
             .cloned()
     }
     .ok_or_else(stream_closed)?;
-    let data = data.into_vec();
+    if data.len() <= ASYNC_INLINE_LIMIT {
+        let mut guard = lock_stream(&stream)?;
+        return guard.write(&data, flush);
+    }
     blocking(move || {
         let mut guard = lock_stream(&stream)?;
         guard.write(&data, flush)
@@ -888,9 +971,57 @@ pub(super) async fn op_zlib_stream_finish_async(
         .borrow_mut()
         .take_resource::<SharedZlibStream>(ResourceId(id))
         .ok_or_else(stream_closed)?;
+    {
+        let mut guard = lock_stream(&stream)?;
+        if guard.pending_input <= ASYNC_INLINE_LIMIT {
+            return guard.finish(flush);
+        }
+    }
     blocking(move || {
         let mut guard = lock_stream(&stream)?;
         guard.finish(flush)
+    })
+    .await
+}
+
+#[op2]
+#[buffer]
+pub(super) fn op_zlib_stream_write_finish(
+    state: &mut OpState,
+    #[smi] id: u32,
+    #[buffer] data: &[u8],
+    #[smi] flush: u32,
+    #[smi] finish_flush: u32,
+) -> Result<Vec<u8>, JsErrorBox> {
+    let stream = state
+        .take_resource::<SharedZlibStream>(ResourceId(id))
+        .ok_or_else(stream_closed)?;
+    let mut guard = lock_stream(&stream)?;
+    guard.write_and_finish(data, flush, finish_flush)
+}
+
+#[op2(async(lazy))]
+#[buffer]
+pub(super) async fn op_zlib_stream_write_finish_async(
+    state: Rc<RefCell<OpState>>,
+    #[smi] id: u32,
+    #[buffer(copy)] data: Vec<u8>,
+    #[smi] flush: u32,
+    #[smi] finish_flush: u32,
+) -> Result<Vec<u8>, JsErrorBox> {
+    let stream = state
+        .borrow_mut()
+        .take_resource::<SharedZlibStream>(ResourceId(id))
+        .ok_or_else(stream_closed)?;
+    if data.len() <= ASYNC_INLINE_LIMIT {
+        let mut guard = lock_stream(&stream)?;
+        if guard.pending_input <= ASYNC_INLINE_LIMIT {
+            return guard.write_and_finish(&data, flush, finish_flush);
+        }
+    }
+    blocking(move || {
+        let mut guard = lock_stream(&stream)?;
+        guard.write_and_finish(&data, flush, finish_flush)
     })
     .await
 }

@@ -7,7 +7,7 @@ use sha2::Sha224;
 use thinpack_engine::ResourceId;
 use thinpack_ops::{JsErrorBox, OpState, op2};
 
-use super::{ShaDigest, blocking, invalid_digest};
+use super::{ASYNC_INLINE_LIMIT, ShaDigest, blocking, invalid_digest};
 
 fn digest_algorithm(digest: ShaDigest) -> Option<&'static digest::Algorithm> {
     Some(match digest {
@@ -42,18 +42,6 @@ const fn parse_sha(name: &str) -> Option<ShaDigest> {
         Some(ShaDigest::Sha224)
     } else {
         ShaDigest::parse(name)
-    }
-}
-
-pub(super) fn digest_len(name: &str) -> Option<usize> {
-    if name.eq_ignore_ascii_case("md5") {
-        Some(16)
-    } else if is_blake2b512(name) {
-        Some(64)
-    } else if is_blake2s256(name) {
-        Some(32)
-    } else {
-        parse_sha(name).map(ShaDigest::digest_len)
     }
 }
 
@@ -214,6 +202,9 @@ pub(super) async fn op_crypto_hash_async(
     #[string] name: String,
     #[buffer(copy)] data: Vec<u8>,
 ) -> Result<Vec<u8>, JsErrorBox> {
+    if data.len() <= ASYNC_INLINE_LIMIT {
+        return hash(&name, &data);
+    }
     blocking(move || hash(&name, &data)).await
 }
 
@@ -247,16 +238,20 @@ pub(super) fn op_crypto_hash_update(
     Ok(())
 }
 
+pub(super) fn take_digest(state: &mut OpState, id: u32) -> Result<Vec<u8>, JsErrorBox> {
+    let digest = state
+        .take_resource::<DigestState>(ResourceId(id))
+        .ok_or_else(hash_finalized)?;
+    Ok(digest.finalize())
+}
+
 #[op2]
 #[buffer]
 pub(super) fn op_crypto_hash_digest(
     state: &mut OpState,
     #[smi] id: u32,
 ) -> Result<Vec<u8>, JsErrorBox> {
-    let digest = state
-        .take_resource::<DigestState>(ResourceId(id))
-        .ok_or_else(hash_finalized)?;
-    Ok(digest.finalize())
+    take_digest(state, id)
 }
 
 #[op2]
@@ -280,6 +275,9 @@ pub(super) async fn op_crypto_hmac_async(
     #[buffer(copy)] key: Vec<u8>,
     #[buffer(copy)] data: Vec<u8>,
 ) -> Result<Vec<u8>, JsErrorBox> {
+    if data.len() <= ASYNC_INLINE_LIMIT {
+        return hmac(&name, &key, &data);
+    }
     blocking(move || hmac(&name, &key, &data)).await
 }
 

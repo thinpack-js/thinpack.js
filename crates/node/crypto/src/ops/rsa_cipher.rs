@@ -7,15 +7,17 @@
 
 use std::cmp::Ordering;
 
+use blake2::{Blake2b512, Blake2s256};
 use getrandom::SysRng;
+use md5::Md5;
 use rsa::hazmat::{rsa_decrypt_and_check, rsa_encrypt};
 use rsa::traits::PublicKeyParts as _;
-use rsa::{BoxedUint, Pkcs1v15Encrypt, PrivateKey, PublicKey};
-use subtle::ConstantTimeEq as _;
+use rsa::{BoxedUint, Oaep, Pkcs1v15Encrypt, PrivateKey, PublicKey};
+use sha2::Sha224;
+use subtle::{Choice, ConditionallySelectable as _, ConstantTimeEq as _};
 use thinpack_ops::{JsErrorBox, op2};
 
-use super::hash;
-use super::keys;
+use super::{RingSha1, RingSha256, RingSha384, RingSha512, hash, keys};
 
 const RSA_PKCS1_PADDING: u32 = 1;
 const RSA_NO_PADDING: u32 = 3;
@@ -179,10 +181,11 @@ fn fill_nonzero(buffer: &mut [u8]) -> Result<(), JsErrorBox> {
 pub(super) fn mgf1_xor(output: &mut [u8], seed: &[u8], digest: &str) -> Result<(), JsErrorBox> {
     let mut counter: u32 = 0;
     let mut offset = 0;
+    let mut input = Vec::with_capacity(seed.len() + 4);
+    input.extend_from_slice(seed);
+    input.resize(seed.len() + 4, 0);
     while offset < output.len() {
-        let mut input = Vec::with_capacity(seed.len() + 4);
-        input.extend_from_slice(seed);
-        input.extend_from_slice(&counter.to_be_bytes());
+        input[seed.len()..].copy_from_slice(&counter.to_be_bytes());
         let block = hash::hash(digest, &input)?;
         let take = block.len().min(output.len() - offset);
         for (byte, mask) in output[offset..offset + take].iter_mut().zip(&block[..take]) {
@@ -194,68 +197,170 @@ pub(super) fn mgf1_xor(output: &mut [u8], seed: &[u8], digest: &str) -> Result<(
     Ok(())
 }
 
-fn validate_digests(oaep_hash: &str, mgf1_hash: &str) -> Result<(), JsErrorBox> {
-    if hash::digest_len(oaep_hash).is_none() || hash::digest_len(mgf1_hash).is_none() {
-        return Err(invalid_digest());
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OaepDigest {
+    Sha1,
+    Sha224,
+    Sha256,
+    Sha384,
+    Sha512,
+    Md5,
+    Blake2b512,
+    Blake2s256,
+}
+
+impl OaepDigest {
+    const fn parse(name: &str) -> Option<Self> {
+        if name.eq_ignore_ascii_case("sha1") || name.eq_ignore_ascii_case("sha-1") {
+            Some(Self::Sha1)
+        } else if name.eq_ignore_ascii_case("sha224")
+            || name.eq_ignore_ascii_case("sha-224")
+            || name.eq_ignore_ascii_case("rsa-sha224")
+        {
+            Some(Self::Sha224)
+        } else if name.eq_ignore_ascii_case("sha256") || name.eq_ignore_ascii_case("sha-256") {
+            Some(Self::Sha256)
+        } else if name.eq_ignore_ascii_case("sha384") || name.eq_ignore_ascii_case("sha-384") {
+            Some(Self::Sha384)
+        } else if name.eq_ignore_ascii_case("sha512") || name.eq_ignore_ascii_case("sha-512") {
+            Some(Self::Sha512)
+        } else if name.eq_ignore_ascii_case("md5") {
+            Some(Self::Md5)
+        } else if name.eq_ignore_ascii_case("blake2b512")
+            || name.eq_ignore_ascii_case("blake2b-512")
+        {
+            Some(Self::Blake2b512)
+        } else if name.eq_ignore_ascii_case("blake2s256")
+            || name.eq_ignore_ascii_case("blake2s-256")
+        {
+            Some(Self::Blake2s256)
+        } else {
+            None
+        }
     }
-    Ok(())
+
+    const fn digest_len(self) -> usize {
+        match self {
+            Self::Md5 => 16,
+            Self::Sha1 => 20,
+            Self::Sha224 => 28,
+            Self::Sha256 | Self::Blake2s256 => 32,
+            Self::Sha384 => 48,
+            Self::Sha512 | Self::Blake2b512 => 64,
+        }
+    }
+
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Sha1 => "sha1",
+            Self::Sha224 => "sha224",
+            Self::Sha256 => "sha256",
+            Self::Sha384 => "sha384",
+            Self::Sha512 => "sha512",
+            Self::Md5 => "md5",
+            Self::Blake2b512 => "blake2b512",
+            Self::Blake2s256 => "blake2s256",
+        }
+    }
+}
+
+fn validate_digests(
+    oaep_hash: &str,
+    mgf1_hash: &str,
+) -> Result<(OaepDigest, OaepDigest), JsErrorBox> {
+    let oaep = OaepDigest::parse(oaep_hash).ok_or_else(invalid_digest)?;
+    let mgf1 = OaepDigest::parse(mgf1_hash).ok_or_else(invalid_digest)?;
+    Ok((oaep, mgf1))
+}
+
+macro_rules! oaep_with_digest {
+    ($digest:expr, $label:expr, $run:expr) => {{
+        let label = (!$label.is_empty()).then(|| $label.to_vec().into_boxed_slice());
+        match $digest {
+            OaepDigest::Sha1 => {
+                let scheme =
+                    label.map_or_else(Oaep::<RingSha1>::new, Oaep::<RingSha1>::new_with_label);
+                $run(scheme)
+            }
+            OaepDigest::Sha224 => {
+                let scheme = label.map_or_else(Oaep::<Sha224>::new, Oaep::<Sha224>::new_with_label);
+                $run(scheme)
+            }
+            OaepDigest::Sha256 => {
+                let scheme =
+                    label.map_or_else(Oaep::<RingSha256>::new, Oaep::<RingSha256>::new_with_label);
+                $run(scheme)
+            }
+            OaepDigest::Sha384 => {
+                let scheme =
+                    label.map_or_else(Oaep::<RingSha384>::new, Oaep::<RingSha384>::new_with_label);
+                $run(scheme)
+            }
+            OaepDigest::Sha512 => {
+                let scheme =
+                    label.map_or_else(Oaep::<RingSha512>::new, Oaep::<RingSha512>::new_with_label);
+                $run(scheme)
+            }
+            OaepDigest::Md5 => {
+                let scheme = label.map_or_else(Oaep::<Md5>::new, Oaep::<Md5>::new_with_label);
+                $run(scheme)
+            }
+            OaepDigest::Blake2b512 => {
+                let scheme =
+                    label.map_or_else(Oaep::<Blake2b512>::new, Oaep::<Blake2b512>::new_with_label);
+                $run(scheme)
+            }
+            OaepDigest::Blake2s256 => {
+                let scheme =
+                    label.map_or_else(Oaep::<Blake2s256>::new, Oaep::<Blake2s256>::new_with_label);
+                $run(scheme)
+            }
+        }
+    }};
 }
 
 fn oaep_encrypt(
     key: &PublicKey,
     data: &[u8],
-    oaep_hash: &str,
-    mgf1_hash: &str,
+    oaep_hash: OaepDigest,
+    mgf1_hash: OaepDigest,
     label: &[u8],
 ) -> Result<Vec<u8>, JsErrorBox> {
     let k = key.size();
-    let h_len = hash::digest_len(oaep_hash).ok_or_else(invalid_digest)?;
+    let h_len = oaep_hash.digest_len();
     if k < 2 * h_len + 2 || data.len() > k - 2 * h_len - 2 {
         return Err(data_too_large());
     }
+    if oaep_hash == mgf1_hash {
+        return oaep_with_digest!(oaep_hash, label, |scheme| {
+            key.encrypt(&mut SysRng, scheme, data)
+                .map_err(|_| data_too_large())
+        });
+    }
 
-    let label_hash = hash::hash(oaep_hash, label)?;
-    let mut db = vec![0u8; k - h_len - 1];
+    let label_hash = hash::hash(oaep_hash.name(), label)?;
+    let mut encoded = vec![0u8; k];
+    let (_, payload) = encoded.split_at_mut(1);
+    let (seed, db) = payload.split_at_mut(h_len);
+    super::fill_random(seed)?;
     db[..h_len].copy_from_slice(&label_hash);
     let separator = db.len() - data.len() - 1;
     db[separator] = 1;
     db[separator + 1..].copy_from_slice(data);
-
-    let mut seed = vec![0u8; h_len];
-    super::fill_random(&mut seed)?;
-
-    let mut db_mask = vec![0u8; db.len()];
-    mgf1_xor(&mut db_mask, &seed, mgf1_hash)?;
-    let masked_db: Vec<u8> = db
-        .iter()
-        .zip(&db_mask)
-        .map(|(byte, mask)| byte ^ mask)
-        .collect();
-
-    let mut seed_mask = vec![0u8; h_len];
-    mgf1_xor(&mut seed_mask, &masked_db, mgf1_hash)?;
-    let masked_seed: Vec<u8> = seed
-        .iter()
-        .zip(&seed_mask)
-        .map(|(byte, mask)| byte ^ mask)
-        .collect();
-
-    let mut encoded = Vec::with_capacity(k);
-    encoded.push(0);
-    encoded.extend_from_slice(&masked_seed);
-    encoded.extend_from_slice(&masked_db);
+    mgf1_xor(db, seed, mgf1_hash.name())?;
+    mgf1_xor(seed, db, mgf1_hash.name())?;
     public_transform(key, &encoded)
 }
 
 fn oaep_decrypt(
     key: &PrivateKey,
     ciphertext: &[u8],
-    oaep_hash: &str,
-    mgf1_hash: &str,
+    oaep_hash: OaepDigest,
+    mgf1_hash: OaepDigest,
     label: &[u8],
 ) -> Result<Vec<u8>, JsErrorBox> {
     let k = key.size();
-    let h_len = hash::digest_len(oaep_hash).ok_or_else(invalid_digest)?;
+    let h_len = oaep_hash.digest_len();
     if ciphertext.len() > k {
         return Err(data_greater_than_mod_len());
     }
@@ -265,46 +370,43 @@ fn oaep_decrypt(
     if ciphertext.len() != k || k < 2 * h_len + 2 {
         return Err(oaep_decoding_error());
     }
-
-    let encoded = private_transform(key, ciphertext)?;
-    if encoded[0] != 0 {
-        return Err(oaep_decoding_error());
+    let representative = os2ip(ciphertext, key.n_bits_precision())?;
+    if representative >= *key.n().as_ref() {
+        return Err(data_too_large_for_modulus());
     }
-    let masked_seed = &encoded[1..=h_len];
-    let masked_db = &encoded[1 + h_len..];
-
-    let mut seed_mask = vec![0u8; h_len];
-    mgf1_xor(&mut seed_mask, masked_db, mgf1_hash)?;
-    let seed: Vec<u8> = masked_seed
-        .iter()
-        .zip(&seed_mask)
-        .map(|(byte, mask)| byte ^ mask)
-        .collect();
-
-    let mut db_mask = vec![0u8; masked_db.len()];
-    mgf1_xor(&mut db_mask, &seed, mgf1_hash)?;
-    let db: Vec<u8> = masked_db
-        .iter()
-        .zip(&db_mask)
-        .map(|(byte, mask)| byte ^ mask)
-        .collect();
-
-    let expected_hash = hash::hash(oaep_hash, label)?;
-    if !bool::from(db[..h_len].ct_eq(&expected_hash)) {
-        return Err(oaep_decoding_error());
+    if oaep_hash == mgf1_hash {
+        return oaep_with_digest!(oaep_hash, label, |scheme| {
+            key.decrypt_blinded(&mut SysRng, scheme, ciphertext)
+                .map_err(|_| oaep_decoding_error())
+        });
     }
-    let mut separator = None;
+
+    // Constant-time RFC 8017 §7.1.2 cross-digest OAEP unpadding (no secret-dependent early exits).
+    let mut encoded = private_transform(key, ciphertext)?;
+    let first_ok = encoded[0].ct_eq(&0u8);
+    let (_, payload) = encoded.split_at_mut(1);
+    let (seed, db) = payload.split_at_mut(h_len);
+    mgf1_xor(seed, db, mgf1_hash.name())?;
+    mgf1_xor(db, seed, mgf1_hash.name())?;
+
+    let expected_hash = hash::hash(oaep_hash.name(), label)?;
+    let hash_ok = db[..h_len].ct_eq(&expected_hash);
+    let mut looking_for_sep = Choice::from(1u8);
+    let mut sep_index = 0u32;
+    let mut bad_ps = Choice::from(0u8);
     for (index, &byte) in db[h_len..].iter().enumerate() {
-        if byte == 1 {
-            separator = Some(h_len + index);
-            break;
-        }
-        if byte != 0 {
-            return Err(oaep_decoding_error());
-        }
+        let is_zero = byte.ct_eq(&0u8);
+        let is_one = byte.ct_eq(&1u8);
+        let idx = u32::try_from(index).expect("RSA modulus fits u32");
+        sep_index.conditional_assign(&idx, looking_for_sep & is_one);
+        looking_for_sep &= !is_one;
+        bad_ps |= looking_for_sep & !is_zero;
     }
-    let separator = separator.ok_or_else(oaep_decoding_error)?;
-    Ok(db[separator + 1..].to_vec())
+    let valid = first_ok & hash_ok & !bad_ps & !looking_for_sep;
+    if !bool::from(valid) {
+        return Err(oaep_decoding_error());
+    }
+    Ok(db[h_len + sep_index as usize + 1..].to_vec())
 }
 
 fn pkcs1_encrypt(key: &PublicKey, data: &[u8]) -> Result<Vec<u8>, JsErrorBox> {
@@ -414,7 +516,7 @@ fn rsa_cipher(
             if pss {
                 return Err(pss_error(operation));
             }
-            validate_digests(oaep_hash, mgf1_hash)?;
+            let (oaep_hash, mgf1_hash) = validate_digests(oaep_hash, mgf1_hash)?;
             match padding {
                 RSA_PKCS1_OAEP_PADDING => {
                     oaep_encrypt(&key, data, oaep_hash, mgf1_hash, oaep_label)
@@ -432,7 +534,7 @@ fn rsa_cipher(
             if pss {
                 return Err(pss_error(operation));
             }
-            validate_digests(oaep_hash, mgf1_hash)?;
+            let (oaep_hash, mgf1_hash) = validate_digests(oaep_hash, mgf1_hash)?;
             match padding {
                 RSA_PKCS1_OAEP_PADDING => {
                     oaep_decrypt(&key, data, oaep_hash, mgf1_hash, oaep_label)
@@ -455,7 +557,7 @@ fn rsa_cipher(
             if pss {
                 return Err(pss_error(operation));
             }
-            validate_digests(oaep_hash, mgf1_hash)?;
+            let _ = validate_digests(oaep_hash, mgf1_hash)?;
             match padding {
                 RSA_PKCS1_PADDING => pkcs1_private_encrypt(&key, data),
                 RSA_NO_PADDING => {
@@ -470,7 +572,7 @@ fn rsa_cipher(
             if pss {
                 return Err(pss_error(operation));
             }
-            validate_digests(oaep_hash, mgf1_hash)?;
+            let _ = validate_digests(oaep_hash, mgf1_hash)?;
             match padding {
                 RSA_PKCS1_PADDING => pkcs1_public_decrypt(&key, data),
                 RSA_NO_PADDING => {
