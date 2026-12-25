@@ -10,6 +10,7 @@
 
 use std::collections::HashSet;
 use std::env;
+use std::ffi::OsString;
 use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read as _, Write as _};
@@ -19,6 +20,7 @@ use std::process::Command;
 use flate2::read::GzDecoder;
 use sha2::{Digest as _, Sha256};
 use tar::{Archive, EntryType};
+use thinpack_pack::TEMPLATE_API;
 use thiserror::Error;
 
 use crate::{KitManifest, Target};
@@ -345,7 +347,7 @@ pub fn add_kit(config: &FetchConfig, target: Target) -> Result<AddKitResult, Kit
 pub fn add_kit_with_reporter(
     config: &FetchConfig,
     target: Target,
-    mut on_event: impl FnMut(FetchEvent<'_>),
+    on_event: impl FnMut(FetchEvent<'_>),
 ) -> Result<AddKitResult, KitFetchError> {
     let bare = bare_version(&config.version);
     if !is_valid_version(bare) {
@@ -384,6 +386,24 @@ pub fn add_kit_with_reporter(
         })?;
     }
 
+    let _lock = acquire_target_lock(&version_dir, target)?;
+    if let Some(existing) = find_cached_kit(&config.cache_root, bare, target) {
+        return Ok(AddKitResult {
+            path: existing,
+            status: InstallStatus::AlreadyCached,
+        });
+    }
+
+    download_and_install_kit(config, &version_dir, target, bare, on_event)
+}
+
+fn download_and_install_kit(
+    config: &FetchConfig,
+    version_dir: &Path,
+    target: Target,
+    bare: &str,
+    mut on_event: impl FnMut(FetchEvent<'_>),
+) -> Result<AddKitResult, KitFetchError> {
     let archive_name = kit_archive_name(bare, target);
     let release_url = config.release_base_url();
     let sums_url = format!("{release_url}/SHA256SUMS");
@@ -391,8 +411,8 @@ pub fn add_kit_with_reporter(
     let user_agent = format!("thinpack/{bare}");
 
     // Stage inside `version_dir` so final `fs::rename` is guaranteed to be same-filesystem atomic.
-    let staging = tempfile::tempdir_in(&version_dir).map_err(|error| KitFetchError::Io {
-        path: version_dir.clone(),
+    let staging = tempfile::tempdir_in(version_dir).map_err(|error| KitFetchError::Io {
+        path: version_dir.to_path_buf(),
         message: error.to_string(),
     })?;
 
@@ -480,12 +500,39 @@ pub fn remove_kit(
             message: "refusing to remove non-directory or symlink kit path".to_owned(),
         });
     }
-    fs::remove_dir_all(&dir).map_err(|error| KitFetchError::Io {
-        path: dir.clone(),
-        message: error.to_string(),
-    })?;
-    if let Some(parent) = dir.parent() {
-        let _ = fs::remove_dir(parent);
+    let _lock = dir
+        .parent()
+        .map(|parent| acquire_target_lock(parent, target))
+        .transpose()?;
+    match fs::symlink_metadata(&dir) {
+        Ok(current) if current.file_type().is_symlink() || !current.is_dir() => {
+            return Err(KitFetchError::Io {
+                path: dir,
+                message: "refusing to remove non-directory or symlink kit path".to_owned(),
+            });
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Ok(RemoveKitResult::NotInstalled(dir));
+        }
+        Err(error) => {
+            return Err(KitFetchError::Io {
+                path: dir,
+                message: error.to_string(),
+            });
+        }
+    }
+    match retry_windows_io(|| fs::remove_dir_all(&dir)) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Ok(RemoveKitResult::NotInstalled(dir));
+        }
+        Err(error) => {
+            return Err(KitFetchError::Io {
+                path: dir,
+                message: error.to_string(),
+            });
+        }
     }
     Ok(RemoveKitResult::Removed(dir))
 }
@@ -526,7 +573,64 @@ fn is_matching_kit_dir(dir: &Path, target: Target, bare_version: &str) -> bool {
     let Ok(manifest) = KitManifest::load(&dir.join("kit.json")) else {
         return false;
     };
-    manifest.target() == target.triple && manifest.version == bare_version
+    manifest
+        .validate(target, None, bare_version, TEMPLATE_API)
+        .is_ok()
+}
+
+fn acquire_target_lock(version_dir: &Path, target: Target) -> Result<File, KitFetchError> {
+    let lock_path = version_dir.join(format!(".{}.lock", target.triple));
+    if let Ok(metadata) = fs::symlink_metadata(&lock_path)
+        && metadata.file_type().is_symlink()
+    {
+        return Err(KitFetchError::Io {
+            path: lock_path,
+            message: "refusing to lock symlink path".to_owned(),
+        });
+    }
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+
+        options.mode(0o600);
+    }
+    let lock = options
+        .open(&lock_path)
+        .map_err(|error| KitFetchError::Io {
+            path: lock_path.clone(),
+            message: error.to_string(),
+        })?;
+    lock.lock().map_err(|error| KitFetchError::Io {
+        path: lock_path,
+        message: error.to_string(),
+    })?;
+    Ok(lock)
+}
+
+#[cfg(windows)]
+fn retry_windows_io<T>(mut op: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    const MAX_ATTEMPTS: u32 = 5;
+    let mut attempt = 0;
+    loop {
+        match op() {
+            Ok(value) => return Ok(value),
+            Err(error)
+                if error.kind() == io::ErrorKind::PermissionDenied
+                    && attempt + 1 < MAX_ATTEMPTS =>
+            {
+                attempt += 1;
+                std::thread::sleep(std::time::Duration::from_millis(50 * u64::from(attempt)));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn retry_windows_io<T>(mut op: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    op()
 }
 
 fn create_private_dir(path: &Path) -> Result<(), KitFetchError> {
@@ -558,11 +662,10 @@ fn publish_staged_kit(
     bare_version: &str,
     target: Target,
 ) -> Result<(), KitFetchError> {
-    match fs::rename(staged, final_dir) {
+    match retry_windows_io(|| fs::rename(staged, final_dir)) {
         Ok(()) => Ok(()),
         Err(first_error) => {
             if find_cached_kit(cache_root, bare_version, target).is_some() {
-                // Another process installed the exact same verified kit concurrently.
                 return Ok(());
             }
             if let Ok(metadata) = fs::symlink_metadata(final_dir) {
@@ -572,14 +675,28 @@ fn publish_staged_kit(
                         message: "existing kit cache path is not a regular directory".to_owned(),
                     });
                 }
-                fs::remove_dir_all(final_dir).map_err(|error| KitFetchError::Io {
-                    path: final_dir.to_path_buf(),
-                    message: error.to_string(),
-                })?;
-                return fs::rename(staged, final_dir).map_err(|error| KitFetchError::Io {
-                    path: final_dir.to_path_buf(),
-                    message: error.to_string(),
-                });
+                match retry_windows_io(|| fs::remove_dir_all(final_dir)) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    Err(error) => {
+                        return Err(KitFetchError::Io {
+                            path: final_dir.to_path_buf(),
+                            message: error.to_string(),
+                        });
+                    }
+                }
+                return match retry_windows_io(|| fs::rename(staged, final_dir)) {
+                    Ok(()) => Ok(()),
+                    Err(error) => {
+                        if find_cached_kit(cache_root, bare_version, target).is_some() {
+                            return Ok(());
+                        }
+                        Err(KitFetchError::Io {
+                            path: final_dir.to_path_buf(),
+                            message: error.to_string(),
+                        })
+                    }
+                };
             }
             Err(KitFetchError::Io {
                 path: final_dir.to_path_buf(),
@@ -675,35 +792,47 @@ fn copy_bounded(
     Ok(copied)
 }
 
-fn build_curl_args(url: &str, dest: &Path, user_agent: &str) -> Vec<String> {
+fn build_curl_args(url: &str, dest: &Path, user_agent: &str) -> Vec<OsString> {
     let proto = if url.starts_with("https://") {
         "=https"
     } else {
         "=http,https"
     };
     vec![
-        "--fail".to_owned(),
-        "--silent".to_owned(),
-        "--show-error".to_owned(),
-        "--location".to_owned(),
-        "--retry".to_owned(),
-        "3".to_owned(),
-        "--connect-timeout".to_owned(),
-        "30".to_owned(),
-        "--speed-time".to_owned(),
-        "30".to_owned(),
-        "--speed-limit".to_owned(),
-        "1".to_owned(),
-        "--proto".to_owned(),
-        proto.to_owned(),
-        "--proto-redir".to_owned(),
-        proto.to_owned(),
-        "--user-agent".to_owned(),
-        user_agent.to_owned(),
-        "--output".to_owned(),
-        dest.to_string_lossy().into_owned(),
-        "--".to_owned(),
-        url.to_owned(),
+        OsString::from("--fail"),
+        OsString::from("--silent"),
+        OsString::from("--show-error"),
+        OsString::from("--location"),
+        OsString::from("--retry"),
+        OsString::from("3"),
+        OsString::from("--connect-timeout"),
+        OsString::from("30"),
+        OsString::from("--speed-time"),
+        OsString::from("30"),
+        OsString::from("--speed-limit"),
+        OsString::from("1"),
+        OsString::from("--proto"),
+        OsString::from(proto),
+        OsString::from("--proto-redir"),
+        OsString::from(proto),
+        OsString::from("--user-agent"),
+        OsString::from(user_agent),
+        OsString::from("--output"),
+        dest.as_os_str().to_owned(),
+        OsString::from("--"),
+        OsString::from(url),
+    ]
+}
+
+fn build_wget_args(url: &str, dest: &Path) -> Vec<OsString> {
+    vec![
+        OsString::from("-q"),
+        OsString::from("-T"),
+        OsString::from("30"),
+        OsString::from("-O"),
+        dest.as_os_str().to_owned(),
+        OsString::from("--"),
+        OsString::from(url),
     ]
 }
 
@@ -734,12 +863,8 @@ fn download_http(url: &str, dest: &Path, user_agent: &str) -> Result<(), KitFetc
         }
     }
 
-    match Command::new("wget")
-        .args(["-q", "-O"])
-        .arg(dest)
-        .args(["--", url])
-        .output()
-    {
+    let wget_args = build_wget_args(url, dest);
+    match Command::new("wget").args(&wget_args).output() {
         Ok(output) => {
             if output.status.success() {
                 return Ok(());
@@ -1073,25 +1198,12 @@ fn verify_extracted_kit_contents(
             archive: archive_name.to_owned(),
             message: error.to_string(),
         })?;
-    if manifest.target() != target.triple {
-        return Err(KitFetchError::InvalidKit {
+    manifest
+        .validate(target, None, bare_version, TEMPLATE_API)
+        .map_err(|error| KitFetchError::InvalidKit {
             archive: archive_name.to_owned(),
-            message: format!(
-                "kit.json target is {}, expected {}",
-                manifest.target(),
-                target.triple
-            ),
-        });
-    }
-    if manifest.version != bare_version {
-        return Err(KitFetchError::InvalidKit {
-            archive: archive_name.to_owned(),
-            message: format!(
-                "kit.json version is {}, expected {bare_version}",
-                manifest.version
-            ),
-        });
-    }
+            message: error.to_string(),
+        })?;
     if !kit_dir.join("link.args").is_file() {
         return Err(KitFetchError::InvalidKit {
             archive: archive_name.to_owned(),
@@ -1184,29 +1296,33 @@ fn verify_kit_sha256sums(
 
 #[cfg(test)]
 mod tests {
+    use std::ffi::OsString;
     use std::fmt::Write as _;
     use std::fs::{self, File};
     use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+    use std::thread;
 
     use flate2::Compression;
     use flate2::write::GzEncoder;
     use sha2::{Digest as _, Sha256};
     use tar::{Builder, EntryType, Header};
     use tempfile::TempDir;
+    use thinpack_pack::TEMPLATE_API;
 
     use crate::{KIT_FORMAT, Target};
 
     use super::{
         FetchConfig, FetchEvent, InstallStatus, KitFetchError, KitLocation, LINK_KIT_DOCS_URL,
-        RemoveKitResult, add_kit, add_kit_with_reporter, build_curl_args, cached_kit_dir,
-        ensure_kit, file_url_to_path, find_cached_kit, find_installed_kit, format_hex,
-        kit_archive_name, list_targets, missing_kit_diagnostic, parse_offline_flag,
+        RemoveKitResult, add_kit, add_kit_with_reporter, build_curl_args, build_wget_args,
+        cached_kit_dir, ensure_kit, file_url_to_path, find_cached_kit, find_installed_kit,
+        format_hex, kit_archive_name, list_targets, missing_kit_diagnostic, parse_offline_flag,
         parse_sha256sums_entry, release_base_url, remove_kit, sha256_file,
     };
 
     fn abi_for(target: Target) -> &'static str {
         match target.platform {
-            crate::Platform::Gnu => "glibc-2.36",
+            crate::Platform::Gnu => "glibc-2.17",
             crate::Platform::Musl => "musl-static",
             crate::Platform::Darwin => "darwin",
             crate::Platform::GnuPe => "gnu-pe-ucrt",
@@ -1219,6 +1335,24 @@ mod tests {
         version: &str,
         extra_entries: &[(&str, EntryType, &[u8])],
     ) {
+        write_kit_tarball_with_meta(
+            dest,
+            target,
+            version,
+            KIT_FORMAT,
+            TEMPLATE_API,
+            extra_entries,
+        );
+    }
+
+    fn write_kit_tarball_with_meta(
+        dest: &Path,
+        target: Target,
+        version: &str,
+        format: u32,
+        template_api: &str,
+        extra_entries: &[(&str, EntryType, &[u8])],
+    ) {
         let link_args = b"-pie\ninputs/a.o\n";
         let obj_bytes = b"fake-object-bytes";
         let args_sha = format_hex(&Sha256::digest(link_args));
@@ -1226,7 +1360,7 @@ mod tests {
         let sums = format!("{obj_sha}  inputs/a.o\n{args_sha}  link.args\n");
         let id = format_hex(&Sha256::digest(sums.as_bytes()));
         let manifest = format!(
-            r#"{{"format":{KIT_FORMAT},"target":"{}","abi":"{}","backend":"quickjs","version":"{version}","template_api":"2","id":"{id}","modules":["fs"],"linker":"lld"}}"#,
+            r#"{{"format":{format},"target":"{}","abi":"{}","backend":"quickjs","version":"{version}","template_api":"{template_api}","id":"{id}","modules":["fs"],"linker":"lld"}}"#,
             target.triple,
             abi_for(target)
         );
@@ -1485,7 +1619,7 @@ mod tests {
         fs::write(
             bundled.join("kit.json"),
             format!(
-                r#"{{"format":{KIT_FORMAT},"target":"x86_64-unknown-linux-gnu","abi":"glibc-2.36","backend":"quickjs","version":"{version}","template_api":"2","id":"{}","modules":["fs"],"linker":"lld"}}"#,
+                r#"{{"format":{KIT_FORMAT},"target":"x86_64-unknown-linux-gnu","abi":"glibc-2.17","backend":"quickjs","version":"{version}","template_api":"{TEMPLATE_API}","id":"{}","modules":["fs"],"linker":"lld"}}"#,
                 "a".repeat(64)
             ),
         )
@@ -1562,6 +1696,113 @@ mod tests {
         let err = add_kit(&config, linux).expect_err("target mismatch must fail");
         assert!(matches!(err, KitFetchError::InvalidKit { .. }), "{err}");
         assert!(!cached_kit_dir(&cache, version, linux).exists());
+    }
+
+    #[test]
+    fn rejects_mismatched_template_api_and_format_in_cache_and_download() {
+        let scratch = TempDir::new().expect("tempdir");
+        let mirror = scratch.path().join("mirror");
+        let cache = scratch.path().join("cache");
+        fs::create_dir_all(&mirror).expect("create mirror");
+
+        let target = Target::parse("darwin-arm64").expect("darwin-arm64");
+        let version = "0.8.11";
+        let archive = kit_archive_name(version, target);
+        let config = FetchConfig {
+            cache_root: cache.clone(),
+            version: version.to_owned(),
+            base_url: Some(file_url(&mirror)),
+            offline: false,
+        };
+
+        // Downloaded archive with mismatched template_api must be rejected.
+        let bad_api_path = mirror.join(&archive);
+        write_kit_tarball_with_meta(&bad_api_path, target, version, KIT_FORMAT, "999", &[]);
+        let digest = sha256_file(&bad_api_path).expect("hash archive");
+        fs::write(mirror.join("SHA256SUMS"), format!("{digest}  {archive}\n"))
+            .expect("write SHA256SUMS");
+        let err = add_kit(&config, target).expect_err("mismatched template_api must fail");
+        assert!(matches!(err, KitFetchError::InvalidKit { .. }), "{err}");
+        assert!(!cached_kit_dir(&cache, version, target).exists());
+
+        // Downloaded archive with mismatched format must be rejected.
+        write_kit_tarball_with_meta(
+            &bad_api_path,
+            target,
+            version,
+            KIT_FORMAT + 1,
+            TEMPLATE_API,
+            &[],
+        );
+        let digest = sha256_file(&bad_api_path).expect("hash archive");
+        fs::write(mirror.join("SHA256SUMS"), format!("{digest}  {archive}\n"))
+            .expect("write SHA256SUMS");
+        let err = add_kit(&config, target).expect_err("mismatched format must fail");
+        assert!(matches!(err, KitFetchError::InvalidKit { .. }), "{err}");
+
+        // Cached directory with stale template_api is treated as absent and auto-replaced.
+        let cached = cached_kit_dir(&cache, version, target);
+        fs::create_dir_all(&cached).expect("create cached dir");
+        fs::write(cached.join("link.args"), "-pie\n").expect("write link.args");
+        fs::write(
+            cached.join("kit.json"),
+            format!(
+                r#"{{"format":{KIT_FORMAT},"target":"{}","abi":"darwin","backend":"quickjs","version":"{version}","template_api":"999","id":"{}","modules":["fs"],"linker":"lld"}}"#,
+                target.triple,
+                "b".repeat(64)
+            ),
+        )
+        .expect("write bad cached kit.json");
+        assert_eq!(find_cached_kit(&cache, version, target), None);
+
+        fs::remove_file(mirror.join("SHA256SUMS")).expect("reset sums");
+        write_mirror_with_kit(&mirror, target, version);
+        let repaired = add_kit(&config, target).expect("replace invalid cached kit");
+        assert_eq!(repaired.path, cached);
+        assert_eq!(find_cached_kit(&cache, version, target), Some(cached));
+    }
+
+    #[test]
+    fn concurrent_add_kit_calls_serialize_cleanly() {
+        let scratch = TempDir::new().expect("tempdir");
+        let mirror = scratch.path().join("mirror");
+        let cache = scratch.path().join("cache");
+        fs::create_dir_all(&mirror).expect("create mirror");
+
+        let target = Target::parse("darwin-arm64").expect("darwin-arm64");
+        let version = "0.8.11";
+        write_mirror_with_kit(&mirror, target, version);
+
+        // Pre-seed a stale partial directory so racing callers exercise lock + replace together.
+        let final_dir = cached_kit_dir(&cache, version, target);
+        fs::create_dir_all(&final_dir).expect("create stale dir");
+        fs::write(final_dir.join("stale"), b"partial").expect("write stale marker");
+
+        let config = Arc::new(FetchConfig {
+            cache_root: cache.clone(),
+            version: version.to_owned(),
+            base_url: Some(file_url(&mirror)),
+            offline: false,
+        });
+
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                let config = Arc::clone(&config);
+                thread::spawn(move || add_kit(&config, target).expect("concurrent add_kit"))
+            })
+            .collect();
+
+        let mut downloaded_count = 0usize;
+        for handle in handles {
+            let result = handle.join().expect("join thread");
+            assert_eq!(result.path, final_dir);
+            if matches!(result.status, InstallStatus::Downloaded { .. }) {
+                downloaded_count += 1;
+            }
+        }
+        assert_eq!(downloaded_count, 1, "exactly one caller should download");
+        assert!(!final_dir.join("stale").exists());
+        assert_eq!(find_cached_kit(&cache, version, target), Some(final_dir));
     }
 
     #[test]
@@ -1703,17 +1944,21 @@ mod tests {
     }
 
     #[test]
-    fn curl_args_enforce_https_only_for_https_urls_and_reject_bad_schemes() {
+    fn curl_and_wget_args_enforce_timeouts_proto_and_raw_os_paths() {
         let https_args = build_curl_args(
             "https://github.com/thinpack-js/thinpack.js/releases/download/v0.8.11/SHA256SUMS",
             Path::new("/tmp/out"),
             "thinpack/0.8.11",
         );
-        assert!(https_args.windows(2).any(|w| w == ["--proto", "=https"]));
         assert!(
             https_args
                 .windows(2)
-                .any(|w| w == ["--proto-redir", "=https"])
+                .any(|w| w == [OsString::from("--proto"), OsString::from("=https")])
+        );
+        assert!(
+            https_args
+                .windows(2)
+                .any(|w| w == [OsString::from("--proto-redir"), OsString::from("=https")])
         );
 
         let http_args = build_curl_args(
@@ -1724,8 +1969,35 @@ mod tests {
         assert!(
             http_args
                 .windows(2)
-                .any(|w| w == ["--proto", "=http,https"])
+                .any(|w| w == [OsString::from("--proto"), OsString::from("=http,https")])
         );
+
+        let wget_args = build_wget_args("https://example.com/SHA256SUMS", Path::new("/tmp/out"));
+        assert!(
+            wget_args
+                .windows(2)
+                .any(|w| w == [OsString::from("-T"), OsString::from("30")])
+        );
+
+        #[cfg(unix)]
+        {
+            use std::ffi::OsStr;
+            use std::os::unix::ffi::OsStrExt as _;
+
+            let raw_dest = Path::new(OsStr::from_bytes(b"/tmp/cache-\xff/archive.tar.gz"));
+            let curl_raw = build_curl_args("https://example.com/a.tar.gz", raw_dest, "thinpack/1");
+            assert!(
+                curl_raw
+                    .windows(2)
+                    .any(|w| w == [OsString::from("--output"), raw_dest.as_os_str().to_owned()])
+            );
+            let wget_raw = build_wget_args("https://example.com/a.tar.gz", raw_dest);
+            assert!(
+                wget_raw
+                    .windows(2)
+                    .any(|w| w == [OsString::from("-O"), raw_dest.as_os_str().to_owned()])
+            );
+        }
 
         assert_eq!(
             file_url_to_path("file:///tmp/my%20mirror/SHA256SUMS").expect("decode file URL"),
