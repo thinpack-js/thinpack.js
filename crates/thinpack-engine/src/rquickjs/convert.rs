@@ -599,10 +599,6 @@ pub fn op_value_to_js<'js>(ctx: &Ctx<'js>, value: OpValue) -> rquickjs::Result<V
         OpValue::BigInt(text) => big_int_from_string(ctx, &text),
         OpValue::Text(text) => Ok(JsString::from_str(ctx.clone(), &text)?.into_value()),
         OpValue::Bytes(bytes) => Ok(TypedArray::<u8>::new(ctx.clone(), bytes)?.into_value()),
-        OpValue::MutableBytes(bytes) => {
-            let bytes = bytes.borrow();
-            Ok(TypedArray::<u8>::new_copy(ctx.clone(), bytes.as_slice())?.into_value())
-        }
         OpValue::ArrayBuffer(bytes) => Ok(ArrayBuffer::new(ctx.clone(), bytes)?.into_value()),
         OpValue::Array(items) => {
             let array = Array::new(ctx.clone())?;
@@ -638,10 +634,6 @@ pub(crate) fn op_value_ref_to_js<'js>(
         OpValue::BigInt(text) => big_int_from_string(ctx, text),
         OpValue::Text(text) => Ok(JsString::from_str(ctx.clone(), text)?.into_value()),
         OpValue::Bytes(bytes) => {
-            Ok(TypedArray::<u8>::new_copy(ctx.clone(), bytes.as_slice())?.into_value())
-        }
-        OpValue::MutableBytes(bytes) => {
-            let bytes = bytes.borrow();
             Ok(TypedArray::<u8>::new_copy(ctx.clone(), bytes.as_slice())?.into_value())
         }
         OpValue::ArrayBuffer(bytes) => {

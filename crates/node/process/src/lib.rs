@@ -20,6 +20,10 @@ pub fn init() -> Extension {
             thinpack_js::js!("env_flags.js"),
         ),
         ExtensionFileSource::new_compressed(
+            "node:thinpack/internal/process/permission",
+            thinpack_js::js!("permission.js"),
+        ),
+        ExtensionFileSource::new_compressed(
             "node:thinpack/internal/process/report",
             thinpack_js::js!("report.js"),
         ),

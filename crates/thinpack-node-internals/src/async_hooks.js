@@ -25,6 +25,10 @@
   let activeHookCount = 0;
   let activeAlsCount = 0;
   let promiseHooksInstalled = false;
+  const bumpActive = (delta) => {
+    globalThis.__thinpack_async_hooks_active =
+      (globalThis.__thinpack_async_hooks_active | 0) + delta;
+  };
   const promiseSettleCallbacks = new WeakMap();
   let executionId = ROOT_ASYNC_ID;
   let executionTriggerId = ROOT_TRIGGER_ASYNC_ID;
@@ -158,6 +162,7 @@
         for (const entry of entries) hookLists[entry.name].push(entry);
         if (entries.length !== 0) {
           activeHookCount++;
+          bumpActive(1);
           syncPromiseHooks();
         }
         return hook;
@@ -172,6 +177,7 @@
         }
         if (entries.length !== 0) {
           activeHookCount--;
+          bumpActive(-1);
           syncPromiseHooks();
         }
         return hook;
@@ -245,6 +251,7 @@
     executionId = scope.asyncId;
     executionTriggerId = scope.triggerAsyncId;
     executionResource = promise;
+    bumpActive(1);
     for (let i = 0; i < beforeHooks.length; i++) {
       beforeHooks[i].callback(scope.asyncId);
     }
@@ -253,15 +260,19 @@
   function promiseAfter(promise) {
     if (promiseDepth === 0) return;
     const scope = promiseScopes.get(promise);
-    if (scope !== undefined) {
-      for (let i = 0; i < afterHooks.length; i++) {
-        afterHooks[i].callback(scope.asyncId);
+    try {
+      if (scope !== undefined) {
+        for (let i = 0; i < afterHooks.length; i++) {
+          afterHooks[i].callback(scope.asyncId);
+        }
       }
+    } finally {
+      if (scope !== undefined) bumpActive(-1);
+      executionResource = executionStack.pop();
+      executionTriggerId = executionStack.pop();
+      executionId = executionStack.pop();
+      if (--promiseDepth === 0) syncPromiseHooks();
     }
-    executionResource = executionStack.pop();
-    executionTriggerId = executionStack.pop();
-    executionId = executionStack.pop();
-    if (--promiseDepth === 0) syncPromiseHooks();
   }
 
   function promiseResolve(promise) {
@@ -305,22 +316,27 @@
     executionId = scope.asyncId;
     executionTriggerId = scope.triggerAsyncId;
     executionResource = scope.resource;
-    for (let i = 0; i < beforeHooks.length; i++) {
-      beforeHooks[i].callback(scope.asyncId);
-    }
+    bumpActive(1);
     try {
-      return Reflect.apply(callback, thisArg, args);
-    } catch (error) {
-      const process = globalThis.process;
-      const handler = process?._handleDomainError;
-      if (typeof handler === "function" && handler(error) === true) {
-        return undefined;
+      for (let i = 0; i < beforeHooks.length; i++) {
+        beforeHooks[i].callback(scope.asyncId);
       }
-      throw error;
+      try {
+        return Reflect.apply(callback, thisArg, args);
+      } catch (error) {
+        const process = globalThis.process;
+        const handler = process?._handleDomainError;
+        if (typeof handler === "function" && handler(error) === true) {
+          return undefined;
+        }
+        throw error;
+      } finally {
+        for (let i = 0; i < afterHooks.length; i++) {
+          afterHooks[i].callback(scope.asyncId);
+        }
+      }
     } finally {
-      for (let i = 0; i < afterHooks.length; i++) {
-        afterHooks[i].callback(scope.asyncId);
-      }
+      bumpActive(-1);
       executionResource = executionStack.pop();
       executionTriggerId = executionStack.pop();
       executionId = executionStack.pop();
@@ -409,6 +425,7 @@
       if (this.#id !== undefined) return;
       this.#id = lastStorageId++;
       activeAlsCount++;
+      bumpActive(1);
       syncPromiseHooks();
     }
 
@@ -461,6 +478,7 @@
       const id = this.#id;
       this.#id = undefined;
       activeAlsCount--;
+      bumpActive(-1);
       const context = core.getAsyncContext();
       if (context != null && id in context) {
         const mapping = { __proto__: null, ...context };

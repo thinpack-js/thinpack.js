@@ -202,24 +202,14 @@ impl<'a> Resolver<'a> {
         self.manifests.into_contents()
     }
 
-    /// Reads the raw bytes of a package manifest through this pass's cache so
-    /// callers that inspect extra manifest fields do not read it twice.
+    /// Reads the raw bytes of a package manifest through this pass's cache,
+    /// sharing the cached byte slice without copying on repeated lookups.
     ///
     /// # Errors
     ///
     /// Returns the I/O error when an existing manifest cannot be read. A
     /// malformed manifest still yields its bytes; parsing it stays the caller's
     /// concern.
-    pub fn manifest_bytes(&self, manifest: &Path) -> Result<Option<Vec<u8>>, Error> {
-        self.manifests.bytes(manifest, self)
-    }
-
-    /// Like [`Self::manifest_bytes`], sharing the cached byte slice without
-    /// copying on repeated lookups.
-    ///
-    /// # Errors
-    ///
-    /// Returns the same errors as [`Self::manifest_bytes`].
     pub fn manifest_bytes_arc(&self, manifest: &Path) -> Result<Option<Arc<[u8]>>, Error> {
         self.manifests.bytes_arc(manifest, self)
     }

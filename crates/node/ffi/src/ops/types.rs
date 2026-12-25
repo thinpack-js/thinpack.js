@@ -182,7 +182,6 @@ pub(super) fn value_to_bool(value: &OpValue) -> bool {
             .any(|byte| byte != b'0'),
         OpValue::Text(text) => !text.is_empty(),
         OpValue::Bytes(_)
-        | OpValue::MutableBytes(_)
         | OpValue::ArrayBuffer(_)
         | OpValue::Array(_)
         | OpValue::Object(_)

@@ -7,7 +7,7 @@ license.workspace = true
 
 [dependencies]
 encoding_rs = { workspace = true, optional = true }
-httparse = { version = "1.10", optional = true }
+httparse = { workspace = true, optional = true }
 thinpack-engine.workspace = true
 thinpack-js.workspace = true
 thinpack-loader = { workspace = true, optional = true, features = ["esm-hooks"] }
@@ -71,7 +71,7 @@ ts-strip = ["dep:thinpack-ops", "dep:thinpack-ts-strip"]
 tty = []
 util = []
 v8 = []
-wasm = []
+wasm = ["thinpack-engine/wasm"]
 
 [lints]
 workspace = true

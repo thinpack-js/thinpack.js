@@ -20,8 +20,7 @@
 //!   constructed directly for `i64` values or parsed by JS `BigInt` (malformed strings
 //!   surface as `SyntaxError`), strings, `Uint8Array`, `ArrayBuffer`, arrays, plain
 //!   objects and JS errors preserving name/message and additional string properties.
-//!   Values are copied across; [`OpValue::MutableBytes`] is converted to a copied
-//!   `Uint8Array` if an op returns it.
+//!   Values are copied across the boundary.
 //! - Script, op and job exceptions surface as [`RQuickJsError::JsException`] carrying
 //!   [`JsError`] (name, message, stack, and structured own properties captured via
 //!   `Symbol.for("errorAdditionalPropertyKeys")` plus a fallback `code` property);
@@ -222,6 +221,7 @@ mod structured_clone;
 #[cfg(test)]
 mod tests;
 mod timers;
+#[cfg(feature = "wasm")]
 mod wasm;
 
 pub use self::convert::{
@@ -235,22 +235,40 @@ pub use self::esm_detect::is_esm_syntax;
 pub use self::modules::JsModuleHost;
 
 /// Registers embedded WAMR shared-library bytes for `WebAssembly`.
+#[cfg(feature = "wasm")]
 pub fn install_wasm_library(bytes: Vec<u8>) {
     thinpack_wasm::install_embedded_library(bytes);
 }
 
+/// Registers embedded WAMR shared-library bytes for `WebAssembly` (no-op without the `wasm` feature).
+#[cfg(not(feature = "wasm"))]
+pub fn install_wasm_library(_bytes: Vec<u8>) {}
+
 /// Registers a lazy loader for embedded WAMR shared-library bytes so startup
 /// does not eagerly copy or decompress the library when `WebAssembly` is unused.
+#[cfg(feature = "wasm")]
 pub fn install_wasm_library_loader(
     loader: impl FnOnce() -> Option<Vec<u8>> + Send + Sync + 'static,
 ) {
     thinpack_wasm::install_embedded_library_loader(loader);
 }
 
+/// Registers a lazy loader for embedded WAMR shared-library bytes (no-op without the `wasm` feature).
+#[cfg(not(feature = "wasm"))]
+pub fn install_wasm_library_loader(
+    _loader: impl FnOnce() -> Option<Vec<u8>> + Send + Sync + 'static,
+) {
+}
+
 /// Registers a host path to a WAMR shared library for `WebAssembly`.
+#[cfg(feature = "wasm")]
 pub fn install_wasm_library_path(path: std::path::PathBuf) {
     thinpack_wasm::install_library_path(path);
 }
+
+/// Registers a host path to a WAMR shared library (no-op without the `wasm` feature).
+#[cfg(not(feature = "wasm"))]
+pub fn install_wasm_library_path(_path: std::path::PathBuf) {}
 
 use self::convert::{
     engine_helpers, install_view_getters, js_value_to_op_value_raw, map_conversion_error,
@@ -448,6 +466,7 @@ pub(crate) struct RQuickJsRuntime {
     realms: Rc<RefCell<core::RealmTable>>,
     promise_hooks: Rc<RefCell<core::PromiseHooksState>>,
     promise_hook: core::PromiseHookController,
+    #[cfg(feature = "wasm")]
     wasm: Rc<RefCell<wasm::WasmState>>,
     napi: Rc<RefCell<thinpack_napi::NativeAddonState>>,
     pub(crate) bridge: Rc<RefCell<BridgeHelpers>>,
@@ -477,6 +496,7 @@ impl Drop for RQuickJsRuntime {
         self.pending_rejections.borrow_mut().clear();
         self.callbacks.borrow_mut().clear();
         self.registered.clear_compile_import_callbacks();
+        #[cfg(feature = "wasm")]
         if let Ok(mut wasm) = self.wasm.try_borrow_mut() {
             wasm.clear();
         }
@@ -532,6 +552,7 @@ impl RQuickJsRuntime {
         let host_handle = Rc::new(host::RQuickJsHost::new(Rc::clone(&callbacks)));
         let realms = Rc::new(RefCell::new(core::RealmTable::default()));
         let promise_hooks = Rc::new(RefCell::new(core::PromiseHooksState::default()));
+        #[cfg(feature = "wasm")]
         let wasm_state = Rc::new(RefCell::new(wasm::WasmState::default()));
         let napi_state = Rc::new(RefCell::new(thinpack_napi::NativeAddonState::default()));
         runtime.set_loader(registered.clone(), registered.clone());
@@ -564,6 +585,7 @@ impl RQuickJsRuntime {
             realms,
             promise_hooks,
             promise_hook,
+            #[cfg(feature = "wasm")]
             wasm: wasm_state,
             napi: napi_state,
             bridge,
@@ -616,6 +638,7 @@ impl RQuickJsRuntime {
                     &self.promise_hooks,
                     promise_hooks_active,
                     self.promise_hook.downgrade(),
+                    #[cfg(feature = "wasm")]
                     &self.wasm,
                     &self.napi,
                     self.ab_tracker.counters(),

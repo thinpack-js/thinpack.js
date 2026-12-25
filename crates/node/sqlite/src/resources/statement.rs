@@ -191,23 +191,23 @@ pub(super) fn op_sqlite_parameter_names(
 }
 
 pub(super) const fn op_sqlite_bind() -> OpDecl {
-    OpDecl::direct_sync_with_shared_state("op_sqlite_bind", op_sqlite_bind_impl)
+    OpDecl::direct_sync_with_shared_state_ref("op_sqlite_bind", op_sqlite_bind_impl)
 }
 
 pub(super) const fn op_sqlite_step() -> OpDecl {
-    OpDecl::direct_sync_with_shared_state("op_sqlite_step", op_sqlite_step_impl)
+    OpDecl::direct_sync_with_shared_state_ref("op_sqlite_step", op_sqlite_step_impl)
 }
 
 pub(super) const fn op_sqlite_get() -> OpDecl {
-    OpDecl::direct_sync_with_shared_state("op_sqlite_get", op_sqlite_get_impl)
+    OpDecl::direct_sync_with_shared_state_ref("op_sqlite_get", op_sqlite_get_impl)
 }
 
 pub(super) const fn op_sqlite_all() -> OpDecl {
-    OpDecl::direct_sync_with_shared_state("op_sqlite_all", op_sqlite_all_impl)
+    OpDecl::direct_sync_with_shared_state_ref("op_sqlite_all", op_sqlite_all_impl)
 }
 
 pub(super) const fn op_sqlite_run() -> OpDecl {
-    OpDecl::direct_sync_with_shared_state("op_sqlite_run", op_sqlite_run_impl)
+    OpDecl::direct_sync_with_shared_state_ref("op_sqlite_run", op_sqlite_run_impl)
 }
 
 fn acquire_statement(
@@ -228,41 +228,33 @@ fn acquire_statement(
     Ok((statement.raw, Rc::clone(&statement.connection)))
 }
 
-#[expect(
-    clippy::needless_pass_by_value,
-    reason = "DirectSyncSharedStateHandler requires owned SharedOpState"
-)]
 fn op_sqlite_bind_impl(
     ctx: &Ctx<'_>,
-    state: SharedOpState,
+    state: &SharedOpState,
     args: &[qjs::JSValue],
 ) -> Result<qjs::JSValue, JsError> {
     let id = u32::from_qjs(ctx, qjs_arg(args, 0))?;
     let bindings = qjs_arg(args, 1);
     let indexed = bool::from_qjs(ctx, qjs_arg(args, 2))?;
-    let (raw, connection) = acquire_statement(&state, id)?;
-    let _busy = BusyGuard { state: &state, id };
+    let (raw, connection) = acquire_statement(state, id)?;
+    let _busy = BusyGuard { state, id };
     bind_js_params(ctx, raw, &connection, bindings, indexed)?;
     Ok(qjs::JS_UNDEFINED)
 }
 
-#[expect(
-    clippy::needless_pass_by_value,
-    reason = "DirectSyncSharedStateHandler requires owned SharedOpState"
-)]
 fn op_sqlite_step_impl(
     ctx: &Ctx<'_>,
-    state: SharedOpState,
+    state: &SharedOpState,
     args: &[qjs::JSValue],
 ) -> Result<qjs::JSValue, JsError> {
     let id = u32::from_qjs(ctx, qjs_arg(args, 0))?;
     let read_big_ints = bool::from_qjs(ctx, qjs_arg(args, 1))?;
     let as_arrays = bool::from_qjs(ctx, qjs_arg(args, 2))?;
-    let (raw, connection) = acquire_statement(&state, id)?;
-    let busy = BusyGuard { state: &state, id };
+    let (raw, connection) = acquire_statement(state, id)?;
+    let busy = BusyGuard { state, id };
 
     let rc = {
-        let _installed = callbacks::install(&state);
+        let _installed = callbacks::install(state);
         // SAFETY: `raw` is a live prepared statement; the busy flag keeps it
         // from being finalized while the step runs.
         unsafe { ffi::sqlite3_step(raw) }
@@ -274,30 +266,26 @@ fn op_sqlite_step_impl(
         _ => Err(connection_error(&connection.borrow()).into_op_error()),
     };
     drop(busy);
-    finish_qjs(ctx, &state, outcome)
+    finish_qjs(ctx, state, outcome)
 }
 
-#[expect(
-    clippy::needless_pass_by_value,
-    reason = "DirectSyncSharedStateHandler requires owned SharedOpState"
-)]
 fn op_sqlite_get_impl(
     ctx: &Ctx<'_>,
-    state: SharedOpState,
+    state: &SharedOpState,
     args: &[qjs::JSValue],
 ) -> Result<qjs::JSValue, JsError> {
     let id = u32::from_qjs(ctx, qjs_arg(args, 0))?;
     let read_big_ints = bool::from_qjs(ctx, qjs_arg(args, 1))?;
     let as_arrays = bool::from_qjs(ctx, qjs_arg(args, 2))?;
-    let (raw, connection) = acquire_statement(&state, id)?;
-    let busy = BusyGuard { state: &state, id };
+    let (raw, connection) = acquire_statement(state, id)?;
+    let busy = BusyGuard { state, id };
     if args.len() >= 4 {
         let indexed = args.len() >= 5 && bool::from_qjs(ctx, qjs_arg(args, 4))?;
         bind_js_params(ctx, raw, &connection, qjs_arg(args, 3), indexed)?;
     }
 
     let rc = {
-        let _installed = callbacks::install(&state);
+        let _installed = callbacks::install(state);
         // SAFETY: `raw` is a live prepared statement; the busy flag keeps it
         // from being finalized while stepping.
         unsafe { ffi::sqlite3_step(raw) }
@@ -318,23 +306,19 @@ fn op_sqlite_get_impl(
         _ => Err(connection_error(&connection.borrow()).into_op_error()),
     };
     drop(busy);
-    finish_qjs(ctx, &state, outcome)
+    finish_qjs(ctx, state, outcome)
 }
 
-#[expect(
-    clippy::needless_pass_by_value,
-    reason = "DirectSyncSharedStateHandler requires owned SharedOpState"
-)]
 fn op_sqlite_all_impl(
     ctx: &Ctx<'_>,
-    state: SharedOpState,
+    state: &SharedOpState,
     args: &[qjs::JSValue],
 ) -> Result<qjs::JSValue, JsError> {
     let id = u32::from_qjs(ctx, qjs_arg(args, 0))?;
     let read_big_ints = bool::from_qjs(ctx, qjs_arg(args, 1))?;
     let as_arrays = bool::from_qjs(ctx, qjs_arg(args, 2))?;
-    let (raw, connection) = acquire_statement(&state, id)?;
-    let busy = BusyGuard { state: &state, id };
+    let (raw, connection) = acquire_statement(state, id)?;
+    let busy = BusyGuard { state, id };
     if args.len() >= 4 {
         let indexed = args.len() >= 5 && bool::from_qjs(ctx, qjs_arg(args, 4))?;
         bind_js_params(ctx, raw, &connection, qjs_arg(args, 3), indexed)?;
@@ -347,7 +331,7 @@ fn op_sqlite_all_impl(
     let mut row_index: u32 = 0;
 
     let failure = {
-        let _installed = callbacks::install(&state);
+        let _installed = callbacks::install(state);
         loop {
             // SAFETY: `raw` is a live prepared statement; the busy flag keeps it
             // from being finalized while stepping.
@@ -403,7 +387,7 @@ fn op_sqlite_all_impl(
         unsafe { ffi::sqlite3_reset(raw) };
     }
     drop(busy);
-    if let Err(pending) = callbacks::finish(&state, None) {
+    if let Err(pending) = callbacks::finish(state, None) {
         return Err(pending.into_op_error());
     }
     if let Some(err) = failure {
@@ -412,26 +396,22 @@ fn op_sqlite_all_impl(
     Ok(rows.into_raw())
 }
 
-#[expect(
-    clippy::needless_pass_by_value,
-    reason = "DirectSyncSharedStateHandler requires owned SharedOpState"
-)]
 fn op_sqlite_run_impl(
     ctx: &Ctx<'_>,
-    state: SharedOpState,
+    state: &SharedOpState,
     args: &[qjs::JSValue],
 ) -> Result<qjs::JSValue, JsError> {
     let id = u32::from_qjs(ctx, qjs_arg(args, 0))?;
     let read_big_ints = bool::from_qjs(ctx, qjs_arg(args, 1))?;
-    let (raw, connection) = acquire_statement(&state, id)?;
-    let busy = BusyGuard { state: &state, id };
+    let (raw, connection) = acquire_statement(state, id)?;
+    let busy = BusyGuard { state, id };
     if args.len() >= 3 {
         let indexed = args.len() >= 4 && bool::from_qjs(ctx, qjs_arg(args, 3))?;
         bind_js_params(ctx, raw, &connection, qjs_arg(args, 2), indexed)?;
     }
 
     let failure = {
-        let _installed = callbacks::install(&state);
+        let _installed = callbacks::install(state);
         loop {
             // SAFETY: `raw` is a live prepared statement; the busy flag keeps it
             // from being finalized while stepping.
@@ -459,7 +439,7 @@ fn op_sqlite_run_impl(
         None
     };
     drop(busy);
-    callbacks::finish(&state, failure).map_err(JsErrorBox::into_op_error)?;
+    callbacks::finish(state, failure).map_err(JsErrorBox::into_op_error)?;
     let (changes, last_insert_rowid) = summary.expect("summary set when failure is None");
     build_run_result(ctx, changes, last_insert_rowid, read_big_ints)
 }

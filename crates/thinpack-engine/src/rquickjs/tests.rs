@@ -2353,6 +2353,7 @@ async fn module_error_properties_reach_exceptions_and_rejections() {
     );
 }
 
+#[cfg(feature = "wasm")]
 const WASM_MAIN: &[u8] = &[
     0, 97, 115, 109, 1, 0, 0, 0, 1, 26, 5, 96, 2, 127, 127, 1, 127, 96, 1, 127, 1, 127, 96, 0, 0,
     96, 0, 2, 127, 126, 96, 2, 126, 126, 1, 126, 2, 11, 1, 3, 101, 110, 118, 3, 108, 111, 103, 0,
@@ -2364,12 +2365,14 @@ const WASM_MAIN: &[u8] = &[
     7, 0, 32, 0, 45, 0, 0, 11,
 ];
 
+#[cfg(feature = "wasm")]
 const WASM_GROW: &[u8] = &[
     0, 97, 115, 109, 1, 0, 0, 0, 1, 10, 2, 96, 1, 127, 1, 127, 96, 0, 1, 127, 3, 3, 2, 0, 1, 5, 4,
     1, 1, 1, 3, 7, 24, 3, 6, 109, 101, 109, 111, 114, 121, 2, 0, 4, 103, 114, 111, 119, 0, 0, 4,
     115, 105, 122, 101, 0, 1, 10, 13, 2, 6, 0, 32, 0, 64, 0, 11, 4, 0, 63, 0, 11,
 ];
 
+#[cfg(feature = "wasm")]
 const WASM_GLOBAL: &[u8] = &[
     0, 97, 115, 109, 1, 0, 0, 0, 1, 5, 1, 96, 0, 1, 127, 2, 10, 1, 3, 101, 110, 118, 1, 103, 3,
     127, 0, 3, 3, 2, 0, 0, 6, 6, 1, 127, 1, 65, 5, 11, 7, 25, 3, 4, 114, 101, 97, 100, 0, 0, 4, 98,
@@ -2377,16 +2380,20 @@ const WASM_GLOBAL: &[u8] = &[
     0, 35, 1, 65, 1, 106, 36, 1, 35, 1, 11,
 ];
 
+#[cfg(feature = "wasm")]
 const WASM_CUSTOM_SECTION: &[u8] = &[
     0, 97, 115, 109, 1, 0, 0, 0, 0, 7, 3, 102, 111, 111, 98, 97, 114,
 ];
 
+#[cfg(feature = "wasm")]
 const WASM_INVALID: &[u8] = &[0, 97, 115, 109, 2, 0, 0, 0];
 
+#[cfg(feature = "wasm")]
 fn wasm_library_available() -> bool {
     std::env::var_os("THINPACK_WAMR_LIB").is_some_and(|path| std::path::Path::new(&path).is_file())
 }
 
+#[cfg(feature = "wasm")]
 #[test]
 fn webassembly_installs_with_expected_node_surface() {
     let mut core = test_core(Extension::new("empty"));
@@ -2431,6 +2438,7 @@ fn webassembly_installs_with_expected_node_surface() {
     );
 }
 
+#[cfg(feature = "wasm")]
 #[test]
 fn webassembly_missing_library_reports_wamr_env_hint() {
     if std::env::var_os("THINPACK_WAMR_LIB").is_some() {
@@ -2465,6 +2473,7 @@ fn webassembly_missing_library_reports_wamr_env_hint() {
     );
 }
 
+#[cfg(feature = "wasm")]
 #[tokio::test]
 async fn webassembly_validates_compiles_instantiates_and_marshals_values() {
     if !wasm_library_available() {
@@ -2569,6 +2578,7 @@ async fn webassembly_validates_compiles_instantiates_and_marshals_values() {
     );
 }
 
+#[cfg(feature = "wasm")]
 #[test]
 fn webassembly_exported_memory_growth_refreshes_and_detaches_buffer() {
     if !wasm_library_available() {
@@ -2610,6 +2620,7 @@ fn webassembly_exported_memory_growth_refreshes_and_detaches_buffer() {
     );
 }
 
+#[cfg(feature = "wasm")]
 #[test]
 fn webassembly_globals_imports_and_custom_sections_work() {
     if !wasm_library_available() {

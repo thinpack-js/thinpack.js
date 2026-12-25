@@ -65,20 +65,8 @@ pub fn init(isolate: &IsolateInputs) -> Vec<Extension> {
             thinpack_js::js!("fs_rimraf.js"),
         ),
         ExtensionFileSource::new_compressed(
-            "node:thinpack/internal/process/permission",
-            thinpack_js::js!("permission.js"),
-        ),
-        ExtensionFileSource::new_compressed(
-            "node:thinpack/internal/readline/interface",
-            thinpack_js::js!("readline_interface.js"),
-        ),
-        ExtensionFileSource::new_compressed(
             "node:thinpack/internal/fs/glob",
             thinpack_js::js!("glob.js"),
-        ),
-        ExtensionFileSource::new_compressed(
-            "node:thinpack/internal/streams/fast-utf8-stream",
-            thinpack_js::js!("fast-utf8-stream.js"),
         ),
     ];
 
@@ -91,6 +79,7 @@ pub fn init(isolate: &IsolateInputs) -> Vec<Extension> {
             "thinpack_node_buffer",
             "thinpack_node_events",
             "thinpack_node_path",
+            "thinpack_node_readline",
             "thinpack_node_string_decoder",
             "thinpack_node_stream",
             "thinpack_node_timers",

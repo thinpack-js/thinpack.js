@@ -122,16 +122,12 @@ fn op_ffi_dlopen(
 }
 
 const fn op_ffi_call() -> OpDecl {
-    OpDecl::direct_sync_with_shared_state("op_ffi_call", op_ffi_call_impl)
+    OpDecl::direct_sync_with_shared_state_ref("op_ffi_call", op_ffi_call_impl)
 }
 
-#[expect(
-    clippy::needless_pass_by_value,
-    reason = "DirectSyncSharedStateHandler requires owned SharedOpState"
-)]
 fn op_ffi_call_impl(
     ctx: &Ctx<'_>,
-    state: SharedOpState,
+    state: &SharedOpState,
     args: &[qjs::JSValue],
 ) -> Result<qjs::JSValue, JsError> {
     let handle = u32::from_qjs(ctx, qjs_arg(args, 0))?;

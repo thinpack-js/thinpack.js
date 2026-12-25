@@ -8,7 +8,7 @@ license.workspace = true
 [dependencies]
 aho-corasick = { workspace = true }
 encoding_rs = { workspace = true }
-globset = "0.4"
+globset = { workspace = true }
 object = { workspace = true, features = ["read_core", "elf", "macho", "pe", "std"] }
 rayon = { workspace = true }
 rustc-hash = { workspace = true }
@@ -18,13 +18,13 @@ thiserror = { workspace = true }
 thinpack-caps = { workspace = true }
 thinpack-resolve = { workspace = true }
 thinpack-ts-strip = { workspace = true }
-oxc_allocator = "0.163"
-oxc_ast = "0.163"
-oxc_ast_visit = "0.163"
-oxc_parser = "0.163"
-oxc_semantic = "0.163"
-oxc_span = "0.163"
-oxc_str = "0.163"
+oxc_allocator = { workspace = true }
+oxc_ast = { workspace = true }
+oxc_ast_visit = { workspace = true }
+oxc_parser = { workspace = true }
+oxc_semantic = { workspace = true }
+oxc_span = { workspace = true }
+oxc_str = { workspace = true }
 
 [dev-dependencies]
 object = { workspace = true, features = ["elf", "macho", "coff", "write_std"] }

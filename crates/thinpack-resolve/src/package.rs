@@ -822,15 +822,6 @@ impl ManifestCache {
             .clone())
     }
 
-    pub(crate) fn bytes<P: Pass + ?Sized>(
-        &self,
-        path: &Path,
-        pass: &P,
-    ) -> Result<Option<Vec<u8>>, Error> {
-        self.bytes_arc(path, pass)
-            .map(|bytes| bytes.map(|slice| slice.to_vec()))
-    }
-
     pub(crate) fn manifests(&self) -> BTreeSet<PathBuf> {
         self.packages
             .read()

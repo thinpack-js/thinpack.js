@@ -28,6 +28,7 @@ crate::builtin_extension! {
         "node:thinpack/internal/streams/compose" => "stream/internal/compose.js",
         "node:thinpack/internal/streams/operators" => "stream/internal/operators.js",
         "node:thinpack/internal/streams/end-of-stream" => "stream/internal/end-of-stream.js",
+        "node:thinpack/internal/streams/fast-utf8-stream" => "stream/internal/fast-utf8-stream.js",
         "node:thinpack/internal/streams/state" => "stream/internal/state.js",
         "node:thinpack/internal/streams/lazy_transform" => "stream/internal/lazy_transform.js",
         "node:thinpack/internal/streams/duplexpair" => "stream/internal/duplexpair.js",

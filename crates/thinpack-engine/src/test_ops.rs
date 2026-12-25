@@ -103,12 +103,12 @@ macro_rules! sync_with_state {
     ($name:expr, $handler:expr) => {{
         fn __adapter(
             ctx: &$crate::rquickjs::Ctx<'_>,
-            op_state: $crate::SharedOpState,
+            op_state: &$crate::SharedOpState,
             args: &[$crate::rquickjs::qjs::JSValue],
         ) -> ::std::result::Result<$crate::rquickjs::qjs::JSValue, $crate::JsError> {
-            $crate::test_ops::call_sync_with_state(ctx, &op_state, args, $handler)
+            $crate::test_ops::call_sync_with_state(ctx, op_state, args, $handler)
         }
-        $crate::OpDecl::direct_sync_with_shared_state($name, __adapter)
+        $crate::OpDecl::direct_sync_with_shared_state_ref($name, __adapter)
     }};
 }
 

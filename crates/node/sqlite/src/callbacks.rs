@@ -140,7 +140,6 @@ pub(crate) fn is_truthy(value: &OpValue) -> bool {
         | OpValue::Array(_)
         | OpValue::Object(_)
         | OpValue::Error(_) => true,
-        OpValue::MutableBytes(bytes) => !bytes.borrow().is_empty(),
     }
 }
 

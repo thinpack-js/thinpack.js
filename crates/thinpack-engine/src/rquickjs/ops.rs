@@ -17,8 +17,7 @@ use crate::dispatch::{InstalledOp, OpDispatcher};
 use crate::error::JsError;
 use crate::extension::{
     DirectAsyncHandler, DirectAsyncSharedStateHandler, DirectOpFuture, DirectOpOutput,
-    DirectSyncHandler, DirectSyncSharedStateHandler, DirectSyncSharedStateRefHandler, OpHandler,
-    SharedOpState,
+    DirectSyncHandler, DirectSyncSharedStateRefHandler, OpHandler, SharedOpState,
 };
 use crate::runtime::OpOutcome;
 use crate::state::CoreState;
@@ -86,11 +85,6 @@ impl Drop for OwnedPending {
             qjs::JS_FreeValue(self.ctx_ptr, self.reject);
         }
     }
-}
-
-struct DirectSyncSharedData {
-    call: DirectSyncSharedStateHandler,
-    op_state: SharedOpState,
 }
 
 struct DirectSyncSharedRefData {
@@ -275,34 +269,6 @@ unsafe extern "C" fn direct_sync_trampoline(
     }
 }
 
-unsafe extern "C" fn direct_sync_shared_trampoline(
-    ctx_ptr: *mut qjs::JSContext,
-    _this_val: qjs::JSValue,
-    arg_count: c_int,
-    arg_values: *mut qjs::JSValue,
-    _magic: c_int,
-    opaque: *mut c_void,
-) -> qjs::JSValue {
-    let Some(ctx_nn) = NonNull::new(ctx_ptr) else {
-        return qjs::JS_EXCEPTION;
-    };
-    // SAFETY: QuickJS holds the runtime lock during C callbacks.
-    let ctx = unsafe { Ctx::from_raw(ctx_nn) };
-    if opaque.is_null() {
-        let _ = Exception::throw_internal(&ctx, "missing op trampoline state");
-        return qjs::JS_EXCEPTION;
-    }
-    // SAFETY: `opaque` points to a `DirectSyncSharedData` owned by the closure.
-    let data = unsafe { &*opaque.cast::<DirectSyncSharedData>() };
-    // SAFETY: `arg_values` is valid for `arg_count` elements during this call.
-    let args = unsafe { call_args(arg_count, arg_values) };
-    let _active = super::host::ActiveContextGuard::enter(&ctx);
-    match (data.call)(&ctx, Rc::clone(&data.op_state), args) {
-        Ok(raw) => raw,
-        Err(error) => throw_direct_error(&ctx, &error),
-    }
-}
-
 unsafe extern "C" fn direct_sync_shared_ref_trampoline(
     ctx_ptr: *mut qjs::JSContext,
     _this_val: qjs::JSValue,
@@ -468,16 +434,6 @@ fn make_direct_op_function<'js>(
 ) -> rquickjs::Result<Function<'js>> {
     match binding.handler() {
         OpHandler::Sync(call) => make_direct_sync_function(ctx, call),
-        OpHandler::SyncWithSharedState(call) => {
-            let state = binding.dispatcher().core_state();
-            let op_state = Rc::clone(&state.borrow().op_state);
-            new_c_closure_boxed(
-                ctx,
-                Some(direct_sync_shared_trampoline),
-                0,
-                DirectSyncSharedData { call, op_state },
-            )
-        }
         OpHandler::SyncWithSharedStateRef(call) => {
             let state = binding.dispatcher().core_state();
             let op_state = Rc::clone(&state.borrow().op_state);
@@ -535,10 +491,6 @@ pub(crate) fn invoke_direct_host_in_ctx(
     let _active = super::host::ActiveContextGuard::enter(ctx);
     let outcome = match handler {
         OpHandler::Sync(call) => direct_sync_host_result(ctx, call(ctx, &raw_args)),
-        OpHandler::SyncWithSharedState(call) => {
-            let op_state = Rc::clone(&state.borrow().op_state);
-            direct_sync_host_result(ctx, call(ctx, op_state, &raw_args))
-        }
         OpHandler::SyncWithSharedStateRef(call) => {
             let op_state = Rc::clone(&state.borrow().op_state);
             direct_sync_host_result(ctx, call(ctx, &op_state, &raw_args))

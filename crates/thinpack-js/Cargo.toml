@@ -10,11 +10,11 @@ proc-macro = true
 
 [dependencies]
 brotli = "9"
-oxc_allocator = "0.163"
-oxc_codegen = { version = "0.163", default-features = false }
-oxc_minifier = "0.163"
-oxc_parser = "0.163"
-oxc_span = "0.163"
+oxc_allocator.workspace = true
+oxc_codegen.workspace = true
+oxc_minifier.workspace = true
+oxc_parser.workspace = true
+oxc_span.workspace = true
 
 [lints]
 workspace = true

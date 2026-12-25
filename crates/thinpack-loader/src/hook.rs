@@ -261,11 +261,11 @@ fn op_esm_hook_set_reply(state: &mut OpState, #[string] reply: String) {
 }
 
 const fn op_esm_hook_init() -> OpDecl {
-    OpDecl::direct_sync_with_shared_state("op_esm_hook_init", op_esm_hook_init_impl)
+    OpDecl::direct_sync_with_shared_state_ref("op_esm_hook_init", op_esm_hook_init_impl)
 }
 
 const fn op_esm_hook_call() -> OpDecl {
-    OpDecl::direct_sync_with_shared_state("op_esm_hook_call", op_esm_hook_call_impl)
+    OpDecl::direct_sync_with_shared_state_ref("op_esm_hook_call", op_esm_hook_call_impl)
 }
 
 fn require_bridge_function<'js>(
@@ -284,13 +284,9 @@ fn require_bridge_function<'js>(
         })
 }
 
-#[expect(
-    clippy::needless_pass_by_value,
-    reason = "OpDecl::direct_sync_with_shared_state passes SharedOpState by value"
-)]
 fn op_esm_hook_init_impl(
     ctx: &rquickjs::Ctx<'_>,
-    state: SharedOpState,
+    state: &SharedOpState,
     _args: &[rquickjs::qjs::JSValue],
 ) -> Result<rquickjs::qjs::JSValue, JsError> {
     let bridge = ctx
@@ -322,13 +318,9 @@ fn map_qjs_call_error(ctx: &rquickjs::Ctx<'_>, error: &rquickjs::Error) -> JsErr
     JsError::generic(error.to_string())
 }
 
-#[expect(
-    clippy::needless_pass_by_value,
-    reason = "OpDecl::direct_sync_with_shared_state passes SharedOpState by value"
-)]
 fn op_esm_hook_call_impl(
     ctx: &rquickjs::Ctx<'_>,
-    state: SharedOpState,
+    state: &SharedOpState,
     args: &[rquickjs::qjs::JSValue],
 ) -> Result<rquickjs::qjs::JSValue, JsError> {
     let method = i32::from_qjs(ctx, qjs_arg(args, 0))?;

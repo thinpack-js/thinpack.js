@@ -508,12 +508,12 @@ fn load_result_into_qjs(
 }
 
 const fn op_esm_load_default() -> OpDecl {
-    OpDecl::direct_sync_with_shared_state("op_esm_load_default", op_esm_load_default_impl)
+    OpDecl::direct_sync_with_shared_state_ref("op_esm_load_default", op_esm_load_default_impl)
 }
 
 fn op_esm_load_default_impl(
     ctx: &rquickjs::Ctx<'_>,
-    state: SharedOpState,
+    state: &SharedOpState,
     args: &[rquickjs::qjs::JSValue],
 ) -> Result<rquickjs::qjs::JSValue, JsError> {
     let url = JsStrGuard::from_qjs(ctx, qjs_arg(args, 0))?;
@@ -735,12 +735,12 @@ fn require_target(resolved: &Resolved, fs: &ModuleFs) -> String {
 
 /// Reads a cache miss using its resolved URL, which also serves as the script origin.
 const fn op_require_source() -> OpDecl {
-    OpDecl::direct_sync_with_shared_state("op_require_source", op_require_source_impl)
+    OpDecl::direct_sync_with_shared_state_ref("op_require_source", op_require_source_impl)
 }
 
 fn op_require_source_impl(
     ctx: &rquickjs::Ctx<'_>,
-    state: SharedOpState,
+    state: &SharedOpState,
     args: &[rquickjs::qjs::JSValue],
 ) -> Result<rquickjs::qjs::JSValue, JsError> {
     let url = JsStrGuard::from_qjs(ctx, qjs_arg(args, 0))?;

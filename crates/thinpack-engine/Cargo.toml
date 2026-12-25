@@ -5,6 +5,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = ["wasm"]
+wasm = ["dep:thinpack-wasm"]
+
 [dependencies]
 brotli-decompressor = "6"
 getrandom = "0.4"
@@ -15,7 +19,7 @@ smallvec.workspace = true
 thinpack-js.workspace = true
 thinpack-napi.workspace = true
 thinpack-secure-fs.workspace = true
-thinpack-wasm = { path = "../thinpack-wasm" }
+thinpack-wasm = { path = "../thinpack-wasm", optional = true }
 thiserror.workspace = true
 tokio = { workspace = true }
 url = "2"

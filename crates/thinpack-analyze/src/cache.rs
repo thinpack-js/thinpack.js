@@ -106,7 +106,7 @@ impl ModuleCache {
             return cached.clone();
         }
         let parsed = resolver
-            .manifest_bytes(manifest_path)
+            .manifest_bytes_arc(manifest_path)
             .ok()
             .flatten()
             .and_then(|bytes| manifest::parse(&bytes))

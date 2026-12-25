@@ -23,8 +23,6 @@ mod dotenv;
 
 mod error_format;
 
-mod esm_detect;
-
 mod intl;
 
 mod navigator;

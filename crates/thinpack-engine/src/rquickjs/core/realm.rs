@@ -13,6 +13,7 @@ use rustc_hash::FxHashMap;
 
 use super::super::convert::js_string_to_rust;
 use super::super::modules::{CompileImportRoute, RegisteredModules};
+#[cfg(feature = "wasm")]
 use super::super::wasm;
 use super::bytecode_cache::{
     VM_CACHE_HASH_LEN, bytecode_cache_hash, decode_vm_cached_data, deserialize_bytecode_function,
@@ -68,7 +69,7 @@ pub(super) fn realm_create_function<'js>(
     ctx: &Ctx<'js>,
     realms: Rc<RefCell<RealmTable>>,
     runtime: Runtime,
-    wasm: Rc<RefCell<wasm::WasmState>>,
+    #[cfg(feature = "wasm")] wasm: Rc<RefCell<wasm::WasmState>>,
 ) -> rquickjs::Result<Function<'js>> {
     Function::new(
         ctx.clone(),
@@ -99,6 +100,7 @@ pub(super) fn realm_create_function<'js>(
             // SAFETY: the realm context is stored in `realms` and the runtime lock is
             // held; the temporary `Ctx` only borrows the context for this callback.
             let realm_ctx: Ctx<'js> = unsafe { Ctx::from_raw(raw_context) };
+            #[cfg(feature = "wasm")]
             wasm::install(&realm_ctx, &wasm)?;
             let global = realm_ctx.globals().into_value();
             let out = Array::new(call_ctx.clone())?;

@@ -4,5 +4,6 @@ crate::builtin_extension! {
     builtins: [
         "node:readline" => "readline/readline.js",
         "node:readline/promises" => "readline/readline_promises.js",
+        "node:thinpack/internal/readline/interface" => "readline/readline_interface.js",
     ],
 }

@@ -937,7 +937,7 @@ fn readv_virtual(
 }
 
 pub(super) const fn op_fs_readv() -> OpDecl {
-    OpDecl::direct_sync_with_shared_state("op_fs_readv", |ctx, state, args| {
+    OpDecl::direct_sync_with_shared_state_ref("op_fs_readv", |ctx, state, args| {
         let fd = i32::from_qjs(ctx, qjs_arg(args, 0))?;
         let views = read_js_array_views(ctx, qjs_arg(args, 1), true)?;
         let position = f64::from_qjs(ctx, qjs_arg(args, 2))?;
@@ -962,7 +962,7 @@ pub(super) const fn op_fs_readv() -> OpDecl {
 }
 
 pub(super) const fn op_fs_writev() -> OpDecl {
-    OpDecl::direct_sync_with_shared_state("op_fs_writev", |ctx, state, args| {
+    OpDecl::direct_sync_with_shared_state_ref("op_fs_writev", |ctx, state, args| {
         let fd = i32::from_qjs(ctx, qjs_arg(args, 0))?;
         let views = read_js_array_views(ctx, qjs_arg(args, 1), false)?;
         let position = f64::from_qjs(ctx, qjs_arg(args, 2))?;

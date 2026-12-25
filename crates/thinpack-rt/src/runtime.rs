@@ -581,7 +581,7 @@ fn run_worker(
         WorkerEntry::Eval(source) => (Main::WorkerEval(source), None, None),
         WorkerEntry::ModuleEval(source) => (Main::WorkerEval(source.clone()), None, Some(source)),
         WorkerEntry::AutoEval(source) => {
-            if crate::esm_detect::is_esm_source(&source) {
+            if thinpack_engine::is_esm_syntax(&source) {
                 (Main::WorkerEval(source.clone()), None, Some(source))
             } else {
                 (Main::WorkerEval(source), None, None)

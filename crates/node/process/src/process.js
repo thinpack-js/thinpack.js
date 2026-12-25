@@ -103,13 +103,9 @@
           else Reflect.apply(callback, undefined, args);
         } else {
           const hooks = internalAsyncHooks();
-          globalThis.__thinpack_async_hooks_active =
-            (globalThis.__thinpack_async_hooks_active | 0) + 1;
           try {
             hooks.runInScope(scope, callback, undefined, args ?? []);
           } finally {
-            globalThis.__thinpack_async_hooks_active =
-              (globalThis.__thinpack_async_hooks_active | 0) - 1;
             hooks.destroyScope(scope);
           }
         }
