@@ -38,3 +38,240 @@ pub fn init() -> Extension {
         ..Default::default()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::borrow::Cow;
+    use std::rc::Rc;
+
+    use thinpack_core::{BuiltinSources, Runtime, io};
+    use thinpack_engine::{
+        Extension, ExtensionFileSource, JsError, ModuleHost, ModuleLoader, ModuleSource,
+        ResolvedModule,
+    };
+    use thinpack_ops::{OpDecl, OpState, op2};
+
+    use super::init;
+
+    struct NoopModuleLoader;
+
+    impl ModuleLoader for NoopModuleLoader {
+        fn resolve(
+            &self,
+            specifier: &str,
+            _referrer: &str,
+            _host: &dyn ModuleHost,
+        ) -> Result<ResolvedModule, JsError> {
+            Err(JsError::new(
+                "TypeError",
+                format!("module `{specifier}` cannot be loaded"),
+            ))
+        }
+
+        fn load(&self, specifier: &str, _host: &dyn ModuleHost) -> Result<ModuleSource, JsError> {
+            Err(JsError::new(
+                "TypeError",
+                format!("module `{specifier}` cannot be loaded"),
+            ))
+        }
+    }
+
+    #[op2]
+    #[string]
+    fn op_builtin_modules(state: &OpState) -> String {
+        state.borrow::<BuiltinSources>().names().join("\0")
+    }
+
+    #[op2]
+    #[string]
+    fn op_module_strip_typescript_types(#[string] code: &str, #[string] _filename: &str) -> String {
+        code.to_owned()
+    }
+
+    fn loader_stub() -> Extension {
+        const OPS: &[OpDecl] = &[op_builtin_modules()];
+        const STARTUP: &[ExtensionFileSource] = &[ExtensionFileSource::new(
+            "thinpack:test/loader-stub",
+            r#"
+globalThis.__thinpack_on_finish = () => {};
+Object.defineProperty(globalThis, "__thinpack_builtin_modules", {
+  configurable: true,
+  get() {
+    const value = globalThis.__thinpack.core.ops.op_builtin_modules().split("\0").filter(Boolean);
+    Object.defineProperty(globalThis, "__thinpack_builtin_modules", { value });
+    return value;
+  },
+});
+"#,
+        )];
+        Extension {
+            name: "thinpack_test_loader_stub",
+            ops: Cow::Borrowed(OPS),
+            js_files: Cow::Borrowed(STARTUP),
+            ..Default::default()
+        }
+    }
+
+    fn stub_builtins_extension(builtins: &[&'static str]) -> Extension {
+        let files: Vec<ExtensionFileSource> = builtins
+            .iter()
+            .map(|specifier| ExtensionFileSource::new(specifier, "module.exports = {};\n"))
+            .collect();
+        Extension {
+            name: "thinpack_test_builtins",
+            lazy_loaded_js_files: Cow::Owned(files),
+            ..Default::default()
+        }
+    }
+
+    fn stub_ts_strip_extension() -> Extension {
+        const OPS: &[OpDecl] = &[op_module_strip_typescript_types()];
+        Extension {
+            name: "thinpack_test_ts_strip",
+            ops: Cow::Borrowed(OPS),
+            ..Default::default()
+        }
+    }
+
+    fn process_runtime(extra_builtins: &[&'static str], with_ts_strip: bool) -> Runtime {
+        let mut extensions = vec![loader_stub(), io::init(), init()];
+        if !extra_builtins.is_empty() {
+            extensions.push(stub_builtins_extension(extra_builtins));
+        }
+        // Register `ts_strip` after `process`, mirroring `registry_entries.rs`.
+        if with_ts_strip {
+            extensions.push(stub_ts_strip_extension());
+        }
+        let builtins = BuiltinSources::collect(&mut extensions);
+        Runtime::new(extensions, builtins, Rc::new(NoopModuleLoader)).expect("start runtime")
+    }
+
+    #[test]
+    fn minimal_closure_exposes_only_baseline_process_versions() {
+        let mut runtime = process_runtime(&[], false);
+        runtime
+            .execute_script(
+                "<check-minimal-versions>",
+                r#"
+const keys = Object.keys(process.versions).sort();
+const expected = ["modules", "napi", "node", "thinpack", "uv"];
+if (keys.join(",") !== expected.join(",")) {
+  throw new Error(`unexpected minimal versions keys: ${keys.join(",")}`);
+}
+if (
+  process.versions.node !== "26.13.1" ||
+  process.versions.thinpack !== "0.8.11" ||
+  process.versions.modules !== "147" ||
+  process.versions.napi !== "10" ||
+  process.versions.uv !== "1.52.1"
+) {
+  throw new Error(`unexpected baseline values: ${JSON.stringify(process.versions)}`);
+}
+for (const omitted of [
+  "amaro", "ares", "brotli", "libffi", "llhttp", "ncrypto", "nghttp2",
+  "openssl", "sqlite", "undici", "v8", "zlib", "zstd",
+  "acorn", "ada", "cldr", "icu", "lief", "merve", "nbytes",
+  "nghttp3", "ngtcp2", "simdjson", "simdutf", "tz", "unicode", "uvwasi",
+]) {
+  if (omitted in process.versions || Object.hasOwn(process.versions, omitted) || process.versions[omitted] !== undefined) {
+    throw new Error(`expected ${omitted} to be omitted in minimal closure`);
+  }
+}
+const spreadKeys = Object.keys({ ...process.versions }).sort();
+if (spreadKeys.join(",") !== expected.join(",")) {
+  throw new Error(`unexpected spread keys: ${spreadKeys.join(",")}`);
+}
+"#,
+            )
+            .expect("minimal closure versions");
+    }
+
+    #[test]
+    fn linked_capabilities_expose_only_matching_process_versions() {
+        let mut runtime =
+            process_runtime(&["node:zlib", "node:http2", "node:http", "node:dns"], true);
+        runtime
+            .execute_script(
+                "<check-selective-versions>",
+                r#"
+const expected = {
+  amaro: "1.1.11",
+  ares: "1.34.9",
+  brotli: "1.2.1",
+  llhttp: "9.4.4",
+  modules: "147",
+  napi: "10",
+  nghttp2: "1.70.0",
+  node: "26.13.1",
+  thinpack: "0.8.11",
+  uv: "1.52.1",
+  zlib: "1.3.2.1-motley-456ae73",
+  zstd: "1.5.7",
+};
+const keys = Object.keys(process.versions).sort();
+const expectedKeys = Object.keys(expected).sort();
+if (keys.join(",") !== expectedKeys.join(",")) {
+  throw new Error(`key mismatch: got [${keys.join(",")}], expected [${expectedKeys.join(",")}]`);
+}
+for (const [name, value] of Object.entries(expected)) {
+  if (process.versions[name] !== value) {
+    throw new Error(`value mismatch for ${name}: ${process.versions[name]} !== ${value}`);
+  }
+}
+for (const absent of ["openssl", "ncrypto", "undici", "libffi", "sqlite", "v8", "icu", "uvwasi"]) {
+  if (absent in process.versions || process.versions[absent] !== undefined) {
+    throw new Error(`expected ${absent} to stay absent`);
+  }
+}
+"#,
+            )
+            .expect("selective linked capabilities");
+    }
+
+    #[test]
+    fn v8_crypto_fetch_ffi_and_sqlite_gates_follow_builtins() {
+        let mut runtime = process_runtime(
+            &[
+                "node:crypto",
+                "node:ffi",
+                "node:sqlite",
+                "node:thinpack/internal/undici",
+                "node:v8",
+            ],
+            false,
+        );
+        runtime
+            .execute_script(
+                "<check-remaining-gates>",
+                r#"
+const expected = {
+  libffi: "3.8.0",
+  modules: "147",
+  napi: "10",
+  ncrypto: "0.0.1",
+  node: "26.13.1",
+  openssl: "3.5.9",
+  sqlite: "3.54.1",
+  thinpack: "0.8.11",
+  undici: "8.12.4",
+  uv: "1.52.1",
+  v8: "14.6.202.34-node.40",
+};
+const keys = Object.keys(process.versions).sort();
+const expectedKeys = Object.keys(expected).sort();
+if (keys.join(",") !== expectedKeys.join(",")) {
+  throw new Error(`key mismatch: got [${keys.join(",")}], expected [${expectedKeys.join(",")}]`);
+}
+for (const [name, value] of Object.entries(expected)) {
+  if (process.versions[name] !== value) {
+    throw new Error(`value mismatch for ${name}: ${process.versions[name]} !== ${value}`);
+  }
+}
+if ("amaro" in process.versions || "zlib" in process.versions) {
+  throw new Error("unlinked ts_strip/zlib must stay absent");
+}
+"#,
+            )
+            .expect("v8/crypto/fetch/ffi/sqlite gates");
+    }
+}
