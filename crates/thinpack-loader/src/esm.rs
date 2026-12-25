@@ -709,8 +709,11 @@ pub(crate) fn resolve(
 ) -> Result<(Url, Option<(Format, PathBuf)>), JsError> {
     let parse_url =
         |url: &str| Url::parse(url).map_err(|error| JsError::generic(error.to_string()));
-    if specifier.starts_with("node:") || specifier.starts_with("file:") {
+    if specifier.starts_with("node:") {
         return parse_url(specifier).map(|url| (url, None));
+    }
+    if specifier.starts_with("file:") {
+        return parse_url(specifier).map(|url| (canonicalize_file_url(fs, url), None));
     }
     if let Some(name) = node_builtin_name(builtins, specifier) {
         return parse_url(&name).map(|url| (url, None));
@@ -763,6 +766,28 @@ pub(crate) fn resolve(
         ))
     })?;
     Ok((url, Some((resolved.format, resolved.path))))
+}
+
+/// Canonicalizes an existing `file:` URL through `fs.realpath`, matching Node's
+/// ESM resolution so `import(fileUrl)` and `require(path)` share module identity
+/// across symlinked directories (such as macOS `/var -> /private/var`) while
+/// preserving query/fragment and leaving missing URLs untouched for error reporting.
+fn canonicalize_file_url(fs: &ModuleFs, url: Url) -> Url {
+    let Some(path) = path_from_url(&url) else {
+        return url;
+    };
+    let Ok(canonical) = fs.realpath(&path) else {
+        return url;
+    };
+    if canonical == path {
+        return url;
+    }
+    let Some(mut canonical_url) = file_url(&canonical) else {
+        return url;
+    };
+    canonical_url.set_query(url.query());
+    canonical_url.set_fragment(url.fragment());
+    canonical_url
 }
 
 fn module_not_found(

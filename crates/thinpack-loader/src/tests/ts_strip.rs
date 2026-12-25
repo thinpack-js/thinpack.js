@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use thinpack_engine::Extension;
@@ -7,6 +8,7 @@ use thinpack_ops::{OpDecl, op2};
 use super::harness::{FixtureDir, eval_runtime, path_literal, run_event_loop, url_literal};
 
 static STRIP_CALLS: AtomicUsize = AtomicUsize::new(0);
+static STRIP_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 #[op2]
 #[string]
@@ -93,6 +95,9 @@ Promise.all([
 
 #[test]
 fn with_ts_strip_loads_host_ts_mts_and_cts_respecting_module_type() {
+    let _guard = STRIP_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     STRIP_CALLS.store(0, Ordering::Relaxed);
     let directory = FixtureDir::new("loader-ts-strip-present");
     let cjs_ts = directory.write(
@@ -192,4 +197,68 @@ if (result !== 'custom:true') throw new Error('unexpected custom result: ' + res
             ),
         )
         .expect("custom require.extensions['.ts'] took precedence");
+}
+
+#[cfg(unix)]
+#[test]
+fn with_ts_strip_shares_cache_through_symlinked_directory() {
+    use std::os::unix::fs::symlink;
+
+    let _guard = STRIP_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    STRIP_CALLS.store(0, Ordering::Relaxed);
+
+    let directory = FixtureDir::new("loader-ts-strip-symlink");
+    let real = directory.0.join("real");
+    let sym = directory.0.join("sym");
+    let _cts = directory.write(
+        "real/helper.cts",
+        "globalThis.__symCtsLoads = (globalThis.__symCtsLoads || 0) + 1;\n\
+         const label: string = 'cts';\n\
+         exports.label = label;\n",
+    );
+    let _mts = directory.write(
+        "real/helper.mts",
+        "globalThis.__symMtsLoads = (globalThis.__symMtsLoads || 0) + 1;\n\
+         export const label: string = 'mts';\n",
+    );
+    symlink(&real, &sym).expect("create symlinked ts root");
+
+    let cts_file = sym.join("helper.cts");
+    let esm_file = sym.join("helper.mts");
+    let mut runtime = runtime(true);
+    runtime
+        .execute_script(
+            "<symlink-ts-strip>",
+            &format!(
+                r"
+const mtsViaRequire = require({mts_path});
+globalThis.__done = false;
+Promise.all([import({cts_url}), import({mts_url})]).then(([ctsMod, mtsMod]) => {{
+  const ctsViaRequire = require({cts_path});
+  if (ctsMod.label !== 'cts' || ctsViaRequire.label !== 'cts' || globalThis.__symCtsLoads !== 1) {{
+    throw new Error('symlink cts cache mismatch: loads=' + globalThis.__symCtsLoads);
+  }}
+  if (mtsMod !== mtsViaRequire || globalThis.__symMtsLoads !== 1) {{
+    throw new Error('symlink mts cache mismatch: loads=' + globalThis.__symMtsLoads);
+  }}
+  globalThis.__done = true;
+}});
+",
+                cts_path = path_literal(&cts_file),
+                cts_url = url_literal(&cts_file),
+                mts_path = path_literal(&esm_file),
+                mts_url = url_literal(&esm_file),
+            ),
+        )
+        .expect("check symlinked ts strip caching");
+    run_event_loop(&mut runtime, "run symlink ts strip event loop");
+    runtime
+        .execute_script(
+            "<verify-symlink-ts-strip>",
+            "if (!globalThis.__done) throw new Error('symlink ts strip did not settle');",
+        )
+        .expect("symlinked ts strip shared module caches");
+    assert_eq!(STRIP_CALLS.load(Ordering::Relaxed), 2);
 }

@@ -1417,6 +1417,12 @@ fn ensure_entry_declared(
         return Ok((specifier.to_owned(), ptr));
     }
     let (canonical, source, inserted_source) = resolve_entry_source(ctx, registered, specifier)?;
+    {
+        let mut store = registered.modules.borrow_mut();
+        if store.main_module.as_deref() == Some(specifier) && canonical != specifier {
+            store.main_module = Some(canonical.clone());
+        }
+    }
     if let Some(ptr) = registered
         .modules
         .borrow()

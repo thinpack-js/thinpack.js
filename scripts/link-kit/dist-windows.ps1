@@ -6,12 +6,40 @@ if ([System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture -ne 'X64
   throw 'The Windows distribution requires a native Windows x64 build host'
 }
 
+function Invoke-DownloadWithRetry {
+  param(
+    [Parameter(Mandatory)][string]$Uri,
+    [Parameter(Mandatory)][string]$OutFile,
+    [int]$MaxAttempts = 5
+  )
+
+  for ($attempt = 1; $attempt -le $MaxAttempts; $attempt++) {
+    try {
+      Invoke-WebRequest -Uri $Uri -OutFile $OutFile
+      return
+    } catch {
+      $err = $_
+      Remove-Item -LiteralPath $OutFile -Force -ErrorAction SilentlyContinue
+      $responseProp = $err.Exception.PSObject.Properties['Response']
+      $response = if ($null -ne $responseProp) { $responseProp.Value } else { $null }
+      $status = if ($null -ne $response -and $null -ne $response.StatusCode) { [int]$response.StatusCode } else { $null }
+      $nonRetryable = $null -ne $status -and $status -ge 400 -and $status -lt 500 -and $status -notin @(408, 429)
+      if ($nonRetryable -or $attempt -eq $MaxAttempts) {
+        throw
+      }
+      $delay = [int][Math]::Pow(2, $attempt)
+      Write-Warning "Download failed ($attempt/$MaxAttempts) for ${Uri}: $($err.Exception.Message). Retrying in ${delay}s..."
+      Start-Sleep -Seconds $delay
+    }
+  }
+}
+
 $package = 'llvm-mingw-20261117-ucrt-x86_64'
 $scratch = if ($env:RUNNER_TEMP) { $env:RUNNER_TEMP } else { [IO.Path]::GetTempPath() }
 $root = (New-Item -ItemType Directory -Path (Join-Path $scratch "thinpack-gnu-pe-$PID")).FullName
 try {
   $zip = Join-Path $root "$package.zip"
-  Invoke-WebRequest -Uri "https://github.com/mstorsjo/llvm-mingw/releases/download/20261117/$package.zip" -OutFile $zip
+  Invoke-DownloadWithRetry -Uri "https://github.com/mstorsjo/llvm-mingw/releases/download/20261117/$package.zip" -OutFile $zip
   $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $zip).Hash
   if ($hash -ne '4d002e330a0f703625aa5ccbc37e96f8f824413e163bfc7336774aabd2c3a412') {
     throw "LLVM-MinGW SHA-256 mismatch ($hash)"
@@ -72,7 +100,7 @@ set(CMAKE_RC_COMPILER "$ENV{LLVM_MINGW_BIN}/x86_64-w64-mingw32-windres.exe")
 
   $env:THINPACK_UPSTREAM_NOTICES = (New-Item -ItemType Directory -Path "$root/notices").FullName
   foreach ($component in @("lld", "libcxx", "libcxxabi", "libunwind", "compiler-rt")) {
-    Invoke-WebRequest -Uri "https://raw.githubusercontent.com/llvm/llvm-project/llvmorg-23.1.6/$component/LICENSE.TXT" `
+    Invoke-DownloadWithRetry -Uri "https://raw.githubusercontent.com/llvm/llvm-project/llvmorg-23.1.6/$component/LICENSE.TXT" `
       -OutFile "$env:THINPACK_UPSTREAM_NOTICES/$component.txt"
   }
 

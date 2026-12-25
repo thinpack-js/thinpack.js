@@ -3,6 +3,7 @@ use std::fs;
 use super::harness::{FixtureDir, eval_runtime, path_literal, run_event_loop, url_literal};
 use crate::{Main, ModuleFs, esm_loader, init, run};
 use thinpack_core::{BuiltinSources, Runtime, file_url};
+use thinpack_resolve::FileSystem as _;
 
 fn runtime() -> Runtime {
     eval_runtime(Vec::new())
@@ -28,7 +29,7 @@ const first = require({path});
 const second = require({path});
 if (first.value !== 7 || first !== second) throw new Error('namespace mismatch');
 if (globalThis.__esmEvals !== 1) throw new Error('require evaluated twice');
-if (require.cache[{path}].exports !== first) throw new Error('require cache mismatch');
+if (require.cache[require.resolve({path})].exports !== first) throw new Error('require cache mismatch');
 globalThis.__requiredNamespace = first;
 Promise.resolve(import({url})).then((namespace) => {{
   globalThis.__importedNamespace = namespace;
@@ -80,7 +81,7 @@ if (typeof lib !== 'function' || lib.answer !== 42 || lib(1) !== 2) {{
   throw new Error('module.exports export was not returned directly');
 }}
 if (require({lib_path}) !== lib) throw new Error('module.exports export was not cached');
-if (require.cache[{lib_path}].exports !== lib) {{
+if (require.cache[require.resolve({lib_path})].exports !== lib) {{
   throw new Error('require.cache did not store the module.exports value');
 }}
 
@@ -88,7 +89,7 @@ const value = require({value_path});
 if (typeof value !== 'object' || value.answer !== 9) {{
   throw new Error('non-default module.exports export was not returned');
 }}
-if (require.cache[{value_path}].exports !== value) {{
+if (require.cache[require.resolve({value_path})].exports !== value) {{
   throw new Error('require.cache did not store the non-default module.exports value');
 }}
 
@@ -96,7 +97,7 @@ const plain = require({plain_path});
 if (typeof plain !== 'object' || plain.value !== 7 || plain.default !== 1) {{
   throw new Error('normal ES module did not return its namespace');
 }}
-if (require.cache[{plain_path}].exports !== plain) {{
+if (require.cache[require.resolve({plain_path})].exports !== plain) {{
   throw new Error('require.cache did not store the namespace');
 }}
 "
@@ -134,7 +135,7 @@ if (!String(tlaFailure.message).startsWith(
 )) {{
   throw new Error('unexpected TLA message: ' + tlaFailure.message);
 }}
-if (require.cache[{tla_path}] !== undefined) throw new Error('TLA failure poisoned require.cache');
+if (require.cache[require.resolve({tla_path})] !== undefined) throw new Error('TLA failure poisoned require.cache');
 
 let throwFailure;
 try {{ require({throw_path}); }} catch (error) {{ throwFailure = error; }}
@@ -142,7 +143,7 @@ if (!(throwFailure instanceof TypeError) || throwFailure.code !== 'ERR_ESM_BOOM'
     throwFailure.message !== 'esm boom') {{
   throw new Error('require did not preserve the module exception', {{ cause: throwFailure }});
 }}
-if (require.cache[{throw_path}] !== undefined) throw new Error('eval failure poisoned require.cache');
+if (require.cache[require.resolve({throw_path})] !== undefined) throw new Error('eval failure poisoned require.cache');
 let repeated;
 try {{ require({throw_path}); }} catch (error) {{ repeated = error; }}
 if (!(repeated instanceof TypeError) || repeated.code !== 'ERR_ESM_BOOM') {{
@@ -379,7 +380,8 @@ if (importedFacade.default('z') !== 'hello z' || importedFacade.named !== 'value
 fn assert_host_cjs_import(prefix: &str, overwrite: Option<&str>, expected: u32, reason: &str) {
     let directory = FixtureDir::new(prefix);
     let cjs = directory.write("dep.cjs", "#!/usr/bin/env node\nexports.answer = 42;\n");
-    let url = file_url(&cjs).expect("cjs file URL");
+    let canonical_cjs = ModuleFs::Host.realpath(&cjs).expect("canonical cjs path");
+    let url = file_url(&canonical_cjs).expect("cjs file URL");
     let url_lit = url_literal(&cjs);
 
     let module_fs = ModuleFs::Host;
@@ -450,4 +452,166 @@ fn esm_import_of_modified_host_commonjs_does_not_serve_stale_source() {
         999,
         "stale CJS source entry must have been discarded",
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinked_directory_shares_require_and_import_module_identity() {
+    use std::os::unix::fs::symlink;
+
+    let directory = FixtureDir::new("symlink-root-identity");
+    let real = directory.0.join("real");
+    let sym = directory.0.join("sym");
+    let esm_first = directory.write(
+        "real/esm-first.mjs",
+        "globalThis.__symEsmFirst = (globalThis.__symEsmFirst || 0) + 1;\n\
+         export const url = import.meta.url;\n",
+    );
+    let req_first = directory.write(
+        "real/req-first.mjs",
+        "globalThis.__symReqFirst = (globalThis.__symReqFirst || 0) + 1;\n\
+         export const url = import.meta.url;\n",
+    );
+    let helper_cjs = directory.write(
+        "real/helper.cjs",
+        "globalThis.__symCjsLoads = (globalThis.__symCjsLoads || 0) + 1;\n\
+         exports.filename = __filename;\n",
+    );
+    symlink(&real, &sym).expect("create symlinked root");
+
+    let real_esm_first = ModuleFs::Host.realpath(&esm_first).expect("real esm-first");
+    let real_req_first = ModuleFs::Host.realpath(&req_first).expect("real req-first");
+    let real_helper_cjs = ModuleFs::Host
+        .realpath(&helper_cjs)
+        .expect("real helper.cjs");
+    let sym_esm_first = sym.join("esm-first.mjs");
+    let sym_req_first = sym.join("req-first.mjs");
+    let sym_helper_cjs = sym.join("helper.cjs");
+
+    let mut runtime = runtime();
+    runtime
+        .execute_script(
+            "<symlink-identity>",
+            &format!(
+                r"
+globalThis.__done = false;
+const reqFirst = require({sym_req_first_path});
+if (require.cache[{sym_req_first_path}] !== undefined) {{
+  throw new Error('require.cache unexpectedly keyed by unresolved symlink path');
+}}
+if (require.cache[require.resolve({sym_req_first_path})].exports !== reqFirst) {{
+  throw new Error('require.cache did not store canonical realpath key');
+}}
+if (reqFirst.url !== {real_req_first_url}) {{
+  throw new Error('require(esm) import.meta.url was not canonical: ' + reqFirst.url);
+}}
+
+Promise.all([
+  import({sym_req_first_url}),
+  import({real_req_first_url}),
+  import({sym_esm_first_url}),
+  import({sym_helper_cjs_url}),
+]).then(([impReqSym, impReqReal, impEsmFirst, impCjs]) => {{
+  if (impReqSym !== reqFirst || impReqReal !== reqFirst || globalThis.__symReqFirst !== 1) {{
+    throw new Error('require-then-import did not share canonical ESM module');
+  }}
+  const reqEsmFirst = require({sym_esm_first_path});
+  if (reqEsmFirst !== impEsmFirst || globalThis.__symEsmFirst !== 1) {{
+    throw new Error('import-then-require did not share canonical ESM module');
+  }}
+  if (impEsmFirst.url !== {real_esm_first_url}) {{
+    throw new Error('import(fileUrl) import.meta.url was not canonical: ' + impEsmFirst.url);
+  }}
+  if (require.cache[require.resolve({sym_esm_first_path})].exports !== reqEsmFirst) {{
+    throw new Error('import-then-require cache key mismatch');
+  }}
+  const reqCjs = require({sym_helper_cjs_path});
+  if (globalThis.__symCjsLoads !== 1 || impCjs.default !== reqCjs) {{
+    throw new Error('import-then-require CJS loaded twice: loads=' + globalThis.__symCjsLoads);
+  }}
+  if (reqCjs.filename !== {real_helper_cjs_path}) {{
+    throw new Error('CJS __filename was not canonical: ' + reqCjs.filename);
+  }}
+  globalThis.__done = true;
+}});
+",
+                sym_req_first_path = path_literal(&sym_req_first),
+                sym_req_first_url = url_literal(&sym_req_first),
+                real_req_first_url = url_literal(&real_req_first),
+                sym_esm_first_path = path_literal(&sym_esm_first),
+                sym_esm_first_url = url_literal(&sym_esm_first),
+                real_esm_first_url = url_literal(&real_esm_first),
+                sym_helper_cjs_path = path_literal(&sym_helper_cjs),
+                sym_helper_cjs_url = url_literal(&sym_helper_cjs),
+                real_helper_cjs_path = path_literal(&real_helper_cjs),
+            ),
+        )
+        .expect("start symlink identity checks");
+    run_event_loop(&mut runtime, "run symlink identity event loop");
+    runtime
+        .execute_script(
+            "<verify-symlink-identity>",
+            "if (!globalThis.__done) throw new Error('symlink identity checks did not settle');",
+        )
+        .expect("all symlink identity checks passed");
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinked_directory_preserves_query_fragment_and_missing_url() {
+    use std::os::unix::fs::symlink;
+    use thinpack_core::js_string_literal;
+
+    let directory = FixtureDir::new("symlink-root-query");
+    let real = directory.0.join("real");
+    let sym = directory.0.join("sym");
+    let query_mod = directory.write("real/query.mjs", "export const url = import.meta.url;\n");
+    symlink(&real, &sym).expect("create symlinked root");
+
+    let real_query_mod = ModuleFs::Host.realpath(&query_mod).expect("real query.mjs");
+    let sym_query_mod = sym.join("query.mjs");
+    let sym_missing = sym.join("missing.mjs");
+    let sym_query_url = format!(
+        "{}?v=1#frag",
+        file_url(&sym_query_mod).expect("sym query url")
+    );
+    let real_query_url = format!(
+        "{}?v=1#frag",
+        file_url(&real_query_mod).expect("real query url")
+    );
+
+    let mut runtime = runtime();
+    runtime
+        .execute_script(
+            "<symlink-query-missing>",
+            &format!(
+                r"
+globalThis.__done = false;
+Promise.all([
+  import({sym_query_url}),
+  import({real_query_url}),
+  import({sym_missing_url}).then(() => null, (error) => [error.code, error.url].join('|')),
+]).then(([impQuerySym, impQueryReal, missingErr]) => {{
+  if (impQuerySym !== impQueryReal || impQuerySym.url !== {real_query_url}) {{
+    throw new Error('query/fragment file URL canonicalization mismatch: ' + impQuerySym.url);
+  }}
+  if (missingErr !== 'ERR_MODULE_NOT_FOUND|' + {sym_missing_url}) {{
+    throw new Error('unexpected missing file URL error: ' + String(missingErr));
+  }}
+  globalThis.__done = true;
+}});
+",
+                sym_query_url = js_string_literal(&sym_query_url),
+                real_query_url = js_string_literal(&real_query_url),
+                sym_missing_url = url_literal(&sym_missing),
+            ),
+        )
+        .expect("start symlink query/missing checks");
+    run_event_loop(&mut runtime, "run symlink query/missing event loop");
+    runtime
+        .execute_script(
+            "<verify-symlink-query-missing>",
+            "if (!globalThis.__done) throw new Error('symlink query/missing checks did not settle');",
+        )
+        .expect("symlink query/fragment and missing URL checks passed");
 }
