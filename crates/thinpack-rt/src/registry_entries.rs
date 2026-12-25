@@ -13,6 +13,8 @@ registrations! {
     THINPACK_LINK_MODULE_FFI: Some("ffi") => push thinpack_node_ffi,
     #[cfg(feature = "node-inspector")]
     THINPACK_LINK_MODULE_INSPECTOR: Some("inspector") => push thinpack_node_builtins::inspector,
+    #[cfg(feature = "node-intl")]
+    THINPACK_LINK_MODULE_INTL: Some("intl") => push thinpack_node_intl,
     #[cfg(feature = "node-perf-hooks")]
     THINPACK_LINK_MODULE_PERF_HOOKS: Some("perf_hooks") => push thinpack_node_perf_hooks,
     #[cfg(feature = "node-process")]
@@ -45,6 +47,8 @@ registrations! {
     THINPACK_LINK_MODULE_ASSERT: Some("assert") => push thinpack_node_builtins::assert,
     #[cfg(feature = "node-console")]
     THINPACK_LINK_MODULE_CONSOLE: Some("console") => push thinpack_node_builtins::console,
+    #[cfg(any(feature = "node-dgram", feature = "node-net"))]
+    THINPACK_LINK_LAYER_THINPACK_BLOCKLIST: None => push thinpack_blocklist,
     #[cfg(feature = "node-dgram")]
     THINPACK_LINK_MODULE_DGRAM: Some("dgram") => push thinpack_node_dgram,
     #[cfg(feature = "node-domain")]
@@ -97,4 +101,6 @@ registrations! {
     THINPACK_LINK_MODULE_HTTP2: Some("http2") => push thinpack_node_http2,
     #[cfg(feature = "node-https")]
     THINPACK_LINK_MODULE_HTTPS: Some("https") => push thinpack_node_builtins::https,
+    #[cfg(feature = "node-websocket")]
+    THINPACK_LINK_MODULE_WEBSOCKET: Some("websocket") => push thinpack_node_builtins::websocket,
 }

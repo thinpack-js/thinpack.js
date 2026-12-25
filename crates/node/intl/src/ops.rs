@@ -1,9 +1,9 @@
 //! Native time-zone data for the JavaScript `Intl.DateTimeFormat` fallback.
 //!
-//! QuickJS-NG ships without ICU. The fallback formatter in
-//! `bootstrap/intl_fallback.js` implements ECMA-402 formatting with CLDR data;
-//! these ops supply the IANA transition rules and default time-zone lookup from
-//! Jiff (which reads the host zoneinfo database and honors `TZ`).
+//! QuickJS-NG ships without ICU. The fallback formatter in `intl_fallback.js`
+//! implements ECMA-402 formatting with CLDR data; these ops supply the IANA
+//! transition rules and default time-zone lookup from Jiff (which reads the
+//! host zoneinfo database and honors `TZ`).
 
 use std::cell::RefCell;
 use std::cmp::Ordering;

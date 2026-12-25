@@ -87,7 +87,17 @@ static SOURCE_SCANNER: LazyLock<SourceScanner> = LazyLock::new(|| {
     for module in thinpack_caps::MODULES {
         register(module.globals, FLAG_CAPABILITY_GLOBAL);
     }
-    register(&["globalThis", "TextDecoder"], FLAG_CAPABILITY_GLOBAL);
+    register(
+        &[
+            "globalThis",
+            "TextDecoder",
+            "toLocaleString",
+            "toLocaleDateString",
+            "toLocaleTimeString",
+            "localeCompare",
+        ],
+        FLAG_CAPABILITY_GLOBAL,
+    );
     // BroadcastChannel, MessageChannel and MessagePort select worker_threads as globals.
     register(
         &[
@@ -536,6 +546,20 @@ fn global_name<'a>(expression: &'a Expression<'_>) -> Option<&'a str> {
     }
 }
 
+fn is_intl_locale_method(callee: &Expression<'_>) -> bool {
+    let name = match callee.without_parentheses() {
+        Expression::StaticMemberExpression(member) => Some(member.property.name.as_str()),
+        Expression::ComputedMemberExpression(member) => {
+            ast_util::literal_string(&member.expression)
+        }
+        _ => None,
+    };
+    matches!(
+        name,
+        Some("toLocaleString" | "toLocaleDateString" | "toLocaleTimeString" | "localeCompare")
+    )
+}
+
 fn text_decoder_global_name(name: &str) -> Option<&'static str> {
     match name {
         "TextDecoder" => Some("TextDecoder"),
@@ -837,6 +861,10 @@ impl<'s> SpecifierCollector<'_, 's> {
         self.global_modules.insert("encoding".to_owned());
     }
 
+    fn select_intl(&mut self) {
+        self.global_modules.insert("intl".to_owned());
+    }
+
     fn is_builtin_text_decoder_call(&self, expression: &NewExpression<'_>) -> bool {
         let Some(first) = expression.arguments.first() else {
             return true;
@@ -933,6 +961,9 @@ impl<'a> VisitJs<'a> for SpecifierCollector<'a, '_> {
     }
 
     fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
+        if !call.arguments.is_empty() && is_intl_locale_method(&call.callee) {
+            self.select_intl();
+        }
         if self.call_triggers.assets {
             self.record_mutated_fs_path(call);
             self.static_asset(call);

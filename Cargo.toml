@@ -16,6 +16,7 @@ members = [
     "crates/thinpack-cli",
     "crates/thinpack-link",
     "crates/thinpack-node-internals",
+    "crates/thinpack-blocklist",
     "crates/thinpack-child",
     "crates/thinpack-rt",
     "crates/thinpack-engine",
@@ -121,6 +122,7 @@ thinpack-cjs-lexer = { path = "crates/thinpack-cjs-lexer" }
 thinpack-glob = { path = "crates/thinpack-glob" }
 thinpack-node-builtins = { path = "crates/node/builtins", default-features = false }
 thinpack-node-internals = { path = "crates/thinpack-node-internals" }
+thinpack-blocklist = { path = "crates/thinpack-blocklist" }
 thinpack-child = { path = "crates/thinpack-child" }
 thinpack-pack = { path = "crates/thinpack-pack" }
 thinpack-secure-fs = { path = "crates/thinpack-secure-fs" }
@@ -149,6 +151,7 @@ thinpack-node-x509 = { path = "crates/node/x509" }
 thinpack-node-url = { path = "crates/node/url" }
 thinpack-node-sea = { path = "crates/node/sea" }
 thinpack-node-ffi = { path = "crates/node/ffi" }
+thinpack-node-intl = { path = "crates/node/intl" }
 thinpack-node-sqlite = { path = "crates/node/sqlite" }
 
 tokio = { version = "1.54.1", default-features = false, features = ["rt", "time"] }

@@ -6,8 +6,6 @@
     Request: () => undici().Request,
     Response: () => undici().Response,
     FormData: () => undici().FormData,
-    WebSocket: () =>
-      globalThis.__thinpack_require__("node:thinpack/internal/undici/websocket").WebSocket,
   };
 
   // Node only exposes EventSource with --experimental-eventsource (respecting

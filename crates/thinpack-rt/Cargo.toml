@@ -32,8 +32,8 @@ thinpack-resolve.workspace = true
 thinpack-pack.workspace = true
 thinpack-secure-fs.workspace = true
 thinpack-vfs.workspace = true
-jiff.workspace = true
 thinpack-node-internals.workspace = true
+thinpack-blocklist = { workspace = true, optional = true }
 thinpack-glob = { workspace = true, optional = true }
 thinpack-node-builtins = { workspace = true, default-features = false, optional = true }
 thinpack-child = { workspace = true, optional = true }
@@ -44,6 +44,7 @@ thinpack-node-dns = { workspace = true, optional = true }
 thinpack-node-dgram = { workspace = true, optional = true }
 thinpack-node-tls = { workspace = true, optional = true }
 thinpack-node-http2 = { workspace = true, optional = true }
+thinpack-node-intl = { workspace = true, optional = true }
 thinpack-node-zlib = { workspace = true, optional = true }
 thinpack-node-perf-hooks = { workspace = true, optional = true }
 thinpack-node-worker-threads = { workspace = true, optional = true }
@@ -68,7 +69,7 @@ toml = "1.2"
 [features]
 default = ["backend-quickjs", "node-all"]
 backend-quickjs = ["thinpack-core/backend-quickjs"]
-node-all = ["node-assert", "node-async-hooks", "node-buffer", "node-child-process", "node-cluster", "node-console", "node-constants", "node-crypto", "node-dgram", "node-diagnostics-channel", "node-dns", "node-domain", "node-encoding", "node-events", "node-fetch", "node-ffi", "node-fs", "node-http", "node-http2", "node-https", "node-inspector", "node-module", "node-net", "node-os", "node-path", "node-perf-hooks", "node-process", "node-punycode", "node-querystring", "node-readline", "node-repl", "node-sea", "node-sqlite", "node-stream", "node-string-decoder", "node-test", "node-timers", "node-tls", "node-ts-strip", "node-tty", "node-url", "node-util", "node-v8", "node-vm", "node-wasm", "node-worker-threads", "node-zlib"]
+node-all = ["node-assert", "node-async-hooks", "node-buffer", "node-child-process", "node-cluster", "node-console", "node-constants", "node-crypto", "node-dgram", "node-diagnostics-channel", "node-dns", "node-domain", "node-encoding", "node-events", "node-fetch", "node-ffi", "node-fs", "node-http", "node-http2", "node-https", "node-inspector", "node-intl", "node-module", "node-net", "node-os", "node-path", "node-perf-hooks", "node-process", "node-punycode", "node-querystring", "node-readline", "node-repl", "node-sea", "node-sqlite", "node-stream", "node-string-decoder", "node-test", "node-timers", "node-tls", "node-ts-strip", "node-tty", "node-url", "node-util", "node-v8", "node-vm", "node-wasm", "node-websocket", "node-worker-threads", "node-zlib"]
 node-assert = ["dep:thinpack-node-builtins", "thinpack-node-builtins/assert", "node-util"]
 node-async-hooks = ["dep:thinpack-node-builtins", "thinpack-node-builtins/async-hooks"]
 node-buffer = ["dep:thinpack-node-builtins", "thinpack-node-builtins/buffer", "node-process"]
@@ -77,21 +78,22 @@ node-cluster = ["dep:thinpack-node-cluster", "node-events", "node-net", "node-pa
 node-console = ["dep:thinpack-node-builtins", "thinpack-node-builtins/console", "node-util"]
 node-constants = ["dep:thinpack-node-builtins", "thinpack-node-builtins/constants"]
 node-crypto = ["dep:thinpack-node-crypto", "node-buffer", "node-stream"]
-node-dgram = ["dep:thinpack-node-dgram", "node-events", "node-diagnostics-channel"]
+node-dgram = ["dep:thinpack-node-dgram", "node-events", "node-diagnostics-channel", "dep:thinpack-blocklist"]
 node-diagnostics-channel = ["dep:thinpack-node-builtins", "thinpack-node-builtins/diagnostics-channel"]
 node-dns = ["dep:thinpack-node-dns"]
 node-domain = ["dep:thinpack-node-builtins", "thinpack-node-builtins/domain", "node-events"]
 node-encoding = ["dep:thinpack-node-builtins", "thinpack-node-builtins/encoding"]
 node-events = ["dep:thinpack-node-builtins", "thinpack-node-builtins/events", "node-process"]
-node-fetch = ["dep:thinpack-node-builtins", "thinpack-node-builtins/fetch", "node-assert", "node-async-hooks", "node-buffer", "node-crypto", "node-diagnostics-channel", "node-events", "node-http", "node-net", "node-perf-hooks", "node-querystring", "node-stream", "node-tls", "node-url", "node-util", "node-worker-threads", "node-zlib"]
+node-fetch = ["dep:thinpack-node-builtins", "thinpack-node-builtins/fetch", "node-async-hooks", "node-buffer", "node-diagnostics-channel", "node-events", "node-http", "node-net", "node-stream", "node-tls", "node-url", "node-util", "node-zlib"]
 node-ffi = ["dep:thinpack-node-ffi"]
 node-fs = ["dep:thinpack-node-fs", "node-buffer", "node-path", "node-events", "node-readline", "node-string-decoder", "node-stream", "node-timers", "node-util", "dep:thinpack-glob"]
 node-http = ["dep:thinpack-node-builtins", "thinpack-node-builtins/http", "node-stream", "node-net"]
 node-http2 = ["dep:thinpack-node-http2", "node-stream", "node-net", "node-tls", "node-events", "node-buffer"]
 node-https = ["dep:thinpack-node-builtins", "thinpack-node-builtins/https", "node-http", "node-tls"]
 node-inspector = ["dep:thinpack-node-builtins", "thinpack-node-builtins/inspector"]
+node-intl = ["dep:thinpack-node-intl"]
 node-module = ["dep:thinpack-node-builtins", "thinpack-node-builtins/module", "node-path"]
-node-net = ["dep:thinpack-node-net", "node-stream", "node-events"]
+node-net = ["dep:thinpack-node-net", "node-stream", "node-events", "dep:thinpack-blocklist"]
 node-os = ["dep:thinpack-node-os", "node-process"]
 node-path = ["dep:thinpack-node-builtins", "thinpack-node-builtins/path", "node-process", "dep:thinpack-glob"]
 node-perf-hooks = ["dep:thinpack-node-perf-hooks"]
@@ -114,6 +116,7 @@ node-util = ["dep:thinpack-node-builtins", "thinpack-node-builtins/util", "node-
 node-v8 = ["dep:thinpack-node-builtins", "thinpack-node-builtins/v8", "node-buffer", "node-stream"]
 node-vm = ["dep:thinpack-node-vm", "node-buffer"]
 node-wasm = ["dep:thinpack-node-builtins", "thinpack-node-builtins/wasm"]
+node-websocket = ["dep:thinpack-node-builtins", "thinpack-node-builtins/websocket", "node-fetch", "node-crypto"]
 node-worker-threads = ["dep:thinpack-node-worker-threads", "node-events", "node-path"]
 node-zlib = ["dep:thinpack-node-zlib", "node-buffer", "node-stream"]
 link-kit = ["node-all"]

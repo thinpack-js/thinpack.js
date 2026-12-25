@@ -102,6 +102,13 @@ builtins = []
 deps = []
 analyzer_selected = true
 
+# ECMA-402 Intl API backed by CLDR tables and Jiff IANA time-zone rules.
+[modules.intl]
+builtins = []
+deps = []
+globals = ["Intl"]
+analyzer_selected = true
+
 [modules.os]
 builtins = ["os"]
 deps = ["process"]
@@ -125,10 +132,12 @@ deps = ["process"]
 [modules.net]
 builtins = ["net"]
 deps = ["stream", "events"]
+layers = ["thinpack-blocklist"]
 
 [modules.dgram]
 builtins = ["dgram"]
 deps = ["events", "diagnostics_channel"]
+layers = ["thinpack-blocklist"]
 
 [modules.diagnostics_channel]
 js_only = true
@@ -188,25 +197,26 @@ optional_deps = ["https", "crypto", "buffer"]
 js_only = true
 builtins = ["thinpack/internal/undici"]
 deps = [
-    "assert",
     "async_hooks",
     "buffer",
-    "crypto",
     "diagnostics_channel",
     "events",
     "http",
     "net",
-    "perf_hooks",
-    "querystring",
     "stream",
     "tls",
     "url",
     "util",
-    "worker_threads",
     "zlib",
 ]
-globals = ["fetch", "Headers", "Request", "Response", "FormData", "WebSocket"]
-optional_deps = ["http2", "sqlite"]
+globals = ["fetch", "Headers", "Request", "Response", "FormData"]
+optional_deps = ["crypto", "http2"]
+
+[modules.websocket]
+js_only = true
+builtins = ["thinpack/internal/undici/websocket"]
+deps = ["fetch", "crypto"]
+globals = ["WebSocket"]
 
 [modules.https]
 js_only = true

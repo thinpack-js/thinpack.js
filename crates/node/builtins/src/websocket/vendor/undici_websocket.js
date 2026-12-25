@@ -9,7 +9,7 @@ var __getOwnPropNames = Object.getOwnPropertyNames;
 var __name = (target, value) => __defProp(target, "name", { value, configurable: true });
 function __assert(...args) {
   if (!args[0]) {
-    require("node:assert")(...args);
+    require("node:thinpack/internal/assert")(...args);
   }
 }
 var __commonJS = (cb, mod) => function __require() {

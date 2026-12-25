@@ -126,3 +126,5 @@ pub mod util;
 pub mod v8;
 #[cfg(feature = "wasm")]
 pub mod wasm;
+#[cfg(feature = "websocket")]
+pub mod websocket;

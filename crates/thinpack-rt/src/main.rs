@@ -23,8 +23,6 @@ mod dotenv;
 
 mod error_format;
 
-mod intl;
-
 mod navigator;
 
 mod registry;

@@ -134,7 +134,8 @@ assert.deepEqual(
   new Intl.DisplayNames(['en'], { type: 'region' }).resolvedOptions(),
   { locale: 'en', style: 'long', type: 'region', fallback: 'code' },
 );
-assert.deepEqual(Intl.DisplayNames.supportedLocalesOf(['en', 'fr', 'xx']), ['en', 'fr']);
+assert.deepEqual(Intl.DisplayNames.supportedLocalesOf(['en', 'en-US', 'fr', 'xx']), ['en', 'en-US']);
+assert.equal(new Intl.DisplayNames(['fr'], { type: 'language' }).resolvedOptions().locale, 'en-US');
 
 // #698: Intl.supportedValuesOf(key) matches Node.js v26.13.1 (ICU 78.3 / CLDR 48.0).
 {

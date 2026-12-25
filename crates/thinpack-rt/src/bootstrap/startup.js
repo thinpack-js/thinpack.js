@@ -253,8 +253,7 @@
   });
 
   // Lazy globals: Event, CustomEvent, MessageEvent, CloseEvent, ErrorEvent,
-  // EventTarget, AbortController, AbortSignal, TextEncoder, TextDecoder, and
-  // fallback Intl.
+  // EventTarget, AbortController, AbortSignal, TextEncoder, and TextDecoder.
   for (const name of [
     "Event",
     "CustomEvent",
@@ -270,8 +269,5 @@
   }
   for (const name of ["TextEncoder", "TextDecoder"]) {
     defineLazyGlobal(name, () => globalThis.__thinpack_require__("node:thinpack/internal/encoding")[name]);
-  }
-  if (typeof globalThis.Intl === "undefined") {
-    defineLazyGlobal("Intl", () => globalThis.__thinpack_require__("node:thinpack/internal/intl_fallback"));
   }
 })();

@@ -54,12 +54,103 @@
     left.every((part, i) => part.type === right[i].type && part.value === right[i].value);
   const pad2 = (value) => String(value).padStart(2, "0");
 
-  // QuickJS-NG ships without the v8x Intl stubs that Node applications rely on.
-  // Provide small, deterministic fallbacks only for constructors the engine does
-  // not provide; native implementations, when present, stay authoritative.
-  const supportedLocalesOf = (locales) =>
-    Array.isArray(locales) ? locales : (locales ? [locales] : []);
-  const install = (name, Impl, callWithoutNew = false) => {
+  // QuickJS-NG ships without ICU. Provide ECMA-402 constructors backed by our
+  // embedded CLDR tables, with honest §9.2 ResolveLocale / supportedLocalesOf
+  // filtering against each constructor's actual supported-locale set.
+  const EN_LOCALES = new Set(["en"]);
+  const parseSubtags = (parts, start) => {
+    let i = start;
+    let script;
+    let region;
+    if (i < parts.length && RE_SCRIPT.test(parts[i])) {
+      const s = parts[i++];
+      script = s[0].toUpperCase() + s.slice(1).toLowerCase();
+    }
+    if (i < parts.length && RE_REGION.test(parts[i])) region = parts[i++].toUpperCase();
+    return { script, region, next: i };
+  };
+  const parseLocaleTag = (input) => {
+    const tag = typeof input === "string" ? input : toStr(input);
+    const bad = () => { throw new RangeError(`Invalid language tag: ${tag}`); };
+    if (tag.length === 0 || !RE_TAG.test(tag)) bad();
+    const parts = tag.split("-");
+    const language = parts[0];
+    if (!RE_LANG.test(language)) bad();
+    const { script, region, next } = parseSubtags(parts, 1);
+    const base = [language.toLowerCase()];
+    if (script) base.push(script);
+    if (region) base.push(region);
+    let i = next;
+    while (i < parts.length && RE_VARIANT.test(parts[i])) base.push(parts[i++].toLowerCase());
+    const ext = [];
+    while (i < parts.length) {
+      const singleton = parts[i++];
+      if (singleton.length !== 1) bad();
+      const pattern = singleton.toLowerCase() === "x" ? /^[A-Za-z0-9]{1,8}$/ : /^[A-Za-z0-9]{2,8}$/;
+      const start = ext.length;
+      ext.push(singleton.toLowerCase());
+      while (i < parts.length && parts[i].length !== 1) {
+        const seg = parts[i++];
+        if (!pattern.test(seg)) bad();
+        ext.push(seg.toLowerCase());
+      }
+      if (ext.length === start + 1) bad();
+    }
+    const baseTag = base.join("-");
+    return { language: language.toLowerCase(), base: baseTag, full: ext.length === 0 ? baseTag : `${baseTag}-${ext.join("-")}` };
+  };
+  const canonicalizeLocaleList = (locales) => {
+    if (locales === undefined) return [];
+    const raw = [];
+    if (typeof locales === "string") {
+      raw.push(parseLocaleTag(locales));
+    } else if (locales === null) {
+      throw new TypeError("Cannot convert undefined or null to object");
+    } else if (typeof intl.Locale === "function" && locales instanceof intl.Locale) {
+      raw.push(parseLocaleTag(toStr(locales)));
+    } else {
+      const obj = Object(locales);
+      const len = Number(obj.length);
+      if (Number.isFinite(len) && len > 0) {
+        for (let i = 0; i < len; i += 1) {
+          if (!(i in obj)) continue;
+          const entry = obj[i];
+          if (typeof entry === "string") raw.push(parseLocaleTag(entry));
+          else if (entry !== null && typeof entry === "object") raw.push(parseLocaleTag(toStr(entry)));
+          else throw new TypeError("Language ID should be string or object.");
+        }
+      }
+    }
+    const seen = new Set();
+    const tags = [];
+    for (const tag of raw) {
+      if (!seen.has(tag.full)) {
+        seen.add(tag.full);
+        tags.push(tag);
+      }
+    }
+    return tags;
+  };
+  const matchLocale = (supportedLangs, locales) => {
+    for (const tag of canonicalizeLocaleList(locales)) {
+      if (supportedLangs.has(tag.language)) return tag;
+    }
+    return undefined;
+  };
+  const resolveSupportedLocale = (supportedLangs, locales) =>
+    matchLocale(supportedLangs, locales)?.base ?? "en-US";
+  const makeSupportedLocalesOf = (supportedLangs, ctorName) => {
+    function supportedLocalesOf(locales, options = undefined) {
+      if (options !== undefined) {
+        readEnum(coerceOpts(options), "localeMatcher", MATCHER, "best fit", ctorName);
+      }
+      return canonicalizeLocaleList(locales)
+        .filter(({ language }) => supportedLangs.has(language))
+        .map(({ full }) => full);
+    }
+    return supportedLocalesOf;
+  };
+  const install = (name, Impl, callWithoutNew = false, supportedLangs = null) => {
     let value = Impl;
     if (callWithoutNew) {
       function Constructor(...args) {
@@ -73,9 +164,11 @@
       value = Constructor;
     }
     Object.defineProperty(intl, name, { value, writable: true, configurable: true });
-    if (typeof value.supportedLocalesOf !== "function") {
+    if (supportedLangs !== null && typeof value.supportedLocalesOf !== "function") {
       Object.defineProperty(value, "supportedLocalesOf", {
-        value: supportedLocalesOf, writable: true, configurable: true,
+        value: makeSupportedLocalesOf(supportedLangs, `Intl.${name}`),
+        writable: true,
+        configurable: true,
       });
     }
   };
@@ -412,7 +505,7 @@
     }
 
     constructor(locales, options) {
-      this.#locale = resolveIntlLocale(locales);
+      this.#locale = resolveSupportedLocale(EN_LOCALES, locales);
       if (options !== undefined && (options === null || (typeof options !== "object" && typeof options !== "function"))) {
         throw new TypeError("Options must be an object");
       }
@@ -452,7 +545,7 @@
       return segments;
     }
   }
-  install("Segmenter", Segmenter);
+  install("Segmenter", Segmenter, false, EN_LOCALES);
 
   // DateTimeFormat configuration tables and implementation.
   const GMT_ALIASES = new Set("etc/gmt+0 etc/gmt-0 etc/gmt0 etc/greenwich greenwich".split(" "));
@@ -835,8 +928,10 @@
 
     constructor(locales, options) {
       const data = getCldr();
+      const resolvedLoc = resolveSupportedLocale(EN_LOCALES, locales);
       const source = options === undefined || options === null ? {} : Object(options);
       const dtf = "Intl.DateTimeFormat";
+      readEnum(source, "localeMatcher", MATCHER, "best fit", dtf);
       const dateStyle = readEnum(source, "dateStyle", FLMS, undefined, dtf);
       const timeStyle = readEnum(source, "timeStyle", FLMS, undefined, dtf);
       const timeZoneName = readEnum(source, "timeZoneName", DTF_ENUMS.timeZoneName, undefined, dtf);
@@ -902,15 +997,6 @@
         if (timeZoneName !== undefined) formatFields.timeZoneName = timeZoneName;
       }
 
-      const requested = Array.isArray(locales) ? locales[0] : locales;
-      let resolvedLoc = "en-US";
-      if (requested !== undefined && requested !== null) {
-        const parts = String(requested).replace(/_/g, "-").split("-").filter(Boolean);
-        if (parts.length > 0) {
-          const { script, region, next } = parseSubtags(parts, 1);
-          resolvedLoc = [parts[0].toLowerCase(), script, region, ...parts.slice(next)].filter(Boolean).join("-");
-        }
-      }
       this.#locale = resolvedLoc;
       this.#calendar = calendar;
       this.#numberingSystem = numberingSystem;
@@ -969,23 +1055,10 @@
       if (this.#formatFields.timeZoneName !== undefined) result.timeZoneName = this.#formatFields.timeZoneName;
       return result;
     }
-  }, true);
+  }, true, EN_LOCALES);
 
-  // Shared BCP-47 subtag parser, locale lookup, and numbering system resolution.
-  const parseSubtags = (parts, start) => {
-    let i = start;
-    let script;
-    let region;
-    if (i < parts.length && RE_SCRIPT.test(parts[i])) {
-      const s = parts[i++];
-      script = s[0].toUpperCase() + s.slice(1).toLowerCase();
-    }
-    if (i < parts.length && RE_REGION.test(parts[i])) region = parts[i++].toUpperCase();
-    return { script, region, next: i };
-  };
-  const resolveIntlLocale = (locales) => canonicalizeLocaleList(locales)[0]?.base ?? "en-US";
-  const resolveNu = (locales, source) => {
-    const tag = canonicalizeLocaleList(locales)[0];
+  // Shared locale lookup and numbering system resolution.
+  const resolveNu = (tag, source) => {
     let nu = "latn";
     if (tag) {
       const m = /-u-(?:[a-z0-9-]+-)?nu-([a-z0-9]{3,8})(?:-|$)/i.exec(tag.full);
@@ -1576,6 +1649,7 @@
     }),
   };
   NUMBER_LOCALES["zh-Hant"] = NUMBER_LOCALES["zh-HK"] = NUMBER_LOCALES["zh-TW"];
+  const NUMBER_SUPPORTED_LOCALES = new Set(Object.keys(NUMBER_LOCALES).map((k) => k.split("-")[0]));
 
   // Sorted ECMA-402 Table 2 sanctioned units (Object.keys(EN_UNITS) === SANCTIONED_UNITS).
   // String: short=narrow=val, long=[key, key+"s"].
@@ -1982,11 +2056,12 @@
     }
 
     constructor(locales, options) {
-      const locale = resolveIntlLocale(locales);
+      const matched = matchLocale(NUMBER_SUPPORTED_LOCALES, locales);
+      const locale = matched?.base ?? "en-US";
       const source = coerceOpts(options);
       const nf = "Intl.NumberFormat";
       readEnum(source, "localeMatcher", MATCHER, "best fit", nf);
-      const numberingSystem = resolveNu(locales, source);
+      const numberingSystem = resolveNu(matched, source);
       const style = readEnum(source, "style", "decimal percent currency unit".split(" "), "decimal", nf);
 
       let currency;
@@ -2100,7 +2175,7 @@
       result.trailingZeroDisplay = d.trailingZeroDisplay;
       return result;
     }
-  }, true);
+  }, true, NUMBER_SUPPORTED_LOCALES);
 
   const COLLATOR_COLLATIONS = new Set(["emoji", "eor"]);
   install("Collator", class Collator {
@@ -2128,8 +2203,9 @@
     }
 
     constructor(locales, options) {
+      this.#locale = resolveSupportedLocale(EN_LOCALES, locales);
       const source = coerceOpts(options);
-      this.#locale = locales;
+      readEnum(source, "localeMatcher", MATCHER, "best fit", "Intl.Collator");
       this.#options = source;
       this.#collation = readUnicodeType(source.collation, "collation", COLLATOR_COLLATIONS, "default");
     }
@@ -2144,7 +2220,7 @@
     resolvedOptions() {
       const o = this.#options;
       return {
-        locale: this.#locale || "en-US",
+        locale: this.#locale,
         usage: o.usage || "sort",
         sensitivity: o.sensitivity || "variant",
         ignorePunctuation: Boolean(o.ignorePunctuation),
@@ -2153,9 +2229,12 @@
         caseFirst: o.caseFirst || "false",
       };
     }
-  }, true);
+  }, true, EN_LOCALES);
 
   // CLDR 48.0 cardinal & ordinal plural rules covering major language families.
+  const PLURAL_SUPPORTED_LOCALES = new Set(
+    "en de nl sv nb no da es it pt fr ja zh ko vi th id ru uk pl cs sk ar he tr hi".split(" "),
+  );
   const PLURAL_CARDINAL_CATS = { ar: "zero one two few many other".split(" "), he: "one two other".split(" ") };
   for (const l of "es it pt fr".split(" ")) PLURAL_CARDINAL_CATS[l] = "one many other".split(" ");
   for (const l of "ja zh ko vi th id".split(" ")) PLURAL_CARDINAL_CATS[l] = ["other"];
@@ -2246,7 +2325,7 @@
     #digits;
 
     constructor(locales, options) {
-      this.#locale = resolveIntlLocale(locales);
+      this.#locale = resolveSupportedLocale(PLURAL_SUPPORTED_LOCALES, locales);
       this.#lang = localeParts(this.#locale).lang;
       const source = coerceOpts(options);
       const pr = "Intl.PluralRules";
@@ -2326,7 +2405,7 @@
       if (this.#notation === "compact") result.compactDisplay = this.#compactDisplay;
       return result;
     }
-  });
+  }, false, PLURAL_SUPPORTED_LOCALES);
 
   // CLDR 48.0 ListFormat patterns (string `x` -> [x, ", ", x]; 1-elem `[x]` -> [x, x, x]).
   const LIST_PATTERNS = {
@@ -2344,6 +2423,7 @@
     ru: { c: " \u0438 ", cn: [", "], d: " \u0438\u043b\u0438 ", u: [" "] },
   };
   LIST_PATTERNS["zh-Hant"] = LIST_PATTERNS["zh-HK"] = LIST_PATTERNS["zh-TW"];
+  const LIST_SUPPORTED_LOCALES = new Set(Object.keys(LIST_PATTERNS).map((k) => k.split("-")[0]));
 
   install("ListFormat", class ListFormat {
     #locale;
@@ -2352,7 +2432,7 @@
     #pattern;
 
     constructor(locales, options) {
-      this.#locale = resolveIntlLocale(locales);
+      this.#locale = resolveSupportedLocale(LIST_SUPPORTED_LOCALES, locales);
       if (options !== undefined && (options === null || (typeof options !== "object" && typeof options !== "function"))) {
         throw new TypeError("Options must be an object");
       }
@@ -2399,7 +2479,7 @@
 
     format(values) { return joinParts(this.formatToParts(values)); }
     resolvedOptions() { return { locale: this.#locale, type: this.#type, style: this.#style }; }
-  });
+  }, false, LIST_SUPPORTED_LOCALES);
 
   install("Locale", class Locale {
     constructor(tag, options) {
@@ -2425,72 +2505,12 @@
     get [Symbol.toStringTag]() { return "Intl.Locale"; }
   });
 
-  const parseLocaleTag = (input) => {
-    const tag = typeof input === "string" ? input : toStr(input);
-    const bad = () => { throw new RangeError(`Invalid language tag: ${tag}`); };
-    if (tag.length === 0 || !RE_TAG.test(tag)) bad();
-    const parts = tag.split("-");
-    const language = parts[0];
-    if (!RE_LANG.test(language)) bad();
-    const { script, region, next } = parseSubtags(parts, 1);
-    const base = [language.toLowerCase()];
-    if (script) base.push(script);
-    if (region) base.push(region);
-    let i = next;
-    while (i < parts.length && RE_VARIANT.test(parts[i])) base.push(parts[i++].toLowerCase());
-    const ext = [];
-    while (i < parts.length) {
-      const singleton = parts[i++];
-      if (singleton.length !== 1) bad();
-      const pattern = singleton.toLowerCase() === "x" ? /^[A-Za-z0-9]{1,8}$/ : /^[A-Za-z0-9]{2,8}$/;
-      const start = ext.length;
-      ext.push(singleton.toLowerCase());
-      while (i < parts.length && parts[i].length !== 1) {
-        const seg = parts[i++];
-        if (!pattern.test(seg)) bad();
-        ext.push(seg.toLowerCase());
-      }
-      if (ext.length === start + 1) bad();
-    }
-    const baseTag = base.join("-");
-    return { language: language.toLowerCase(), base: baseTag, full: ext.length === 0 ? baseTag : `${baseTag}-${ext.join("-")}` };
-  };
-
-  const canonicalizeLocaleList = (locales) => {
-    if (locales === undefined) return [];
-    if (typeof locales === "string") return [parseLocaleTag(locales)];
-    if (locales === null) throw new TypeError("Cannot convert undefined or null to object");
-    if (Array.isArray(locales)) {
-      const tags = [];
-      for (const entry of locales) {
-        if (typeof entry === "string") tags.push(parseLocaleTag(entry));
-        else if (entry !== null && typeof entry === "object") tags.push(parseLocaleTag(toStr(entry)));
-        else throw new TypeError("Language ID should be string or object.");
-      }
-      return tags;
-    }
-    const LocaleCtor = intl.Locale;
-    if (typeof LocaleCtor === "function" && locales instanceof LocaleCtor) {
-      return [parseLocaleTag(toStr(locales))];
-    }
-    return [];
-  };
-
   install("DisplayNames", class DisplayNames {
     #locale;
     #style;
     #type;
     #fallback;
     #languageDisplay;
-
-    static supportedLocalesOf(locales) {
-      const data = getDnData();
-      return canonicalizeLocaleList(locales)
-        .filter(({ language }) =>
-          language !== "und" &&
-          (data.languages[language] !== undefined || data.languageAliases[language] !== undefined))
-        .map(({ full }) => full);
-    }
 
     static #pick(full, shortMap, key, style) {
       const name = full[key];
@@ -2564,7 +2584,6 @@
       if (options === null || typeof options !== "object" || Array.isArray(options)) {
         throw new TypeError("invalid_argument");
       }
-      const data = getDnData();
       const dn = "Intl.DisplayNames";
       readEnum(options, "localeMatcher", MATCHER, "best fit", dn);
       const style = readEnum(options, "style", LSN, "long", dn);
@@ -2574,17 +2593,7 @@
       );
       const fallback = readEnum(options, "fallback", ["code", "none"], "code", dn);
       const languageDisplay = readEnum(options, "languageDisplay", ["dialect", "standard"], "dialect", dn);
-      let locale = "en-US";
-      for (const tag of canonicalizeLocaleList(locales)) {
-        const lang = tag.language;
-        if (lang === "und") continue;
-        const canonical = data.languageAliases[lang] ?? lang;
-        if (data.languages[lang] !== undefined || data.languages[canonical] !== undefined) {
-          locale = canonical === lang ? tag.base : `${canonical}${tag.base.slice(lang.length)}`;
-          break;
-        }
-      }
-      this.#locale = locale;
+      this.#locale = resolveSupportedLocale(EN_LOCALES, locales);
       this.#style = style;
       this.#type = type;
       this.#fallback = fallback;
@@ -2628,7 +2637,7 @@
         }
       }
     }
-  });
+  }, false, EN_LOCALES);
 
   // CLDR 48.0 RelativeTimeFormat data (en, zh, ja, de, fr, es, ko).
   // `auto` encodes "0|1|-1|2|-2" strings (or `[t0, t1, tm1]` template with `%` replaced by stem).
@@ -2729,6 +2738,8 @@
     },
   };
 
+  const RTF_SUPPORTED_LOCALES = new Set(Object.keys(RTF_DATA));
+
   install("RelativeTimeFormat", class RelativeTimeFormat {
     #locale;
     #style;
@@ -2738,11 +2749,12 @@
     #pr;
 
     constructor(locales, options) {
-      this.#locale = resolveIntlLocale(locales);
+      const matched = matchLocale(RTF_SUPPORTED_LOCALES, locales);
+      this.#locale = matched?.base ?? "en-US";
       const source = coerceOpts(options);
       const rtf = "Intl.RelativeTimeFormat";
       readEnum(source, "localeMatcher", MATCHER, "best fit", rtf);
-      this.#numberingSystem = resolveNu(locales, source);
+      this.#numberingSystem = resolveNu(matched, source);
       this.#style = readEnum(source, "style", LSN, "long", rtf);
       this.#numeric = readEnum(source, "numeric", ["always", "auto"], "always", rtf);
       this.#nf = new intl.NumberFormat(this.#locale, { numberingSystem: this.#numberingSystem });
@@ -2800,12 +2812,14 @@
         numeric: this.#numeric, numberingSystem: this.#numberingSystem,
       };
     }
-  });
+  }, false, RTF_SUPPORTED_LOCALES);
 
   install("DurationFormat", class DurationFormat {
     constructor(locales, options) {
-      this._locale = locales;
-      this._options = options || {};
+      this._locale = resolveSupportedLocale(EN_LOCALES, locales);
+      const source = coerceOpts(options);
+      readEnum(source, "localeMatcher", MATCHER, "best fit", "Intl.DurationFormat");
+      this._options = source;
     }
     format(duration) {
       const style = this._options.style || "short";
@@ -2820,9 +2834,9 @@
       return out.length ? out.join(", ") : "0 sec";
     }
     resolvedOptions() {
-      return { locale: this._locale || "en-US", style: this._options.style || "short" };
+      return { locale: this._locale, style: this._options.style || "short" };
     }
-  });
+  }, false, EN_LOCALES);
 
   // Exact sorted lists matching Node.js v26.13.1 (ICU 78.3 / CLDR 48.0).
   const SUPPORTED_CALENDARS =
@@ -2854,7 +2868,7 @@
   };
 
   Object.defineProperty(intl, "getCanonicalLocales", {
-    value: (locales) => Array.isArray(locales) ? locales.slice() : (locales ? [locales] : []),
+    value: (locales) => canonicalizeLocaleList(locales).map(({ full }) => full),
     writable: true, configurable: true,
   });
   Object.defineProperty(intl, "supportedValuesOf", {

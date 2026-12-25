@@ -43,6 +43,7 @@ all = [
     "util",
     "v8",
     "wasm",
+    "websocket",
 ]
 assert = []
 async-hooks = []
@@ -72,6 +73,7 @@ tty = []
 util = []
 v8 = []
 wasm = ["thinpack-engine/wasm"]
+websocket = []
 
 [lints]
 workspace = true

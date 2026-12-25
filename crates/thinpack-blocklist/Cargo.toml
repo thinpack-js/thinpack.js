@@ -1,0 +1,15 @@
+[package]
+name = "thinpack-blocklist"
+description = "Shared SocketAddress and BlockList layer for node:net and node:dgram"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ipnet.workspace = true
+thinpack-engine.workspace = true
+thinpack-js.workspace = true
+thinpack-ops.workspace = true
+
+[lints]
+workspace = true

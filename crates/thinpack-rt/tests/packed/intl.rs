@@ -361,8 +361,13 @@ fn build(directory: &str, source: &str) -> Result<(TempDir, std::path::PathBuf),
     let temp = TempDir::new(directory)
         .map_err(|error| format!("cannot create test directory: {error}"))?;
     let files = [("/__thinpack__/main.js", source)];
-    let binary = build_packed_payload("/__thinpack__/main.js", &files, &["assert"], temp.path())
-        .map_err(|error| format!("cannot build packed test executable: {error}"))?;
+    let binary = build_packed_payload(
+        "/__thinpack__/main.js",
+        &files,
+        &["assert", "intl"],
+        temp.path(),
+    )
+    .map_err(|error| format!("cannot build packed test executable: {error}"))?;
     Ok((temp, binary))
 }
 

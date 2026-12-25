@@ -3232,6 +3232,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "thinpack-blocklist"
+version = "0.8.12"
+dependencies = [
+ "ipnet",
+ "thinpack-engine",
+ "thinpack-js",
+ "thinpack-ops",
+]
+
+[[package]]
 name = "thinpack-caps"
 version = "0.8.12"
 
@@ -3542,13 +3552,22 @@ dependencies = [
 name = "thinpack-node-internals"
 version = "0.8.12"
 dependencies = [
- "ipnet",
  "libc",
  "memchr",
  "thinpack-engine",
  "thinpack-js",
  "thinpack-ops",
  "thinpack-resolve",
+]
+
+[[package]]
+name = "thinpack-node-intl"
+version = "0.8.12"
+dependencies = [
+ "jiff",
+ "thinpack-engine",
+ "thinpack-js",
+ "thinpack-ops",
 ]
 
 [[package]]
@@ -3739,9 +3758,9 @@ dependencies = [
 name = "thinpack-rt"
 version = "0.8.12"
 dependencies = [
- "jiff",
  "libc",
  "serde",
+ "thinpack-blocklist",
  "thinpack-caps",
  "thinpack-child",
  "thinpack-core",
@@ -3759,6 +3778,7 @@ dependencies = [
  "thinpack-node-fs",
  "thinpack-node-http2",
  "thinpack-node-internals",
+ "thinpack-node-intl",
  "thinpack-node-net",
  "thinpack-node-os",
  "thinpack-node-perf-hooks",

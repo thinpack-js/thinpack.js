@@ -701,7 +701,100 @@ fn segmenter_grapheme_word_sentence_and_containing() {
     run_js(SEGMENTER_SCRIPT);
 }
 
+const HONEST_LOCALE_RESOLUTION_SCRIPT: &str = r"
+'use strict';
+const assert = require('node:assert/strict');
+
+// English-only constructors must filter supportedLocalesOf honestly and report
+// 'en-US' (not the unsupported requested tag) when falling back to English data.
+for (const [name, make] of [
+  ['DateTimeFormat', (loc) => new Intl.DateTimeFormat(loc, { timeZone: 'UTC' })],
+  ['DisplayNames', (loc) => new Intl.DisplayNames(loc, { type: 'language' })],
+  ['DurationFormat', (loc) => new Intl.DurationFormat(loc)],
+  ['Collator', (loc) => new Intl.Collator(loc)],
+  ['Segmenter', (loc) => new Intl.Segmenter(loc)],
+]) {
+  const Ctor = Intl[name];
+  assert.deepEqual(
+    Ctor.supportedLocalesOf(['en', 'en-US', 'en-GB', 'zh-CN', 'de-DE', 'fr-FR', 'xx']),
+    ['en', 'en-US', 'en-GB'],
+    `${name}.supportedLocalesOf mixed`,
+  );
+  assert.deepEqual(Ctor.supportedLocalesOf(['zh-CN', 'ja-JP', 'de-DE']), [], `${name} unsupported`);
+  assert.deepEqual(Ctor.supportedLocalesOf(['en-US', 'en-us']), ['en-US'], `${name} dedup`);
+  assert.equal(make('zh-CN').resolvedOptions().locale, 'en-US', `${name} fallback locale`);
+  assert.equal(make(['zh-CN', 'en-GB']).resolvedOptions().locale, 'en-GB', `${name} second match`);
+  assert.equal(make('en').resolvedOptions().locale, 'en', `${name} en`);
+  assert.equal(make(undefined).resolvedOptions().locale, 'en-US', `${name} default`);
+}
+
+// Multi-locale constructors must report their actual CLDR-supported sets and
+// fall back cleanly across preference lists.
+assert.deepEqual(
+  Intl.NumberFormat.supportedLocalesOf(['en-US', 'de-DE', 'zh-CN', 'ja-JP', 'fi-FI', 'xx']),
+  ['en-US', 'de-DE', 'zh-CN', 'ja-JP'],
+);
+assert.equal(new Intl.NumberFormat('fi-FI').resolvedOptions().locale, 'en-US');
+{
+  const nf = new Intl.NumberFormat(['fi-FI', 'de-DE']);
+  assert.equal(nf.resolvedOptions().locale, 'de-DE');
+  assert.equal(nf.format(1234.5), '1.234,5');
+}
+
+assert.deepEqual(
+  Intl.PluralRules.supportedLocalesOf(['en-US', 'ar-EG', 'pl-PL', 'cy-GB', 'xx']),
+  ['en-US', 'ar-EG', 'pl-PL'],
+);
+assert.equal(new Intl.PluralRules('cy-GB').resolvedOptions().locale, 'en-US');
+{
+  const pr = new Intl.PluralRules(['cy-GB', 'ru-RU']);
+  assert.equal(pr.resolvedOptions().locale, 'ru-RU');
+  assert.equal(pr.select(2), 'few');
+}
+
+assert.deepEqual(
+  Intl.RelativeTimeFormat.supportedLocalesOf(['en-US', 'zh-CN', 'ja-JP', 'ru-RU', 'fi-FI']),
+  ['en-US', 'zh-CN', 'ja-JP'],
+);
+assert.equal(new Intl.RelativeTimeFormat('ru-RU').resolvedOptions().locale, 'en-US');
+{
+  const rtf = new Intl.RelativeTimeFormat(['ru-RU', 'de-DE'], { numeric: 'auto' });
+  assert.equal(rtf.resolvedOptions().locale, 'de-DE');
+  assert.equal(rtf.format(-1, 'day'), 'gestern');
+}
+
+assert.deepEqual(
+  Intl.ListFormat.supportedLocalesOf(['en-US', 'zh-CN', 'ru-RU', 'nl-NL', 'ar-EG']),
+  ['en-US', 'zh-CN', 'ru-RU'],
+);
+assert.equal(new Intl.ListFormat('nl-NL').resolvedOptions().locale, 'en-US');
+{
+  const lf = new Intl.ListFormat(['nl-NL', 'fr-FR']);
+  assert.equal(lf.resolvedOptions().locale, 'fr-FR');
+  assert.equal(lf.format(['A', 'B']), 'A et B');
+}
+
+// supportedLocalesOf option & tag validation + getCanonicalLocales.
+assert.deepEqual(
+  Intl.DateTimeFormat.supportedLocalesOf(['en-US'], { localeMatcher: 'lookup' }),
+  ['en-US'],
+);
+assert.equal(Intl.DateTimeFormat.supportedLocalesOf.length, 1);
+assert.throws(
+  () => Intl.DateTimeFormat.supportedLocalesOf(['en-US'], { localeMatcher: 'bogus' }),
+  RangeError,
+);
+assert.throws(() => Intl.DateTimeFormat.supportedLocalesOf(['en_US']), RangeError);
+assert.throws(() => Intl.DateTimeFormat.supportedLocalesOf(null), TypeError);
+assert.deepEqual(Intl.getCanonicalLocales(['en-us', 'DE-de', 'en-US']), ['en-US', 'de-DE']);
+";
+
 #[test]
 fn list_format_locales_types_styles_and_parts() {
     run_js(LIST_FORMAT_SCRIPT);
+}
+
+#[test]
+fn honest_supported_locales_and_resolved_options() {
+    run_js(HONEST_LOCALE_RESOLUTION_SCRIPT);
 }

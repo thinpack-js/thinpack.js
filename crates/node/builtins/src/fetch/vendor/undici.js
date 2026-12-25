@@ -27,7 +27,7 @@ var __getOwnPropNames = Object.getOwnPropertyNames;
 var __name = (target, value) => __defProp(target, "name", { value, configurable: true });
 function __assert(...args) {
   if (!args[0]) {
-    require("node:assert")(...args);
+    require("node:thinpack/internal/assert")(...args);
   }
 }
 var __inspectImpl;
@@ -1573,11 +1573,34 @@ var require_util = __commonJS({
       return url.includes("?") || url.includes("#");
     }
     __name(pathHasQueryOrFragment, "pathHasQueryOrFragment");
+    function stringifyQuery(obj) {
+      if (obj === null || typeof obj !== "object") {
+        return "";
+      }
+      const keys = Object.keys(obj);
+      const parts = [];
+      for (let i = 0; i < keys.length; i += 1) {
+        const key = keys[i];
+        const value = obj[key];
+        const encodedKey = encodeURIComponent(key) + "=";
+        if (Array.isArray(value)) {
+          for (let j = 0; j < value.length; j += 1) {
+            const v = value[j];
+            const s = typeof v === "string" || typeof v === "boolean" || typeof v === "bigint" || typeof v === "number" && Number.isFinite(v) ? String(v) : "";
+            parts.push(encodedKey + encodeURIComponent(s));
+          }
+        } else {
+          const s = typeof value === "string" || typeof value === "boolean" || typeof value === "bigint" || typeof value === "number" && Number.isFinite(value) ? String(value) : "";
+          parts.push(encodedKey + encodeURIComponent(s));
+        }
+      }
+      return parts.join("&");
+    }
     function serializePathWithQuery(url, queryParams) {
       if (pathHasQueryOrFragment(url)) {
         throw new Error('Query params cannot be passed when url already contains "?" or "#".');
       }
-      const stringified = require("node:querystring").stringify(queryParams);
+      const stringified = stringifyQuery(queryParams);
       if (stringified) {
         url += "?" + stringified;
       }
@@ -3253,10 +3276,10 @@ var require_util2 = __commonJS({
     "use strict";
     var { redirectStatusSet, referrerPolicyTokens, badPortsSet } = require_constants2();
     var { collectAnHTTPQuotedString, parseMIMEType } = require_data_url();
-    var performance2;
+    var fallbackTimeOrigin = Date.now();
+    var fallbackPerformance = { now: () => Date.now() - fallbackTimeOrigin };
     function lazyPerformance() {
-      performance2 ??= require("node:perf_hooks").performance;
-      return performance2;
+      return typeof globalThis.performance?.now === "function" ? globalThis.performance : fallbackPerformance;
     }
     var { isValidHTTPToken } = require_util();
     var assert = __assert;
@@ -4122,8 +4145,11 @@ var require_formdata = __commonJS({
           formData.#state = newState;
         }, "setFormDataState");
         getFormDataBoundary = /* @__PURE__ */ __name((formData) => {
-          const randomInt = require("node:crypto").randomInt;
-          return formData.#boundary ??= `----formdata-undici-0${`${randomInt(1e11)}`.padStart(11, "0")}`;
+          return formData.#boundary ??= `----formdata-undici-0${`${
+            (globalThis.__thinpack_builtin_modules ?? []).includes("node:crypto")
+              ? require("node:crypto").randomInt(1e11)
+              : Math.floor(Math.random() * 1e11)
+          }`.padStart(11, "0")}`;
         }, "getFormDataBoundary");
         webidl.is.FormData = (arg) => {
           return arg != null && typeof arg === "object" && #state in arg;
@@ -8090,27 +8116,30 @@ var require_subresource_integrity = __commonJS({
     "use strict";
     var assert = __assert;
     var { asciiLowercase } = require_infra();
-    var crypto = require("node:crypto");
-    var validSRIHashAlgorithmTokenSet = /* @__PURE__ */ new Map([["sha256", 0], ["sha384", 1], ["sha512", 2]]);
-    {
-      const cryptoHashes = crypto.getHashes();
-      if (cryptoHashes.length === 0) {
-        validSRIHashAlgorithmTokenSet.clear();
-      }
-      for (const algorithm of validSRIHashAlgorithmTokenSet.keys()) {
-        if (cryptoHashes.includes(algorithm) === false) {
-          validSRIHashAlgorithmTokenSet.delete(algorithm);
+    var crypto;
+    var validSRIHashAlgorithmTokenSet;
+    function ensureCrypto() {
+      if (crypto === void 0) {
+        crypto = require("node:crypto");
+        validSRIHashAlgorithmTokenSet = new Map([["sha256", 0], ["sha384", 1], ["sha512", 2]]);
+        const cryptoHashes = crypto.getHashes();
+        if (cryptoHashes.length === 0) {
+          validSRIHashAlgorithmTokenSet.clear();
+        }
+        for (const algorithm of validSRIHashAlgorithmTokenSet.keys()) {
+          if (cryptoHashes.includes(algorithm) === false) {
+            validSRIHashAlgorithmTokenSet.delete(algorithm);
+          }
         }
       }
     }
-    var getSRIHashAlgorithmIndex = (
-      /** @type {GetSRIHashAlgorithmIndex} */
-      Map.prototype.get.bind(
-        validSRIHashAlgorithmTokenSet
-      )
-    );
+    var getSRIHashAlgorithmIndex = /* @__PURE__ */ __name((algorithm) => validSRIHashAlgorithmTokenSet.get(algorithm), "getSRIHashAlgorithmIndex");
     var isValidSRIHashAlgorithm = /* @__PURE__ */ __name((algorithm) => validSRIHashAlgorithmTokenSet.has(asciiLowercase(algorithm)), "isValidSRIHashAlgorithm");
-    var bytesMatch = validSRIHashAlgorithmTokenSet.size === 0 ? () => true : (bytes, metadataList) => {
+    var bytesMatch = (bytes, metadataList) => {
+      ensureCrypto();
+      if (validSRIHashAlgorithmTokenSet.size === 0) {
+        return true;
+      }
       const parsedMetadata = parseMetadata(metadataList);
       if (parsedMetadata.length === 0) {
         return true;
@@ -8425,19 +8454,21 @@ var require_fetch = __commonJS({
       }
       timingInfo.endTime = coarsenedSharedCurrentTime();
       response.timingInfo = timingInfo;
-      markResourceTiming(
-        timingInfo,
-        originalURL.href,
-        initiatorType,
-        globalThis,
-        cacheState,
-        "",
-        // bodyType
-        response.status
-      );
+      if (typeof markResourceTiming === "function") {
+        markResourceTiming(
+          timingInfo,
+          originalURL.href,
+          initiatorType,
+          globalThis,
+          cacheState,
+          "",
+          // bodyType
+          response.status
+        );
+      }
     }
     __name(finalizeAndReportTiming, "finalizeAndReportTiming");
-    var markResourceTiming = performance.markResourceTiming;
+    var markResourceTiming = globalThis.performance?.markResourceTiming;
     function abortFetch(p, request, responseObject, error, controller) {
       if (p) {
         p.reject(error);
