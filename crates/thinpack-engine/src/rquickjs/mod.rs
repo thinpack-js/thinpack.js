@@ -122,8 +122,10 @@
 //! - `setUnhandledPromiseRejectionHandler`/`setHandledPromiseRejectionHandler` are invoked
 //!   from the host rejection tracker; returning `true` from the unhandled handler marks the
 //!   rejection handled and removes it from [`crate::RuntimeCore::unhandled_rejections`].
-//!   `setReportExceptionCallback` receives callback exceptions from timers, immediates and
-//!   `queueMicrotask` (when unset, those exceptions propagate to the host as before).
+//!   `setReportExceptionCallback` receives callback exceptions from timers, immediates,
+//!   `queueMicrotask` and `nextTick` (when unset, those exceptions propagate to the host as
+//!   before). `setNextTickCallback`/`scheduleNextTick` register and arm a dedicated
+//!   `process.nextTick` drain callback that runs to completion before each pending JS job.
 //!   `reportUnhandledException` throws its argument into the engine exception path.
 //! - `serialize(value, options)` and `deserialize(bytes, options)` implement structured
 //!   clone with a leading `TPSC` magic/version/length header around the `QuickJS` object
@@ -518,6 +520,86 @@ fn notify_handled_rejection<'js>(
     }
 }
 
+/// Dedicated `process.nextTick` scheduling state.
+///
+/// Checking `pending` is a single `Cell<bool>` read on the hot path so microtask
+/// draining pays zero extra JS calls when no `nextTick` callbacks are queued.
+#[derive(Default)]
+struct NextTickState {
+    pending: Cell<bool>,
+    rt: Cell<Option<*mut qjs::JSRuntime>>,
+    drain_fn: Cell<Option<qjs::JSValue>>,
+}
+
+impl Drop for NextTickState {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
+
+impl NextTickState {
+    fn set_callback(&self, ctx: &Ctx<'_>, func: Option<Function<'_>>) {
+        let ctx_ptr = ctx.as_raw().as_ptr();
+        // SAFETY: `ctx_ptr` is live and belongs to a single `JSRuntime`.
+        let rt = unsafe { qjs::JS_GetRuntime(ctx_ptr) };
+        self.rt.set(Some(rt));
+        if let Some(prev) = self.drain_fn.take() {
+            // SAFETY: `ctx_ptr` is live and `prev` is uniquely owned by `self`.
+            unsafe { qjs::JS_FreeValue(ctx_ptr, prev) };
+        }
+        if let Some(func) = func {
+            self.drain_fn
+                .set(Some(value_into_raw(ctx, func.into_value())));
+        }
+    }
+
+    fn clear(&self) {
+        self.pending.set(false);
+        if let Some(rt) = self.rt.take()
+            && let Some(func) = self.drain_fn.take()
+        {
+            // SAFETY: `rt` is still live when `NextTickState::clear` runs
+            // (called from `RQuickJsRuntime::drop` before `JS_FreeRuntime`).
+            unsafe { qjs::JS_FreeValueRT(rt, func) };
+        } else {
+            self.drain_fn.set(None);
+        }
+    }
+}
+
+fn install_next_tick_bridge<'js>(
+    ctx: &Ctx<'js>,
+    helpers: &Object<'js>,
+    next_tick: &Rc<NextTickState>,
+) -> rquickjs::Result<()> {
+    let callback_state = Rc::clone(next_tick);
+    let set_callback = Function::new(
+        ctx.clone(),
+        move |call_ctx: Ctx<'js>, callback: Value<'js>| -> rquickjs::Result<()> {
+            if callback.is_null() || callback.is_undefined() {
+                callback_state.set_callback(&call_ctx, None);
+                return Ok(());
+            }
+            let Some(func) = callback.into_function() else {
+                return Err(rquickjs::Exception::throw_type(
+                    &call_ctx,
+                    "expected a function",
+                ));
+            };
+            callback_state.set_callback(&call_ctx, Some(func));
+            Ok(())
+        },
+    )?;
+
+    let pending_state = Rc::clone(next_tick);
+    let schedule = Function::new(ctx.clone(), move || {
+        pending_state.pending.set(true);
+    })?;
+
+    helpers.set("setNextTickCallback", set_callback)?;
+    helpers.set("scheduleNextTick", schedule)
+}
+
 /// Engine state owned by [`crate::RuntimeCore`].
 pub(crate) struct RQuickJsRuntime {
     pub(crate) context: rquickjs::Context,
@@ -536,6 +618,7 @@ pub(crate) struct RQuickJsRuntime {
     realm_hooks: Rc<RefCell<core::RealmHooks>>,
     napi: Rc<RefCell<thinpack_napi::NativeAddonState>>,
     pub(crate) bridge: Rc<RefCell<BridgeHelpers>>,
+    next_tick: Rc<NextTickState>,
     pub(crate) last_formatted_exception: RefCell<Option<String>>,
     /// Owns the `RegisteredModules` value pointed to by the runtime's dynamic
     /// import hook opaque pointer; declared after `context`/`runtime` so it
@@ -561,6 +644,7 @@ impl Drop for RQuickJsRuntime {
             core::remove_realm_hook_registrar(&ctx);
         });
         self.bridge.borrow_mut().clear();
+        self.next_tick.clear();
         self.regexp_legacy.clear();
         self.ab_tracker.clear_values();
         self.pending_rejections.borrow_mut().clear();
@@ -659,6 +743,7 @@ impl RQuickJsRuntime {
             realm_hooks,
             napi: napi_state,
             bridge,
+            next_tick: Rc::new(NextTickState::default()),
             last_formatted_exception: RefCell::new(None),
             dynamic_import_state,
             regexp_legacy,
@@ -699,6 +784,7 @@ impl RQuickJsRuntime {
                 install_promise_bridge(&ctx, &self.dispatcher)?;
                 install_module_hooks(&ctx, &self.registered.modules)?;
                 install_timer_bridge(&ctx, &self.timers)?;
+                install_next_tick_bridge(&ctx, &helpers, &self.next_tick)?;
                 #[cfg(feature = "wasm")]
                 core::install_realm_hook_registrar(&ctx, Rc::clone(&self.realm_hooks));
                 core::install_core_facade(
@@ -776,7 +862,9 @@ impl RQuickJsRuntime {
             })?;
             js_value_to_op_value_raw(value).map_err(|error| map_conversion_error(&ctx, error))
         })?;
-        flush_pending_rejections_when_idle(self)?;
+        if !self.next_tick.pending.get() {
+            flush_pending_rejections_when_idle(self)?;
+        }
         Ok(value)
     }
 
@@ -792,7 +880,9 @@ impl RQuickJsRuntime {
             })?;
             js_value_to_op_value_raw(value).map_err(|error| map_conversion_error(&ctx, error))
         })?;
-        flush_pending_rejections_when_idle(self)?;
+        if !self.next_tick.pending.get() {
+            flush_pending_rejections_when_idle(self)?;
+        }
         Ok(value)
     }
 
@@ -809,7 +899,10 @@ impl RQuickJsRuntime {
                     map_engine_error_recording(&ctx, error, &self.last_formatted_exception)
                 })
         })?;
-        flush_pending_rejections_when_idle(self)
+        if !self.next_tick.pending.get() {
+            flush_pending_rejections_when_idle(self)?;
+        }
+        Ok(())
     }
 
     pub(crate) fn precompile_module(&self, specifier: &str) -> Result<(), RQuickJsError> {
@@ -879,24 +972,100 @@ impl RQuickJsRuntime {
 
     pub(crate) fn drain_jobs(&self) -> Result<usize, RQuickJsError> {
         *self.last_formatted_exception.borrow_mut() = None;
-        let had_jobs = self.runtime.is_job_pending();
-        if had_jobs {
-            self.context.with(|ctx| match ctx.drain_jobs() {
-                Ok(()) => Ok(()),
-                Err(job_error) => {
-                    let value = job_error.into_value(&ctx).map_err(|error| {
-                        map_engine_error_recording(&ctx, error, &self.last_formatted_exception)
-                    })?;
+        let mut had_work = false;
+        loop {
+            if self.next_tick.pending.get() || self.runtime.is_job_pending() {
+                let ran = self.context.with(|ctx| self.drain_jobs_in_ctx(&ctx))?;
+                had_work |= ran;
+            }
+            if !self.pending_rejections.borrow().is_empty() {
+                flush_pending_rejections(self)?;
+                if self.next_tick.pending.get() || self.runtime.is_job_pending() {
+                    continue;
+                }
+            }
+            break;
+        }
+        Ok(usize::from(had_work))
+    }
+
+    fn drain_jobs_in_ctx(&self, ctx: &Ctx<'_>) -> Result<bool, RQuickJsError> {
+        let mut ran = false;
+        // SAFETY: `ctx` is live and belongs to a single `JSRuntime`.
+        let rt_ptr = unsafe { qjs::JS_GetRuntime(ctx.as_raw().as_ptr()) };
+        loop {
+            if self.next_tick.pending.get() {
+                ran |= self.drain_next_ticks(ctx)?;
+            }
+            let mut job_ctx: *mut qjs::JSContext = std::ptr::null_mut();
+            // SAFETY: `rt_ptr` is the live runtime whose lock is held by `ctx`.
+            let status = unsafe { qjs::JS_ExecutePendingJob(rt_ptr, &raw mut job_ctx) };
+            match status.cmp(&0) {
+                std::cmp::Ordering::Equal => {
+                    if !self.next_tick.pending.get() {
+                        return Ok(ran);
+                    }
+                }
+                std::cmp::Ordering::Greater => {
+                    ran = true;
+                }
+                std::cmp::Ordering::Less => {
+                    if job_ctx.is_null() {
+                        ran = true;
+                        continue;
+                    }
+                    // SAFETY: `JS_ExecutePendingJob` returned `< 0` and reported the live
+                    // context `job_ctx` in `rt_ptr` holding the pending exception;
+                    // `JS_GetException` takes ownership of the thrown value and clears it.
+                    let raw_exception = unsafe { qjs::JS_GetException(job_ctx) };
+                    // SAFETY: `JS_VALUE_GET_NORM_TAG` only reads the value tag.
+                    if unsafe { qjs::JS_VALUE_GET_NORM_TAG(raw_exception) } == qjs::JS_TAG_EXCEPTION
+                    {
+                        return Err(RQuickJsError::Engine(rquickjs::Error::Unknown));
+                    }
+                    // SAFETY: `raw_exception` is an owned non-exception `JSValue` in the
+                    // same `JSRuntime` as `ctx`; binding it to `ctx` lets `formatThrown`
+                    // resolve `__engineCore` even when the job threw inside a `vm` realm.
+                    let value = unsafe { Value::from_raw(ctx.clone(), raw_exception) };
                     let (exception, formatted) = exception_details_with_formatted(&value);
                     *self.last_formatted_exception.borrow_mut() = formatted;
-                    Err(RQuickJsError::JsException(exception))
+                    return Err(RQuickJsError::JsException(exception));
                 }
-            })?;
+            }
         }
-        if !self.pending_rejections.borrow().is_empty() {
-            flush_pending_rejections(self)?;
+    }
+
+    fn drain_next_ticks(&self, ctx: &Ctx<'_>) -> Result<bool, RQuickJsError> {
+        let mut drained = false;
+        let ctx_ptr = ctx.as_raw().as_ptr();
+        while self.next_tick.pending.get() {
+            self.next_tick.pending.set(false);
+            let Some(func) = self.next_tick.drain_fn.get() else {
+                break;
+            };
+            drained = true;
+            // Hold an independent ref across the call in case JS replaces or clears
+            // the drain callback while running.
+            // SAFETY: `ctx_ptr` is live and `func` is a live JS function owned by `self.next_tick`.
+            let callee = unsafe { qjs::JS_DupValue(ctx_ptr, func) };
+            // SAFETY: `ctx_ptr` is live and `callee` is an owned JS function value.
+            let res = unsafe {
+                qjs::JS_Call(ctx_ptr, callee, qjs::JS_UNDEFINED, 0, std::ptr::null_mut())
+            };
+            // SAFETY: `callee` was duplicated above and is released once here.
+            unsafe { qjs::JS_FreeValue(ctx_ptr, callee) };
+            // SAFETY: `JS_IsException` only inspects the value tag.
+            if unsafe { qjs::JS_IsException(res) } {
+                return Err(map_engine_error_recording(
+                    ctx,
+                    rquickjs::Error::Exception,
+                    &self.last_formatted_exception,
+                ));
+            }
+            // SAFETY: `res` is an owned non-exception `JSValue` returned by `JS_Call`.
+            unsafe { qjs::JS_FreeValue(ctx_ptr, res) };
         }
-        Ok(usize::from(had_jobs))
+        Ok(drained)
     }
 
     pub(crate) fn next_timer_deadline(&self) -> Option<Instant> {
@@ -975,4 +1144,297 @@ fn install_rejection_tracker(
             }
         },
     )));
+}
+
+#[cfg(test)]
+mod next_tick_tests {
+    use std::time::Duration;
+
+    use crate::{CoreError, LoopExit, OpValue, RuntimeCore, Turn};
+
+    use super::RQuickJsError;
+
+    fn eval_text(core: &mut RuntimeCore, source: &str) -> String {
+        match core.evaluate(source).expect("eval string") {
+            OpValue::Text(text) => text,
+            other => panic!("expected text, got {other:?}"),
+        }
+    }
+
+    async fn run_idle(core: &mut RuntimeCore) -> LoopExit {
+        tokio::time::timeout(Duration::from_secs(5), core.run_until_idle())
+            .await
+            .expect("event loop timed out")
+            .expect("event loop failed")
+    }
+
+    #[tokio::test]
+    async fn next_tick_interleaves_before_every_microtask_and_timer_callback() {
+        let mut core = RuntimeCore::new().expect("start runtime");
+        core.evaluate(
+            r#"
+            (() => {
+              const core = __thinpack.core;
+              const queue = [];
+              let scheduled = false;
+              const drain = () => {
+                try {
+                  while (queue.length > 0) {
+                    const fn = queue.shift();
+                    fn();
+                  }
+                } finally {
+                  if (queue.length > 0) core.scheduleNextTick();
+                  else scheduled = false;
+                }
+              };
+              core.setNextTickCallback(drain);
+              globalThis.tick = (fn) => {
+                queue.push(fn);
+                if (!scheduled) {
+                  scheduled = true;
+                  core.scheduleNextTick();
+                }
+              };
+
+              globalThis.order = [];
+              Promise.resolve().then(() => {
+                order.push("p1");
+                tick(() => {
+                  order.push("nt-from-p1");
+                  tick(() => order.push("nt-from-p1-nested"));
+                });
+                Promise.resolve().then(() => order.push("p1-chained"));
+              });
+              queueMicrotask(() => order.push("qm1"));
+              tick(() => {
+                order.push("nt0");
+                tick(() => order.push("nt0-nested"));
+              });
+
+              setTimeout(() => {
+                Promise.resolve().then(() => order.push("timer-p"));
+                queueMicrotask(() => order.push("timer-qm"));
+                tick(() => order.push("timer-nt"));
+              }, 1);
+
+              setImmediate(() => {
+                Promise.resolve().then(() => order.push("imm-p"));
+                queueMicrotask(() => order.push("imm-qm"));
+                tick(() => order.push("imm-nt"));
+              });
+            })();
+            0;
+            "#,
+        )
+        .expect("setup ordering");
+
+        assert_eq!(run_idle(&mut core).await, LoopExit::Idle);
+        assert_eq!(
+            eval_text(&mut core, "order.join(',')"),
+            "nt0,nt0-nested,p1,nt-from-p1,nt-from-p1-nested,qm1,p1-chained,imm-nt,imm-p,imm-qm,timer-nt,timer-p,timer-qm"
+        );
+    }
+
+    #[tokio::test]
+    async fn next_tick_alone_drives_turn_and_defers_pending_rejections() {
+        let mut core = RuntimeCore::new().expect("start runtime");
+        core.evaluate(
+            r#"
+            (() => {
+              const core = __thinpack.core;
+              const queue = [];
+              core.setNextTickCallback(() => {
+                while (queue.length > 0) queue.shift()();
+              });
+              globalThis.ran = false;
+              const rejected = Promise.reject(new Error("handled-in-tick"));
+              queue.push(() => {
+                globalThis.ran = true;
+                rejected.catch(() => {});
+              });
+              core.scheduleNextTick();
+            })();
+            0;
+            "#,
+        )
+        .expect("setup deferred rejection");
+
+        let turn = tokio::time::timeout(Duration::from_secs(5), core.turn())
+            .await
+            .expect("turn timed out")
+            .expect("turn failed");
+        assert_eq!(turn, Turn::Work);
+        assert_eq!(
+            core.evaluate("globalThis.ran").expect("check ran"),
+            OpValue::Bool(true)
+        );
+        assert_eq!(
+            core.unhandled_rejections().expect("rejections snapshot"),
+            Vec::new()
+        );
+    }
+
+    #[tokio::test]
+    async fn next_tick_exception_drains_remaining_ticks_before_microtasks() {
+        let mut core = RuntimeCore::new().expect("start runtime");
+        core.evaluate(
+            r#"
+            (() => {
+              const core = __thinpack.core;
+              const queue = [];
+              let scheduled = false;
+              globalThis.seen = [];
+              core.setReportExceptionCallback((error) => {
+                seen.push(`reported:${error.message}`);
+              });
+              core.setNextTickCallback(() => {
+                try {
+                  while (queue.length > 0) queue.shift()();
+                } finally {
+                  if (queue.length > 0) core.scheduleNextTick();
+                  else scheduled = false;
+                }
+              });
+              const tick = (fn) => {
+                queue.push(fn);
+                if (!scheduled) {
+                  scheduled = true;
+                  core.scheduleNextTick();
+                }
+              };
+              Promise.resolve().then(() => seen.push("promise"));
+              tick(() => {
+                seen.push("t1");
+                throw new Error("boom");
+              });
+              tick(() => seen.push("t2"));
+            })();
+            0;
+            "#,
+        )
+        .expect("setup throwing tick");
+
+        assert_eq!(run_idle(&mut core).await, LoopExit::Idle);
+        assert_eq!(
+            eval_text(&mut core, "seen.join(',')"),
+            "t1,reported:boom,t2,promise"
+        );
+    }
+
+    #[tokio::test]
+    async fn next_tick_unreported_exception_propagates_and_clears_gracefully() {
+        let mut core = RuntimeCore::new().expect("start runtime");
+        core.evaluate(
+            r#"
+            (() => {
+              const core = __thinpack.core;
+              const queue = [];
+              globalThis.afterThrow = false;
+              core.setNextTickCallback(() => {
+                try {
+                  while (queue.length > 0) queue.shift()();
+                } finally {
+                  if (queue.length > 0) core.scheduleNextTick();
+                }
+              });
+              queue.push(() => { throw new RangeError("tick fatal"); });
+              queue.push(() => { globalThis.afterThrow = true; });
+              core.scheduleNextTick();
+            })();
+            0;
+            "#,
+        )
+        .expect("setup fatal tick");
+
+        match core.run_until_idle().await.unwrap_err() {
+            CoreError::Backend(RQuickJsError::JsException(exception)) => {
+                assert_eq!(exception.name, "RangeError");
+                assert_eq!(exception.message, "tick fatal");
+            }
+            other => panic!("expected JsException, got {other:?}"),
+        }
+        assert_eq!(
+            core.evaluate("globalThis.afterThrow").expect("check flag"),
+            OpValue::Bool(false)
+        );
+        // Continuing to drain executes the remaining queued tick.
+        assert_eq!(run_idle(&mut core).await, LoopExit::Idle);
+        assert_eq!(
+            core.evaluate("globalThis.afterThrow").expect("check flag"),
+            OpValue::Bool(true)
+        );
+
+        // Clearing callback and validating non-function rejection.
+        core.evaluate(
+            r#"
+            (() => {
+              const core = __thinpack.core;
+              let threw = false;
+              try { core.setNextTickCallback("bad"); } catch (e) { threw = e instanceof TypeError; }
+              if (!threw) throw new Error("expected TypeError");
+              core.setNextTickCallback(null);
+              core.scheduleNextTick();
+            })();
+            0;
+            "#,
+        )
+        .expect("clear and validate");
+        assert_eq!(run_idle(&mut core).await, LoopExit::Idle);
+    }
+
+    #[tokio::test]
+    async fn next_tick_interleaves_with_vm_realm_microtasks() {
+        let mut core = RuntimeCore::new().expect("start runtime");
+        core.evaluate(
+            r#"
+            (() => {
+              const core = __thinpack.core;
+              const queue = [];
+              let scheduled = false;
+              core.setNextTickCallback(() => {
+                try {
+                  while (queue.length > 0) queue.shift()();
+                } finally {
+                  if (queue.length > 0) core.scheduleNextTick();
+                  else scheduled = false;
+                }
+              });
+              globalThis.events = [];
+              const [realmId, realmGlobal] = core.realmCreate(true);
+              realmGlobal.pushEvent = (label) => globalThis.events.push(label);
+              realmGlobal.scheduleTick = (label) => {
+                queue.push(() => globalThis.events.push(label));
+                if (!scheduled) {
+                  scheduled = true;
+                  core.scheduleNextTick();
+                }
+              };
+              const [threw] = core.realmRun(
+                realmId,
+                `
+                  Promise.resolve().then(() => {
+                    pushEvent("realm-p1");
+                    scheduleTick("realm-nt");
+                  });
+                  Promise.resolve().then(() => pushEvent("realm-p2"));
+                `,
+                "realm-test.js",
+                0,
+                0,
+                0,
+              );
+              if (threw) throw new Error("realm eval threw");
+            })();
+            0;
+            "#,
+        )
+        .expect("setup realm microtasks");
+
+        assert_eq!(run_idle(&mut core).await, LoopExit::Idle);
+        assert_eq!(
+            eval_text(&mut core, "events.join(',')"),
+            "realm-p1,realm-nt,realm-p2"
+        );
+    }
 }

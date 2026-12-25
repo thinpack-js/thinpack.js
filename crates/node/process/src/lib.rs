@@ -364,4 +364,44 @@ if (process.argv0 !== "custom-argv0-override") {{
             )
             .expect("argv0 override");
     }
+
+    #[test]
+    fn next_tick_validates_callback_and_bypasses_queue_microtask() {
+        let mut runtime = process_runtime(&[], false);
+        runtime
+            .execute_script(
+                "<check-next-tick-queue>",
+                r#"
+let threwCode = null;
+try {
+  process.nextTick("not-a-function");
+} catch (error) {
+  if (!(error instanceof TypeError)) {
+    throw new Error(`expected TypeError, got ${error}`);
+  }
+  threwCode = error.code;
+}
+if (threwCode !== "ERR_INVALID_ARG_TYPE") {
+  throw new Error(`unexpected error code: ${threwCode}`);
+}
+
+let microtaskCalled = 0;
+const originalQueueMicrotask = globalThis.queueMicrotask;
+globalThis.queueMicrotask = (...args) => {
+  microtaskCalled += 1;
+  return originalQueueMicrotask(...args);
+};
+try {
+  process.nextTick(() => {});
+  process.nextTick(() => {});
+} finally {
+  globalThis.queueMicrotask = originalQueueMicrotask;
+}
+if (microtaskCalled !== 0) {
+  throw new Error(`process.nextTick must not delegate to queueMicrotask (called ${microtaskCalled} times)`);
+}
+"#,
+            )
+            .expect("nextTick validation and dedicated queue");
+    }
 }

@@ -924,6 +924,32 @@
     }
     engineCore.reportExceptionCallback = callback;
   });
+  let nextTickDrainCallback = null;
+  const runNextTickDrain = () => {
+    try {
+      nextTickDrainCallback();
+    } catch (error) {
+      const reporter = engineCore.reportExceptionCallback;
+      if (typeof reporter === "function") {
+        reporter(error);
+        return;
+      }
+      throw error;
+    }
+  };
+  hidden(core, "setNextTickCallback", (callback) => {
+    if (callback === null || callback === undefined) {
+      nextTickDrainCallback = null;
+      engineCore.setNextTickCallback(null);
+      return;
+    }
+    if (typeof callback !== "function") {
+      throw new TypeErrorCtor("expected a function");
+    }
+    nextTickDrainCallback = callback;
+    engineCore.setNextTickCallback(runNextTickDrain);
+  });
+  hidden(core, "scheduleNextTick", engineCore.scheduleNextTick);
   hidden(core, "createTimer", createTimer);
   hidden(core, "cancelTimer", cancelTimer);
   hidden(core, "refreshTimer", refreshTimer);

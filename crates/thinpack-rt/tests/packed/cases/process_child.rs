@@ -2417,4 +2417,257 @@ const {
         capabilities: &["assert", "worker_threads"],
         error: None,
     },
+    PackedTest {
+        name: "packed::process-next-tick-ordering",
+        directory: "process-next-tick-ordering",
+        entry: "/__thinpack__/main.cjs",
+        files: &[(
+            "/__thinpack__/main.cjs",
+            r"
+const assert = require('node:assert/strict');
+const { AsyncLocalStorage, createHook } = require('node:async_hooks');
+
+// 1. CJS top-level ordering: nextTick before Promise.then and queueMicrotask,
+//    plus nested nextTick FIFO and extra arguments.
+const topOrder = [];
+Promise.resolve().then(() => topOrder.push('promise'));
+queueMicrotask(() => topOrder.push('microtask'));
+process.nextTick((a, b) => {
+  topOrder.push(`nextTick:${a}:${b}`);
+  process.nextTick(() => topOrder.push('nextTick-nested'));
+}, 'x', 42);
+
+// 2. Rejected promise handled inside process.nextTick must NOT emit unhandledRejection.
+let unexpectedUnhandled = false;
+process.on('unhandledRejection', () => {
+  unexpectedUnhandled = true;
+});
+const deferredHandled = Promise.reject(new Error('handled-in-tick'));
+process.nextTick(() => {
+  deferredHandled.catch(() => {});
+});
+
+// 3. Inside Promise.then and queueMicrotask: scheduled nextTick drains BEFORE
+//    subsequent Promise.then and queueMicrotask jobs.
+const promiseOrder = [];
+Promise.resolve().then(() => {
+  promiseOrder.push('p1');
+  Promise.resolve().then(() => promiseOrder.push('p1-then'));
+  queueMicrotask(() => promiseOrder.push('p1-qm'));
+  process.nextTick(() => {
+    promiseOrder.push('p1-nt');
+    process.nextTick(() => promiseOrder.push('p1-nt-nested'));
+  });
+});
+Promise.resolve().then(() => promiseOrder.push('p2'));
+queueMicrotask(() => {
+  promiseOrder.push('qm1');
+  process.nextTick(() => promiseOrder.push('qm1-nt'));
+});
+queueMicrotask(() => promiseOrder.push('qm2'));
+
+// 4. Inside setTimeout and setImmediate.
+const timeoutOrder = [];
+setTimeout(() => {
+  Promise.resolve().then(() => timeoutOrder.push('promise'));
+  queueMicrotask(() => timeoutOrder.push('microtask'));
+  process.nextTick(() => timeoutOrder.push('nextTick'));
+}, 1);
+
+const immediateOrder = [];
+setImmediate(() => {
+  Promise.resolve().then(() => immediateOrder.push('promise'));
+  queueMicrotask(() => immediateOrder.push('microtask'));
+  process.nextTick(() => immediateOrder.push('nextTick'));
+});
+
+// 5. AsyncLocalStorage propagation across nextTick, nested nextTick,
+//    Promise.then -> nextTick, enterWith isolation, and async_hooks TickObject lifecycle.
+const als = new AsyncLocalStorage();
+const alsResults = [];
+const hookEvents = [];
+const hook = createHook({
+  init(asyncId, type) {
+    if (type === 'TickObject') hookEvents.push(`init:${asyncId}`);
+  },
+  before(asyncId) {
+    if (hookEvents.includes(`init:${asyncId}`)) hookEvents.push(`before:${asyncId}`);
+  },
+  after(asyncId) {
+    if (hookEvents.includes(`init:${asyncId}`)) hookEvents.push(`after:${asyncId}`);
+  },
+});
+hook.enable();
+
+als.run('outer-store', () => {
+  process.nextTick(() => {
+    alsResults.push(`tick:${als.getStore()}`);
+    process.nextTick(() => {
+      alsResults.push(`nested:${als.getStore()}`);
+    });
+  });
+  Promise.resolve().then(() => {
+    alsResults.push(`promise:${als.getStore()}`);
+    process.nextTick(() => {
+      alsResults.push(`promise-tick:${als.getStore()}`);
+    });
+  });
+});
+process.nextTick(() => {
+  alsResults.push(`outside:${als.getStore()}`);
+});
+
+// 6. Throwing in nextTick still drains remaining queued ticks BEFORE promises
+//    when uncaughtException handles the error.
+const throwOrder = [];
+setTimeout(() => {
+  const onUncaught = (error) => {
+    throwOrder.push(`uncaught:${error.message}`);
+    process.nextTick(() => throwOrder.push('tick-from-uncaught'));
+  };
+  process.once('uncaughtException', onUncaught);
+  Promise.resolve().then(() => throwOrder.push('promise-after-throw'));
+  queueMicrotask(() => throwOrder.push('microtask-after-throw'));
+  process.nextTick(() => {
+    throwOrder.push('tick-1');
+    throw new Error('tick-boom');
+  });
+  process.nextTick(() => throwOrder.push('tick-2'));
+}, 20);
+
+// 7. enterWith inside a tick does not leak into sibling ticks,
+//    and long nextTick chains compact cleanly.
+const enterWithOrder = [];
+let chainCount = 0;
+setTimeout(() => {
+  hook.disable();
+  const isolatedAls = new AsyncLocalStorage();
+  process.nextTick(() => {
+    isolatedAls.enterWith('leaked');
+    enterWithOrder.push(`first:${isolatedAls.getStore()}`);
+    process.nextTick(() => {
+      enterWithOrder.push(`child:${isolatedAls.getStore()}`);
+    });
+  });
+  process.nextTick(() => {
+    enterWithOrder.push(`sibling:${isolatedAls.getStore()}`);
+  });
+
+  const step = () => {
+    chainCount += 1;
+    if (chainCount < 5000) process.nextTick(step);
+  };
+  process.nextTick(step);
+}, 40);
+
+setTimeout(() => {
+  assert.equal(unexpectedUnhandled, false);
+  assert.deepEqual(topOrder, ['nextTick:x:42', 'nextTick-nested', 'promise', 'microtask']);
+  assert.deepEqual(promiseOrder, [
+    'p1', 'p1-nt', 'p1-nt-nested', 'p2', 'qm1', 'qm1-nt', 'qm2', 'p1-then', 'p1-qm',
+  ]);
+  assert.deepEqual(timeoutOrder, ['nextTick', 'promise', 'microtask']);
+  assert.deepEqual(immediateOrder, ['nextTick', 'promise', 'microtask']);
+  assert.deepEqual(alsResults, [
+    'tick:outer-store',
+    'outside:undefined',
+    'nested:outer-store',
+    'promise:outer-store',
+    'promise-tick:outer-store',
+  ]);
+  assert.ok(hookEvents.some((e) => e.startsWith('init:')));
+  assert.ok(hookEvents.some((e) => e.startsWith('before:')));
+  assert.ok(hookEvents.some((e) => e.startsWith('after:')));
+  assert.deepEqual(throwOrder, [
+    'tick-1',
+    'uncaught:tick-boom',
+    'tick-2',
+    'tick-from-uncaught',
+    'promise-after-throw',
+    'microtask-after-throw',
+  ]);
+  assert.deepEqual(enterWithOrder, ['first:leaked', 'sibling:undefined', 'child:leaked']);
+  assert.equal(chainCount, 5000);
+  console.log('process nextTick ordering ok');
+}, 80);
+",
+        )],
+        capabilities: &["assert", "async_hooks", "timers"],
+        error: None,
+    },
+    PackedTest {
+        name: "packed::process-next-tick-esm",
+        directory: "process-next-tick-esm",
+        entry: "/__thinpack__/main.mjs",
+        files: &[(
+            "/__thinpack__/main.mjs",
+            r"
+import assert from 'node:assert/strict';
+import { AsyncLocalStorage } from 'node:async_hooks';
+
+// 1. ESM top-level ordering before top-level await.
+const topOrder = [];
+Promise.resolve().then(() => {
+  topOrder.push('promise');
+  process.nextTick(() => topOrder.push('nextTick-from-promise'));
+});
+queueMicrotask(() => topOrder.push('microtask'));
+process.nextTick(() => topOrder.push('nextTick'));
+
+// 2. AsyncLocalStorage across nextTick in ESM.
+const als = new AsyncLocalStorage();
+let alsSeen;
+als.run('esm-ctx', () => {
+  process.nextTick(() => {
+    alsSeen = als.getStore();
+  });
+});
+
+// 3. Ordering after top-level await.
+await Promise.resolve();
+const afterAwaitOrder = [];
+Promise.resolve().then(() => afterAwaitOrder.push('promise'));
+queueMicrotask(() => afterAwaitOrder.push('microtask'));
+process.nextTick(() => afterAwaitOrder.push('nextTick'));
+
+// 4. Ordering inside setTimeout in ESM.
+const timerOrder = [];
+setTimeout(() => {
+  Promise.resolve().then(() => timerOrder.push('promise'));
+  queueMicrotask(() => timerOrder.push('microtask'));
+  process.nextTick(() => timerOrder.push('nextTick'));
+}, 1);
+
+setTimeout(() => {
+  assert.deepEqual(topOrder, ['nextTick', 'promise', 'nextTick-from-promise', 'microtask']);
+  assert.equal(alsSeen, 'esm-ctx');
+  assert.deepEqual(afterAwaitOrder, ['nextTick', 'promise', 'microtask']);
+  assert.deepEqual(timerOrder, ['nextTick', 'promise', 'microtask']);
+  console.log('process nextTick esm ok');
+}, 30);
+",
+        )],
+        capabilities: &["assert", "async_hooks", "timers"],
+        error: None,
+    },
+    PackedTest {
+        name: "packed::process-next-tick-uncaught-fatal",
+        directory: "process-next-tick-uncaught-fatal",
+        entry: "/__thinpack__/main.cjs",
+        files: &[(
+            "/__thinpack__/main.cjs",
+            r"
+process.nextTick(() => {
+  throw new Error('fatal-tick-boom');
+});
+process.nextTick(() => {
+  // Must never run after an unhandled fatal tick exception; exiting 0 here
+  // makes the test fail if the second tick executes.
+  process.exit(0);
+});
+",
+        )],
+        capabilities: &[],
+        error: Some(&["fatal-tick-boom"]),
+    },
 ];

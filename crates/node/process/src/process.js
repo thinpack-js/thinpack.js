@@ -85,6 +85,7 @@
       "node:thinpack/internal/async_hooks",
     );
 
+  const scheduleNextTick = core.scheduleNextTick;
   const nextTickQueue = [];
   let nextTickHead = 0;
   let nextTickScheduled = false;
@@ -98,9 +99,23 @@
         nextTickQueue[nextTickHead + 1] = undefined;
         nextTickQueue[nextTickHead + 2] = undefined;
         nextTickHead += 3;
+        if (nextTickHead === nextTickQueue.length) {
+          nextTickQueue.length = 0;
+          nextTickHead = 0;
+        } else if (nextTickHead >= 3072 && nextTickHead * 2 >= nextTickQueue.length) {
+          nextTickQueue.splice(0, nextTickHead);
+          nextTickHead = 0;
+        }
         if (scope === undefined) {
-          if (args === undefined) callback();
-          else Reflect.apply(callback, undefined, args);
+          const previousContext = core.getAsyncContext();
+          try {
+            if (args === undefined) callback();
+            else Reflect.apply(callback, undefined, args);
+          } finally {
+            if (core.getAsyncContext() !== previousContext) {
+              core.setAsyncContext(previousContext);
+            }
+          }
         } else {
           const hooks = internalAsyncHooks();
           try {
@@ -111,10 +126,10 @@
         }
       }
     } finally {
-      // A callback that throws stops this drain. Keep the rest of the queue
-      // draining instead of dropping those callbacks.
+      // A callback that throws stops this drain. Re-arm the dedicated nextTick
+      // drain so remaining ticks run before any microtask instead of dropping them.
       if (nextTickHead < nextTickQueue.length) {
-        queueMicrotask(drainNextTick);
+        scheduleNextTick();
       } else {
         nextTickQueue.length = 0;
         nextTickHead = 0;
@@ -122,6 +137,7 @@
       }
     }
   };
+  core.setNextTickCallback(drainNextTick);
   function nextTick(callback) {
     if (typeof callback !== "function") {
       throw invalidArgument("callback", "function");
@@ -143,7 +159,7 @@
     nextTickQueue.push(callback, args, scope);
     if (!nextTickScheduled) {
       nextTickScheduled = true;
-      queueMicrotask(drainNextTick);
+      scheduleNextTick();
     }
   }
 
