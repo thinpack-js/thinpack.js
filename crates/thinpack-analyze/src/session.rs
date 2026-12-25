@@ -594,14 +594,12 @@ impl<'a> AnalysisSession<'a> {
                     continue;
                 }
                 Err(error) => {
-                    handle_resolve_error(
+                    self.handle_resolve_error(
                         error,
                         specifier,
+                        *is_import,
                         usage.with_optional(optional_edge),
                         path,
-                        &self.resolver,
-                        self.allow_missing,
-                        &mut self.output.warnings,
                     )?;
                     continue;
                 }
@@ -1002,6 +1000,122 @@ impl<'a> AnalysisSession<'a> {
         }
         Ok(())
     }
+
+    /// Handles one failed dependency resolution. Returning `Ok(())` means an
+    /// optional, `allow_missing`, or resolve-only target is absent: each warns
+    /// because the app owns the failure. A resolve-only reference locates a path
+    /// without loading it, so a missing target needs no bytes and fails at run
+    /// time exactly as it does under Node. Any other resolution error fails the
+    /// pack.
+    fn handle_resolve_error(
+        &mut self,
+        error: thinpack_resolve::Error,
+        specifier: &str,
+        is_import: bool,
+        usage: Usage,
+        from: &Path,
+    ) -> Result<(), Error> {
+        match error {
+            error if usage.optional => {
+                let status = if matches!(error, thinpack_resolve::Error::NotFound) {
+                    "is missing"
+                } else {
+                    "could not be resolved"
+                };
+                self.output.warnings.push(Warning::new(
+                    format!(
+                        "{}: optional dependency `{specifier}` {status} ({error}). The app must handle the error",
+                        from.display()
+                    ),
+                    false,
+                ));
+                Ok(())
+            }
+            error if usage.conditional => {
+                let status = if matches!(error, thinpack_resolve::Error::NotFound) {
+                    "is missing"
+                } else {
+                    "could not be resolved"
+                };
+                self.output.warnings.push(Warning::new(
+                    format!(
+                        "{}: conditional dependency `{specifier}` {status} ({error}). The app must handle the error if this branch runs",
+                        from.display()
+                    ),
+                    false,
+                ));
+                Ok(())
+            }
+            error
+                if self
+                    .allow_missing
+                    .contains(thinpack_resolve::package_name(specifier)) =>
+            {
+                self.output.warnings.push(Warning::with_hint(
+                    format!(
+                        "{}: dependency `{specifier}` is allowed to be missing ({error})",
+                        from.display()
+                    ),
+                    false,
+                    WarningHint::ExcludedMissing,
+                ));
+                Ok(())
+            }
+            error
+                if matches!(error, thinpack_resolve::Error::NotFound)
+                    && usage.deferred
+                    && is_undeclared_dependency(specifier, from, &self.resolver) =>
+            {
+                self.output.warnings.push(Warning::new(
+                    format!(
+                        "{}: undeclared dependency `{specifier}` is missing ({error}); the package manifest does not declare it and the app must handle the error if that path runs",
+                        from.display()
+                    ),
+                    false,
+                ));
+                Ok(())
+            }
+            error if usage.resolve_only && matches!(error, thinpack_resolve::Error::NotFound) => {
+                self.output.warnings.push(Warning::new(
+                    format!(
+                        "{}: resolve-only target `{specifier}` is missing ({error}); the reference is kept and fails at run time if reached",
+                        from.display()
+                    ),
+                    false,
+                ));
+                Ok(())
+            }
+            error if matches!(error, thinpack_resolve::Error::NotFound) && usage.deferred => {
+                self.output.warnings.push(Warning::new(
+                    format!(
+                        "{}: deferred dependency `{specifier}` is missing ({error}); it is only resolved if that code path runs",
+                        from.display()
+                    ),
+                    false,
+                ));
+                Ok(())
+            }
+            error => {
+                let mut message = error.to_string();
+                if matches!(error, thinpack_resolve::Error::NotFound)
+                    && let Some(hint) = crate::typescript::relative_import_hint(
+                        specifier,
+                        from,
+                        is_import,
+                        &self.resolver,
+                    )
+                {
+                    message.push_str(". ");
+                    message.push_str(&hint);
+                }
+                Err(Error::Resolve {
+                    specifier: specifier.to_owned(),
+                    from: from.to_path_buf(),
+                    message,
+                })
+            }
+        }
+    }
 }
 
 /// A dependency's `package.json` is metadata a program may probe: version
@@ -1020,104 +1134,6 @@ fn is_undeclared_dependency(specifier: &str, from: &Path, resolver: &Resolver<'_
     pkg_util::is_package_specifier(specifier)
         && thinpack_resolve::is_under_node_modules(from)
         && resolver.declared_dependency(from, specifier) == Some(false)
-}
-
-/// Handles one failed dependency resolution. Returning `Ok(())` means an
-/// optional, `allow_missing`, or resolve-only target is absent: each warns
-/// because the app owns the failure. A resolve-only reference locates a path
-/// without loading it, so a missing target needs no bytes and fails at run time
-/// exactly as it does under Node. Any other resolution error fails the pack.
-fn handle_resolve_error(
-    error: thinpack_resolve::Error,
-    specifier: &str,
-    usage: Usage,
-    from: &Path,
-    resolver: &Resolver<'_>,
-    allow_missing: &BTreeSet<String>,
-    warnings: &mut Vec<Warning>,
-) -> Result<(), Error> {
-    match error {
-        error if usage.optional => {
-            let status = if matches!(error, thinpack_resolve::Error::NotFound) {
-                "is missing"
-            } else {
-                "could not be resolved"
-            };
-            warnings.push(Warning::new(
-                format!(
-                    "{}: optional dependency `{specifier}` {status} ({error}). The app must handle the error",
-                    from.display()
-                ),
-                false,
-            ));
-            Ok(())
-        }
-        error if usage.conditional => {
-            let status = if matches!(error, thinpack_resolve::Error::NotFound) {
-                "is missing"
-            } else {
-                "could not be resolved"
-            };
-            warnings.push(Warning::new(
-                format!(
-                    "{}: conditional dependency `{specifier}` {status} ({error}). The app must handle the error if this branch runs",
-                    from.display()
-                ),
-                false,
-            ));
-            Ok(())
-        }
-        error if allow_missing.contains(thinpack_resolve::package_name(specifier)) => {
-            warnings.push(Warning::with_hint(
-                format!(
-                    "{}: dependency `{specifier}` is allowed to be missing ({error})",
-                    from.display()
-                ),
-                false,
-                WarningHint::ExcludedMissing,
-            ));
-            Ok(())
-        }
-        error
-            if matches!(error, thinpack_resolve::Error::NotFound)
-                && usage.deferred
-                && is_undeclared_dependency(specifier, from, resolver) =>
-        {
-            warnings.push(Warning::new(
-                format!(
-                    "{}: undeclared dependency `{specifier}` is missing ({error}); the package manifest does not declare it and the app must handle the error if that path runs",
-                    from.display()
-                ),
-                false,
-            ));
-            Ok(())
-        }
-        error if usage.resolve_only && matches!(error, thinpack_resolve::Error::NotFound) => {
-            warnings.push(Warning::new(
-                format!(
-                    "{}: resolve-only target `{specifier}` is missing ({error}); the reference is kept and fails at run time if reached",
-                    from.display()
-                ),
-                false,
-            ));
-            Ok(())
-        }
-        error if matches!(error, thinpack_resolve::Error::NotFound) && usage.deferred => {
-            warnings.push(Warning::new(
-                format!(
-                    "{}: deferred dependency `{specifier}` is missing ({error}); it is only resolved if that code path runs",
-                    from.display()
-                ),
-                false,
-            ));
-            Ok(())
-        }
-        error => Err(Error::Resolve {
-            specifier: specifier.to_owned(),
-            from: from.to_path_buf(),
-            message: error.to_string(),
-        }),
-    }
 }
 
 /// Records `specifier` when it names a builtin and reports whether it did. A
