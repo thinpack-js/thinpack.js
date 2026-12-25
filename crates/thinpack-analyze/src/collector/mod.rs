@@ -262,9 +262,14 @@ pub(crate) fn collect_specifiers_isolated(
         constants: None,
         constant_dependencies: None,
         path_properties,
+        mutated_paths: FxHashSet::default(),
+        mutated_symbols: FxHashSet::default(),
+        pending_missing_assets: Vec::new(),
+        pending_unrooted_assets: Vec::new(),
         modules,
         scratch,
         warnings: &mut output.warnings,
+        missing_assets: &mut output.missing_assets,
         data_files: &mut output.data_files,
         global_modules: &mut output.global_modules,
         static_dirs: BTreeMap::new(),
@@ -276,6 +281,7 @@ pub(crate) fn collect_specifiers_isolated(
         target,
     };
     collector.visit_program(&program);
+    collector.finalize_asset_warnings();
     if full_nodes {
         collector.record_worker_modules(escaped);
     }
@@ -603,9 +609,16 @@ struct SpecifierCollector<'a, 's> {
     /// Rooted paths assigned to static member properties such as
     /// `this.path_app = path.join(__dirname, '..')`.
     path_properties: FxHashMap<String, Vec<PathBuf>>,
+    /// Paths written, created, or deleted by `fs` calls in this module.
+    mutated_paths: FxHashSet<assets::MutatedPath>,
+    /// Stable local bindings passed to mutating `fs` calls in this module.
+    mutated_symbols: FxHashSet<SymbolId>,
+    pending_missing_assets: Vec<assets::MissingAsset>,
+    pending_unrooted_assets: Vec<assets::UnrootedAsset>,
     modules: &'s ModuleCache,
     scratch: &'s ScratchAllocator,
     warnings: &'s mut Vec<Warning>,
+    missing_assets: &'s mut Vec<(PathBuf, PathBuf)>,
     data_files: &'s mut BTreeSet<PathBuf>,
     global_modules: &'s mut BTreeSet<String>,
     static_dirs: BTreeMap<PathBuf, StaticDir>,
@@ -854,6 +867,7 @@ impl<'a> VisitJs<'a> for SpecifierCollector<'a, '_> {
 
     fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
         if self.call_triggers.assets {
+            self.record_mutated_fs_path(call);
             self.static_asset(call);
             self.static_directory(call);
         }

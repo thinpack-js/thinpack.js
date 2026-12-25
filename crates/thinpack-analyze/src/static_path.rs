@@ -47,7 +47,8 @@ pub(crate) enum PathEvaluation {
     /// A path rooted away from the process working directory.
     Rooted(PathBuf),
     /// A statically known path that Node resolves against `process.cwd()`.
-    Unrooted,
+    /// Carries the normalized relative path when available.
+    Unrooted(Option<PathBuf>),
     /// The expression is not statically known.
     Unknown,
 }
@@ -65,7 +66,7 @@ impl PathEvaluation {
     pub(crate) fn rooted(self) -> Option<PathBuf> {
         match self {
             Self::Rooted(path) => Some(path),
-            Self::Unrooted | Self::Unknown => None,
+            Self::Unrooted(_) | Self::Unknown => None,
         }
     }
 }
@@ -242,7 +243,8 @@ fn evaluate_with_options<'a>(
     match value {
         PathValue::Rooted(path) if path.has_root() => PathEvaluation::Rooted(normalize(&path)),
         PathValue::Rooted(_) => PathEvaluation::Unknown,
-        PathValue::Relative(_) | PathValue::CwdRelative => PathEvaluation::Unrooted,
+        PathValue::Relative(path) => PathEvaluation::Unrooted(Some(normalize(&path))),
+        PathValue::CwdRelative => PathEvaluation::Unrooted(None),
     }
 }
 

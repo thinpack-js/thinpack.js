@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use rustc_hash::FxHashSet;
 use thinpack_resolve::{FileSystem, normalize};
@@ -100,12 +100,23 @@ impl Analysis {
     }
 }
 
+/// The virtual root a packed payload is mounted at at run time.
+pub(crate) const VIRTUAL_ROOT: &str = "/app";
+
 /// Map a reachable project path into the runtime's normalized app tree.
 #[must_use]
 pub fn virtual_path(root: &Path, path: &Path) -> Option<String> {
     let relative = normalize(path.strip_prefix(root).ok()?);
     Some(format!(
-        "/app/{}",
+        "{VIRTUAL_ROOT}/{}",
         relative.to_string_lossy().replace('\\', "/")
     ))
+}
+
+/// If `path` lies strictly beneath the virtual `/app` root, return its
+/// normalized relative path (for example `/app/data.txt` -> `data.txt`).
+pub(crate) fn strip_virtual_root(path: &Path) -> Option<PathBuf> {
+    let normalized = normalize(path);
+    let relative = normalized.strip_prefix(VIRTUAL_ROOT).ok()?;
+    (!relative.as_os_str().is_empty()).then(|| relative.to_path_buf())
 }

@@ -53,6 +53,8 @@ pub(crate) struct AnalysisSession<'a, P: StaticDirPolicy> {
     fs: &'a dyn FileSystem,
     resolver: Resolver<'a>,
     modules: ModuleCache,
+    entry: PathBuf,
+    explicit_roots: Vec<PathBuf>,
     allow_missing: &'a BTreeSet<String>,
     custom_conditions: &'a [String],
     policy: &'a P,
@@ -102,6 +104,11 @@ impl<'a, P: StaticDirPolicy> AnalysisSession<'a, P> {
         policy: &'a P,
         target: TargetPlatform,
     ) -> Self {
+        let normalized_entry = thinpack_resolve::normalize(entry);
+        let explicit_roots: Vec<PathBuf> = roots
+            .iter()
+            .map(|root| thinpack_resolve::normalize(root))
+            .collect();
         let roots: BTreeSet<PathBuf> = roots.iter().cloned().collect();
         let mut data_roots = FxHashMap::default();
         let mut module_roots = Vec::new();
@@ -119,6 +126,8 @@ impl<'a, P: StaticDirPolicy> AnalysisSession<'a, P> {
             fs,
             resolver: Resolver::new(fs),
             modules: ModuleCache::default(),
+            entry: normalized_entry,
+            explicit_roots,
             allow_missing,
             custom_conditions,
             policy,
@@ -146,7 +155,7 @@ impl<'a, P: StaticDirPolicy> AnalysisSession<'a, P> {
         }
     }
 
-    pub(crate) fn analyze(mut self) -> Result<Analysis, Error> {
+    fn walk_graph(&mut self) -> Result<(), Error> {
         let mut arenas = ParseArenas::default();
         let mut outcomes = FxHashMap::default();
         let mut ready_required = VecDeque::new();
@@ -175,7 +184,16 @@ impl<'a, P: StaticDirPolicy> AnalysisSession<'a, P> {
                 self.visit(path, Reach::Optional, &mut outcomes)?;
             }
         }
+        Ok(())
+    }
 
+    pub(crate) fn analyze(mut self) -> Result<Analysis, Error> {
+        self.walk_graph()?;
+
+        let entry_path = self.entry.clone();
+        let package_root = self
+            .package_manifest_path(&entry_path)
+            .and_then(|manifest| manifest.parent().map(thinpack_resolve::normalize));
         let mut files: BTreeSet<PathBuf> = self.visited.into_keys().collect();
         let mut required = self.required;
         for (path, reach) in self.data_roots {
@@ -206,8 +224,6 @@ impl<'a, P: StaticDirPolicy> AnalysisSession<'a, P> {
             &required_addons,
             &mut warnings,
         )?;
-        warnings.sort();
-        warnings.dedup();
         let mut manifests = self.resolver.manifests();
         let mut contents = self.resolver.into_manifest_contents();
         for path in files.iter().chain(&data_files) {
@@ -222,6 +238,22 @@ impl<'a, P: StaticDirPolicy> AnalysisSession<'a, P> {
                 contents.insert(manifest, bytes);
             }
         }
+        let root_manifest = package_root
+            .as_deref()
+            .map(|root| root.join("package.json"))
+            .filter(|manifest| self.fs.is_file(manifest));
+        IncludedPayload {
+            entry: &self.entry,
+            explicit_roots: &self.explicit_roots,
+            package_root: package_root.as_deref(),
+            files: &files,
+            data_files: &data_files,
+            manifests: &manifests,
+            root_manifest: root_manifest.as_deref(),
+        }
+        .warn_missing_assets(self.output.missing_assets, &mut warnings);
+        warnings.sort();
+        warnings.dedup();
         let mut stripped = BTreeMap::new();
         for (path, source) in self.modules.into_sources() {
             match Arc::unwrap_or_clone(source) {
@@ -395,6 +427,7 @@ impl<'a, P: StaticDirPolicy> AnalysisSession<'a, P> {
             Err(error) => return Err(error),
         };
         self.output.warnings.extend(output.warnings);
+        self.output.missing_assets.extend(output.missing_assets);
         self.output.data_files.extend(output.data_files);
         self.output.global_modules.extend(output.global_modules);
         self.discover_package_manifest(&path, reach);
@@ -1099,4 +1132,79 @@ fn is_json(path: &Path) -> bool {
 fn is_native_addon(path: &Path) -> bool {
     path.extension()
         .is_some_and(|extension| extension == "node")
+}
+
+struct IncludedPayload<'a> {
+    entry: &'a Path,
+    explicit_roots: &'a [PathBuf],
+    package_root: Option<&'a Path>,
+    files: &'a BTreeSet<PathBuf>,
+    data_files: &'a BTreeSet<PathBuf>,
+    manifests: &'a BTreeSet<PathBuf>,
+    root_manifest: Option<&'a Path>,
+}
+
+impl IncludedPayload<'_> {
+    fn warn_missing_assets(
+        &self,
+        missing_assets: Vec<(PathBuf, PathBuf)>,
+        warnings: &mut Vec<Warning>,
+    ) {
+        for (from, asset) in missing_assets {
+            if !self.contains_virtual(&asset) {
+                warnings.push(Warning {
+                    message: format!(
+                        "{}: static asset {} is missing; add it with --include or --asset",
+                        from.display(),
+                        asset.display()
+                    ),
+                    strict: false,
+                });
+            }
+        }
+    }
+
+    /// Whether `asset` names a virtual `/app/<rel>` path that is already carried
+    /// by the payload under a valid project root for this analysis.
+    fn contains_virtual(&self, asset: &Path) -> bool {
+        let Some(relative) = crate::payload::strip_virtual_root(asset) else {
+            return false;
+        };
+        self.files
+            .iter()
+            .chain(self.data_files)
+            .chain(self.manifests)
+            .map(PathBuf::as_path)
+            .chain(self.root_manifest)
+            .filter_map(|included| {
+                let normalized = thinpack_resolve::normalize(included);
+                strip_path_suffix(&normalized, &relative)
+            })
+            .any(|candidate_root| {
+                self.entry.starts_with(&candidate_root)
+                    && self
+                        .explicit_roots
+                        .iter()
+                        .all(|root| root.starts_with(&candidate_root))
+                    && self
+                        .package_root
+                        .is_none_or(|pkg_root| pkg_root.starts_with(&candidate_root))
+            })
+    }
+}
+
+/// If `path` ends with all components of `suffix`, return the non-empty prefix
+/// before `suffix`.
+fn strip_path_suffix(path: &Path, suffix: &Path) -> Option<PathBuf> {
+    let mut path_components: Vec<_> = path.components().collect();
+    let suffix_components: Vec<_> = suffix.components().collect();
+    if suffix_components.is_empty() || path_components.len() <= suffix_components.len() {
+        return None;
+    }
+    let split = path_components.len() - suffix_components.len();
+    if path_components[split..] != suffix_components[..] {
+        return None;
+    }
+    path_components.truncate(split);
+    Some(path_components.into_iter().collect())
 }

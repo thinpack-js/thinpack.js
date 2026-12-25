@@ -22,6 +22,72 @@ use crate::{
     semantic_util, static_path,
 };
 
+const FS_WRITE_FIRST_ARG_DIRECT: &[&str] = &[
+    "writeFile",
+    "writeFileSync",
+    "appendFile",
+    "appendFileSync",
+    "createWriteStream",
+    "mkdir",
+    "mkdirSync",
+    "mkdtemp",
+    "mkdtempSync",
+    "unlink",
+    "unlinkSync",
+    "rm",
+    "rmSync",
+    "rmdir",
+    "rmdirSync",
+    "truncate",
+    "truncateSync",
+    "rename",
+    "renameSync",
+];
+
+const FS_WRITE_FIRST_ARG_PROMISES: &[&str] = &[
+    "writeFile",
+    "appendFile",
+    "mkdir",
+    "mkdtemp",
+    "unlink",
+    "rm",
+    "rmdir",
+    "truncate",
+    "rename",
+];
+
+const FS_WRITE_SECOND_ARG_DIRECT: &[&str] = &[
+    "copyFile",
+    "copyFileSync",
+    "cp",
+    "cpSync",
+    "rename",
+    "renameSync",
+    "link",
+    "linkSync",
+    "symlink",
+    "symlinkSync",
+];
+
+const FS_WRITE_SECOND_ARG_PROMISES: &[&str] = &["copyFile", "cp", "rename", "link", "symlink"];
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(super) enum MutatedPath {
+    Rooted(PathBuf),
+    Relative(PathBuf),
+}
+
+pub(super) struct MissingAsset {
+    pub(super) path: PathBuf,
+    pub(super) symbol: Option<SymbolId>,
+}
+
+pub(super) struct UnrootedAsset {
+    pub(super) path: Option<PathBuf>,
+    pub(super) symbol: Option<SymbolId>,
+    pub(super) snippet: Option<String>,
+}
+
 #[derive(Default)]
 pub(super) struct DirectoryOptions {
     pub(super) recurse: Option<bool>,
@@ -195,6 +261,104 @@ pub(super) fn sibling_declaration(
 }
 
 impl<'a> SpecifierCollector<'a, '_> {
+    /// Record paths created, written, or deleted by `fs` calls in this module.
+    /// The packed `/app` tree is read-only at runtime, so a path the program
+    /// writes or removes is a runtime host path rather than a static asset to
+    /// pack with `--include`.
+    pub(super) fn record_mutated_fs_path(&mut self, call: &CallExpression<'a>) {
+        if self.is_fs_call(call, FS_WRITE_FIRST_ARG_DIRECT, FS_WRITE_FIRST_ARG_PROMISES)
+            && let Some(argument) = call.arguments.first().and_then(Argument::as_expression)
+        {
+            self.record_mutated_path_expr(call.node_id.get(), argument);
+        }
+        if self.is_fs_call(
+            call,
+            FS_WRITE_SECOND_ARG_DIRECT,
+            FS_WRITE_SECOND_ARG_PROMISES,
+        ) && let Some(argument) = call.arguments.get(1).and_then(Argument::as_expression)
+        {
+            self.record_mutated_path_expr(call.node_id.get(), argument);
+        }
+        if self.is_fs_call(call, &["open", "openSync"], &["open"])
+            && let Some(argument) = call.arguments.first().and_then(Argument::as_expression)
+            && let Some(flags) = call.arguments.get(1).and_then(Argument::as_expression)
+            && semantic_util::static_string(flags, self.semantic)
+                .is_some_and(|flags| flags.contains(['w', 'a', '+', 'x']))
+        {
+            self.record_mutated_path_expr(call.node_id.get(), argument);
+        }
+    }
+
+    fn record_mutated_path_expr(&mut self, node_id: NodeId, expression: &Expression<'a>) {
+        if let Some(symbol) = self.stable_identifier_symbol(expression) {
+            self.mutated_symbols.insert(symbol);
+        }
+        let base = self.path.parent().unwrap_or_else(|| Path::new("/"));
+        let importer_url_stable = self.importer_url_is_stable();
+        match static_path::evaluate(
+            expression,
+            base,
+            self.semantic,
+            importer_url_stable,
+            self.path_context(),
+        ) {
+            static_path::PathEvaluation::Rooted(path) => {
+                self.mutated_paths.insert(MutatedPath::Rooted(path));
+            }
+            static_path::PathEvaluation::Unrooted(Some(path)) => {
+                self.mutated_paths.insert(MutatedPath::Relative(path));
+            }
+            static_path::PathEvaluation::Unrooted(None) => {}
+            static_path::PathEvaluation::Unknown => {
+                for bindings in self.call_path_bindings(node_id, 4) {
+                    if let Some(symbol) = self.bound_identifier_symbol(expression, &bindings) {
+                        self.mutated_symbols.insert(symbol);
+                    }
+                    match static_path::evaluate_with_bindings(
+                        expression,
+                        base,
+                        self.semantic,
+                        &bindings,
+                        importer_url_stable,
+                        self.path_context(),
+                    ) {
+                        static_path::PathEvaluation::Rooted(path) => {
+                            self.mutated_paths.insert(MutatedPath::Rooted(path));
+                        }
+                        static_path::PathEvaluation::Unrooted(Some(path)) => {
+                            self.mutated_paths.insert(MutatedPath::Relative(path));
+                        }
+                        static_path::PathEvaluation::Unrooted(None)
+                        | static_path::PathEvaluation::Unknown => {}
+                    }
+                }
+            }
+        }
+    }
+
+    fn stable_identifier_symbol(&self, expression: &Expression<'_>) -> Option<SymbolId> {
+        let Expression::Identifier(identifier) = expression.without_parentheses() else {
+            return None;
+        };
+        let symbol = semantic_util::referenced_symbol(identifier, self.semantic.scoping())?;
+        let scoping = self.semantic.scoping();
+        (!scoping.symbol_is_mutated(symbol) && scoping.symbol_redeclarations(symbol).is_empty())
+            .then_some(symbol)
+    }
+
+    fn bound_identifier_symbol(
+        &self,
+        expression: &Expression<'_>,
+        bindings: &FxHashMap<SymbolId, &'a Expression<'a>>,
+    ) -> Option<SymbolId> {
+        let Expression::Identifier(identifier) = expression.without_parentheses() else {
+            return None;
+        };
+        let symbol = semantic_util::referenced_symbol(identifier, self.semantic.scoping())?;
+        let bound = bindings.get(&symbol)?;
+        self.stable_identifier_symbol(bound)
+    }
+
     /// Record a package-relative asset read through `fs.readFileSync`, `readFile`,
     /// `fs.promises.readFile`, or `createReadStream` when the path is built from
     /// `__dirname`. This is the `errorhandler` case: a runtime asset that no import
@@ -210,7 +374,12 @@ impl<'a> SpecifierCollector<'a, '_> {
             return;
         }
         if let Some(path) = self.static_path_argument(call) {
-            self.record_asset(path);
+            let symbol = call
+                .arguments
+                .first()
+                .and_then(Argument::as_expression)
+                .and_then(|expression| self.stable_identifier_symbol(expression));
+            self.record_asset(path, symbol);
             return;
         }
         if self.record_constant_paths(call, |collector, path| {
@@ -234,8 +403,8 @@ impl<'a> SpecifierCollector<'a, '_> {
         if !fs_call {
             return;
         }
-        for path in self.function_asset_paths(call.node_id.get(), argument) {
-            self.record_asset(path);
+        for (path, symbol) in self.function_asset_paths(call.node_id.get(), argument) {
+            self.record_asset(path, symbol);
         }
         for directory in self.function_directory_paths(call.node_id.get(), argument) {
             self.record_computed_directory(directory);
@@ -253,7 +422,7 @@ impl<'a> SpecifierCollector<'a, '_> {
         let base = self.path.parent().unwrap_or_else(|| Path::new("/"));
         let properties = static_path::unresolved_member_properties(argument, base, self.semantic);
         let mut found = false;
-        let mut unrooted = false;
+        let mut unrooted = Vec::new();
         for property in properties {
             let path_values = self.path_property_values(&property);
             if !path_values.is_empty() {
@@ -267,7 +436,7 @@ impl<'a> SpecifierCollector<'a, '_> {
                         self.path_context(),
                     ) {
                         static_path::PathEvaluation::Rooted(path) => found |= record(self, path),
-                        static_path::PathEvaluation::Unrooted => unrooted = true,
+                        static_path::PathEvaluation::Unrooted(relative) => unrooted.push(relative),
                         static_path::PathEvaluation::Unknown => {}
                     }
                 }
@@ -283,13 +452,13 @@ impl<'a> SpecifierCollector<'a, '_> {
                     self.path_context(),
                 ) {
                     static_path::PathEvaluation::Rooted(path) => found |= record(self, path),
-                    static_path::PathEvaluation::Unrooted => unrooted = true,
+                    static_path::PathEvaluation::Unrooted(relative) => unrooted.push(relative),
                     static_path::PathEvaluation::Unknown => {}
                 }
             }
         }
-        if unrooted {
-            self.warn_working_directory_asset(argument);
+        for relative in unrooted {
+            self.record_unrooted_asset(argument, relative, None);
         }
         found
     }
@@ -350,7 +519,11 @@ impl<'a> SpecifierCollector<'a, '_> {
     /// evaluation, and nested calls resolve caller parameters in the same
     /// module, so alternatives stay distinct instead of becoming a guessed
     /// union.
-    fn function_asset_paths(&mut self, node_id: NodeId, argument: &Expression<'a>) -> Vec<PathBuf> {
+    fn function_asset_paths(
+        &mut self,
+        node_id: NodeId,
+        argument: &Expression<'a>,
+    ) -> Vec<(PathBuf, Option<SymbolId>)> {
         let calls = self.call_path_bindings(node_id, 4);
         if calls.is_empty() {
             return Vec::new();
@@ -358,10 +531,11 @@ impl<'a> SpecifierCollector<'a, '_> {
         let base = self.path.parent().unwrap_or_else(|| Path::new("/"));
         let context = self.path_context();
         let importer_url_stable = self.importer_url_is_stable();
-        let mut unrooted = false;
+        let mut unrooted = Vec::new();
         let paths = calls
             .into_iter()
             .filter_map(|bindings| {
+                let bound_symbol = self.bound_identifier_symbol(argument, &bindings);
                 match static_path::evaluate_with_bindings(
                     argument,
                     base,
@@ -370,17 +544,17 @@ impl<'a> SpecifierCollector<'a, '_> {
                     importer_url_stable,
                     context,
                 ) {
-                    static_path::PathEvaluation::Rooted(path) => Some(path),
-                    static_path::PathEvaluation::Unrooted => {
-                        unrooted = true;
+                    static_path::PathEvaluation::Rooted(path) => Some((path, bound_symbol)),
+                    static_path::PathEvaluation::Unrooted(relative) => {
+                        unrooted.push((relative, bound_symbol));
                         None
                     }
                     static_path::PathEvaluation::Unknown => None,
                 }
             })
             .collect();
-        if unrooted {
-            self.warn_working_directory_asset(argument);
+        for (relative, bound_symbol) in unrooted {
+            self.record_unrooted_asset(argument, relative, bound_symbol);
         }
         paths
     }
@@ -554,39 +728,76 @@ impl<'a> SpecifierCollector<'a, '_> {
         }
     }
 
-    fn record_asset(&mut self, path: PathBuf) {
+    fn record_asset(&mut self, path: PathBuf, symbol: Option<SymbolId>) {
         if self.resolver.is_file(&path) {
             self.data_files.insert(path);
         } else {
-            self.warnings.push(Warning {
-                message: format!(
-                    "{}: static asset {} is missing; add it with --include or --asset",
-                    self.path.display(),
-                    path.display()
-                ),
-                strict: false,
-            });
+            self.pending_missing_assets
+                .push(MissingAsset { path, symbol });
         }
     }
 
-    /// Warn about a statically known asset path that Node resolves against
-    /// `process.cwd()`. Packing does not know the runtime working directory, so
-    /// anchoring it at the module directory would silently pack the wrong file.
-    pub(super) fn warn_working_directory_asset(&mut self, expression: &Expression<'_>) {
+    /// Record a statically known asset path that Node resolves against
+    /// `process.cwd()` so it can be diagnosed after mutating `fs` calls in the
+    /// same module have been collected.
+    pub(super) fn record_unrooted_asset(
+        &mut self,
+        expression: &Expression<'_>,
+        path: Option<PathBuf>,
+        bound_symbol: Option<SymbolId>,
+    ) {
         let span = expression.span();
         let source = self.program.source_text;
         let snippet = source
             .get(span.start as usize..span.end as usize)
             .map(str::trim)
-            .filter(|text| !text.is_empty());
-        let path = snippet.map_or_else(String::new, |text| format!(" `{text}`"));
-        self.warnings.push(Warning {
-            message: format!(
-                "{}: static asset path{path} is relative to the process working directory (cwd) and cannot be analyzed; add it with --include <path> (relative to the project root)",
-                self.path.display()
-            ),
-            strict: false,
+            .filter(|text| !text.is_empty())
+            .map(str::to_owned);
+        let symbol = bound_symbol.or_else(|| self.stable_identifier_symbol(expression));
+        self.pending_unrooted_assets.push(UnrootedAsset {
+            path,
+            symbol,
+            snippet,
         });
+    }
+
+    /// Emit diagnostics for missing or cwd-relative static asset reads that are
+    /// not runtime-mutated paths written/created/deleted by this module.
+    pub(super) fn finalize_asset_warnings(&mut self) {
+        for missing in std::mem::take(&mut self.pending_missing_assets) {
+            if missing
+                .symbol
+                .is_some_and(|symbol| self.mutated_symbols.contains(&symbol))
+                || self
+                    .mutated_paths
+                    .contains(&MutatedPath::Rooted(missing.path.clone()))
+            {
+                continue;
+            }
+            self.missing_assets
+                .push((self.path.to_path_buf(), missing.path));
+        }
+        for unrooted in std::mem::take(&mut self.pending_unrooted_assets) {
+            if unrooted
+                .symbol
+                .is_some_and(|symbol| self.mutated_symbols.contains(&symbol))
+                || unrooted
+                    .path
+                    .is_some_and(|path| self.mutated_paths.contains(&MutatedPath::Relative(path)))
+            {
+                continue;
+            }
+            let path = unrooted
+                .snippet
+                .map_or_else(String::new, |text| format!(" `{text}`"));
+            self.warnings.push(Warning {
+                message: format!(
+                    "{}: static asset path{path} is relative to the process working directory (cwd) and cannot be analyzed; add it with --include <path> (relative to the project root)",
+                    self.path.display()
+                ),
+                strict: false,
+            });
+        }
     }
 
     /// Record a require of one constant path expression rooted away from `cwd`,
@@ -805,7 +1016,7 @@ impl<'a> SpecifierCollector<'a, '_> {
             return;
         };
         let mut found = false;
-        for path in self.function_asset_paths(call.node_id.get(), argument) {
+        for (path, _) in self.function_asset_paths(call.node_id.get(), argument) {
             found |= self.record_directory(path);
         }
         for directory in self.function_directory_paths(call.node_id.get(), argument) {
@@ -881,6 +1092,9 @@ impl<'a> SpecifierCollector<'a, '_> {
             // path the call returns, not assets read by the callee. Scanning
             // them would record intermediate directories such as a package's
             // whole `docs/` directory from `join(getDocsPath(), 'guide.md')`.
+            return;
+        }
+        if self.is_fs_call(call, FS_WRITE_FIRST_ARG_DIRECT, FS_WRITE_FIRST_ARG_PROMISES) {
             return;
         }
         if let Some(member) = call.callee.as_member_expression()
@@ -960,7 +1174,7 @@ impl<'a> SpecifierCollector<'a, '_> {
             // call with a path-like helper name evaluates to an unrooted path,
             // so only a rooted result gives evidence of a shipped asset. Real
             // asset reads report cwd-relative paths themselves.
-            static_path::PathEvaluation::Unrooted => return,
+            static_path::PathEvaluation::Unrooted(_) => return,
             static_path::PathEvaluation::Unknown => {
                 let properties =
                     static_path::unresolved_member_properties(expression, base, self.semantic);
@@ -1035,8 +1249,8 @@ impl<'a> SpecifierCollector<'a, '_> {
             self.path_context(),
         ) {
             static_path::PathEvaluation::Rooted(path) => path,
-            static_path::PathEvaluation::Unrooted => {
-                self.warn_working_directory_asset(argument);
+            static_path::PathEvaluation::Unrooted(relative) => {
+                self.record_unrooted_asset(argument, relative, None);
                 return;
             }
             static_path::PathEvaluation::Unknown => return,

@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use crate::{Error, PayloadSource, StaticDir, analyze, analyze_with};
+use crate::{Error, PayloadSource, StaticDir, analyze, analyze_roots, analyze_with};
 
 use super::{MemoryFs, analyze_with_dirs};
 
@@ -2735,6 +2735,180 @@ fn resolves_extensionless_static_spawn_targets_in_node_extension_order() {
             "{}: {:?}",
             expected.display(),
             analysis.files
+        );
+    }
+}
+
+#[test]
+fn included_virtual_app_assets_do_not_warn_as_missing() {
+    let fs = MemoryFs::new(&[
+        (
+            "/project/asset.js",
+            "const fs = require('node:fs');\n\
+             fs.readFileSync('/app/data.txt', 'utf8');\n\
+             fs.readFileSync('/app/nested/info.txt', 'utf8');\n",
+        ),
+        ("/project/data.txt", "hello\n"),
+        ("/project/nested/info.txt", "nested\n"),
+    ]);
+
+    let without_include = analyze(Path::new("/project/asset.js"), &fs).unwrap();
+    assert_eq!(
+        without_include.warnings.len(),
+        2,
+        "{:?}",
+        without_include.warnings
+    );
+
+    let roots = [
+        PathBuf::from("/project/data.txt"),
+        PathBuf::from("/project/nested/info.txt"),
+    ];
+    let with_include = analyze_roots(Path::new("/project/asset.js"), &roots, &fs).unwrap();
+    assert!(
+        with_include.warnings.is_empty(),
+        "included virtual assets should not warn: {:?}",
+        with_include.warnings
+    );
+    let payload = with_include
+        .payload_files(Path::new("/project"), &fs, |_| {})
+        .unwrap();
+    let payload_paths: BTreeSet<&str> = payload.iter().map(|file| file.path.as_str()).collect();
+    assert!(payload_paths.contains("/app/data.txt"), "{payload_paths:?}");
+    assert!(
+        payload_paths.contains("/app/nested/info.txt"),
+        "{payload_paths:?}"
+    );
+
+    let nested_project = MemoryFs::new(&[
+        ("/project/package.json", r#"{"name":"app"}"#),
+        (
+            "/project/src/asset.js",
+            "const fs = require('node:fs');\n\
+             fs.readFileSync('/app/src/data.txt', 'utf8');\n\
+             fs.readFileSync('/app/data.txt', 'utf8');\n\
+             fs.readFileSync('/etc/missing.conf', 'utf8');\n",
+        ),
+        ("/project/src/data.txt", "nested\n"),
+        ("/project/missing.conf", "not-etc\n"),
+    ]);
+    let roots = [
+        PathBuf::from("/project/src/data.txt"),
+        PathBuf::from("/project/missing.conf"),
+    ];
+    let nested_analysis =
+        analyze_roots(Path::new("/project/src/asset.js"), &roots, &nested_project).unwrap();
+    assert_eq!(
+        nested_analysis.warnings.len(),
+        2,
+        "{:?}",
+        nested_analysis.warnings
+    );
+    assert!(
+        nested_analysis.warnings.iter().any(|warning| warning
+            .message
+            .contains("static asset /app/data.txt is missing")),
+        "{:?}",
+        nested_analysis.warnings
+    );
+    assert!(
+        nested_analysis.warnings.iter().any(|warning| warning
+            .message
+            .contains("static asset /etc/missing.conf is missing")),
+        "{:?}",
+        nested_analysis.warnings
+    );
+    assert!(
+        !nested_analysis
+            .warnings
+            .iter()
+            .any(|warning| warning.message.contains("/app/src/data.txt")),
+        "{:?}",
+        nested_analysis.warnings
+    );
+}
+
+#[test]
+fn runtime_mutated_fs_paths_do_not_warn_while_readonly_relative_paths_still_warn() {
+    let example = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/hello-fs.js");
+    let example = thinpack_resolve::normalize(&example);
+    let example_analysis = analyze(&example, &thinpack_resolve::HostFs).unwrap();
+    assert!(
+        example_analysis.warnings.is_empty(),
+        "examples/hello-fs.js should not warn: {:?}",
+        example_analysis.warnings
+    );
+
+    let write_only = MemoryFs::new(&[(
+        "/project/write-only.js",
+        "const fs = require('node:fs');\n\
+         fs.writeFileSync('out.txt', 'hello');\n\
+         fs.appendFileSync('log.txt', 'line\\n');\n\
+         fs.mkdirSync('tmp-dir');\n\
+         fs.unlinkSync('out.txt');\n\
+         fs.rmSync('tmp-dir', { recursive: true });\n",
+    )]);
+    let write_only_analysis = analyze(Path::new("/project/write-only.js"), &write_only).unwrap();
+    assert!(
+        write_only_analysis.warnings.is_empty(),
+        "{:?}",
+        write_only_analysis.warnings
+    );
+
+    let mixed = MemoryFs::new(&[(
+        "/project/main.js",
+        "const fs = require('node:fs');\n\
+         const path = require('node:path');\n\
+         const smoke = 'smoke.txt';\n\
+         fs.writeFileSync(smoke, 'hello');\n\
+         fs.readFileSync(smoke, 'utf8');\n\
+         fs.unlinkSync(smoke);\n\
+         fs.writeFileSync('literal.txt', 'data');\n\
+         fs.readFileSync('./literal.txt', 'utf8');\n\
+         const resolved = path.resolve('resolved.txt');\n\
+         fs.writeFileSync(resolved, 'data');\n\
+         fs.readFileSync(resolved, 'utf8');\n\
+         try { fs.readFileSync('state.json', 'utf8'); } catch { fs.writeFileSync('state.json', '{}'); }\n\
+         const generated = path.join(__dirname, 'generated.txt');\n\
+         fs.writeFileSync(generated, 'hi');\n\
+         fs.readFileSync(generated, 'utf8');\n\
+         fs.mkdirSync('scratch');\n\
+         fs.readdirSync('scratch');\n\
+         fs.copyFileSync('copy-src.txt', 'copy-dst.txt');\n\
+         fs.readFileSync('copy-dst.txt', 'utf8');\n\
+         fs.readFileSync('copy-src.txt', 'utf8');\n\
+         fs.openSync('opened-write.txt', 'w');\n\
+         fs.readFileSync('opened-write.txt', 'utf8');\n\
+         fs.openSync('opened-read.txt', 'r');\n\
+         fs.readFileSync('opened-read.txt', 'utf8');\n\
+         fs.readFileSync('readonly.txt', 'utf8');\n",
+    )]);
+    let mixed_analysis = analyze(Path::new("/project/main.js"), &mixed).unwrap();
+    let messages: Vec<&str> = mixed_analysis
+        .warnings
+        .iter()
+        .map(|warning| warning.message.as_str())
+        .collect();
+    assert_eq!(messages.len(), 3, "{messages:?}");
+    for expected in ["copy-src.txt", "opened-read.txt", "readonly.txt"] {
+        assert!(
+            messages.iter().any(|message| message.contains(expected)),
+            "missing warning for {expected}: {messages:?}"
+        );
+    }
+    for suppressed in [
+        "smoke",
+        "literal.txt",
+        "resolved",
+        "state.json",
+        "generated",
+        "scratch",
+        "copy-dst.txt",
+        "opened-write.txt",
+    ] {
+        assert!(
+            !messages.iter().any(|message| message.contains(suppressed)),
+            "unexpected warning for {suppressed}: {messages:?}"
         );
     }
 }

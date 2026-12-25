@@ -54,7 +54,7 @@ impl<'a> SpecifierCollector<'a, '_> {
                     context,
                 ) {
                     static_path::PathEvaluation::Rooted(path) => Some(path),
-                    static_path::PathEvaluation::Unrooted
+                    static_path::PathEvaluation::Unrooted(_)
                     | static_path::PathEvaluation::Unknown => None,
                 }
             })
@@ -455,8 +455,8 @@ impl<'a> SpecifierCollector<'a, '_> {
         );
         match evaluation {
             static_path::PathEvaluation::Rooted(path) => Some(path),
-            static_path::PathEvaluation::Unrooted => {
-                self.warn_working_directory_asset(expression);
+            static_path::PathEvaluation::Unrooted(relative) => {
+                self.record_unrooted_asset(expression, relative, None);
                 None
             }
             static_path::PathEvaluation::Unknown => None,

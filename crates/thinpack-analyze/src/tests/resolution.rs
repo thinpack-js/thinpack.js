@@ -24,20 +24,39 @@ fn missing_optional_dependency_only_warns() {
     assert_eq!(analysis.files.len(), 2);
 
     let required = MemoryFs::new(&[("/app/main.js", "require('required-dep');\n")]);
-    let error = analyze(Path::new("/app/main.js"), &required).unwrap_err();
+    let error = analyze(Path::new("/app/main.js"), &required)
+        .unwrap_err()
+        .to_string();
+    let install = error
+        .find("npm install required-dep")
+        .unwrap_or_else(|| panic!("missing install hint: {error}"));
+    let allow_missing = error
+        .find("--allow-missing required-dep")
+        .unwrap_or_else(|| panic!("missing allow-missing hint: {error}"));
     assert!(
-        error.to_string().contains("--allow-missing required-dep"),
-        "{error}"
+        install < allow_missing,
+        "install hint should come first: {error}"
     );
     let scoped = MemoryFs::new(&[("/app/main.js", "require('@scope/missing/subpath');\n")]);
-    let error = analyze(Path::new("/app/main.js"), &scoped).unwrap_err();
+    let error = analyze(Path::new("/app/main.js"), &scoped)
+        .unwrap_err()
+        .to_string();
+    let install = error
+        .find("npm install @scope/missing")
+        .unwrap_or_else(|| panic!("missing install hint: {error}"));
+    let allow_missing = error
+        .find("--allow-missing @scope/missing")
+        .unwrap_or_else(|| panic!("missing allow-missing hint: {error}"));
     assert!(
-        error.to_string().contains("--allow-missing @scope/missing"),
-        "{error}"
+        install < allow_missing,
+        "install hint should come first: {error}"
     );
     let relative = MemoryFs::new(&[("/app/main.js", "require('./missing.js');\n")]);
-    let error = analyze(Path::new("/app/main.js"), &relative).unwrap_err();
-    assert!(!error.to_string().contains("--allow-missing"), "{error}");
+    let error = analyze(Path::new("/app/main.js"), &relative)
+        .unwrap_err()
+        .to_string();
+    assert!(!error.contains("npm install"), "{error}");
+    assert!(!error.contains("--allow-missing"), "{error}");
 }
 
 #[test]

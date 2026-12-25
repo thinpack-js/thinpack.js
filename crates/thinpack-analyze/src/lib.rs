@@ -552,7 +552,7 @@ impl fmt::Display for Error {
                     let package = thinpack_resolve::package_name(specifier);
                     write!(
                         formatter,
-                        "\nIf `{package}` is intentionally unused, retry with `--allow-missing {package}` to exclude it."
+                        "\nInstall `{package}` (for example `npm install {package}`). If `{package}` is intentionally unused, retry with `--allow-missing {package}` to exclude it."
                     )?;
                 }
                 Ok(())
@@ -759,6 +759,7 @@ pub(crate) type Specifiers = BTreeMap<(String, bool), Usage>;
 #[derive(Default)]
 pub(crate) struct WalkOutput {
     pub(crate) warnings: Vec<Warning>,
+    pub(crate) missing_assets: Vec<(PathBuf, PathBuf)>,
     pub(crate) data_files: BTreeSet<PathBuf>,
     pub(crate) global_modules: BTreeSet<String>,
 }
