@@ -1,4 +1,4 @@
-use std::io;
+use std::io::{self, IoSlice};
 use std::pin::Pin;
 use std::task::{Context, Poll, ready};
 
@@ -205,6 +205,40 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for H2Transport<S> {
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         ready!(self.poll_flush_inject(cx))?;
         Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        ready!(self.poll_flush_inject(cx))?;
+        if self.pending_inject.is_some() {
+            let first = bufs
+                .iter()
+                .find(|buf| !buf.is_empty())
+                .map_or(&[][..], |buf| &**buf);
+            let limit = self.outbound.bytes_until_boundary();
+            let slice = &first[..first.len().min(limit)];
+            let written = ready!(Pin::new(&mut self.inner).poll_write(cx, slice))?;
+            self.outbound.advance(&slice[..written]);
+            return Poll::Ready(Ok(written));
+        }
+        let written = ready!(Pin::new(&mut self.inner).poll_write_vectored(cx, bufs))?;
+        let mut remaining = written;
+        for buf in bufs {
+            if remaining == 0 {
+                break;
+            }
+            let take = remaining.min(buf.len());
+            self.outbound.advance(&buf[..take]);
+            remaining -= take;
+        }
+        Poll::Ready(Ok(written))
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.pending_inject.is_none() && self.inner.is_write_vectored()
     }
 }
 

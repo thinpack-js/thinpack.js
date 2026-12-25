@@ -31,7 +31,6 @@ crate::builtin_extension! {
         "node:thinpack/internal/streams/state" => "stream/internal/state.js",
         "node:thinpack/internal/streams/lazy_transform" => "stream/internal/lazy_transform.js",
         "node:thinpack/internal/streams/duplexpair" => "stream/internal/duplexpair.js",
-        "node:thinpack/internal/binding/stream_wrap" => "stream/binding_stream_wrap.js",
         "node:thinpack/internal/worker/io" => "stream/internal/worker_io.js",
         "node:thinpack/internal/webstreams/readablestream" => "stream/internal/webstreams/readablestream.js",
         "node:thinpack/internal/webstreams/writablestream" => "stream/internal/webstreams/writablestream.js",
@@ -44,7 +43,6 @@ crate::builtin_extension! {
         "node:thinpack/internal/webstreams/encoding" => "stream/internal/webstreams/encoding.js",
         "node:thinpack/internal/streams/add-abort-signal" => "stream/internal/add-abort-signal.js",
         "node:thinpack/internal/async_context_frame" => "stream/async_context_frame.js",
-        "node:thinpack/internal/binding/uv" => "stream/binding_uv.js",
         "node:thinpack/internal/binding/messaging" => "stream/binding_messaging.js",
     ],
 }

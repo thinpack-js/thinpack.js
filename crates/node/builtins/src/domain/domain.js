@@ -14,6 +14,14 @@ const {
 
 const domainStorage = new AsyncLocalStorage();
 const entered = [];
+let domainActivated = false;
+const activateDomainTracking = () => {
+  if (!domainActivated) {
+    domainActivated = true;
+    globalThis.__thinpack_async_hooks_active =
+      (globalThis.__thinpack_async_hooks_active | 0) + 1;
+  }
+};
 
 process.emitWarning(
   'The `domain` module is deprecated and should not be used.',
@@ -29,6 +37,7 @@ Object.defineProperty(process, 'domain', {
     return domain === undefined ? null : domain;
   },
   set(value) {
+    activateDomainTracking();
     domainStorage.enterWith(value === null ? undefined : value);
   },
 });
@@ -77,6 +86,7 @@ class Domain extends EventEmitter {
 
   constructor() {
     super();
+    activateDomainTracking();
     asyncHook.enable();
   }
 
@@ -274,6 +284,7 @@ Object.defineProperty(exported, 'active', {
     return domain === undefined ? null : domain;
   },
   set(value) {
+    activateDomainTracking();
     domainStorage.enterWith(value === null ? undefined : value);
   },
 });

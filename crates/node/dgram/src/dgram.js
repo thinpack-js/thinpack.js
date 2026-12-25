@@ -371,9 +371,20 @@
       const pending = ops.op_dgram_recv(id);
       state.recv = pending;
       if (state.unrefed) core.unrefOpPromise(pending);
-      pending.then(({ data, address, port }) => {
+      pending.then((data) => {
         if (this[kState] !== state || state.id !== id) return;
         state.recv = undefined;
+        let remoteInfo;
+        try {
+          remoteInfo = ops.op_dgram_last_remote(id);
+        } catch (error) {
+          this.emit("error", socketError(error, "recvmsg"));
+          this.#pump();
+          return;
+        }
+        const sep = remoteInfo.indexOf("\0");
+        const address = remoteInfo.slice(0, sep);
+        const port = Number(remoteInfo.slice(sep + 1));
         const family = isIP(address) === 6 ? "IPv6" : "IPv4";
         if (state.receiveBlockList?.check(address, family.toLowerCase())) {
           this.#pump();
@@ -656,10 +667,10 @@
         if (port || address) throw new ERR_SOCKET_DGRAM_IS_CONNECTED();
       }
 
-      let list;
+      let payload;
       if (!Array.isArray(buffer)) {
         if (typeof buffer === "string") {
-          list = [Buffer.from(buffer)];
+          payload = Buffer.from(buffer);
         } else if (!ArrayBuffer.isView(buffer)) {
           throw new codes.ERR_INVALID_ARG_TYPE(
             "buffer",
@@ -667,14 +678,26 @@
             buffer,
           );
         } else {
-          list = [buffer];
+          payload = Buffer.isBuffer(buffer)
+            ? buffer
+            : Buffer.from(buffer.buffer, buffer.byteOffset, buffer.byteLength);
         }
-      } else if (!(list = fixBufferList(buffer))) {
-        throw new codes.ERR_INVALID_ARG_TYPE(
-          "buffer list arguments",
-          ["Buffer", "TypedArray", "DataView", "string"],
-          buffer,
-        );
+      } else {
+        const list = fixBufferList(buffer);
+        if (!list) {
+          throw new codes.ERR_INVALID_ARG_TYPE(
+            "buffer list arguments",
+            ["Buffer", "TypedArray", "DataView", "string"],
+            buffer,
+          );
+        }
+        payload = list.length === 0
+          ? Buffer.alloc(0)
+          : list.length === 1
+            ? (Buffer.isBuffer(list[0])
+              ? list[0]
+              : Buffer.from(list[0].buffer, list[0].byteOffset, list[0].byteLength))
+            : Buffer.concat(list);
       }
 
       if (!connected) port = validatePort(port, "Port", false);
@@ -688,14 +711,49 @@
 
       healthCheck(this);
       if (!state.bound && state.binding === undefined) this.bind({ port: 0 });
-      if (list.length === 0) list = [Buffer.alloc(0)];
-
-      const payload = list.length === 1
-        ? (Buffer.isBuffer(list[0])
-          ? list[0]
-          : Buffer.from(list[0].buffer, list[0].byteOffset, list[0].byteLength))
-        : Buffer.concat(list);
       const destination = connected ? undefined : port;
+
+      // Zero-copy synchronous fast path when already bound and no DNS lookup is required.
+      if (state.bound && state.binding === undefined) {
+        let fastIp;
+        let canFastSend = connected;
+        if (!connected) {
+          const target = address || (this.type === "udp4" ? "127.0.0.1" : "::1");
+          const family = isIP(target);
+          if (family === this.#family) {
+            fastIp = target;
+            canFastSend = true;
+          }
+        }
+        if (canFastSend) {
+          if (fastIp && state.sendBlockList?.check(fastIp, `ipv${isIP(fastIp)}`)) {
+            if (callback) {
+              process.nextTick(callback, new codes.ERR_IP_BLOCKED(fastIp));
+            }
+            return;
+          }
+          try {
+            const sent = ops.op_dgram_try_send(
+              state.id,
+              payload,
+              fastIp,
+              destination || 0,
+            );
+            if (sent >= 0) {
+              if (callback) process.nextTick(callback, null, sent);
+              return;
+            }
+          } catch (error) {
+            if (callback) {
+              process.nextTick(
+                callback,
+                socketError(error, "send", address, destination),
+              );
+            }
+            return;
+          }
+        }
+      }
 
       const run = async () => {
         if (state.binding !== undefined) await state.binding;

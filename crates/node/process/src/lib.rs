@@ -13,10 +13,17 @@ pub fn init() -> Extension {
         "thinpack:node/process",
         thinpack_js::js_script!("process.js"),
     )];
-    const BUILTINS: &[ExtensionFileSource] = &[ExtensionFileSource::new_compressed(
-        "node:process",
-        thinpack_js::js!("process_module.js"),
-    )];
+    const BUILTINS: &[ExtensionFileSource] = &[
+        ExtensionFileSource::new_compressed("node:process", thinpack_js::js!("process_module.js")),
+        ExtensionFileSource::new_compressed(
+            "node:thinpack/internal/process/env_flags",
+            thinpack_js::js!("env_flags.js"),
+        ),
+        ExtensionFileSource::new_compressed(
+            "node:thinpack/internal/process/report",
+            thinpack_js::js!("report.js"),
+        ),
+    ];
 
     Extension {
         name: "thinpack_node_process",

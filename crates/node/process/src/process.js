@@ -20,50 +20,7 @@
     : executable;
   const execArgvRaw = ops.op_thinpack_exec_argv?.();
   const execArgv = typeof execArgvRaw === "string" ? fields(execArgvRaw) : [];
-  // Node 26.13.1's NODE_OPTIONS policy: libraries such as v8flags iterate this
-  // Set and supports-preserve-symlinks-flag probes it. Build it on first access:
-  // every packed app starts this script, while most never read the flag list.
-  const loadAllowedNodeEnvironmentFlags = () => new Set((
-    "--allow-addons --no-allow-addons --experimental-package-map --allow-fs-read --experimental-abortcontroller --experimental-report --experimental-modules --force-context-aware " +
-    "--no-force-context-aware --max-semi-space-size --perf-prof-unwinding-info --http-parser --experimental-fetch --experimental-quic --disable-sigusr1 --no-disable-sigusr1 " +
-    "--allow-wasi --no-allow-wasi --input-type --jitless --experimental-sqlite --no-experimental-sqlite --allow-inspector --no-allow-inspector " +
-    "--experimental-web-worker --no-experimental-web-worker --experimental-addon-modules --no-experimental-addon-modules --test-coverage-functions --expose-gc --experimental-loader --allow-net " +
-    "--no-allow-net --experimental-require-module --no-experimental-require-module --watch --no-watch --bench-reporter --preserve-symlinks-main --no-preserve-symlinks-main " +
-    "--allow-fs-write --allow-child-process --no-allow-child-process --allow-ffi --no-allow-ffi --permission-audit --no-permission-audit --trace-require-module " +
-    "--experimental-import-meta-resolve --no-experimental-import-meta-resolve --allow-worker --no-allow-worker --experimental-vm-modules --no-experimental-vm-modules --experimental-ffi --no-experimental-ffi " +
-    "--experimental-wasi-unstable-preview1 --test-randomize --no-test-randomize --test-coverage-include --test-coverage-exclude --inspect-publish-uid --inspect-brk --no-inspect-brk " +
-    "--inspect-port --trace-exit --no-trace-exit --experimental-top-level-await --report-on-signal --no-report-on-signal --cpu-prof-dir --experimental-json-modules " +
-    "--enable-etw-stack-walking --max-old-space-size --perf-basic-prof --inspect-wait --no-inspect-wait --perf-prof --track-heap-objects --no-track-heap-objects " +
-    "--max-heap-size --worker-snapshot --no-worker-snapshot --experimental-dtls --watch-path --max-old-space-size-percentage --extra-info-on-fatal-exception --no-extra-info-on-fatal-exception " +
-    "--stack-trace-limit --network-family-autoselection --no-network-family-autoselection --report-signal --abort-on-uncaught-exception --test-random-seed --tls-min-v1.0 --no-tls-min-v1.0 " +
-    "--interpreted-frames-native-stack --inspect --no-inspect --report-uncaught-exception --no-report-uncaught-exception --cpu-prof-name --tls-min-v1.2 --no-tls-min-v1.2 " +
-    "--experimental-import-text --no-experimental-import-text --trace-promises --no-trace-promises --tls-keylog --async-context-frame --no-async-context-frame --experimental-shadow-realm " +
-    "--no-experimental-shadow-realm --experimental-print-required-tla --no-experimental-print-required-tla --use-system-ca --no-use-system-ca --warnings --no-warnings --perf-basic-prof-only-functions " +
-    "--tls-max-v1.3 --no-tls-max-v1.3 --experimental-repl-await --no-experimental-repl-await --test-coverage-include-all --no-test-coverage-include-all --trace-env-native-stack --no-trace-env-native-stack " +
-    "--report-exclude-network --no-report-exclude-network --heap-prof-dir --allow-fs-vfs --no-allow-fs-vfs --bench-samples --test-coverage-lines --bench-name-pattern " +
-    "--disallow-code-generation-from-strings --title --use-largepages --import --localstorage-file --trace-sigint --no-trace-sigint --experimental-bench " +
-    "--no-experimental-bench --secure-heap-min --enable-fips-indicator-events --no-enable-fips-indicator-events --allow-openssl-store --no-allow-openssl-store --redirect-warnings --max-http-header-size " +
-    "--test-name-pattern --test-isolation --entry-url --no-entry-url --test-rerun-failures --trace-env --no-trace-env --openssl-shared-config " +
-    "--no-openssl-shared-config --heap-prof-interval --cpu-prof-interval --disable-proto --cpu-prof --no-cpu-prof --zero-fill-buffers --no-zero-fill-buffers " +
-    "--experimental-global-webcrypto --trace-event-categories --force-fips --no-force-fips --trace-sync-io --no-trace-sync-io --report-compact --no-report-compact " +
-    "--debug-arraybuffer-allocations --no-debug-arraybuffer-allocations --addons --no-addons --node-memory-debug --experimental-specifier-resolution --test-reporter-destination --trace-event-file-pattern " +
-    "--trace-env-js-stack --no-trace-env-js-stack --disable-wasm-trap-handler --no-disable-wasm-trap-handler --snapshot-blob --unhandled-rejections --test-coverage-branches --network-family-autoselection-attempt-timeout " +
-    "--report-dir --tls-min-v1.3 --no-tls-min-v1.3 --experimental-websocket --no-experimental-websocket --enable-fips --no-enable-fips --test-global-setup " +
-    "--report-on-fatalerror --no-report-on-fatalerror --diagnostic-dir --trace-uncaught --no-trace-uncaught --openssl-config --bench-warmup --enable-source-maps " +
-    "--no-enable-source-maps --report-filename --tls-cipher-list --experimental-wasm-modules --use-openssl-ca --no-use-openssl-ca --experimental-worker --use-bundled-ca " +
-    "--no-use-bundled-ca --test-shard --tls-min-v1.1 --no-tls-min-v1.1 --experimental-global-navigator --no-experimental-global-navigator --heap-prof --no-heap-prof " +
-    "--node-snapshot --no-node-snapshot --icu-data-dir --frozen-intrinsics --no-frozen-intrinsics --heap-prof-name --preserve-symlinks --no-preserve-symlinks " +
-    "--secure-heap --test-reporter --experimental-eventsource --no-experimental-eventsource --use-env-proxy --no-use-env-proxy --test-skip-pattern --force-node-api-uncaught-exceptions-policy " +
-    "--no-force-node-api-uncaught-exceptions-policy --deprecation --no-deprecation --global-search-paths --no-global-search-paths --watch-kill-signal --trace-warnings --no-trace-warnings " +
-    "--insecure-http-parser --no-insecure-http-parser --watch-preserve-output --no-watch-preserve-output --bench-isolation --disable-warning --heapsnapshot-near-heap-limit --heapsnapshot-signal " +
-    "--openssl-legacy-provider --no-openssl-legacy-provider --v8-pool-size --experimental-webstorage --no-experimental-webstorage --experimental-vfs --no-experimental-vfs --report-exclude-env " +
-    "--no-report-exclude-env --experimental-global-customevent --bench-reporter-destination --force-async-hooks-checks --no-force-async-hooks-checks --strip-types --no-strip-types --pending-deprecation " +
-    "--no-pending-deprecation --dns-result-order --test-only --no-test-only --require-module --no-require-module --experimental-stream-iter --no-experimental-stream-iter " +
-    "--conditions --experimental-detect-module --no-experimental-detect-module --throw-deprecation --no-throw-deprecation --trace-deprecation --no-trace-deprecation --verify-base-objects " +
-    "--no-verify-base-objects --require --napi-modules --trace-tls --no-trace-tls --permission --no-permission --tls-max-v1.2 " +
-    "--no-tls-max-v1.2 --enable-network-family-autoselection --report-directory --es-module-specifier-resolution --loader --debug-port --experimental-test-isolation -r " +
-    "--trace-events-enabled --experimental-strip-types -C --prof-process --webstorage "
-  ).trim().split(" "));
+  globalThis.__thinpack_async_hooks_active ??= 0;
 
   const loadEnv = () => {
     const snapshot = ops.op_worker_env?.();
@@ -132,15 +89,25 @@
   let nextTickHead = 0;
   let nextTickScheduled = false;
   const drainNextTick = () => {
-    const hooks = internalAsyncHooks();
     try {
       while (nextTickHead < nextTickQueue.length) {
-        const tick = nextTickQueue[nextTickHead];
-        nextTickQueue[nextTickHead++] = undefined;
-        try {
-          hooks.runInScope(tick.scope, tick.callback, undefined, tick.args);
-        } finally {
-          hooks.destroyScope(tick.scope);
+        const callback = nextTickQueue[nextTickHead];
+        const args = nextTickQueue[nextTickHead + 1];
+        const scope = nextTickQueue[nextTickHead + 2];
+        nextTickQueue[nextTickHead] = undefined;
+        nextTickQueue[nextTickHead + 1] = undefined;
+        nextTickQueue[nextTickHead + 2] = undefined;
+        nextTickHead += 3;
+        if (scope === undefined) {
+          if (args === undefined) callback();
+          else Reflect.apply(callback, undefined, args);
+        } else {
+          const hooks = internalAsyncHooks();
+          try {
+            hooks.runInScope(scope, callback, undefined, args ?? []);
+          } finally {
+            hooks.destroyScope(scope);
+          }
         }
       }
     } finally {
@@ -155,19 +122,30 @@
       }
     }
   };
-  const nextTick = (callback, ...args) => {
+  function nextTick(callback) {
     if (typeof callback !== "function") {
       throw invalidArgument("callback", "function");
     }
-    const hooks = internalAsyncHooks();
-    const tick = { callback, args, scope: hooks.createResourceScope("TickObject") };
-    hooks.attachResource(tick.scope, tick);
-    nextTickQueue.push(tick);
+    let args;
+    const argCount = arguments.length;
+    if (argCount > 1) {
+      args = new Array(argCount - 1);
+      for (let i = 1; i < argCount; i++) args[i - 1] = arguments[i];
+    }
+    let scope;
+    if ((globalThis.__thinpack_async_hooks_active | 0) !== 0) {
+      const hooks = internalAsyncHooks();
+      scope = hooks.createResourceScope("TickObject");
+      if (scope !== undefined) {
+        hooks.attachResource(scope, { callback, args: args ?? [] });
+      }
+    }
+    nextTickQueue.push(callback, args, scope);
     if (!nextTickScheduled) {
       nextTickScheduled = true;
       queueMicrotask(drainNextTick);
     }
-  };
+  }
 
   const write = (isError) => (chunk, encoding, callback) => {
     if (typeof chunk === "string") {
@@ -708,6 +686,7 @@
       (processListeners.get(event) ?? []).map((entry) => entry.listener ?? entry),
     rawListeners: (event) => (processListeners.get(event) ?? []).slice(),
     listenerCount: (event) => (processListeners.get(event) ?? []).length,
+    eventNames: () => Array.from(processListeners.keys()),
     _maxListeners: undefined,
     getMaxListeners() {
       if (this._maxListeners !== undefined) return this._maxListeners;
@@ -1154,7 +1133,9 @@
     enumerable: true,
     configurable: true,
     get() {
-      const flags = loadAllowedNodeEnvironmentFlags();
+      const flags = globalThis.__thinpack_require__(
+        "node:thinpack/internal/process/env_flags",
+      )();
       process.allowedNodeEnvironmentFlags = flags;
       return process.allowedNodeEnvironmentFlags;
     },
@@ -1168,422 +1149,28 @@
     },
   });
 
-  // Node's `process.report` diagnostic report surface. Reports are assembled
-  // from runtime state and one host metadata op, so the `process` capability
-  // needs neither `fs` nor `path`; file output goes through the process layer.
+  // Node's `process.report` diagnostic report surface, lazy-loaded on first access.
   let loadedProcessReport;
   let writeUncaughtExceptionReport;
-  const createProcessReport = () => {
-    const {
-      validateBoolean,
-      validateObject,
-      validateString,
-    } = internalValidators();
-    let directory = "";
-    let filename = "";
-    let compact = false;
-    let excludeNetwork = false;
-    let excludeEnv = false;
-    let signal = "SIGUSR2";
-    let reportOnFatalError = false;
-    let reportOnSignal = false;
-    let reportOnUncaughtException = false;
-    let reportSequence = 0;
-    let signalListener;
-    let watchedSignal;
-
-    const pad = (value, width) => String(value).padStart(width, "0");
-    const eventTime = (date) =>
-      date.getFullYear() + "-" + pad(date.getMonth() + 1, 2) + "-" +
-      pad(date.getDate(), 2) + "T" + pad(date.getHours(), 2) + ":" +
-      pad(date.getMinutes(), 2) + ":" + pad(date.getSeconds(), 2) + "Z";
-    const generatedFilename = (date) => {
-      reportSequence += 1;
-      return "report." + date.getFullYear() + pad(date.getMonth() + 1, 2) +
-        pad(date.getDate(), 2) + "." + pad(date.getHours(), 2) +
-        pad(date.getMinutes(), 2) + pad(date.getSeconds(), 2) + "." +
-        pid + ".0." + pad(reportSequence, 3) + ".json";
-    };
-    const makeSyntheticError = () => {
-      const error = new Error("JavaScript Callstack");
-      error.code = "ERR_SYNTHETIC";
-      return error;
-    };
-    const errorProperties = (error) => {
-      const properties = {};
-      let names;
-      try {
-        names = Object.getOwnPropertyNames(error);
-      } catch {
-        return properties;
-      }
-      for (const name of names) {
-        if (name === "stack" || name === "message") continue;
-        let value;
-        try {
-          value = error[name];
-        } catch {
-          continue;
-        }
-        if (typeof value === "symbol") continue;
-        try {
-          properties[name] = String(value);
-        } catch {
-          continue;
-        }
-      }
-      return properties;
-    };
-    const emptyStackReport = () => ({
-      message: "No stack.",
-      stack: ["Unavailable."],
-      errorProperties: {},
-    });
-    const stackLines = (text) =>
-      text.slice(text.indexOf("\n") + 1)
-        .split("\n")
-        .map((line) => line.trimStart())
-        .filter((line) => line.length > 0);
-    const buildJavaScriptStack = (error, synthetic) => {
-      if (synthetic) {
-        let stackText = "";
-        try {
-          stackText = error.stack;
-        } catch {
-          // Keep the fixed synthetic message when reading the stack fails.
-        }
-        const newline = typeof stackText === "string" ? stackText.indexOf("\n") : -1;
-        return {
-          message: "Error [ERR_SYNTHETIC]: JavaScript Callstack",
-          stack: newline === -1 ? [] : stackLines(stackText),
-          errorProperties: errorProperties(error),
-        };
-      }
-      let stackText;
-      try {
-        stackText = error.stack;
-      } catch {
-        return emptyStackReport();
-      }
-      if (typeof stackText !== "string") return emptyStackReport();
-      const properties = errorProperties(error);
-      const newline = stackText.indexOf("\n");
-      if (newline === -1) {
-        return { message: stackText, errorProperties: properties };
-      }
-      return {
-        message: stackText.slice(0, newline),
-        stack: stackLines(stackText),
-        errorProperties: properties,
-      };
-    };
-    const reportMetadata = () => {
-      const value = ops.op_process_report_metadata();
-      return value !== null && typeof value === "object" ? value : {};
-    };
-    const buildHeap = (meta) => {
-      const usage = core.memoryUsage();
-      const heapTotal = Number(usage.heapTotal) || 0;
-      const heapUsed = Number(usage.heapUsed) || 0;
-      const external = Number(usage.external) || 0;
-      const configuredLimit = Number(usage.mallocLimit) || 0;
-      const hostTotal = Number(meta.totalMemory) || 0;
-      let memoryLimit = configuredLimit;
-      if (memoryLimit <= 0) {
-        memoryLimit = hostTotal > 0 ? hostTotal : Math.max(heapTotal, heapUsed);
-      }
-      const availableMemory = Math.max(0, memoryLimit - heapTotal);
-      return {
-        totalMemory: heapTotal,
-        executableMemory: 0,
-        totalCommittedMemory: heapTotal,
-        availableMemory,
-        totalGlobalHandlesMemory: 0,
-        usedGlobalHandlesMemory: 0,
-        usedMemory: heapUsed,
-        memoryLimit,
-        mallocedMemory: heapTotal,
-        externalMemory: external,
-        peakMallocedMemory: 0,
-        nativeContextCount: 1,
-        detachedContextCount: 0,
-        doesZapGarbage: 0,
-        heapSpaces: {
-          quickjs: {
-            memorySize: heapTotal,
-            committedMemory: heapTotal,
-            capacity: memoryLimit,
-            used: heapUsed,
-            available: availableMemory,
-          },
-        },
-      };
-    };
-    const buildResourceUsage = (meta) => {
-      const resource = process.resourceUsage();
-      const uptime = Math.max(1, Math.floor(process.uptime()));
-      const user = resource.userCPUTime / 1e6;
-      const kernel = resource.systemCPUTime / 1e6;
-      const percent = (value) => (value / uptime) * 100;
-      return {
-        free_memory: Number(meta.freeMemory) || 0,
-        total_memory: Number(meta.totalMemory) || ops.op_process_total_memory(),
-        rss: ops.op_process_rss(),
-        available_memory: Number(meta.availableMemory) || 0,
-        userCpuSeconds: user,
-        kernelCpuSeconds: kernel,
-        cpuConsumptionPercent: percent(user + kernel),
-        userCpuConsumptionPercent: percent(user),
-        kernelCpuConsumptionPercent: percent(kernel),
-        maxRss: resource.maxRSS * 1024,
-        pageFaults: {
-          IORequired: resource.majorPageFault,
-          IONotRequired: resource.minorPageFault,
-        },
-        fsActivity: {
-          reads: resource.fsRead,
-          writes: resource.fsWrite,
-        },
-      };
-    };
-    const buildReport = ({
-      event,
-      trigger,
-      reportFilename,
-      error,
-      synthetic,
-      now,
-    }) => {
-      const meta = reportMetadata();
-      const timestamp = now ?? new Date();
-      const header = {
-        reportVersion: 5,
-        event,
-        trigger,
-        filename: reportFilename,
-        dumpEventTime: eventTime(timestamp),
-        dumpEventTimeStamp: String(timestamp.getTime()),
-        processId: pid,
-        threadId: 0,
-        cwd: process.cwd(),
-        commandLine: argv.slice(),
-        nodejsVersion: process.version,
-      };
-      if (typeof meta.glibcVersionRuntime === "string") {
-        header.glibcVersionRuntime = meta.glibcVersionRuntime;
-      }
-      if (typeof meta.glibcVersionCompiler === "string") {
-        header.glibcVersionCompiler = meta.glibcVersionCompiler;
-      }
-      header.wordSize = typeof meta.wordSize === "number" ? meta.wordSize : 64;
-      header.arch = arch;
-      header.platform = platform;
-      header.componentVersions = { ...process.versions };
-      header.release = { ...process.release };
-      if (typeof meta.osName === "string") header.osName = meta.osName;
-      if (typeof meta.osRelease === "string") header.osRelease = meta.osRelease;
-      if (typeof meta.osVersion === "string") header.osVersion = meta.osVersion;
-      if (typeof meta.osMachine === "string") header.osMachine = meta.osMachine;
-      header.cpus = Array.isArray(meta.cpus) ? meta.cpus : [];
-      if (!excludeNetwork) {
-        header.networkInterfaces = Array.isArray(meta.networkInterfaces)
-          ? meta.networkInterfaces
-          : [];
-      }
-      if (typeof meta.host === "string") header.host = meta.host;
-
-      const resourceUsage = buildResourceUsage(meta);
-      const report = {
-        header,
-        javascriptStack: buildJavaScriptStack(error, synthetic),
-        javascriptHeap: buildHeap(meta),
-        nativeStack: [],
-        resourceUsage,
-        uvthreadResourceUsage: {
-          userCpuSeconds: resourceUsage.userCpuSeconds,
-          kernelCpuSeconds: resourceUsage.kernelCpuSeconds,
-          cpuConsumptionPercent: resourceUsage.cpuConsumptionPercent,
-          userCpuConsumptionPercent: resourceUsage.userCpuConsumptionPercent,
-          kernelCpuConsumptionPercent: resourceUsage.kernelCpuConsumptionPercent,
-          fsActivity: { ...resourceUsage.fsActivity },
-        },
-        libuv: [],
-        workers: [],
-      };
-      if (!excludeEnv) {
-        const environmentVariables = {};
-        const environment = process.env;
-        for (const key of Object.keys(environment)) {
-          environmentVariables[key] = environment[key];
-        }
-        report.environmentVariables = environmentVariables;
-      }
-      report.userLimits = meta.userLimits !== null &&
-          typeof meta.userLimits === "object"
-        ? meta.userLimits
-        : {};
-      report.sharedObjects = Array.isArray(meta.sharedObjects)
-        ? meta.sharedObjects
-        : [];
-      return report;
-    };
-    const writeReportFile = (targetFilename, contents) => {
-      if (targetFilename === "stdout" || targetFilename === "stderr") {
-        const isError = targetFilename === "stderr";
-        ops.op_thinpack_io_write(contents, isError);
-        if (!isError) {
-          ops.op_thinpack_io_write("\nNode.js report completed\n", true);
-        }
-        return true;
-      }
-      const separator = platform === "win32" ? "\\" : "/";
-      const pathname = directory.length > 0
-        ? directory + separator + targetFilename
-        : targetFilename;
-      const errno = ops.op_process_report_write(pathname, contents);
-      if (errno !== 0) {
-        const directoryText = directory.length > 0
-          ? " directory: " + directory
-          : "";
-        ops.op_thinpack_io_write(
-          "\nFailed to open Node.js report file: " + targetFilename +
-            directoryText + " (errno: " + errno + ")\n",
-          true,
-        );
-        return false;
-      }
-      ops.op_thinpack_io_write(
-        "\nWriting Node.js report to file: " + targetFilename +
-          "\nNode.js report completed\n",
-        true,
-      );
-      return true;
-    };
-    const writeReportFor = (event, trigger, error, synthetic, requestedFile) => {
-      const now = new Date();
-      let targetFilename = typeof requestedFile === "string" &&
-          requestedFile.length > 0
-        ? requestedFile
-        : filename.length > 0 ? filename : generatedFilename(now);
-      const report = buildReport({
-        event,
-        trigger,
-        reportFilename: targetFilename,
-        error,
-        synthetic,
-        now,
-      });
-      const contents = JSON.stringify(report, null, compact ? 0 : 2) + "\n";
-      return writeReportFile(targetFilename, contents) ? targetFilename : "";
-    };
-    const reportSignal = () => {
-      if (signalListener !== undefined) {
-        process.removeListener(watchedSignal, signalListener);
-        signalListener = undefined;
-      }
-      if (!reportOnSignal) return;
-      watchedSignal = signal;
-      signalListener = (name) => {
-        writeReportFor(name, "Signal", makeSyntheticError(), true, undefined);
-      };
-      process.on(watchedSignal, signalListener);
-    };
-
-    writeUncaughtExceptionReport = (error) => {
-      writeReportFor("Exception", "Exception", error, false, undefined);
-    };
-
-    return {
-      writeReport(file, err) {
-        let synthetic = false;
-        if (typeof file === "object" && file !== null) {
-          err = file;
-          file = undefined;
-        } else if (file !== undefined) {
-          validateString(file, "file");
-        }
-        if (err === undefined) {
-          err = makeSyntheticError();
-          synthetic = true;
-        } else {
-          validateObject(err, "err");
-        }
-        return writeReportFor("JavaScript API", "API", err, synthetic, file);
-      },
-      getReport(err) {
-        let synthetic = false;
-        if (err === undefined) {
-          err = makeSyntheticError();
-          synthetic = true;
-        } else {
-          validateObject(err, "err");
-        }
-        return buildReport({
-          event: "JavaScript API",
-          trigger: "GetReport",
-          reportFilename: null,
-          error: err,
-          synthetic,
-        });
-      },
-      get directory() { return directory; },
-      set directory(value) {
-        validateString(value, "directory");
-        directory = value;
-      },
-      get filename() { return filename; },
-      set filename(value) {
-        validateString(value, "filename");
-        filename = value;
-      },
-      get compact() { return compact; },
-      set compact(value) {
-        validateBoolean(value, "compact");
-        compact = value;
-      },
-      get excludeNetwork() { return excludeNetwork; },
-      set excludeNetwork(value) {
-        validateBoolean(value, "excludeNetwork");
-        excludeNetwork = value;
-      },
-      get signal() { return signal; },
-      set signal(value) {
-        validateString(value, "signal");
-        if (loadSignals()[value] === undefined) {
-          const { codes } = internalErrors();
-          throw new codes.ERR_UNKNOWN_SIGNAL(value);
-        }
-        signal = value;
-        reportSignal();
-      },
-      get reportOnFatalError() { return reportOnFatalError; },
-      set reportOnFatalError(value) {
-        validateBoolean(value, "trigger");
-        reportOnFatalError = value;
-      },
-      get reportOnSignal() { return reportOnSignal; },
-      set reportOnSignal(value) {
-        validateBoolean(value, "trigger");
-        reportOnSignal = value;
-        reportSignal();
-      },
-      get reportOnUncaughtException() { return reportOnUncaughtException; },
-      set reportOnUncaughtException(value) {
-        validateBoolean(value, "trigger");
-        reportOnUncaughtException = value;
-      },
-      get excludeEnv() { return excludeEnv; },
-      set excludeEnv(value) {
-        validateBoolean(value, "excludeEnv");
-        excludeEnv = value;
-      },
-    };
-  };
   Object.defineProperty(process, "report", {
     enumerable: true,
     configurable: true,
     get() {
-      loadedProcessReport ??= createProcessReport();
+      loadedProcessReport ??= globalThis.__thinpack_require__(
+        "node:thinpack/internal/process/report",
+      )({
+        core,
+        ops,
+        process,
+        pid,
+        argv,
+        arch,
+        platform,
+        loadSignals,
+        setWriteUncaughtExceptionReport: (fn) => {
+          writeUncaughtExceptionReport = fn;
+        },
+      });
       return loadedProcessReport;
     },
   });
@@ -1709,15 +1296,8 @@
   // when the corresponding builtin is part of this template.
   defineGatedVersion("libffi", "node:ffi", "3.8.0");
   defineGatedVersion("sqlite", "node:sqlite", "3.54.1");
-  // Node's process is an EventEmitter instance. When the events builtin is in
-  // the template, put EventEmitter.prototype in the prototype chain so
-  // `instanceof` and constructor identity match Node. Keep the listener methods
-  // above: they own signal-watch installation and the process listener map,
-  // and work when events is omitted.
-  if (globalThis.__thinpack_builtin_modules.includes("node:events")) {
-    const EventEmitter = globalThis.__thinpack_require__("node:events");
-    Object.setPrototypeOf(processPrototype, EventEmitter.prototype);
-  }
+  // `node:events` wires `EventEmitter.prototype` into `processPrototype` on
+  // first load so cold startup avoids loading 1,300+ LOC of `node:events`.
   __thinpack_on_finish(restoreTerminal);
   __thinpack_on_finish(() => {
     if (exiting) return;

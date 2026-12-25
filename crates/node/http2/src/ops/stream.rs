@@ -1,6 +1,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use bytes::Bytes;
 use h2::{Reason, RecvStream};
@@ -12,18 +13,27 @@ use crate::events::{Headers, SessionEvent, SessionInfo, StreamEvent, header_entr
 use super::headers::{response_from_headers, trailers_from_headers};
 use super::transport::{MAX_GOAWAY_OPAQUE_LEN, goaway_frame};
 use super::{
-    Http2State, Outbound, SessionCommand, closed_error, http2_error, invalid, invalid_session,
-    session_of, stream_of,
+    Http2State, InternalStreamEvent, Outbound, SessionCommand, closed_error, http2_error, invalid,
+    invalid_session, session_of, stream_of,
 };
 
-pub(super) async fn read_body(mut body: RecvStream, events: mpsc::UnboundedSender<StreamEvent>) {
+pub(super) async fn read_body(mut body: RecvStream, events: mpsc::Sender<InternalStreamEvent>) {
     if !body.is_end_stream() {
         loop {
             match body.data().await {
                 Some(Ok(chunk)) => {
-                    let _ = body.flow_control().release_capacity(chunk.len());
+                    if chunk.is_empty() {
+                        continue;
+                    }
+                    // Delay `release_capacity` until JS consumes the chunk in
+                    // `op_http2_read_data` so HTTP/2 window flow control provides
+                    // genuine backpressure instead of buffering unboundedly.
                     if events
-                        .send(StreamEvent::Data(chunk.to_vec().into()))
+                        .send(InternalStreamEvent::Data {
+                            bytes: chunk,
+                            flow: body.flow_control().clone(),
+                        })
+                        .await
                         .is_err()
                     {
                         return;
@@ -31,12 +41,18 @@ pub(super) async fn read_body(mut body: RecvStream, events: mpsc::UnboundedSende
                 }
                 Some(Err(error)) => {
                     if let Some(reason) = error.reason() {
-                        let _ = events.send(StreamEvent::Close {
-                            reason: u32::from(reason),
-                        });
+                        let _ = events
+                            .send(InternalStreamEvent::Control(StreamEvent::Close {
+                                reason: u32::from(reason),
+                            }))
+                            .await;
                         return;
                     }
-                    let _ = events.send(StreamEvent::Failure(error.to_string()));
+                    let _ = events
+                        .send(InternalStreamEvent::Control(StreamEvent::Failure(
+                            error.to_string(),
+                        )))
+                        .await;
                     return;
                 }
                 None => break,
@@ -45,7 +61,10 @@ pub(super) async fn read_body(mut body: RecvStream, events: mpsc::UnboundedSende
         match body.trailers().await {
             Ok(Some(trailers)) => {
                 if events
-                    .send(StreamEvent::Trailers(header_entries(&trailers)))
+                    .send(InternalStreamEvent::Control(StreamEvent::Trailers(
+                        header_entries(&trailers),
+                    )))
+                    .await
                     .is_err()
                 {
                     return;
@@ -53,13 +72,27 @@ pub(super) async fn read_body(mut body: RecvStream, events: mpsc::UnboundedSende
             }
             Ok(None) => {}
             Err(error) => {
-                let _ = events.send(StreamEvent::Failure(error.to_string()));
+                let _ = events
+                    .send(InternalStreamEvent::Control(StreamEvent::Failure(
+                        error.to_string(),
+                    )))
+                    .await;
                 return;
             }
         }
     }
-    let _ = events.send(StreamEvent::End);
-    let _ = events.send(StreamEvent::Close { reason: 0 });
+    if events
+        .send(InternalStreamEvent::Control(StreamEvent::End))
+        .await
+        .is_err()
+    {
+        return;
+    }
+    let _ = events
+        .send(InternalStreamEvent::Control(StreamEvent::Close {
+            reason: 0,
+        }))
+        .await;
 }
 
 #[op2]
@@ -161,8 +194,80 @@ pub(super) async fn op_http2_next_event(
 ) -> Result<Option<StreamEvent>, JsErrorBox> {
     let state = Arc::clone(state.borrow().borrow::<Arc<Http2State>>());
     let stream = stream_of(&state, stream_id)?;
+    let stashed = stream
+        .stashed_control
+        .lock()
+        .expect("http2 stashed control")
+        .take();
+    if let Some(event) = stashed {
+        return Ok(Some(event));
+    }
+    if stream
+        .stashed_data
+        .lock()
+        .expect("http2 stashed data")
+        .is_some()
+    {
+        return Ok(Some(StreamEvent::DataReady));
+    }
     let mut incoming = stream.incoming.lock().await;
-    Ok(incoming.recv().await)
+    match stream.recv_or_close(&mut incoming).await {
+        Some(Some(InternalStreamEvent::Control(event))) => Ok(Some(event)),
+        Some(Some(InternalStreamEvent::Data { bytes, mut flow })) => {
+            let _ = flow.release_capacity(bytes.len());
+            *stream.stashed_data.lock().expect("http2 stashed data") = Some(Vec::from(bytes));
+            Ok(Some(StreamEvent::DataReady))
+        }
+        Some(None) => Ok(None),
+        None => {
+            if stream.close_emitted.swap(true, Ordering::AcqRel) {
+                Ok(None)
+            } else {
+                Ok(Some(StreamEvent::Close { reason: 0 }))
+            }
+        }
+    }
+}
+
+#[op2(async(lazy))]
+#[buffer]
+pub(super) async fn op_http2_read_data(
+    state: Rc<RefCell<OpState>>,
+    stream_id: u32,
+) -> Result<Vec<u8>, JsErrorBox> {
+    let state = Arc::clone(state.borrow().borrow::<Arc<Http2State>>());
+    let stream = stream_of(&state, stream_id)?;
+    let stashed = stream
+        .stashed_data
+        .lock()
+        .expect("http2 stashed data")
+        .take();
+    if let Some(data) = stashed {
+        return Ok(data);
+    }
+    if stream
+        .stashed_control
+        .lock()
+        .expect("http2 stashed control")
+        .is_some()
+    {
+        return Ok(Vec::new());
+    }
+    let mut incoming = stream.incoming.lock().await;
+    match stream.recv_or_close(&mut incoming).await {
+        Some(Some(InternalStreamEvent::Data { bytes, mut flow })) => {
+            let _ = flow.release_capacity(bytes.len());
+            Ok(Vec::from(bytes))
+        }
+        Some(Some(InternalStreamEvent::Control(event))) => {
+            *stream
+                .stashed_control
+                .lock()
+                .expect("http2 stashed control") = Some(event);
+            Ok(Vec::new())
+        }
+        Some(None) | None => Ok(Vec::new()),
+    }
 }
 
 #[op2]
@@ -202,7 +307,7 @@ pub(super) fn op_http2_close_session(state: &OpState, session_id: u32) {
     let pending = std::mem::take(&mut *session.streams.lock().expect("http2 session streams"));
     let mut table = state.streams();
     for (stream_id, stream) in pending {
-        let _ = stream.events.send(StreamEvent::Close { reason: 0 });
+        stream.cancel_close();
         table.remove(&stream_id);
     }
     let _ = session.events.send(SessionEvent::Close);

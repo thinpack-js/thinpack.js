@@ -1,6 +1,7 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::future::Future;
 use std::io::{self, IoSlice};
+use std::net::SocketAddr;
 use std::pin::Pin;
 use std::rc::Rc;
 use std::task::{Context, Poll};
@@ -19,9 +20,13 @@ use super::transport::Transport;
 use super::transport::pipe_transport;
 use super::{CancelFlag, NetState, bad_connection, cancelled, io_error, option_error};
 
+const INITIAL_READ_HINT: usize = 16_384;
+const MIN_READ_HINT: usize = 8_192;
+const MAX_READ_HINT: usize = 65_536;
+
 pub(super) struct Connection {
     stream: Transport,
-    read_buffer: tokio::sync::Mutex<Vec<u8>>,
+    read_hint: Cell<usize>,
     read_cancel: CancelFlag,
     local: String,
     remote: String,
@@ -29,12 +34,29 @@ pub(super) struct Connection {
 
 pub(super) fn insert_connection(state: &NetState, stream: Transport) -> u32 {
     let (local, remote) = stream.addresses();
+    insert_connection_with_addresses(state, stream, local, remote)
+}
+
+pub(super) fn insert_tcp_connection(state: &NetState, stream: TcpStream, peer: SocketAddr) -> u32 {
+    let local = stream
+        .local_addr()
+        .map_or_default(|address| address.to_string());
+    let remote = peer.to_string();
+    insert_connection_with_addresses(state, Transport::Tcp(stream), local, remote)
+}
+
+fn insert_connection_with_addresses(
+    state: &NetState,
+    stream: Transport,
+    local: String,
+    remote: String,
+) -> u32 {
     let id = state.next_connection_id();
     state.connections.borrow_mut().insert(
         id,
         Rc::new(Connection {
             stream,
-            read_buffer: tokio::sync::Mutex::new(Vec::new()),
+            read_hint: Cell::new(INITIAL_READ_HINT),
             read_cancel: CancelFlag::new(),
             local,
             remote,
@@ -161,13 +183,10 @@ pub(super) async fn op_net_read(
         }
         return Err(bad_connection());
     };
-    let mut buffer = connection.read_buffer.lock().await;
-    if buffer.is_empty() {
-        buffer.resize(65536, 0);
-    }
+    let hint = connection.read_hint.get();
     let Some(result) = connection
         .read_cancel
-        .race_once(connection.stream.read(&mut buffer))
+        .race_once(connection.stream.read_vec(hint))
         .await
     else {
         // A Windows pipe shutdown cancels the pending read; report EOF so
@@ -178,17 +197,28 @@ pub(super) async fn op_net_read(
         }
         return Err(cancelled("read aborted"));
     };
-    let read = result.map_err(io_error)?;
-    Ok(buffer[..read].to_vec())
+    let mut buffer = result.map_err(io_error)?;
+    let read = buffer.len();
+    if read >= hint {
+        connection.read_hint.set(MAX_READ_HINT);
+    } else if read > 0 && read <= 2048 {
+        connection.read_hint.set(MIN_READ_HINT);
+    }
+    if read > 256 && buffer.capacity() > read.saturating_mul(4) {
+        buffer.shrink_to_fit();
+    }
+    Ok(buffer)
 }
 
 macro_rules! try_write_prefix {
     ($stream:expr, $data:expr) => {{
         let mut offset = 0;
-        while offset < $data.len() {
-            match $stream.try_write(&$data[offset..]) {
+        let limit = $data.len().min(i32::MAX as usize);
+        while offset < limit {
+            match $stream.try_write(&$data[offset..limit]) {
                 Ok(0) => return Err(io_error(io::ErrorKind::WriteZero.into())),
                 Ok(written) => offset += written,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
                 Err(error) => return Err(io_error(error)),
             }
@@ -197,11 +227,44 @@ macro_rules! try_write_prefix {
     }};
 }
 
+macro_rules! try_write_vectored_prefix {
+    ($stream:expr, $slices:expr) => {{
+        let mut bufs: &mut [IoSlice<'_>] = $slices;
+        let mut total = 0usize;
+        IoSlice::advance_slices(&mut bufs, 0);
+        while !bufs.is_empty() && total < i32::MAX as usize {
+            match $stream.try_write_vectored(bufs) {
+                Ok(0) => return Err(io_error(io::ErrorKind::WriteZero.into())),
+                Ok(written) => {
+                    total += written;
+                    IoSlice::advance_slices(&mut bufs, written);
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                Err(error) => return Err(io_error(error)),
+            }
+        }
+        total
+    }};
+}
+
 fn try_write_connection(connection: &Connection, data: &[u8]) -> Result<usize, JsErrorBox> {
     Ok(match &connection.stream {
         Transport::Tcp(stream) => try_write_prefix!(stream, data),
         #[cfg(unix)]
         Transport::Stream(stream) => try_write_prefix!(stream, data),
+        Transport::Pipe(_) => 0,
+    })
+}
+
+fn try_write_vectored_connection(
+    connection: &Connection,
+    slices: &mut [IoSlice<'_>],
+) -> Result<usize, JsErrorBox> {
+    Ok(match &connection.stream {
+        Transport::Tcp(stream) => try_write_vectored_prefix!(stream, slices),
+        #[cfg(unix)]
+        Transport::Stream(stream) => try_write_vectored_prefix!(stream, slices),
         Transport::Pipe(_) => 0,
     })
 }
@@ -215,6 +278,34 @@ pub(super) fn op_net_try_write(
     let state = state.borrow::<Rc<NetState>>();
     let connection = connection_of(state, id)?;
     let written = try_write_connection(&connection, data)?;
+    Ok(u32::try_from(written).unwrap_or(u32::MAX))
+}
+
+#[op2]
+pub(super) fn op_net_try_writev(
+    state: &OpState,
+    id: u32,
+    #[buffer] a: &[u8],
+    #[buffer] b: &[u8],
+    #[buffer] c: Option<&[u8]>,
+    #[buffer] d: Option<&[u8]>,
+) -> Result<u32, JsErrorBox> {
+    let state = state.borrow::<Rc<NetState>>();
+    let connection = connection_of(state, id)?;
+    let mut slices = [
+        IoSlice::new(a),
+        IoSlice::new(b),
+        IoSlice::new(c.unwrap_or(&[])),
+        IoSlice::new(d.unwrap_or(&[])),
+    ];
+    let count = if d.is_some() {
+        4
+    } else if c.is_some() {
+        3
+    } else {
+        2
+    };
+    let written = try_write_vectored_connection(&connection, &mut slices[..count])?;
     Ok(u32::try_from(written).unwrap_or(u32::MAX))
 }
 
@@ -432,7 +523,7 @@ pub fn take_transport(state: &OpState, id: u32) -> Result<TakenStream, TakeStrea
     };
     let Connection {
         stream,
-        read_buffer,
+        read_hint,
         read_cancel,
         local,
         remote,
@@ -449,7 +540,7 @@ pub fn take_transport(state: &OpState, id: u32) -> Result<TakenStream, TakeStrea
                 id,
                 Rc::new(Connection {
                     stream,
-                    read_buffer,
+                    read_hint,
                     read_cancel,
                     local,
                     remote,

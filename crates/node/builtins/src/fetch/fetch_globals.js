@@ -21,7 +21,17 @@
         else if (arg === "--no-experimental-eventsource") enabled = false;
       }
     };
-    const nodeOptions = String(globalThis.process?.env?.NODE_OPTIONS ?? "").trim();
+    let rawNodeOptions;
+    const ops = globalThis.__thinpack?.core?.ops;
+    if (typeof ops?.op_process_env_get === "function") {
+      rawNodeOptions = ops.op_process_env_get("NODE_OPTIONS");
+      if (rawNodeOptions === "\0worker") {
+        rawNodeOptions = globalThis.process?.env?.NODE_OPTIONS;
+      }
+    } else {
+      rawNodeOptions = globalThis.process?.env?.NODE_OPTIONS;
+    }
+    const nodeOptions = String(rawNodeOptions ?? "").trim();
     if (nodeOptions !== "") apply(nodeOptions.split(/\s+/));
     if (Array.isArray(globalThis.process?.execArgv)) apply(globalThis.process.execArgv);
     return enabled;

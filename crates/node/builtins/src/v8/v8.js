@@ -7,7 +7,9 @@
     "node:thinpack/internal/validators",
   );
 
-  const serialize = (value) => Buffer.from(core.serialize(value));
+  const wrapBytes = (bytes) =>
+    Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const serialize = (value) => wrapBytes(core.serialize(value));
   const deserialize = (buffer) => {
     const bytes = ArrayBuffer.isView(buffer)
       ? new Uint8Array(buffer.buffer, buffer.byteOffset, buffer.byteLength)
@@ -32,7 +34,7 @@
     }
 
     writeValue(value) {
-      this.#chunks.push(Buffer.from(core.serialize(value)));
+      this.#chunks.push(wrapBytes(core.serialize(value)));
     }
 
     releaseBuffer() {

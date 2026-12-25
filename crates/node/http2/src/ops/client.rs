@@ -13,8 +13,8 @@ use super::headers::request_from_headers;
 use super::stream::read_body;
 use super::transport::H2Transport;
 use super::{
-    Http2State, Outbound, Stream, http2_error, insert_session, invalid_session, new_session,
-    next_stream_id, session_of,
+    Http2State, InternalStreamEvent, Outbound, STREAM_CHANNEL_CAPACITY, Stream, http2_error,
+    insert_session, invalid_session, new_session, next_stream_id, session_of,
 };
 
 #[op2]
@@ -84,13 +84,12 @@ pub(super) fn op_http2_request(
     let (response, send_stream) = send
         .send_request(request, end_stream)
         .map_err(http2_error)?;
-    let (events, incoming) = mpsc::unbounded_channel();
-    let stream = Arc::new(Stream {
-        session: session_id,
-        events: events.clone(),
-        incoming: tokio::sync::Mutex::new(incoming),
-        outbound: tokio::sync::Mutex::new(Some(Outbound::Open(send_stream))),
-    });
+    let (events, incoming) = mpsc::channel(STREAM_CHANNEL_CAPACITY);
+    let stream = Arc::new(Stream::new(
+        session_id,
+        incoming,
+        Outbound::Open(send_stream),
+    ));
     session
         .streams
         .lock()
@@ -103,12 +102,16 @@ pub(super) fn op_http2_request(
 
 async fn read_response(
     response: client::ResponseFuture,
-    events: mpsc::UnboundedSender<StreamEvent>,
+    events: mpsc::Sender<InternalStreamEvent>,
 ) {
     let response = match response.await {
         Ok(response) => response,
         Err(error) => {
-            let _ = events.send(StreamEvent::Failure(error.to_string()));
+            let _ = events
+                .send(InternalStreamEvent::Control(StreamEvent::Failure(
+                    error.to_string(),
+                )))
+                .await;
             return;
         }
     };
@@ -118,7 +121,11 @@ async fn read_response(
         status: parts.status.as_u16(),
         headers: header_entries(&parts.headers),
     };
-    if events.send(event).is_err() {
+    if events
+        .send(InternalStreamEvent::Control(event))
+        .await
+        .is_err()
+    {
         return;
     }
     read_body(body, events).await;

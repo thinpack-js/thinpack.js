@@ -1,13 +1,15 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::io;
+use std::pin::Pin;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::task::{Context, Poll, Waker};
 
 use rustls::ServerConfig;
 use rustls::pki_types::ServerName;
 use thinpack_node_net::{ListenerKind, TakenStream};
 use thinpack_ops::{JsErrorBox, OpState, op2};
-use tokio::io::{AsyncReadExt, AsyncWriteExt, ReadHalf, WriteHalf};
+use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
 use tokio_rustls::{TlsAcceptor, TlsConnector};
@@ -16,14 +18,15 @@ use super::certificate::{self, CertificateInfo};
 use super::config::{client_config, server_config};
 use super::{CancelFlag, TlsState, TlsStream, handshake_error, io_error, tls_error};
 
-pub(super) struct ConnectionRead {
-    pub(super) reader: ReadHalf<TlsStream<TakenStream>>,
-    buffer: Vec<u8>,
-}
+const INITIAL_READ_HINT: usize = 16_384;
+const MIN_READ_HINT: usize = 8_192;
+const MAX_READ_HINT: usize = 65_536;
+const NEED_FLUSH_SENTINEL: u32 = u32::MAX;
 
 pub(super) struct Connection {
-    pub(super) read: tokio::sync::Mutex<ConnectionRead>,
+    pub(super) read: tokio::sync::Mutex<ReadHalf<TlsStream<TakenStream>>>,
     pub(super) write: tokio::sync::Mutex<WriteHalf<TlsStream<TakenStream>>>,
+    read_hint: Cell<usize>,
     read_cancel: CancelFlag,
     close_cancel: CancelFlag,
     alpn: String,
@@ -87,11 +90,9 @@ fn insert_connection(
     state.connections.borrow_mut().insert(
         id,
         Rc::new(Connection {
-            read: tokio::sync::Mutex::new(ConnectionRead {
-                reader: read,
-                buffer: Vec::new(),
-            }),
+            read: tokio::sync::Mutex::new(read),
             write: tokio::sync::Mutex::new(write),
+            read_hint: Cell::new(INITIAL_READ_HINT),
             read_cancel: CancelFlag::new(),
             close_cancel: CancelFlag::new(),
             alpn,
@@ -367,14 +368,12 @@ pub(super) async fn op_tls_read(
     if connection.read_cancel.take_cancelled() {
         return Err(tls_error("ECANCELED", "read aborted"));
     }
-    let mut read = connection.read.lock().await;
-    let ConnectionRead { reader, buffer } = &mut *read;
-    if buffer.is_empty() {
-        buffer.resize(65536, 0);
-    }
+    let mut reader = connection.read.lock().await;
+    let hint = connection.read_hint.get();
+    let mut buffer = Vec::with_capacity(hint);
     let result = connection
         .read_cancel
-        .race_once(reader.read(buffer))
+        .race_once(reader.read_buf(&mut buffer))
         .await
         .ok_or_else(|| tls_error("ECANCELED", "read aborted"))?;
     let count = match result {
@@ -382,7 +381,57 @@ pub(super) async fn op_tls_read(
         Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => 0,
         Err(error) => return Err(io_error(error)),
     };
-    Ok(buffer[..count].to_vec())
+    if count == 0 {
+        return Ok(Vec::new());
+    }
+    if count >= hint {
+        connection.read_hint.set(MAX_READ_HINT);
+    } else if count <= 2048 {
+        connection.read_hint.set(MIN_READ_HINT);
+    }
+    if count > 256 && buffer.capacity() > count.saturating_mul(4) {
+        buffer.shrink_to_fit();
+    }
+    Ok(buffer)
+}
+
+#[op2]
+pub(super) fn op_tls_try_write(
+    state: &OpState,
+    id: u32,
+    #[buffer] data: &[u8],
+) -> Result<u32, JsErrorBox> {
+    let state = state.borrow::<Rc<TlsState>>();
+    let connection = connection_of(state, id)?;
+    if connection.close_cancel.is_cancelled() {
+        return Err(tls_error("EBADF", "connection closed"));
+    }
+    let Ok(mut write) = connection.write.try_lock() else {
+        return Ok(0);
+    };
+    let mut context = Context::from_waker(Waker::noop());
+    let mut offset = 0usize;
+    let limit = data.len().min(i32::MAX as usize);
+    while offset < limit {
+        match Pin::new(&mut *write).poll_write(&mut context, &data[offset..limit]) {
+            Poll::Ready(Ok(0)) => return Err(io_error(io::ErrorKind::WriteZero.into())),
+            Poll::Ready(Ok(written)) => offset += written,
+            Poll::Pending => break,
+            Poll::Ready(Err(error)) if error.kind() == io::ErrorKind::Interrupted => {}
+            Poll::Ready(Err(error)) => return Err(io_error(error)),
+        }
+    }
+    if offset == data.len() {
+        loop {
+            match Pin::new(&mut *write).poll_flush(&mut context) {
+                Poll::Ready(Ok(())) => return Ok(u32::try_from(offset).unwrap_or(u32::MAX - 1)),
+                Poll::Pending => return Ok(NEED_FLUSH_SENTINEL),
+                Poll::Ready(Err(error)) if error.kind() == io::ErrorKind::Interrupted => {}
+                Poll::Ready(Err(error)) => return Err(io_error(error)),
+            }
+        }
+    }
+    Ok(u32::try_from(offset).unwrap_or(u32::MAX - 1))
 }
 
 #[op2(async(lazy))]
@@ -397,9 +446,17 @@ pub(super) async fn op_tls_write(
         return Err(tls_error("EBADF", "connection closed"));
     }
     let mut write = connection.write.lock().await;
+    if !data.is_empty() {
+        connection
+            .close_cancel
+            .race(write.write_all(&data))
+            .await
+            .ok_or_else(|| tls_error("EBADF", "connection closed"))?
+            .map_err(io_error)?;
+    }
     connection
         .close_cancel
-        .race(write.write_all(&data))
+        .race(write.flush())
         .await
         .ok_or_else(|| tls_error("EBADF", "connection closed"))?
         .map_err(io_error)?;

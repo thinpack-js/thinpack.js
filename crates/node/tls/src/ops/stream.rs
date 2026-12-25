@@ -85,25 +85,49 @@ impl StreamTls {
 /// have been accepted by the underlying stream.
 pub(super) struct StreamConnection {
     tls: StreamTls,
-    plaintext: VecDeque<u8>,
+    plaintext: VecDeque<Vec<u8>>,
     authorized: bool,
     peer_close: PeerClose,
     eof: bool,
     local_closed: bool,
 }
 
-/// Moves rustls' newly decrypted application data into the read queue. A raw
-/// EOF is recorded separately from a peer `close_notify` so the caller can
-/// report the difference instead of treating both as a clean close. rustls only
-/// buffers 16 KiB of received plaintext, so this runs after every feed even
-/// when JavaScript has paused its readable side; the queue is not a fixed-size
-/// ingress buffer.
-fn stream_plaintext(stream: &mut StreamConnection) -> Result<(), JsErrorBox> {
-    let mut buffer = [0u8; 16384];
+/// Moves rustls' newly decrypted application data directly into owned chunks
+/// queued for `op_tls_stream_read`, avoiding an intermediate stack copy + ring
+/// buffer copy. A raw EOF is recorded separately from a peer `close_notify` so
+/// the caller can report the difference instead of treating both as a clean close.
+fn stream_plaintext(stream: &mut StreamConnection, available: usize) -> Result<(), JsErrorBox> {
+    let mut remaining = available;
     loop {
+        if remaining == 0 {
+            // Only probe when EOF arrived without close_notify to surface UnexpectedEof.
+            if !stream.eof || stream.peer_close == PeerClose::Clean {
+                break;
+            }
+            let mut probe = [0u8; 1];
+            match stream.tls.reader().read(&mut probe) {
+                Ok(0) => break,
+                Ok(read) => stream.plaintext.push_back(probe[..read].to_vec()),
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => {
+                    if stream.peer_close != PeerClose::Clean {
+                        stream.peer_close = PeerClose::Unclean;
+                    }
+                    break;
+                }
+                Err(error) => return Err(io_error(error)),
+            }
+            continue;
+        }
+        let chunk_size = remaining.min(65_536);
+        let mut buffer = vec![0u8; chunk_size];
         match stream.tls.reader().read(&mut buffer) {
             Ok(0) => break,
-            Ok(read) => stream.plaintext.extend(&buffer[..read]),
+            Ok(read) => {
+                buffer.truncate(read);
+                stream.plaintext.push_back(buffer);
+                remaining = remaining.saturating_sub(read);
+            }
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
             Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => {
                 if stream.peer_close != PeerClose::Clean {
@@ -206,7 +230,7 @@ pub(super) fn op_tls_stream_feed(
         if io_state.peer_has_closed() {
             stream.peer_close = PeerClose::Clean;
         }
-        stream_plaintext(stream)?;
+        stream_plaintext(stream, io_state.plaintext_bytes_to_read())?;
     }
     Ok(())
 }
@@ -228,7 +252,7 @@ pub(super) fn op_tls_stream_eof(state: &OpState, id: u32) -> Result<(), JsErrorB
     if io_state.peer_has_closed() {
         stream.peer_close = PeerClose::Clean;
     }
-    stream_plaintext(stream)
+    stream_plaintext(stream, io_state.plaintext_bytes_to_read())
 }
 
 #[op2]
@@ -261,18 +285,17 @@ pub(super) fn op_tls_stream_read(state: &OpState, id: u32) -> Result<Vec<u8>, Js
     let stream = streams
         .get_mut(&id)
         .ok_or_else(|| tls_error("EBADF", "connection closed"))?;
-    if stream.plaintext.is_empty() {
-        if stream.peer_close == PeerClose::Unclean {
-            stream.peer_close = PeerClose::Open;
-            return Err(tls_error(
-                "ERR_SSL_UNEXPECTED_EOF",
-                "peer closed the TLS connection without close_notify",
-            ));
-        }
-        return Ok(Vec::new());
+    if let Some(chunk) = stream.plaintext.pop_front() {
+        return Ok(chunk);
     }
-    let count = stream.plaintext.len().min(65536);
-    Ok(stream.plaintext.drain(..count).collect())
+    if stream.peer_close == PeerClose::Unclean {
+        stream.peer_close = PeerClose::Open;
+        return Err(tls_error(
+            "ERR_SSL_UNEXPECTED_EOF",
+            "peer closed the TLS connection without close_notify",
+        ));
+    }
+    Ok(Vec::new())
 }
 
 #[op2]
@@ -283,9 +306,15 @@ pub(super) fn op_tls_stream_output(state: &OpState, id: u32) -> Result<Vec<u8>, 
     let stream = streams
         .get_mut(&id)
         .ok_or_else(|| tls_error("EBADF", "connection closed"))?;
-    let mut output = Vec::new();
+    if !stream.tls.common().wants_write() {
+        return Ok(Vec::new());
+    }
+    let mut output = Vec::with_capacity(16_384);
     let count = stream.tls.write_tls(&mut output).map_err(io_error)?;
     output.truncate(count);
+    if count > 256 && output.capacity() > count.saturating_mul(4) {
+        output.shrink_to_fit();
+    }
     Ok(output)
 }
 

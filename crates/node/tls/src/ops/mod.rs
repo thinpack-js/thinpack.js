@@ -29,6 +29,7 @@ pub(crate) const OPS: &[OpDecl] = &[
     socket::op_tls_cancel_connect(),
     socket::op_tls_cancel_read(),
     socket::op_tls_read(),
+    socket::op_tls_try_write(),
     socket::op_tls_write(),
     socket::op_tls_shutdown(),
     socket::op_tls_close(),
@@ -315,7 +316,7 @@ pub fn take_connection(state: &OpState, id: u32) -> Result<TlsStream<TakenStream
         }
     };
     let Connection { read, write, .. } = connection;
-    Ok(read.into_inner().reader.unsplit(write.into_inner()))
+    Ok(read.into_inner().unsplit(write.into_inner()))
 }
 
 pub struct ServerAcceptor {

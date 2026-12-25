@@ -47,6 +47,16 @@ const EMPTY = Buffer.alloc(0);
 const TypedArraySubarray = Uint8Array.prototype.subarray;
 const TypedArrayIndexOf = Uint8Array.prototype.indexOf;
 const latin1Slice = Buffer.prototype.latin1Slice;
+const opParseHead = globalThis.__thinpack?.core?.ops?.op_http_parse_head;
+const HEAD_META_SLOTS = 9;
+const HEAD_OFFSETS = new Uint32Array(HEAD_META_SLOTS + 64 * 4);
+const FLAG_HAS_CONNECTION = 1 << 0;
+const FLAG_CONN_CLOSE = 1 << 1;
+const FLAG_CONN_KEEP_ALIVE = 1 << 2;
+const FLAG_CONN_UPGRADE = 1 << 3;
+const FLAG_HAS_UPGRADE = 1 << 4;
+const FLAG_IS_CHUNKED = 1 << 5;
+const FLAG_HAS_CONTENT_LENGTH = 1 << 6;
 
 // Buffer.prototype.toString validates its arguments on every call, which dominates
 // parsing of the short tokens and header fields in an HTTP head. Short latin1
@@ -255,6 +265,7 @@ class HttpParser {
     this.onStatus = callbacks.onStatus;
     this.onHeaderField = callbacks.onHeaderField;
     this.onHeaderValue = callbacks.onHeaderValue;
+    this.onHeaderPair = callbacks.onHeaderPair;
     this.onHeadersComplete = callbacks.onHeadersComplete;
     this.onBody = callbacks.onBody;
     this.onMessageComplete = callbacks.onMessageComplete;
@@ -590,8 +601,7 @@ class HttpParser {
     return OK;
   }
 
-  finishHeaders(pos) {
-    const plan = this.bodyPlan(pos);
+  finishHeadersWithPlan(pos, plan) {
     if (plan === BODY_ERROR) {
       this.phase = PHASE_DONE;
       return this.errorCode;
@@ -633,6 +643,127 @@ class HttpParser {
     return undefined;
   }
 
+  finishHeaders(pos) {
+    return this.finishHeadersWithPlan(pos, this.bodyPlan(pos));
+  }
+
+  tryFastHead(chunk, pos) {
+    if (opParseHead === undefined || this.line.length !== 0) return -1;
+    const isResponse = this.type === RESPONSE;
+    if (opParseHead(chunk, pos, isResponse, HEAD_OFFSETS) !== 1) return -1;
+    const consumed = HEAD_OFFSETS[0];
+    if (this.maxHeaderSize !== undefined && consumed > this.maxHeaderSize) return -1;
+    const nextPos = pos + consumed;
+    const minor = HEAD_OFFSETS[1];
+    this.httpMajor = 1;
+    this.httpMinor = minor;
+    if (isResponse) {
+      const statusCode = HEAD_OFFSETS[2];
+      const reasonStart = HEAD_OFFSETS[3];
+      const reasonEnd = HEAD_OFFSETS[4];
+      this.statusCode = statusCode;
+      if (reasonEnd > reasonStart) {
+        this.statusText = decodeLatin1(chunk, reasonStart, reasonEnd);
+        const onStatus = this.onStatus;
+        if (onStatus !== undefined) {
+          const result = onStatus(TypedArraySubarray.call(chunk, reasonStart, reasonEnd));
+          if (typeof result === 'number' && result < 0) {
+            return this.fail(ERROR_USER, 'status callback failed', nextPos);
+          }
+        }
+      } else {
+        this.statusText = '';
+      }
+    } else {
+      const methodLen = HEAD_OFFSETS[2];
+      const urlStart = HEAD_OFFSETS[3];
+      const urlEnd = HEAD_OFFSETS[4];
+      this.method = decodeLatin1(chunk, pos, pos + methodLen);
+      this.url = decodeLatin1(chunk, urlStart, urlEnd);
+      const onUrl = this.onUrl;
+      if (onUrl !== undefined) {
+        const result = onUrl(TypedArraySubarray.call(chunk, urlStart, urlEnd));
+        if (typeof result === 'number' && result < 0) {
+          return this.fail(ERROR_USER, 'url callback failed', nextPos);
+        }
+      }
+    }
+    const headerCount = HEAD_OFFSETS[5];
+    const flags = HEAD_OFFSETS[6];
+    const contentLength = HEAD_OFFSETS[7] + HEAD_OFFSETS[8] * 4294967296;
+    const onHeaderPair = this.onHeaderPair;
+    if (onHeaderPair !== undefined) {
+      for (let i = 0; i < headerCount; i += 1) {
+        const slot = HEAD_META_SLOTS + i * 4;
+        onHeaderPair(
+          chunk,
+          HEAD_OFFSETS[slot],
+          HEAD_OFFSETS[slot + 1],
+          HEAD_OFFSETS[slot + 2],
+          HEAD_OFFSETS[slot + 3],
+        );
+      }
+    } else {
+      const onHeaderField = this.onHeaderField;
+      const onHeaderValue = this.onHeaderValue;
+      for (let i = 0; i < headerCount; i += 1) {
+        const slot = HEAD_META_SLOTS + i * 4;
+        if (onHeaderField !== undefined) {
+          const result = onHeaderField(
+            TypedArraySubarray.call(chunk, HEAD_OFFSETS[slot], HEAD_OFFSETS[slot + 1]),
+          );
+          if (typeof result === 'number' && result < 0) {
+            return this.fail(ERROR_USER, 'header field callback failed', nextPos);
+          }
+        }
+        if (onHeaderValue !== undefined) {
+          const result = onHeaderValue(
+            TypedArraySubarray.call(chunk, HEAD_OFFSETS[slot + 2], HEAD_OFFSETS[slot + 3]),
+          );
+          if (typeof result === 'number' && result < 0) {
+            return this.fail(ERROR_USER, 'header value callback failed', nextPos);
+          }
+        }
+      }
+    }
+    const hasConnection = (flags & FLAG_HAS_CONNECTION) !== 0;
+    const upgraded = (flags & FLAG_HAS_UPGRADE) !== 0 && (flags & FLAG_CONN_UPGRADE) !== 0;
+    this.hasUpgrade = (flags & FLAG_HAS_UPGRADE) !== 0;
+    this.upgrade = isResponse ? (this.statusCode === 101 || upgraded) : upgraded;
+    this.chunked = (flags & FLAG_IS_CHUNKED) !== 0;
+    const http11 = minor >= 1;
+    this.keepAlive = !hasConnection
+      ? http11
+      : http11
+        ? (flags & FLAG_CONN_CLOSE) === 0
+        : (flags & FLAG_CONN_KEEP_ALIVE) !== 0;
+    let plan;
+    if (this.chunked) {
+      plan = BODY_CHUNKED;
+    } else if ((flags & FLAG_HAS_CONTENT_LENGTH) !== 0) {
+      if (contentLength === 0) {
+        plan = BODY_NONE;
+      } else {
+        this.remaining = contentLength;
+        plan = BODY_LENGTH;
+      }
+    } else if (!isResponse) {
+      plan = BODY_NONE;
+    } else if (
+      (this.statusCode >= 100 && this.statusCode < 200) ||
+      this.statusCode === 204 ||
+      this.statusCode === 304
+    ) {
+      plan = BODY_NONE;
+    } else {
+      plan = BODY_EOF;
+    }
+    const outcome = this.finishHeadersWithPlan(nextPos, plan);
+    if (outcome !== undefined) return outcome;
+    this.lineNext = nextPos;
+    return -2;
+  }
+
   execute(chunk) {
     const len = chunk.length;
     let pos = 0;
@@ -650,6 +781,12 @@ class HttpParser {
             }
             const result = this.beginMessage();
             if (result < 0) return this.fail(ERROR_USER, 'message begin callback failed', pos);
+            const fast = this.tryFastHead(chunk, pos);
+            if (fast === -2) {
+              pos = this.lineNext;
+              break;
+            }
+            if (fast !== -1) return fast;
             this.phase = PHASE_START_LINE;
             break;
           }

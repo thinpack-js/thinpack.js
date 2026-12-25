@@ -208,13 +208,14 @@ ObjectDefineProperty(Stream, 'promises', {
 // Backwards-compat with node 0.4.x
 Stream.Stream = Stream;
 
+let cachedFastBuffer;
 Stream._isArrayBufferView = isArrayBufferView;
 Stream._isUint8Array = isUint8Array;
 Stream._uint8ArrayToBuffer = function _uint8ArrayToBuffer(chunk) {
-  const { FastBuffer } = require('node:thinpack/internal/buffer');
-  return new FastBuffer(chunk.buffer,
-                        chunk.byteOffset,
-                        chunk.byteLength);
+  cachedFastBuffer ??= require('node:thinpack/internal/buffer').FastBuffer;
+  return new cachedFastBuffer(chunk.buffer,
+                              chunk.byteOffset,
+                              chunk.byteLength);
 };
 
 globalThis.__thinpack_declare_builtin_exports__('node:stream', [

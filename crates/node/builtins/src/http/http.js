@@ -130,7 +130,29 @@
     return (bytes[0] | (bytes[1] << 8) | (bytes[2] << 16) | (bytes[3] << 24)) >>> 0;
   };
 
+  const httpOps = globalThis.__thinpack?.core?.ops;
+  const opWebSocketMask = httpOps?.op_http_websocket_mask;
+  const opWebSocketUnmask = httpOps?.op_http_websocket_unmask;
+
   const maskBytes = (source, output, offset, length, maskValue) => {
+    if (length === 0) return;
+    if (source.buffer === output.buffer) {
+      if (source.byteOffset === output.byteOffset + offset && opWebSocketUnmask !== undefined) {
+        const view = new Uint8Array(output.buffer, output.byteOffset + offset, length);
+        opWebSocketUnmask(view, maskValue);
+        return;
+      }
+      const sourceBytes = new Uint8Array(source.buffer, source.byteOffset, source.byteLength);
+      const outputBytes = new Uint8Array(output.buffer, output.byteOffset, output.byteLength);
+      for (let index = 0; index < length; index += 1) {
+        outputBytes[offset + index] = sourceBytes[index] ^ ((maskValue >>> ((index & 3) << 3)) & 0xff);
+      }
+      return;
+    }
+    if (opWebSocketMask !== undefined) {
+      opWebSocketMask(source, output, offset, length, maskValue);
+      return;
+    }
     const sourceBytes = new Uint8Array(source.buffer, source.byteOffset, source.byteLength);
     const outputBytes = new Uint8Array(output.buffer, output.byteOffset, output.byteLength);
     for (let index = 0; index < length; index += 1) {
@@ -205,6 +227,20 @@
     onValue(piece) {
       const text = decodeLatin1(piece, 0, piece.length);
       this.value = this.value === null ? text : this.value + text;
+    }
+
+    onPair(source, nameStart, nameEnd, valStart, valEnd) {
+      const name = decodeLatin1(source, nameStart, nameEnd).toLowerCase();
+      const value = decodeLatin1(source, valStart, valEnd);
+      this.rawHeaders.push(name, value);
+      const headers = this.headers;
+      const existing = headers[name];
+      if (name === "set-cookie") {
+        if (existing === undefined) headers[name] = [value];
+        else existing.push(value);
+      } else {
+        headers[name] = existing === undefined ? value : existing + ", " + value;
+      }
     }
 
     // Flushes the pair that is still open when the head ends.
@@ -629,16 +665,38 @@
     return Buffer.from(head, "utf8");
   };
 
-  const concatHeadAndChunk = (head, chunk) => {
+  const CRLF_BUFFER = Buffer.from("\r\n");
+  const VECTORED_THRESHOLD = 256;
+
+  const writeHeadAndChunkToSocket = (socket, head, chunk) => {
     const headBuffer = cachedHeaderBytes(head) ?? encodeHead(head);
+    if (chunk.byteLength > VECTORED_THRESHOLD && typeof socket._writev === "function") {
+      socket.cork();
+      socket.write(headBuffer);
+      socket.write(chunk);
+      socket.uncork();
+      return;
+    }
     const payload = Buffer.allocUnsafe(headBuffer.length + chunk.length);
     payload.set(headBuffer, 0);
     payload.set(chunk, headBuffer.length);
-    return payload;
+    socket.write(payload);
   };
 
-  const concatHeadAndChunked = (head, chunk) => {
+  const writeChunkedToSocket = (socket, head, chunk) => {
     const prefix = `${chunk.length.toString(16)}\r\n`;
+    if (chunk.byteLength > VECTORED_THRESHOLD && typeof socket._writev === "function") {
+      const prefixBuf = encodeAscii(prefix) ?? Buffer.from(prefix);
+      socket.cork();
+      if (head.length > 0) {
+        socket.write(cachedHeaderBytes(head) ?? encodeHead(head));
+      }
+      socket.write(prefixBuf);
+      socket.write(chunk);
+      socket.write(CRLF_BUFFER);
+      socket.uncork();
+      return;
+    }
     const headBuffer = head.length === 0
       ? null
       : (cachedHeaderBytes(head) ?? encodeHead(head));
@@ -651,13 +709,13 @@
     offset += chunk.length;
     payload[offset] = 13;
     payload[offset + 1] = 10;
-    return payload;
+    socket.write(payload);
   };
 
   ServerResponse.prototype._writeChunk = function _writeChunk(chunk) {
     if (!this._hasBody || chunk.length === 0) return;
     if (this[kChunked]) {
-      this.socket.write(concatHeadAndChunked("", chunk));
+      writeChunkedToSocket(this.socket, "", chunk);
     } else {
       this.socket.write(chunk);
     }
@@ -668,9 +726,9 @@
     if (!this._hasBody || chunk.length === 0) {
       this.socket.write(head);
     } else if (this[kChunked]) {
-      this.socket.write(concatHeadAndChunked(head, chunk));
+      writeChunkedToSocket(this.socket, head, chunk);
     } else {
-      this.socket.write(concatHeadAndChunk(head, chunk));
+      writeHeadAndChunkToSocket(this.socket, head, chunk);
     }
   };
 
@@ -1022,6 +1080,7 @@
         },
         onHeaderField: (piece) => head.onField(piece),
         onHeaderValue: (piece) => head.onValue(piece),
+        onHeaderPair: (source, ns, ne, vs, ve) => head.onPair(source, ns, ne, vs, ve),
         onHeadersComplete() {
           headersPending = false;
           headersDeadline = 0;
@@ -2396,7 +2455,7 @@
       this._header = head;
       this._headerSent = true;
       if (bodyLength > 0) {
-        socket.write(concatHeadAndChunk(head, body));
+        writeHeadAndChunkToSocket(socket, head, body);
       } else {
         socket.write(head);
       }
@@ -2439,6 +2498,7 @@
       },
       onHeaderField: (piece) => head.onField(piece),
       onHeaderValue: (piece) => head.onValue(piece),
+      onHeaderPair: (source, ns, ne, vs, ve) => head.onPair(source, ns, ne, vs, ve),
       onBody: (piece) => response?.push(piece),
       onHeadersComplete(statusCode, _, shouldKeepAlive) {
         head.end();

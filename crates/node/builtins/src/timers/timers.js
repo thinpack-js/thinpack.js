@@ -1,14 +1,22 @@
 (() => {
   const core = globalThis.__thinpack.core;
+  globalThis.__thinpack_async_hooks_active ??= 0;
   let asyncHooks;
   const hooks = () =>
     asyncHooks ?? (asyncHooks = globalThis.__thinpack_require__(
       "node:thinpack/internal/async_hooks",
     ));
 
-  const kTimer = Symbol("thinpack.timer");
   const kScope = Symbol("thinpack.timerScope");
   const kTimeoutRefed = Symbol("thinpack.timeoutRefed");
+  const fnCall = Function.prototype.call;
+  const fnApply = Function.prototype.apply;
+  const safeCallback = (callback) =>
+    callback.call === fnCall && callback.apply === fnApply
+      ? callback
+      : function (...callbackArgs) {
+        return Reflect.apply(callback, this, callbackArgs);
+      };
 
   const invalidCallback = () => {
     const error = new TypeError('The "callback" argument must be of type function');
@@ -16,78 +24,74 @@
     return error;
   };
   class Timeout {
-    constructor(timer, scope) {
-      this[kTimer] = timer;
-      this[kScope] = scope;
-      this[kTimeoutRefed] = true;
-    }
     ref() {
-      core.refTimer(this[kTimer]);
+      core.refTimer(this);
       this[kTimeoutRefed] = true;
       return this;
     }
     unref() {
-      core.unrefTimer(this[kTimer]);
+      core.unrefTimer(this);
       this[kTimeoutRefed] = false;
       return this;
     }
     refresh() {
-      core.refreshTimer(this[kTimer]);
+      core.refreshTimer(this);
       return this;
     }
     hasRef() {
       return this[kTimeoutRefed];
     }
     [Symbol.toPrimitive]() {
-      return this[kTimer]._timerId;
+      return this._timerId;
     }
   }
+  Timeout.prototype[kTimeoutRefed] = true;
 
-  for (const key of [
-    "_idleTimeout",
-    "_idlePrev",
-    "_idleNext",
-    "_idleStart",
-    "_onTimeout",
-    "_timerArgs",
-    "_repeat",
-    "_destroyed",
-    "_timerId",
-  ]) {
-    Object.defineProperty(Timeout.prototype, key, {
-      configurable: true,
-      get() {
-        return this[kTimer][key];
-      },
-      set(value) {
-        this[kTimer][key] = value;
-      },
-    });
-  }
-
-  const create = (repeat) => (callback, delay, ...args) => {
+  const create = (repeat) => function (callback, delay) {
     if (typeof callback !== "function") {
       throw invalidCallback();
     }
-    const asyncHooks = hooks();
-    const scope = asyncHooks.createResourceScope("Timeout");
+    let args;
+    const argCount = arguments.length;
+    if (argCount > 2) {
+      args = new Array(argCount - 2);
+      for (let i = 2; i < argCount; i++) args[i - 2] = arguments[i];
+    }
+    const ms = delay === undefined ? 1 : delay;
+    if ((globalThis.__thinpack_async_hooks_active | 0) !== 0) {
+      const ah = hooks();
+      const scope = ah.createResourceScope("Timeout");
+      if (scope !== undefined) {
+        const timer = core.createTimer(
+          function (...timerArgs) {
+            try {
+              ah.runInScope(scope, callback, this, timerArgs);
+            } finally {
+              if (!repeat) ah.destroyScope(scope);
+            }
+          },
+          ms,
+          args,
+          repeat,
+          true,
+          false,
+        );
+        Object.setPrototypeOf(timer, Timeout.prototype);
+        timer[kScope] = scope;
+        ah.attachResource(scope, timer);
+        return timer;
+      }
+    }
     const timer = core.createTimer(
-      (...timerArgs) => {
-        try {
-          asyncHooks.runInScope(scope, callback, undefined, timerArgs);
-        } finally {
-          if (!repeat) asyncHooks.destroyScope(scope);
-        }
-      },
-      delay === undefined ? 1 : delay,
+      safeCallback(callback),
+      ms,
       args,
       repeat,
       true,
       false,
     );
-    const timeout = new Timeout(timer, scope);
-    asyncHooks.attachResource(scope, timeout);
-    return timeout;
+    Object.setPrototypeOf(timer, Timeout.prototype);
+    return timer;
   };
 
   const setTimeout = create(false);
@@ -101,17 +105,23 @@
 
     constructor(callback, args, scope) {
       this[kImmediateScope] = scope;
-      this._argv = args.length === 0 ? null : args;
-      this.asyncId = scope?.asyncId;
-      this.triggerAsyncId = scope?.triggerAsyncId;
-      this._onImmediate = function (...callbackArgs) {
-        const asyncHooks = hooks();
-        try {
-          asyncHooks.runInScope(scope, callback, this, callbackArgs);
-        } finally {
-          asyncHooks.destroyScope(scope);
-        }
-      };
+      this._argv = args;
+      if (scope !== undefined) {
+        this.asyncId = scope.asyncId;
+        this.triggerAsyncId = scope.triggerAsyncId;
+        this._onImmediate = function (...callbackArgs) {
+          const ah = hooks();
+          try {
+            ah.runInScope(scope, callback, this, callbackArgs);
+          } finally {
+            ah.destroyScope(scope);
+          }
+        };
+      } else {
+        this.asyncId = undefined;
+        this.triggerAsyncId = undefined;
+        this._onImmediate = safeCallback(callback);
+      }
     }
 
     ref() {
@@ -133,24 +143,36 @@
     }
   }
 
-  const setImmediate = (callback, ...args) => {
+  function setImmediate(callback) {
     if (typeof callback !== "function") {
       throw invalidCallback();
     }
-    const asyncHooks = hooks();
-    const scope = asyncHooks.createResourceScope("Immediate");
+    let args = null;
+    const argCount = arguments.length;
+    if (argCount > 1) {
+      args = new Array(argCount - 1);
+      for (let i = 1; i < argCount; i++) args[i - 1] = arguments[i];
+    }
+    let scope;
+    let ah;
+    if ((globalThis.__thinpack_async_hooks_active | 0) !== 0) {
+      ah = hooks();
+      scope = ah.createResourceScope("Immediate");
+    }
     const immediate = new Immediate(callback, args, scope);
-    asyncHooks.attachResource(scope, immediate);
+    if (scope !== undefined) {
+      ah.attachResource(scope, immediate);
+    }
     core.immediateRefCount(true);
     core.queueImmediate(immediate);
     return immediate;
-  };
+  }
 
   const clearTimer = (timer) => {
     if (timer instanceof Timeout) {
       const scope = timer[kScope];
       if (scope !== undefined) hooks().destroyScope(scope);
-      core.cancelTimer(timer[kTimer]);
+      core.cancelTimer(timer);
     } else if (timer !== null && typeof timer === "object") {
       core.cancelTimer(timer);
     }
@@ -161,7 +183,8 @@
       return;
     }
     core.clearImmediate(immediate);
-    hooks().destroyScope(immediate[kImmediateScope]);
+    const scope = immediate[kImmediateScope];
+    if (scope !== undefined) hooks().destroyScope(scope);
   };
 
   const timers = {

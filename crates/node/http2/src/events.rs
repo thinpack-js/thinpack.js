@@ -147,8 +147,8 @@ pub(crate) enum StreamEvent {
         status: u16,
         headers: Headers,
     },
-    #[serde(rename = "data")]
-    Data(JsBuffer),
+    #[serde(rename = "dataReady")]
+    DataReady,
     #[serde(rename = "trailers")]
     Trailers(Headers),
     #[serde(rename = "end")]
@@ -319,11 +319,8 @@ mod tests {
             );
 
             assert_eq!(
-                ser(ctx, &StreamEvent::Data(vec![1, 2, 255].into())),
-                OpValue::Object(vec![
-                    ("type".into(), text("data")),
-                    ("value".into(), OpValue::Bytes(vec![1, 2, 255])),
-                ])
+                ser(ctx, &StreamEvent::DataReady),
+                OpValue::Object(vec![("type".into(), text("dataReady"))])
             );
             assert_eq!(
                 ser(

@@ -5,16 +5,17 @@ mod stream;
 mod transport;
 
 use std::io;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use bytes::Bytes;
 use h2::client::SendRequest;
 use h2::server::SendResponse;
-use h2::{PingPong, Reason, SendStream};
+use h2::{FlowControl, PingPong, Reason, SendStream};
 use rustc_hash::FxHashMap;
 use thinpack_core::uv::io_error_to_uv;
 use thinpack_ops::{JsErrorBox, OpDecl};
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 
 use crate::events::{SessionEvent, SessionInfo, StreamEvent};
 
@@ -26,6 +27,7 @@ pub(crate) const OPS: &[OpDecl] = &[
     client::op_http2_request(),
     stream::op_http2_write(),
     stream::op_http2_next_event(),
+    stream::op_http2_read_data(),
     stream::op_http2_reset_stream(),
     stream::op_http2_close_session(),
     stream::op_http2_session_info(),
@@ -59,11 +61,65 @@ struct Session {
     inject: Mutex<Option<mpsc::UnboundedSender<Vec<u8>>>>,
 }
 
+const STREAM_CHANNEL_CAPACITY: usize = 16;
+
+enum InternalStreamEvent {
+    Control(StreamEvent),
+    Data { bytes: Bytes, flow: FlowControl },
+}
+
 struct Stream {
     session: u32,
-    events: mpsc::UnboundedSender<StreamEvent>,
-    incoming: tokio::sync::Mutex<mpsc::UnboundedReceiver<StreamEvent>>,
+    incoming: tokio::sync::Mutex<mpsc::Receiver<InternalStreamEvent>>,
+    stashed_control: Mutex<Option<StreamEvent>>,
+    stashed_data: Mutex<Option<Vec<u8>>>,
+    close_flag: AtomicBool,
+    close_notify: Notify,
+    close_emitted: AtomicBool,
     outbound: tokio::sync::Mutex<Option<Outbound>>,
+}
+
+impl Stream {
+    fn new(
+        session: u32,
+        incoming: mpsc::Receiver<InternalStreamEvent>,
+        outbound: Outbound,
+    ) -> Self {
+        Self {
+            session,
+            incoming: tokio::sync::Mutex::new(incoming),
+            stashed_control: Mutex::new(None),
+            stashed_data: Mutex::new(None),
+            close_flag: AtomicBool::new(false),
+            close_notify: Notify::new(),
+            close_emitted: AtomicBool::new(false),
+            outbound: tokio::sync::Mutex::new(Some(outbound)),
+        }
+    }
+
+    fn cancel_close(&self) {
+        self.close_flag.store(true, Ordering::Release);
+        self.close_notify.notify_waiters();
+    }
+
+    async fn recv_or_close(
+        &self,
+        incoming: &mut mpsc::Receiver<InternalStreamEvent>,
+    ) -> Option<Option<InternalStreamEvent>> {
+        if self.close_flag.load(Ordering::Acquire) {
+            return None;
+        }
+        let notified = self.close_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if self.close_flag.load(Ordering::Acquire) {
+            return None;
+        }
+        tokio::select! {
+            event = incoming.recv() => Some(event),
+            () = &mut notified => None,
+        }
+    }
 }
 
 enum Outbound {

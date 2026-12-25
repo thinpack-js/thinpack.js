@@ -17,8 +17,8 @@ use crate::events::{ListenerInfo, SessionEvent, SessionInfo, request_entries};
 use super::stream::read_body;
 use super::transport::{H2_PREFACE, H2Transport};
 use super::{
-    Http2State, Outbound, SessionCommand, Stream, http2_error, insert_session, invalid, io_error,
-    new_session, next_stream_id, session_of,
+    Http2State, Outbound, STREAM_CHANNEL_CAPACITY, SessionCommand, Stream, http2_error,
+    insert_session, invalid, io_error, new_session, next_stream_id, session_of,
 };
 
 pub(super) struct Listener {
@@ -356,13 +356,12 @@ async fn accept_requests<S>(
             }
         };
         let stream_id = next_stream_id();
-        let (stream_events, incoming) = mpsc::unbounded_channel();
-        let stream = Arc::new(Stream {
-            session: session_id,
-            events: stream_events.clone(),
-            incoming: tokio::sync::Mutex::new(incoming),
-            outbound: tokio::sync::Mutex::new(Some(Outbound::Pending(respond))),
-        });
+        let (stream_events, incoming) = mpsc::channel(STREAM_CHANNEL_CAPACITY);
+        let stream = Arc::new(Stream::new(
+            session_id,
+            incoming,
+            Outbound::Pending(respond),
+        ));
         {
             let Some(state) = state.upgrade() else { break };
             let sessions = state.sessions();

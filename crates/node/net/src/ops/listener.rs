@@ -9,7 +9,7 @@ use thinpack_ops::{JsErrorBox, OpState, op2};
 use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
 use tokio::net::{TcpListener, TcpSocket};
 
-use super::connection::insert_connection;
+use super::connection::{insert_connection, insert_tcp_connection};
 use super::transport::Transport;
 #[cfg(windows)]
 use super::transport::pipe_transport;
@@ -79,9 +79,9 @@ impl Listener {
     async fn accept(&self, state: &NetState) -> Result<u32, JsErrorBox> {
         match &self.inner {
             ListenerInner::Tcp { listener, .. } => {
-                let (stream, _) = listener.accept().await.map_err(io_error)?;
+                let (stream, peer) = listener.accept().await.map_err(io_error)?;
                 let _ = stream.set_nodelay(true);
-                Ok(insert_connection(state, Transport::Tcp(stream)))
+                Ok(insert_tcp_connection(state, stream, peer))
             }
             #[cfg(unix)]
             ListenerInner::Unix { listener, .. } => {

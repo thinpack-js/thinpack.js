@@ -217,7 +217,9 @@
       ca: Boolean(info.ca),
       modulus: info.modulus ?? undefined,
       exponent: info.exponent ?? undefined,
-      pubkey: info.pubkey ? Buffer.from(info.pubkey) : undefined,
+      pubkey: info.pubkey
+        ? Buffer.from(info.pubkey.buffer, info.pubkey.byteOffset, info.pubkey.byteLength)
+        : undefined,
       bits: info.bits ?? undefined,
       valid_from: info.valid_from,
       valid_to: info.valid_to,
@@ -226,7 +228,7 @@
       fingerprint512: info.fingerprint512,
       ext_key_usage: info.ext_key_usage?.length ? info.ext_key_usage : undefined,
       serialNumber: info.serialNumber,
-      raw: Buffer.from(info.raw),
+      raw: Buffer.from(info.raw.buffer, info.raw.byteOffset, info.raw.byteLength),
       asn1Curve: info.asn1Curve ?? undefined,
       nistCurve: info.nistCurve ?? undefined,
     };
@@ -255,7 +257,7 @@
       return parsed;
     }
     if (value instanceof Uint8Array) {
-      const bytes = Buffer.from(value);
+      const bytes = Buffer.from(value.buffer, value.byteOffset, value.byteLength);
       const text = bytes.toString("utf8");
       if (text.includes("-----BEGIN CERTIFICATE-----")) {
         return parseCertificateValue(text);
@@ -275,8 +277,25 @@
     }
     return certificates;
   };
-  const sameDistinguishedName = (left, right) =>
-    JSON.stringify(left) === JSON.stringify(right);
+  const sameDistinguishedName = (left, right) => {
+    if (left === right) return true;
+    if (!left || !right) return false;
+    const leftKeys = Object.keys(left);
+    const rightKeys = Object.keys(right);
+    if (leftKeys.length !== rightKeys.length) return false;
+    for (let i = 0; i < leftKeys.length; i += 1) {
+      const key = leftKeys[i];
+      if (!Object.hasOwn(right, key)) return false;
+      const a = left[key];
+      const b = right[key];
+      if (a === b) continue;
+      if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+      for (let j = 0; j < a.length; j += 1) {
+        if (a[j] !== b[j]) return false;
+      }
+    }
+    return true;
+  };
   const completePeerCertificateChainFromCA = (lastCert, ca) => {
     const caCerts = toLegacyCACertificates(ca);
     let current = lastCert;
@@ -330,6 +349,8 @@
   };
 
   const STREAM_WRITE = 16 * 1024;
+  const TLS_NEED_FLUSH = 0xffffffff;
+  const EMPTY_UINT8 = new Uint8Array(0);
 
   class TLSSocket extends Duplex {
     #id = 0;
@@ -434,30 +455,29 @@
     }
 
     #setupSyntheticSession() {
-      if (this.#session !== null || this.#protocol === null) return;
-      const key = sessionKey(this.#tlsOptions);
+      if (this.#protocol === null) return;
       if (this.#protocol === "TLSv1.2") {
-        this.#session = Buffer.from(`deno-tls12-session:${key}`);
-        if (!this.#isServer) this.#pendingSession = this.#session;
+        if (!this.#isServer) this.#pendingSession = "tls12";
       } else if (this.#protocol === "TLSv1.3") {
-        this.#session = Buffer.from(`deno-tls13-dummy-session:${key}`);
         if (!this.#isServer) {
-          this.#pendingSession = [
-            Buffer.from(`deno-tls13-session-ticket-1:${key}`),
-            Buffer.from(`deno-tls13-session-ticket-2:${key}`),
-          ];
+          this.#pendingSession = "tls13";
           this.prependOnceListener("close", () => this.#emitPendingSession());
         }
       }
     }
 
     #emitPendingSession() {
-      const session = this.#pendingSession;
+      const kind = this.#pendingSession;
+      if (kind === null) return;
       this.#pendingSession = null;
-      if (Array.isArray(session)) {
-        for (const item of session) this.emit("session", item);
-      } else if (session) {
-        this.emit("session", session);
+      if (this.listenerCount("session") === 0) return;
+      if (kind === "tls13") {
+        const key = sessionKey(this.#tlsOptions);
+        this.emit("session", Buffer.from(`deno-tls13-session-ticket-1:${key}`));
+        this.emit("session", Buffer.from(`deno-tls13-session-ticket-2:${key}`));
+      } else {
+        const session = this.getSession();
+        if (session) this.emit("session", session);
       }
     }
 
@@ -481,7 +501,7 @@
       this.#flushWrites();
       this.#setupSyntheticSession();
       this.emit("secureConnect");
-      if (!Array.isArray(this.#pendingSession)) this.#emitPendingSession();
+      if (this.#pendingSession === "tls12") this.#emitPendingSession();
       this.emit("connect");
       this._read();
     }
@@ -502,8 +522,24 @@
 
     #writeNow(chunk, callback) {
       this.#refreshTimeout();
+      let written;
+      try {
+        written = ops.op_tls_try_write(this.#id, chunk);
+      } catch (error) {
+        callback(tlsError(error, "write", this.servername));
+        return;
+      }
+      if (written === chunk.byteLength) {
+        callback();
+        return;
+      }
+      const remaining = written === TLS_NEED_FLUSH
+        ? EMPTY_UINT8
+        : written === 0
+          ? chunk
+          : chunk.subarray(written);
       ops
-        .op_tls_write(this.#id, chunk)
+        .op_tls_write(this.#id, remaining)
         .then(() => callback())
         .catch((error) => callback(tlsError(error, "write", this.servername)));
     }
@@ -708,7 +744,7 @@
       this.#refreshTimeout();
       this.#setupSyntheticSession();
       this.emit("secureConnect");
-      if (!Array.isArray(this.#pendingSession)) this.#emitPendingSession();
+      if (this.#pendingSession === "tls12") this.#emitPendingSession();
       this.emit("connect");
       this.emit("secure");
     }
@@ -1038,7 +1074,9 @@
               return;
             }
             this.#refreshTimeout();
-            const wantsMore = this.push(chunk);
+            const wantsMore = this.push(
+              Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength),
+            );
             if (this.#released) {
               this.#reading = false;
               this.#settleRelease();
@@ -1213,6 +1251,14 @@
 
     getSession() {
       if (!this.#secureEstablished) return undefined;
+      if (this.#session === null && this.#protocol !== null) {
+        const key = sessionKey(this.#tlsOptions);
+        if (this.#protocol === "TLSv1.2") {
+          this.#session = Buffer.from(`deno-tls12-session:${key}`);
+        } else if (this.#protocol === "TLSv1.3") {
+          this.#session = Buffer.from(`deno-tls13-dummy-session:${key}`);
+        }
+      }
       return this.#session ?? undefined;
     }
 

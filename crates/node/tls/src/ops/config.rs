@@ -1,5 +1,6 @@
-use std::sync::{Arc, LazyLock, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex};
 
+use rustc_hash::FxHashMap;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::{CryptoProvider, WebPkiSupportedAlgorithms};
 use rustls::pki_types::pem::{self, PemObject};
@@ -208,24 +209,30 @@ pub(super) fn client_config(
     reject_unauthorized: bool,
     verify_hostname: bool,
 ) -> Result<Arc<ClientConfig>, JsErrorBox> {
-    const DEFAULT_CLIENT_ALPN: &str = "http/1.1";
-    static DEFAULT_CONFIG: OnceLock<Result<Arc<ClientConfig>, String>> = OnceLock::new();
+    const MAX_CACHED_ALPN_CONFIGS: usize = 32;
+    static DEFAULT_CONFIGS: LazyLock<Mutex<FxHashMap<String, Arc<ClientConfig>>>> =
+        LazyLock::new(|| Mutex::new(FxHashMap::default()));
 
     if ca_pem.trim().is_empty()
         && cert_pem.trim().is_empty()
         && key_pem.is_empty()
-        && alpn == DEFAULT_CLIENT_ALPN
         && reject_unauthorized
         && verify_hostname
     {
-        return DEFAULT_CONFIG
-            .get_or_init(|| {
-                build_client_config("", "", "", DEFAULT_CLIENT_ALPN, true, true)
-                    .map_err(|error| error.to_string())
-            })
-            .as_ref()
-            .map(Arc::clone)
-            .map_err(|error| JsErrorBox::new("Error", error.clone()));
+        let cached = DEFAULT_CONFIGS
+            .lock()
+            .expect("tls config cache")
+            .get(alpn)
+            .cloned();
+        if let Some(cached) = cached {
+            return Ok(cached);
+        }
+        let built = build_client_config("", "", "", alpn, true, true)?;
+        let mut cache = DEFAULT_CONFIGS.lock().expect("tls config cache");
+        if cache.len() < MAX_CACHED_ALPN_CONFIGS {
+            cache.insert(alpn.to_owned(), Arc::clone(&built));
+        }
+        return Ok(built);
     }
     build_client_config(
         ca_pem,

@@ -19,6 +19,7 @@
     op_net_set_no_delay,
     op_net_shutdown,
     op_net_try_write,
+    op_net_try_writev,
     op_net_write,
   } = core.ops;
   const { refOpPromise, unrefOpPromise } = core;
@@ -334,7 +335,9 @@
         return;
       }
       this.bytesRead += chunk.length;
-      const wantsMore = this.push(chunk);
+      const wantsMore = this.push(
+        new FastBuffer(chunk.buffer, chunk.byteOffset, chunk.byteLength),
+      );
       if (this.#timeoutDuration > 0) this.#refreshTimeout();
       if (this.#released) {
         this.#reading = false;
@@ -358,6 +361,97 @@
         return;
       }
       this.#writeNow(chunk, callback);
+    }
+
+    _writev(chunks, callback) {
+      if (this.#connecting) {
+        this.#defer(() => this.#writevNow(chunks, callback), callback);
+        return;
+      }
+      this.#writevNow(chunks, callback);
+    }
+
+    #writevNow(chunks, callback) {
+      if (this.#timeoutDuration > 0) this.#refreshTimeout();
+      const total = chunks.length;
+      if (total === 0) {
+        callback();
+        return;
+      }
+      if (total === 1) {
+        const entry = chunks[0];
+        const buf = typeof entry.chunk === "string"
+          ? Buffer.from(entry.chunk, entry.encoding)
+          : entry.chunk;
+        this.#writeNow(buf, callback);
+        return;
+      }
+      const buffers = new Array(total);
+      let count = 0;
+      for (let i = 0; i < total; i += 1) {
+        const entry = chunks[i];
+        const raw = entry.chunk;
+        const buf = typeof raw === "string" ? Buffer.from(raw, entry.encoding) : raw;
+        if (buf.byteLength > 0) buffers[count++] = buf;
+      }
+      if (count === 0) {
+        callback();
+        return;
+      }
+      if (count === 1) {
+        this.#writeNow(buffers[0], callback);
+        return;
+      }
+      let index = 0;
+      while (index < count) {
+        const remaining = count - index;
+        if (remaining === 1) {
+          this.#writeNow(buffers[index], callback);
+          return;
+        }
+        const b0 = buffers[index];
+        const b1 = buffers[index + 1];
+        const b2 = remaining > 2 ? buffers[index + 2] : undefined;
+        const b3 = remaining > 3 ? buffers[index + 3] : undefined;
+        const batchCount = remaining > 4 ? 4 : remaining;
+        const batchTotal = b0.byteLength + b1.byteLength +
+          (b2 === undefined ? 0 : b2.byteLength) +
+          (b3 === undefined ? 0 : b3.byteLength);
+        let written;
+        try {
+          written = op_net_try_writev(this.#id, b0, b1, b2, b3);
+        } catch (error) {
+          callback(socketError(error, "write", this.remoteAddress));
+          return;
+        }
+        this.bytesWritten += written;
+        if (written === batchTotal) {
+          index += batchCount;
+          continue;
+        }
+        // Partial vectored write (socket send buffer full / Windows pipe): advance past
+        // the already-written prefix and finish only the unwritten remainder asynchronously.
+        let skip = written;
+        while (index < count && skip >= buffers[index].byteLength) {
+          skip -= buffers[index].byteLength;
+          index += 1;
+        }
+        if (index >= count) break;
+        const first = skip === 0 ? buffers[index] : buffers[index].subarray(skip);
+        let tail;
+        if (index + 1 === count) {
+          tail = first;
+        } else {
+          const rest = new Array(count - index);
+          rest[0] = first;
+          for (let j = 1; j < rest.length; j += 1) rest[j] = buffers[index + j];
+          tail = Buffer.concat(rest);
+        }
+        this.#writeCallback = callback;
+        op_net_write(this.#id, tail).then(this.#writeSuccess, this.#writeFailure);
+        return;
+      }
+      callback();
     }
 
     #writeNow(chunk, callback) {
@@ -666,7 +760,7 @@
             writable: this.#options.writable !== false,
             highWaterMark: this.#options.highWaterMark,
           });
-          if (this.#options.noDelay !== false) socket.setNoDelay(true);
+          if (this.#options.noDelay === false) socket.setNoDelay(false);
           if (this.#options.keepAlive) {
             socket.setKeepAlive(true, this.#options.keepAliveInitialDelay ?? 0);
           }

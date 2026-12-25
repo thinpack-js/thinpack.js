@@ -115,6 +115,21 @@ function lazyEventEmitterAsyncResource() {
     const {
       AsyncResource,
     } = require('node:thinpack/internal/async_hooks');
+    const kScopeTracked = Symbol.for('thinpack.asyncResourceScopeTracked');
+    if (!AsyncResource.prototype[kScopeTracked]) {
+      const rawRunInAsyncScope = AsyncResource.prototype.runInAsyncScope;
+      AsyncResource.prototype.runInAsyncScope = function runInAsyncScope() {
+        globalThis.__thinpack_async_hooks_active =
+          (globalThis.__thinpack_async_hooks_active | 0) + 1;
+        try {
+          return ReflectApply(rawRunInAsyncScope, this, arguments);
+        } finally {
+          globalThis.__thinpack_async_hooks_active =
+            (globalThis.__thinpack_async_hooks_active | 0) - 1;
+        }
+      };
+      AsyncResource.prototype[kScopeTracked] = true;
+    }
 
     class EventEmitterReferencingAsyncResource extends AsyncResource {
       #eventEmitter;
@@ -1297,4 +1312,17 @@ function listenersController() {
       }
     },
   };
+}
+
+// Wire `EventEmitter.prototype` into `process`'s prototype chain lazily once
+// `node:events` is actually loaded so startup does not eagerly parse events.
+if (globalThis.process) {
+  const processProto = ObjectGetPrototypeOf(globalThis.process);
+  if (
+    processProto &&
+    processProto.constructor?.name === 'process' &&
+    ObjectGetPrototypeOf(processProto) === Object.prototype
+  ) {
+    ObjectSetPrototypeOf(processProto, EventEmitter.prototype);
+  }
 }

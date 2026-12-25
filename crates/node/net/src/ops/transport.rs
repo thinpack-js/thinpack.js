@@ -120,14 +120,35 @@ where
     }
 }
 
-macro_rules! read_ready {
-    ($stream:expr, $buffer:expr) => {{
-        loop {
-            $stream.readable().await?;
-            match $stream.try_read($buffer) {
-                Ok(read) => break Ok(read),
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
-                Err(error) => break Err(error),
+macro_rules! read_vec_ready {
+    ($stream:expr, $capacity:expr) => {{
+        let mut buffer = Vec::with_capacity($capacity);
+        let first = loop {
+            match $stream.try_read_buf(&mut buffer) {
+                Ok(0) => break Some(Ok(Vec::new())),
+                Ok(_) => break Some(Ok(buffer)),
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    drop(buffer);
+                    break None;
+                }
+                Err(error) => break Some(Err(error)),
+            }
+        };
+        if let Some(result) = first {
+            result
+        } else {
+            loop {
+                $stream.readable().await?;
+                let mut buffer = Vec::with_capacity($capacity);
+                match $stream.try_read_buf(&mut buffer) {
+                    Ok(0) => break Ok(Vec::new()),
+                    Ok(_) => break Ok(buffer),
+                    Err(error)
+                        if error.kind() == io::ErrorKind::Interrupted
+                            || error.kind() == io::ErrorKind::WouldBlock => {}
+                    Err(error) => break Err(error),
+                }
             }
         }
     }};
@@ -160,15 +181,23 @@ impl Transport {
         }
     }
 
-    pub(super) async fn read(&self, buffer: &mut [u8]) -> io::Result<usize> {
+    pub(super) async fn read_vec(&self, capacity: usize) -> io::Result<Vec<u8>> {
         match self {
-            Self::Tcp(stream) => read_ready!(stream, buffer),
+            Self::Tcp(stream) => read_vec_ready!(stream, capacity),
             #[cfg(unix)]
-            Self::Stream(stream) => read_ready!(stream, buffer),
+            Self::Stream(stream) => read_vec_ready!(stream, capacity),
             #[cfg(unix)]
-            Self::Pipe(fd) => pipe_read(fd, buffer).await,
+            Self::Pipe(fd) => pipe_read_vec(fd, capacity).await,
             #[cfg(windows)]
-            Self::Pipe(pipe) => pipe.read.lock().await.read(buffer).await,
+            Self::Pipe(pipe) => {
+                let mut buffer = Vec::with_capacity(capacity);
+                let read = pipe.read.lock().await.read_buf(&mut buffer).await?;
+                if read == 0 {
+                    Ok(Vec::new())
+                } else {
+                    Ok(buffer)
+                }
+            }
         }
     }
 
@@ -264,21 +293,32 @@ impl Transport {
 }
 
 #[cfg(unix)]
-async fn pipe_read(fd: &AsyncFd<OwnedFd>, buffer: &mut [u8]) -> io::Result<usize> {
+async fn pipe_read_vec(fd: &AsyncFd<OwnedFd>, capacity: usize) -> io::Result<Vec<u8>> {
     loop {
         let mut ready = fd.readable().await?;
+        let mut buffer = Vec::with_capacity(capacity);
         if let Ok(result) = ready.try_io(|inner| {
-            // SAFETY: `buffer` is a live writable slice of `buffer.len()` bytes and
-            // `inner.as_raw_fd()` is the descriptor this guard reported readable.
+            let spare = buffer.spare_capacity_mut();
+            // SAFETY: `spare` points to `spare.len()` writable bytes inside `buffer`,
+            // `inner.as_raw_fd()` is the descriptor this guard reported readable, and
+            // `set_len` only exposes the exact count returned by `libc::read`.
             let read =
-                unsafe { libc::read(inner.as_raw_fd(), buffer.as_mut_ptr().cast(), buffer.len()) };
+                unsafe { libc::read(inner.as_raw_fd(), spare.as_mut_ptr().cast(), spare.len()) };
             if read < 0 {
                 Err(io::Error::last_os_error())
             } else {
-                Ok(read.cast_unsigned())
+                let count = read.cast_unsigned();
+                // SAFETY: `libc::read` initialized `count <= spare.len()` bytes.
+                unsafe { buffer.set_len(count) };
+                Ok(count)
             }
         }) {
-            return result;
+            match result {
+                Ok(0) => return Ok(Vec::new()),
+                Ok(_) => return Ok(buffer),
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) => return Err(error),
+            }
         }
     }
 }

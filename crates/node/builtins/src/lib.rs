@@ -38,9 +38,16 @@ macro_rules! builtin_extension {
             $($($rest)*)?
         )
     };
+    (@ops) => {
+        ::std::borrow::Cow::Borrowed(&[])
+    };
+    (@ops $ops:expr) => {
+        ::std::borrow::Cow::Borrowed($ops)
+    };
     (
         name: $name:literal,
         deps: [$($dep:literal),* $(,)?],
+        $(ops: $ops:expr,)?
         $(startup: [$($startup_spec:literal => $startup_path:tt),* $(,)?],)?
         builtins: [$($builtins:tt)*] $(,)?
     ) => {
@@ -52,6 +59,7 @@ macro_rules! builtin_extension {
             ::thinpack_engine::Extension {
                 name: $name,
                 deps: &[$($dep),*],
+                ops: crate::builtin_extension!(@ops $($ops)?),
                 js_files: crate::builtin_extension!(@startup $($($startup_spec => $startup_path),*)?),
                 lazy_loaded_js_files: ::std::borrow::Cow::Borrowed(BUILTINS),
                 ..::thinpack_engine::Extension::default()

@@ -431,11 +431,20 @@ Readable.prototype.push = function(chunk, encoding) {
   // flowSync() is inside _read() and wants a single buffer parked on
   // fastChunk. A second push, a string, or EOF drops back to the buffer.
   if ((state[kState] & kFastPush) !== 0 && encoding == null &&
-      state.fastChunk == null && chunk instanceof Buffer && chunk.length > 0) {
-    state.fastChunk = chunk;
-    state.length = chunk.length;
-    state[kState] &= ~kReading;
-    return chunk.length < state.highWaterMark;
+      state.fastChunk == null && chunk != null && chunk.length > 0) {
+    if (chunk instanceof Buffer) {
+      state.fastChunk = chunk;
+      state.length = chunk.length;
+      state[kState] &= ~kReading;
+      return chunk.length < state.highWaterMark;
+    }
+    if (Stream._isUint8Array(chunk)) {
+      const buf = Stream._uint8ArrayToBuffer(chunk);
+      state.fastChunk = buf;
+      state.length = buf.length;
+      state[kState] &= ~kReading;
+      return buf.length < state.highWaterMark;
+    }
   }
   if ((state[kState] & kFastPush) !== 0) {
     state[kState] &= ~kFastPush;

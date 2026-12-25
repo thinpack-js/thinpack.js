@@ -20,7 +20,7 @@ use socket2::{Domain, Protocol, Socket, Type};
 use thinpack_core::CancelFlag;
 use thinpack_core::uv::{UV_EBADF, UV_EINVAL, io_error_to_uv};
 use thinpack_ops::serde::Serialize;
-use thinpack_ops::{JsBuffer, JsErrorBox, OpDecl, OpState, op2};
+use thinpack_ops::{JsErrorBox, OpDecl, OpState, op2};
 use tokio::net::UdpSocket;
 
 /// Receive buffer large enough for any UDP payload (the IPv6 maximum is 65527 bytes).
@@ -40,8 +40,10 @@ pub(crate) const OPS: &[OpDecl] = &[
     op_dgram_connect(),
     op_dgram_connect_sync(),
     op_dgram_disconnect(),
+    op_dgram_try_send(),
     op_dgram_send(),
     op_dgram_recv(),
+    op_dgram_last_remote(),
     op_dgram_close(),
     op_dgram_local_info(),
     op_dgram_remote_info(),
@@ -72,16 +74,38 @@ struct DgramSocket {
     socket: UdpSocket,
     is_ipv6: bool,
     cancel: CancelFlag,
-    recv_buffer: tokio::sync::Mutex<Vec<u8>>,
+    last_remote: RefCell<Option<SocketAddr>>,
 }
 
 impl DgramSocket {
-    async fn recv(&self, buffer: &mut [u8]) -> Result<(usize, SocketAddr), JsErrorBox> {
-        self.cancel
-            .race(self.socket.recv_from(buffer))
-            .await
-            .ok_or_else(cancelled_error)?
-            .map_err(io_error)
+    async fn recv_vec(&self) -> Result<(Vec<u8>, SocketAddr), JsErrorBox> {
+        let mut buffer = Vec::with_capacity(MAX_DATAGRAM);
+        loop {
+            match self.socket.try_recv_buf_from(&mut buffer) {
+                Ok((_read, remote)) => return Ok((buffer, remote)),
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    drop(buffer);
+                    break;
+                }
+                Err(error) => return Err(io_error(error)),
+            }
+        }
+        loop {
+            self.cancel
+                .race(self.socket.readable())
+                .await
+                .ok_or_else(cancelled_error)?
+                .map_err(io_error)?;
+            let mut buffer = Vec::with_capacity(MAX_DATAGRAM);
+            match self.socket.try_recv_buf_from(&mut buffer) {
+                Ok((_read, remote)) => return Ok((buffer, remote)),
+                Err(error)
+                    if error.kind() == io::ErrorKind::Interrupted
+                        || error.kind() == io::ErrorKind::WouldBlock => {}
+                Err(error) => return Err(io_error(error)),
+            }
+        }
     }
 }
 
@@ -104,7 +128,7 @@ impl DgramSockets {
                 socket,
                 is_ipv6,
                 cancel: CancelFlag::new(),
-                recv_buffer: tokio::sync::Mutex::new(Vec::new()),
+                last_remote: RefCell::new(None),
             }),
         );
         id
@@ -172,14 +196,6 @@ fn family_name(address: &IpAddr) -> String {
 struct SocketInfo {
     address: String,
     family: String,
-    port: u16,
-}
-
-#[derive(Debug, Serialize)]
-#[serde(crate = "thinpack_ops::serde")]
-struct Datagram {
-    data: JsBuffer,
-    address: String,
     port: u16,
 }
 
@@ -292,6 +308,33 @@ fn op_dgram_disconnect(state: &OpState, id: u32) -> Result<(), JsErrorBox> {
     platform::disconnect(&socket_of(state, id)?.socket).map_err(io_error)
 }
 
+#[op2]
+fn op_dgram_try_send(
+    state: &OpState,
+    id: u32,
+    #[buffer] data: &[u8],
+    #[string] address: Option<&str>,
+    #[smi] port: u16,
+) -> Result<i32, JsErrorBox> {
+    let socket = socket_of(state, id)?;
+    let target = match address {
+        Some(address) => Some(socket_addr(address, port)?),
+        None => None,
+    };
+    loop {
+        let result = target.map_or_else(
+            || socket.socket.try_send(data),
+            |addr| socket.socket.try_send_to(data, addr),
+        );
+        match result {
+            Ok(sent) => return Ok(i32::try_from(sent).unwrap_or(i32::MAX)),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(-1),
+            Err(error) => return Err(io_error(error)),
+        }
+    }
+}
+
 #[op2(async(lazy))]
 async fn op_dgram_send(
     state: Rc<RefCell<OpState>>,
@@ -316,19 +359,27 @@ async fn op_dgram_send(
 }
 
 #[op2(async(lazy))]
-#[serde]
-async fn op_dgram_recv(state: Rc<RefCell<OpState>>, id: u32) -> Result<Datagram, JsErrorBox> {
+#[buffer]
+async fn op_dgram_recv(state: Rc<RefCell<OpState>>, id: u32) -> Result<Vec<u8>, JsErrorBox> {
     let socket = socket_in(&state, id)?;
-    let mut buffer = socket.recv_buffer.lock().await;
-    if buffer.is_empty() {
-        buffer.resize(MAX_DATAGRAM, 0);
+    let (mut buffer, remote) = socket.recv_vec().await?;
+    *socket.last_remote.borrow_mut() = Some(remote);
+    if buffer.len() > 256 && buffer.capacity() > buffer.len().saturating_mul(4) {
+        buffer.shrink_to_fit();
     }
-    let (read, remote) = socket.recv(&mut buffer[..]).await?;
-    Ok(Datagram {
-        data: buffer[..read].to_vec().into(),
-        address: remote.ip().to_string(),
-        port: remote.port(),
-    })
+    Ok(buffer)
+}
+
+#[op2]
+#[string]
+fn op_dgram_last_remote(state: &OpState, id: u32) -> Result<String, JsErrorBox> {
+    let socket = socket_of(state, id)?;
+    let remote = socket
+        .last_remote
+        .borrow_mut()
+        .take()
+        .ok_or_else(|| uv_error(UV_EBADF))?;
+    Ok(format!("{}\0{}", remote.ip(), remote.port()))
 }
 
 #[op2]
