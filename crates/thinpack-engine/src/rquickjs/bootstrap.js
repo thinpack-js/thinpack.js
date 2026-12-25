@@ -257,27 +257,6 @@
     makeError,
     bigIntToString: (value) => StringCtor(value),
     bigIntFromString: (text) => BigIntCtor(text),
-    arrayBufferViewBytes: (value) =>
-      arrayBufferIsView(value)
-        ? new Uint8ArrayCtor(value.buffer, value.byteOffset, value.byteLength)
-        : null,
-    writeArrayBufferViewBytes: (target, source) => {
-      if (!arrayBufferIsView(target)) {
-        return "mutable buffer argument is not an ArrayBuffer view";
-      }
-      let view;
-      try {
-        view = new Uint8ArrayCtor(target.buffer, target.byteOffset, target.byteLength);
-      } catch (error) {
-        const detail = error instanceof Error ? `: ${error.message}` : "";
-        return `mutable buffer argument is detached${detail}`;
-      }
-      if (view.length !== source.length) {
-        return `mutable buffer length changed from ${source.length} to ${view.length}`;
-      }
-      view.set(source);
-      return "";
-    },
   };
   hidden(globalThis, "__engineCore", core);
   core.promiseIdSymbol = promiseIdSymbol;
@@ -872,65 +851,98 @@
 
   // QuickJS CallSite objects only expose the base V8 fields. Node packages such as
   // depd and Express read the remaining accessors (`isEval`, `getEvalOrigin`,
-  // `getThis`, ...), so extend the prototype with the values derivable from the
-  // native frame data and conservative placeholders for details QuickJS does not
-  // retain.
-  const previousPrepareStackTrace = Error.prepareStackTrace;
-  let callSitePrototype = null;
-  try {
-    Error.prepareStackTrace = (_, frames) => frames;
-    const probe = new Error();
-    const frames = probe.stack;
-    if (Array.isArray(frames) && frames.length > 0 &&
-        (typeof frames[0] === "object" || typeof frames[0] === "function")) {
-      callSitePrototype = Object.getPrototypeOf(frames[0]);
+  // `getThis`, ...). Patch CallSite.prototype lazily on the first assignment to
+  // `Error.prepareStackTrace` so cold starts that never inspect CallSites avoid
+  // an eager `new Error().stack` allocation.
+  let callSitePatched = false;
+  const nativePrepareDesc = Object.getOwnPropertyDescriptor(Error, "prepareStackTrace");
+  const patchCallSitePrototype = () => {
+    if (callSitePatched) return;
+    callSitePatched = true;
+    const previousPrepareStackTrace = Error.prepareStackTrace;
+    let callSitePrototype = null;
+    try {
+      Error.prepareStackTrace = (_, frames) => frames;
+      const frames = new Error().stack;
+      if (Array.isArray(frames) && frames.length > 0 &&
+          (typeof frames[0] === "object" || typeof frames[0] === "function")) {
+        callSitePrototype = Object.getPrototypeOf(frames[0]);
+      }
+    } finally {
+      Error.prepareStackTrace = previousPrepareStackTrace;
     }
-  } finally {
-    Error.prepareStackTrace = previousPrepareStackTrace;
-  }
-  if (callSitePrototype !== null) {
-    const defineCallSite = (name, value) => {
-      if (typeof callSitePrototype[name] !== "function") {
-        Object.defineProperty(callSitePrototype, name, {
-          value, writable: true, enumerable: false, configurable: true,
+    if (callSitePrototype !== null) {
+      const defineCallSite = (name, value) => {
+        if (typeof callSitePrototype[name] !== "function") {
+          Object.defineProperty(callSitePrototype, name, {
+            value, writable: true, enumerable: false, configurable: true,
+          });
+        }
+      };
+      const nativeGetColumnNumber = callSitePrototype.getColumnNumber;
+      if (typeof nativeGetColumnNumber === "function") {
+        Object.defineProperty(callSitePrototype, "getColumnNumber", {
+          value: function getColumnNumber() {
+            const column = nativeGetColumnNumber.call(this);
+            if (typeof column === "number" &&
+                column >= CJS_WRAPPER_OFFSET &&
+                this.getLineNumber() === 1 &&
+                cjsWrappedFiles.has(this.getFileName())) {
+              return column > CJS_WRAPPER_OFFSET ? column - CJS_WRAPPER_OFFSET : 1;
+            }
+            return column;
+          },
+          writable: true,
+          enumerable: false,
+          configurable: true,
         });
       }
-    };
-    const nativeGetColumnNumber = callSitePrototype.getColumnNumber;
-    if (typeof nativeGetColumnNumber === "function") {
-      Object.defineProperty(callSitePrototype, "getColumnNumber", {
-        value: function getColumnNumber() {
-          const column = nativeGetColumnNumber.call(this);
-          if (typeof column === "number" &&
-              column >= CJS_WRAPPER_OFFSET &&
-              this.getLineNumber() === 1 &&
-              cjsWrappedFiles.has(this.getFileName())) {
-            return column > CJS_WRAPPER_OFFSET ? column - CJS_WRAPPER_OFFSET : 1;
-          }
-          return column;
-        },
-        writable: true,
-        enumerable: false,
-        configurable: true,
+      defineCallSite("getScriptNameOrSourceURL", function() { return this.getFileName(); });
+      defineCallSite("getEvalOrigin", function() {
+        const file = this.getFileName();
+        return file === null || file === undefined ? undefined : `eval at unknown (${file})`;
       });
+      defineCallSite("getPromiseIndex", function() { return null; });
+      defineCallSite("getPosition", function() { return this.getLineNumber() ?? 0; });
+      defineCallSite("getThis", function() { return undefined; });
+      defineCallSite("getTypeName", function() { return undefined; });
+      defineCallSite("getMethodName", function() { return null; });
+      defineCallSite("isToplevel", function() { return false; });
+      defineCallSite("isEval", function() {
+        const file = this.getFileName();
+        return file === "<input>" || file === "<eval>";
+      });
+      defineCallSite("isAsync", function() { return false; });
+      defineCallSite("isPromiseAll", function() { return false; });
     }
-    defineCallSite("getScriptNameOrSourceURL", function() { return this.getFileName(); });
-    defineCallSite("getEvalOrigin", function() {
-      const file = this.getFileName();
-      return file === null || file === undefined ? undefined : `eval at unknown (${file})`;
+  };
+  if (nativePrepareDesc !== undefined && nativePrepareDesc.configurable) {
+    Object.defineProperty(Error, "prepareStackTrace", {
+      configurable: true,
+      enumerable: nativePrepareDesc.enumerable,
+      get() {
+        return nativePrepareDesc.get !== undefined
+          ? nativePrepareDesc.get.call(this)
+          : nativePrepareDesc.value;
+      },
+      set(value) {
+        if (typeof value === "function" && !callSitePatched) {
+          Object.defineProperty(Error, "prepareStackTrace", nativePrepareDesc);
+          patchCallSitePrototype();
+          Error.prepareStackTrace = value;
+          return;
+        }
+        if (nativePrepareDesc.set !== undefined) {
+          nativePrepareDesc.set.call(this, value);
+        } else {
+          Object.defineProperty(Error, "prepareStackTrace", {
+            value, writable: true, enumerable: true, configurable: true,
+          });
+        }
+      },
     });
-    defineCallSite("getPromiseIndex", function() { return null; });
-    defineCallSite("getPosition", function() { return this.getLineNumber() ?? 0; });
-    defineCallSite("getThis", function() { return undefined; });
-    defineCallSite("getTypeName", function() { return undefined; });
-    defineCallSite("getMethodName", function() { return null; });
-    defineCallSite("isToplevel", function() { return false; });
-    defineCallSite("isEval", function() {
-      const file = this.getFileName();
-      return file === "<input>" || file === "<eval>";
-    });
-    defineCallSite("isAsync", function() { return false; });
-    defineCallSite("isPromiseAll", function() { return false; });
+  } else {
+    patchCallSitePrototype();
   }
 
   // QuickJS compiles `new Function` bodies under the synthetic filename
@@ -939,6 +951,8 @@
   // URL through the engine's eval-context hook, matching V8/Node capture of the
   // creating script while leaving ordinary `Function` calls on the native path.
   const NativeFunction = Function;
+  const ReflectApply = Reflect.apply;
+  const ReflectConstruct = Reflect.construct;
   const importCall = /\bimport\s*\(/;
   const callerFile = () => {
     const stack = new Error().stack;
@@ -957,9 +971,6 @@
     return null;
   };
   const compileDynamicFunction = (args, newTarget) => {
-    if (args.length === 0) return null;
-    const body = args[args.length - 1];
-    if (typeof body !== "string" || !importCall.test(body)) return null;
     const filename = callerFile();
     if (filename === null) return null;
     const params = [];
@@ -968,6 +979,7 @@
       if (typeof arg === "symbol") return null;
       params.push(String(arg));
     }
+    const body = args[args.length - 1];
     const source = "(function anonymous(" + params.join(",") + "\n) {\n" + body + "\n})";
     const [fn, error] = core.coreEvalContext(source, filename);
     if (error !== null && error !== undefined) throw error.thrown;
@@ -979,13 +991,33 @@
     }
     return fn;
   };
-  const ThinpackFunction = new Proxy(NativeFunction, {
-    apply(target, thisArg, args) {
-      return compileDynamicFunction(args, null) ?? Reflect.apply(target, thisArg, args);
-    },
-    construct(target, args, newTarget) {
-      return compileDynamicFunction(args, newTarget) ?? Reflect.construct(target, args, newTarget);
-    },
+  function ThinpackFunction(body) {
+    const nt = new.target;
+    const len = arguments.length;
+    if (len > 0) {
+      const last = arguments[len - 1];
+      if (typeof last === "string" && last.includes("import") && importCall.test(last)) {
+        const compiled = compileDynamicFunction(arguments, nt === undefined ? null : nt);
+        if (compiled !== null) return compiled;
+      }
+    }
+    if (nt === undefined) {
+      if (len === 0) return NativeFunction();
+      if (len === 1) return NativeFunction(body);
+      return ReflectApply(NativeFunction, this, arguments);
+    }
+    if (nt === ThinpackFunction) {
+      if (len === 0) return new NativeFunction();
+      if (len === 1) return new NativeFunction(body);
+      return ReflectConstruct(NativeFunction, arguments, NativeFunction);
+    }
+    return ReflectConstruct(NativeFunction, arguments, nt);
+  }
+  Object.defineProperty(ThinpackFunction, "name", {
+    value: "Function", writable: false, enumerable: false, configurable: true,
+  });
+  Object.defineProperty(ThinpackFunction, "prototype", {
+    value: NativeFunction.prototype, writable: false, enumerable: false, configurable: false,
   });
   Object.defineProperty(NativeFunction.prototype, "constructor", {
     value: ThinpackFunction, writable: true, enumerable: false, configurable: true,
@@ -1128,42 +1160,53 @@
     }
     return changed ? output : null;
   };
-  const rewriteRegExpArgs = (args) => {
-    if (args.length === 0) return null;
-    const pattern = args[0];
-    const flags = args[1];
-    let source;
-    let rewrittenFlags = flags;
-    if (pattern instanceof NativeRegExp) {
-      const effectiveFlags = flags === undefined ? pattern.flags : flags;
-      if (typeof effectiveFlags !== "string" || !effectiveFlags.includes("v")) return null;
-      source = rewriteUnicodeSetsPattern(pattern.source);
-      if (source === null) return null;
-      if (flags === undefined) rewrittenFlags = pattern.flags;
-    } else if (typeof pattern === "string" && typeof flags === "string" &&
-               flags.includes("v")) {
-      source = rewriteUnicodeSetsPattern(pattern);
-      if (source === null) return null;
-    } else {
-      return null;
-    }
-    const result = Array.prototype.slice.call(args);
-    result[0] = source;
-    if (rewrittenFlags !== undefined) result[1] = rewrittenFlags;
-    return result;
-  };
-  const ThinpackRegExp = new Proxy(NativeRegExp, {
-    apply(target, thisArg, args) {
-      if (args.length === 0 || (args[0] instanceof NativeRegExp && args[1] === undefined)) {
-        return Reflect.apply(target, thisArg, args);
+  function ThinpackRegExp(pattern, flags) {
+    const nt = new.target;
+    if (flags === undefined) {
+      if (nt === undefined) {
+        return arguments.length === 0 ? NativeRegExp() : NativeRegExp(pattern);
       }
-      return Reflect.apply(target, thisArg, rewriteRegExpArgs(args) ?? args);
-    },
-    construct(target, args, newTarget) {
-      const rewritten = rewriteRegExpArgs(args) ?? args;
-      return Reflect.construct(target, rewritten, newTarget === ThinpackRegExp ? target : newTarget);
-    },
+      if (pattern instanceof NativeRegExp) {
+        const pFlags = pattern.flags;
+        if (typeof pFlags === "string" && pFlags.includes("v")) {
+          const rewritten = rewriteUnicodeSetsPattern(pattern.source);
+          if (rewritten !== null) {
+            return nt === ThinpackRegExp
+              ? new NativeRegExp(rewritten, pFlags)
+              : ReflectConstruct(NativeRegExp, [rewritten, pFlags], nt);
+          }
+        }
+      }
+      if (nt === ThinpackRegExp) {
+        return arguments.length === 0 ? new NativeRegExp() : new NativeRegExp(pattern);
+      }
+      return ReflectConstruct(NativeRegExp, arguments, nt);
+    }
+    if (typeof flags === "string" && flags.includes("v")) {
+      const source = pattern instanceof NativeRegExp
+        ? pattern.source
+        : (typeof pattern === "string" ? pattern : null);
+      if (source !== null) {
+        const rewritten = rewriteUnicodeSetsPattern(source);
+        if (rewritten !== null) pattern = rewritten;
+      }
+    }
+    if (nt === undefined) return NativeRegExp(pattern, flags);
+    return nt === ThinpackRegExp
+      ? new NativeRegExp(pattern, flags)
+      : ReflectConstruct(NativeRegExp, [pattern, flags], nt);
+  }
+  Object.defineProperty(ThinpackRegExp, "name", {
+    value: "RegExp", writable: false, enumerable: false, configurable: true,
   });
+  Object.defineProperty(ThinpackRegExp, "prototype", {
+    value: NativeRegExp.prototype, writable: false, enumerable: false, configurable: false,
+  });
+  for (const key of Reflect.ownKeys(NativeRegExp)) {
+    if (key === "length" || key === "name" || key === "prototype") continue;
+    const desc = Object.getOwnPropertyDescriptor(NativeRegExp, key);
+    if (desc !== undefined) Object.defineProperty(ThinpackRegExp, key, desc);
+  }
   Object.defineProperty(NativeRegExp.prototype, "constructor", {
     value: ThinpackRegExp, writable: true, enumerable: false, configurable: true,
   });
@@ -1172,71 +1215,48 @@
   });
 
   // Node/V8 expose legacy RegExp static properties backed by the last
-  // successful match. QuickJS does not implement them, so update them from
-  // every successful native exec, which also covers test, match, matchAll,
-  // replace, and split through RegExpExec.
-  const NativeRegExpExec = NativeRegExp.prototype.exec;
+  // successful match. `regexp_legacy.rs` wraps `RegExp.prototype.exec` in C
+  // and stores only the last match array; these getters read it lazily.
   const stringSlice = String.prototype.slice;
-  const regexpLegacyState = {
-    input: "",
-    matchInput: "",
-    matchIndex: 0,
-    lastMatch: "",
-    lastParen: "",
-    captureCount: 0,
-    captures: ["", "", "", "", "", "", "", "", ""],
-  };
   const captureText = (value) => (typeof value === "string" ? value : "");
-  const getRegExpLastMatch = () => regexpLegacyState.lastMatch;
-  const getRegExpLastParen = () => regexpLegacyState.lastParen;
-  const getRegExpLeftContext = () =>
-    stringSlice.call(regexpLegacyState.matchInput, 0, regexpLegacyState.matchIndex);
-  const getRegExpRightContext = () =>
-    stringSlice.call(
-      regexpLegacyState.matchInput,
-      regexpLegacyState.matchIndex + regexpLegacyState.lastMatch.length,
-    );
-  const regexpExec = function exec(string) {
-    const result = Reflect.apply(NativeRegExpExec, this, arguments);
-    if (result !== null) {
-      const state = regexpLegacyState;
-      const input = result.input;
-      const captureCount = result.length - 1;
-      state.input = input;
-      state.matchInput = input;
-      state.matchIndex = result.index;
-      state.lastMatch = result[0];
-      state.lastParen = captureCount > 0 ? captureText(result[captureCount]) : "";
-      const copied = captureCount < 9 ? (captureCount > 0 ? captureCount : 0) : 9;
-      for (let index = 0; index < copied; index++) {
-        state.captures[index] = captureText(result[index + 1]);
-      }
-      for (let index = copied; index < state.captureCount; index++) {
-        state.captures[index] = "";
-      }
-      state.captureCount = copied;
-    }
-    return result;
+  const getRegExpInput = () => {
+    const override = core.regexpInputOverride();
+    if (override !== undefined) return override;
+    const result = core.regexpLastResult();
+    return result !== undefined ? captureText(result.input) : "";
   };
-  Object.defineProperty(NativeRegExp.prototype, "exec", {
-    value: regexpExec, writable: true, enumerable: false, configurable: true,
-  });
+  const setRegExpInput = function setInput(value) {
+    core.setRegexpInputOverride(value);
+  };
+  const getRegExpLastMatch = () => {
+    const result = core.regexpLastResult();
+    return result !== undefined ? captureText(result[0]) : "";
+  };
+  const getRegExpLastParen = () => {
+    const result = core.regexpLastResult();
+    if (result === undefined) return "";
+    const count = result.length - 1;
+    return count > 0 ? captureText(result[count]) : "";
+  };
+  const getRegExpLeftContext = () => {
+    const result = core.regexpLastResult();
+    if (result === undefined) return "";
+    return stringSlice.call(captureText(result.input), 0, result.index);
+  };
+  const getRegExpRightContext = () => {
+    const result = core.regexpLastResult();
+    if (result === undefined) return "";
+    const matched = captureText(result[0]);
+    return stringSlice.call(captureText(result.input), result.index + matched.length);
+  };
+  const ignoreRegExpStaticSet = function setStatic() {};
   const defineRegExpLegacyProperty = (name, get, set) => {
-    Object.defineProperty(NativeRegExp, name, {
+    Object.defineProperty(ThinpackRegExp, name, {
       get, set, enumerable: false, configurable: true,
     });
   };
-  const setRegExpInput = function setInput(value) {
-    regexpLegacyState.input = `${value}`;
-  };
-  const ignoreRegExpStaticSet = function setStatic() {};
-  for (const name of ["input", "$_"]) {
-    defineRegExpLegacyProperty(
-      name,
-      () => regexpLegacyState.input,
-      setRegExpInput,
-    );
-  }
+  defineRegExpLegacyProperty("input", getRegExpInput, setRegExpInput);
+  defineRegExpLegacyProperty("$_", getRegExpInput, setRegExpInput);
   defineRegExpLegacyProperty("lastMatch", getRegExpLastMatch, ignoreRegExpStaticSet);
   defineRegExpLegacyProperty("$&", getRegExpLastMatch, ignoreRegExpStaticSet);
   defineRegExpLegacyProperty("lastParen", getRegExpLastParen, ignoreRegExpStaticSet);
@@ -1245,173 +1265,14 @@
   defineRegExpLegacyProperty("$`", getRegExpLeftContext, ignoreRegExpStaticSet);
   defineRegExpLegacyProperty("rightContext", getRegExpRightContext, ignoreRegExpStaticSet);
   defineRegExpLegacyProperty("$'", getRegExpRightContext, ignoreRegExpStaticSet);
-  for (let index = 0; index < 9; index++) {
+  for (let index = 1; index <= 9; index++) {
     defineRegExpLegacyProperty(
-      `$${index + 1}`,
-      () => regexpLegacyState.captures[index],
+      `$${index}`,
+      () => {
+        const result = core.regexpLastResult();
+        return result !== undefined && index < result.length ? captureText(result[index]) : "";
+      },
       ignoreRegExpStaticSet,
     );
   }
-
-  // Track live ArrayBuffer/SharedArrayBuffer storage for `process.memoryUsage`
-  // and `v8.getHeapStatistics`. Node gets these from V8's ArrayBuffer backing
-  // store accounting; QuickJS's `JS_ComputeMemoryUsage` folds that storage into
-  // `memory_used_size`, so the engine facade counts the buffers created through
-  // the realm's constructors and releases them through the finalizer.
-  const NativeArrayBuffer = globalThis.ArrayBuffer;
-  const NativeSharedArrayBuffer = globalThis.SharedArrayBuffer;
-  const WeakMapCtor = WeakMap;
-  const ReflectConstruct = Reflect.construct;
-  const ReflectApply = Reflect.apply;
-  const bufferRecords = new WeakMapCtor();
-  let arrayBufferBytes = 0;
-  let sharedArrayBufferBytes = 0;
-  const bufferFinalizer = typeof FinalizationRegistry === "function"
-    ? new FinalizationRegistry((record) => {
-      if (record.shared) {
-        sharedArrayBufferBytes = Math.max(0, sharedArrayBufferBytes - record.bytes);
-      } else {
-        arrayBufferBytes = Math.max(0, arrayBufferBytes - record.bytes);
-      }
-    })
-    : undefined;
-  const updateBufferRecord = (record, bytes) => {
-    if (bytes === record.bytes) return;
-    const delta = bytes - record.bytes;
-    if (record.shared) sharedArrayBufferBytes += delta;
-    else arrayBufferBytes += delta;
-    record.bytes = bytes;
-  };
-  const trackBuffer = (buffer) => {
-    if (buffer === null || (typeof buffer !== "object" && typeof buffer !== "function")) {
-      return;
-    }
-    const bytes = Number(buffer.byteLength) || 0;
-    const existing = bufferRecords.get(buffer);
-    if (existing !== undefined) {
-      updateBufferRecord(existing, bytes);
-      return;
-    }
-    if (bytes === 0) return;
-    const shared = NativeSharedArrayBuffer !== undefined &&
-      buffer instanceof NativeSharedArrayBuffer;
-    const record = { bytes, shared };
-    bufferRecords.set(buffer, record);
-    bufferFinalizer?.register(buffer, record);
-    if (shared) sharedArrayBufferBytes += bytes;
-    else arrayBufferBytes += bytes;
-  };
-  const markBufferDetached = (buffer) => {
-    const record = bufferRecords.get(buffer);
-    if (record !== undefined) updateBufferRecord(record, 0);
-  };
-  const wrapBufferConstructor = (name, NativeCtor) => {
-    if (typeof NativeCtor !== "function") return;
-    const Wrapped = new Proxy(NativeCtor, {
-      construct(target, args, newTarget) {
-        const result = ReflectConstruct(
-          target,
-          args,
-          newTarget === Wrapped ? target : newTarget,
-        );
-        trackBuffer(result);
-        return result;
-      },
-    });
-    Object.defineProperty(NativeCtor.prototype, "constructor", {
-      value: Wrapped, writable: true, enumerable: false, configurable: true,
-    });
-    Object.defineProperty(globalThis, name, {
-      value: Wrapped, writable: true, enumerable: false, configurable: true,
-    });
-  };
-  const wrapTypedArrayConstructor = (name) => {
-    const NativeCtor = globalThis[name];
-    if (typeof NativeCtor !== "function") return;
-    const Wrapped = new Proxy(NativeCtor, {
-      construct(target, args, newTarget) {
-        const result = ReflectConstruct(
-          target,
-          args,
-          newTarget === Wrapped ? target : newTarget,
-        );
-        if (args.length === 0 || result.buffer !== args[0] || !bufferRecords.has(args[0])) {
-          trackBuffer(result.buffer);
-        }
-        return result;
-      },
-      apply(target, thisArg, args) {
-        const result = ReflectApply(target, thisArg, args);
-        if (args.length === 0 || result.buffer !== args[0] || !bufferRecords.has(args[0])) {
-          trackBuffer(result.buffer);
-        }
-        return result;
-      },
-    });
-    Object.defineProperty(NativeCtor.prototype, "constructor", {
-      value: Wrapped, writable: true, enumerable: false, configurable: true,
-    });
-    Object.defineProperty(globalThis, name, {
-      value: Wrapped, writable: true, enumerable: false, configurable: true,
-    });
-  };
-  const wrapBufferMethod = (proto, name, after) => {
-    if (proto === undefined || proto === null) return;
-    const original = proto[name];
-    if (typeof original !== "function") return;
-    const wrapped = new Proxy(original, {
-      apply(target, thisArg, args) {
-        const result = ReflectApply(target, thisArg, args);
-        after(thisArg, result);
-        return result;
-      },
-    });
-    Object.defineProperty(proto, name, {
-      value: wrapped, writable: true, enumerable: false, configurable: true,
-    });
-  };
-
-  wrapBufferConstructor("ArrayBuffer", NativeArrayBuffer);
-  wrapBufferConstructor("SharedArrayBuffer", NativeSharedArrayBuffer);
-  for (const name of [
-    "Int8Array", "Uint8Array", "Uint8ClampedArray",
-    "Int16Array", "Uint16Array", "Int32Array", "Uint32Array",
-    "Float16Array", "Float32Array", "Float64Array",
-    "BigInt64Array", "BigUint64Array",
-  ]) {
-    wrapTypedArrayConstructor(name);
-  }
-  const arrayBufferPrototype = NativeArrayBuffer.prototype;
-  wrapBufferMethod(arrayBufferPrototype, "slice", (_buffer, result) => {
-    trackBuffer(result);
-  });
-  wrapBufferMethod(arrayBufferPrototype, "resize", (buffer) => {
-    trackBuffer(buffer);
-  });
-  wrapBufferMethod(arrayBufferPrototype, "transfer", (buffer, result) => {
-    markBufferDetached(buffer);
-    trackBuffer(result);
-  });
-  wrapBufferMethod(arrayBufferPrototype, "transferToFixedLength", (buffer, result) => {
-    markBufferDetached(buffer);
-    trackBuffer(result);
-  });
-  const sharedArrayBufferPrototype = NativeSharedArrayBuffer?.prototype;
-  wrapBufferMethod(sharedArrayBufferPrototype, "slice", (_buffer, result) => {
-    trackBuffer(result);
-  });
-  wrapBufferMethod(sharedArrayBufferPrototype, "grow", (buffer) => {
-    trackBuffer(buffer);
-  });
-  const typedArrayPrototype = Object.getPrototypeOf(globalThis.Uint8Array.prototype);
-  for (const name of ["slice", "map", "filter", "toReversed", "toSorted", "with", "toSpliced"]) {
-    wrapBufferMethod(typedArrayPrototype, name, (_array, result) => {
-      if (result !== null && typeof result === "object") trackBuffer(result.buffer);
-    });
-  }
-  hidden(core, "arrayBufferUsage", () => ({
-    external: arrayBufferBytes,
-    arrayBuffers: arrayBufferBytes + sharedArrayBufferBytes,
-  }));
-  hidden(core, "markArrayBufferDetached", markBufferDetached);
 })();

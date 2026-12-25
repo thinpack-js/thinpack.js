@@ -180,7 +180,7 @@ unsafe extern "C" fn js_trampoline_data(
     result.unwrap_or(qjs::JS_UNDEFINED)
 }
 
-fn callback_arguments(
+pub(super) fn callback_arguments(
     argc: usize,
     argument_values: *const *mut HandleSlot,
 ) -> Result<SmallVec<[qjs::JSValue; 8]>, i32> {

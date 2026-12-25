@@ -131,6 +131,14 @@ impl TimerStore {
         self.refed_count != 0
     }
 
+    pub(crate) const fn next_id(&self) -> u32 {
+        self.next_id
+    }
+
+    pub(crate) fn has_immediates(&self) -> bool {
+        !self.immediates.is_empty()
+    }
+
     pub(crate) fn take_due_timer(&mut self, now: Instant) -> Option<(u32, bool)> {
         let &(due, _) = self.due_order.first()?;
         if due > now {
@@ -155,8 +163,12 @@ impl TimerStore {
         }
     }
 
-    pub(crate) fn take_immediate(&mut self) -> Option<u32> {
-        while let Some(id) = self.immediates.pop_front() {
+    pub(crate) fn take_immediate_before(&mut self, cutoff_id: u32) -> Option<u32> {
+        while let Some(&id) = self.immediates.front() {
+            if id >= cutoff_id {
+                return None;
+            }
+            self.immediates.pop_front();
             let Some(entry) = self.timers.remove(&id) else {
                 continue;
             };

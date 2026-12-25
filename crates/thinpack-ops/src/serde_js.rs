@@ -399,37 +399,118 @@ fn new_uint8_array_copy_raw(ctx: &Ctx<'_>, value: &[u8]) -> BridgeResult<qjs::JS
     Ok(raw)
 }
 
+/// Owned raw `QuickJS` atom released automatically on drop.
+struct OwnedAtom<'ctx> {
+    ctx: *mut qjs::JSContext,
+    atom: qjs::JSAtom,
+    _ctx: PhantomData<&'ctx ()>,
+}
+
+impl Drop for OwnedAtom<'_> {
+    fn drop(&mut self) {
+        // SAFETY: `self.atom` is owned by this guard for `self.ctx`.
+        unsafe { qjs::JS_FreeAtom(self.ctx, self.atom) };
+    }
+}
+
+fn atom_from_str<'ctx>(ctx: &'ctx Ctx<'_>, key: &str) -> BridgeResult<OwnedAtom<'ctx>> {
+    let ctx_ptr = ctx.as_raw().as_ptr();
+    let len = qjs::size_t::try_from(key.len())
+        .map_err(|_| BridgeError::generic("property name length exceeds platform size_t"))?;
+    // SAFETY: `ctx_ptr` is live and `key` points to `len` UTF-8 bytes.
+    let atom = unsafe { qjs::JS_NewAtomLen(ctx_ptr, key.as_ptr().cast(), len) };
+    if atom == qjs::JS_ATOM_NULL {
+        return Err(BridgeError::take_exception(ctx));
+    }
+    Ok(OwnedAtom {
+        ctx: ctx_ptr,
+        atom,
+        _ctx: PhantomData,
+    })
+}
+
+fn atom_from_u32<'ctx>(ctx: &'ctx Ctx<'_>, value: u32) -> BridgeResult<OwnedAtom<'ctx>> {
+    let ctx_ptr = ctx.as_raw().as_ptr();
+    // SAFETY: `ctx_ptr` is live; `JS_NewAtomUInt32` returns an owned atom or `JS_ATOM_NULL`.
+    let atom = unsafe { qjs::JS_NewAtomUInt32(ctx_ptr, value) };
+    if atom == qjs::JS_ATOM_NULL {
+        return Err(BridgeError::take_exception(ctx));
+    }
+    Ok(OwnedAtom {
+        ctx: ctx_ptr,
+        atom,
+        _ctx: PhantomData,
+    })
+}
+
+fn atom_from_u64<'ctx>(ctx: &'ctx Ctx<'_>, mut value: u64) -> BridgeResult<OwnedAtom<'ctx>> {
+    if let Ok(small) = u32::try_from(value) {
+        return atom_from_u32(ctx, small);
+    }
+    let mut buf = [0_u8; 20];
+    let mut idx = buf.len();
+    while value > 0 {
+        idx -= 1;
+        buf[idx] = b'0' + (value % 10) as u8;
+        value /= 10;
+    }
+    // SAFETY: `buf[idx..]` contains only ASCII digits.
+    let text = unsafe { std::str::from_utf8_unchecked(&buf[idx..]) };
+    atom_from_str(ctx, text)
+}
+
+fn atom_from_i64<'ctx>(ctx: &'ctx Ctx<'_>, value: i64) -> BridgeResult<OwnedAtom<'ctx>> {
+    if let Ok(unsigned) = u64::try_from(value) {
+        return atom_from_u64(ctx, unsigned);
+    }
+    let mut buf = [0_u8; 21];
+    let mut idx = buf.len();
+    let mut mag = value.unsigned_abs();
+    while mag > 0 {
+        idx -= 1;
+        buf[idx] = b'0' + (mag % 10) as u8;
+        mag /= 10;
+    }
+    idx -= 1;
+    buf[idx] = b'-';
+    // SAFETY: `buf[idx..]` contains only `'-'` and ASCII digits.
+    let text = unsafe { std::str::from_utf8_unchecked(&buf[idx..]) };
+    atom_from_str(ctx, text)
+}
+
+fn define_own_prop_atom(
+    ctx: &Ctx<'_>,
+    object: qjs::JSValue,
+    atom: &OwnedAtom<'_>,
+    value: qjs::JSValue,
+) -> BridgeResult<()> {
+    let ctx_ptr = ctx.as_raw().as_ptr();
+    // SAFETY: `ctx_ptr` is live, `object` is a rooted object in `ctx`, `atom.atom` is live,
+    // and `JS_DefinePropertyValue` unconditionally consumes `value` even on failure.
+    let result = unsafe {
+        qjs::JS_DefinePropertyValue(ctx_ptr, object, atom.atom, value, DEFINE_PROP_FLAGS)
+    };
+    if result < 0 {
+        return Err(BridgeError::take_exception(ctx));
+    }
+    Ok(())
+}
+
 fn define_own_prop(
     ctx: &Ctx<'_>,
     object: qjs::JSValue,
     key: &str,
     value: qjs::JSValue,
 ) -> BridgeResult<()> {
-    let ctx_ptr = ctx.as_raw().as_ptr();
-    let Ok(len) = qjs::size_t::try_from(key.len()) else {
-        // SAFETY: `value` is owned by this function and has not been consumed.
-        unsafe { qjs::JS_FreeValue(ctx_ptr, value) };
-        return Err(BridgeError::generic(
-            "property name length exceeds platform size_t",
-        ));
+    let atom = match atom_from_str(ctx, key) {
+        Ok(atom) => atom,
+        Err(error) => {
+            // SAFETY: `value` is owned by this function and has not been consumed.
+            unsafe { qjs::JS_FreeValue(ctx.as_raw().as_ptr(), value) };
+            return Err(error);
+        }
     };
-    // SAFETY: `ctx_ptr` is live and `key` points to `len` UTF-8 bytes.
-    let atom = unsafe { qjs::JS_NewAtomLen(ctx_ptr, key.as_ptr().cast(), len) };
-    if atom == qjs::JS_ATOM_NULL {
-        // SAFETY: `value` is owned by this function and has not been consumed.
-        unsafe { qjs::JS_FreeValue(ctx_ptr, value) };
-        return Err(BridgeError::take_exception(ctx));
-    }
-    // SAFETY: `ctx_ptr` is live, `object` is a rooted object in `ctx`, `atom` is live,
-    // and `JS_DefinePropertyValue` unconditionally consumes `value` even on failure.
-    let result =
-        unsafe { qjs::JS_DefinePropertyValue(ctx_ptr, object, atom, value, DEFINE_PROP_FLAGS) };
-    // SAFETY: `atom` is owned by this function and not consumed by `JS_DefinePropertyValue`.
-    unsafe { qjs::JS_FreeAtom(ctx_ptr, atom) };
-    if result < 0 {
-        return Err(BridgeError::take_exception(ctx));
-    }
-    Ok(())
+    define_own_prop_atom(ctx, object, &atom, value)
 }
 
 fn tagged(ctx: &Ctx<'_>, variant: &str, payload: qjs::JSValue) -> BridgeResult<qjs::JSValue> {
@@ -619,7 +700,7 @@ impl_struct_serializer! {
 struct MapSerializer<'a, 'js> {
     ctx: &'a Ctx<'js>,
     object: OwnedValue<'a>,
-    pending_key: Option<String>,
+    pending_key: Option<OwnedAtom<'a>>,
 }
 
 impl<'a, 'js> MapSerializer<'a, 'js> {
@@ -647,7 +728,7 @@ impl SerializeMap for MapSerializer<'_, '_> {
             .take()
             .ok_or_else(|| BridgeError::generic("map value serialized before key"))?;
         let item = value.serialize(JsSerializer { ctx: self.ctx })?;
-        define_own_prop(self.ctx, self.object.raw, &key, item)
+        define_own_prop_atom(self.ctx, self.object.raw, &key, item)
     }
 
     fn serialize_entry<K: ?Sized + Serialize, V: ?Sized + Serialize>(
@@ -660,7 +741,7 @@ impl SerializeMap for MapSerializer<'_, '_> {
         }
         let key = key.serialize(MapKeySerializer { ctx: self.ctx })?;
         let item = value.serialize(JsSerializer { ctx: self.ctx })?;
-        define_own_prop(self.ctx, self.object.raw, &key, item)
+        define_own_prop_atom(self.ctx, self.object.raw, &key, item)
     }
 
     fn end(self) -> BridgeResult<qjs::JSValue> {
@@ -680,119 +761,124 @@ struct MapKeySerializer<'ctx, 'js> {
     ctx: &'ctx Ctx<'js>,
 }
 
-impl Serializer for MapKeySerializer<'_, '_> {
-    type Ok = String;
+impl<'ctx> Serializer for MapKeySerializer<'ctx, '_> {
+    type Ok = OwnedAtom<'ctx>;
     type Error = BridgeError;
-    type SerializeSeq = ser::Impossible<String, BridgeError>;
-    type SerializeTuple = ser::Impossible<String, BridgeError>;
-    type SerializeTupleStruct = ser::Impossible<String, BridgeError>;
-    type SerializeTupleVariant = ser::Impossible<String, BridgeError>;
-    type SerializeMap = ser::Impossible<String, BridgeError>;
-    type SerializeStruct = ser::Impossible<String, BridgeError>;
-    type SerializeStructVariant = ser::Impossible<String, BridgeError>;
+    type SerializeSeq = ser::Impossible<OwnedAtom<'ctx>, BridgeError>;
+    type SerializeTuple = ser::Impossible<OwnedAtom<'ctx>, BridgeError>;
+    type SerializeTupleStruct = ser::Impossible<OwnedAtom<'ctx>, BridgeError>;
+    type SerializeTupleVariant = ser::Impossible<OwnedAtom<'ctx>, BridgeError>;
+    type SerializeMap = ser::Impossible<OwnedAtom<'ctx>, BridgeError>;
+    type SerializeStruct = ser::Impossible<OwnedAtom<'ctx>, BridgeError>;
+    type SerializeStructVariant = ser::Impossible<OwnedAtom<'ctx>, BridgeError>;
 
-    fn serialize_bool(self, value: bool) -> BridgeResult<String> {
-        Ok(value.to_string())
+    fn serialize_bool(self, value: bool) -> BridgeResult<OwnedAtom<'ctx>> {
+        atom_from_str(self.ctx, if value { "true" } else { "false" })
     }
 
-    fn serialize_i8(self, value: i8) -> BridgeResult<String> {
-        Ok(value.to_string())
+    fn serialize_i8(self, value: i8) -> BridgeResult<OwnedAtom<'ctx>> {
+        atom_from_i64(self.ctx, i64::from(value))
     }
 
-    fn serialize_i16(self, value: i16) -> BridgeResult<String> {
-        Ok(value.to_string())
+    fn serialize_i16(self, value: i16) -> BridgeResult<OwnedAtom<'ctx>> {
+        atom_from_i64(self.ctx, i64::from(value))
     }
 
-    fn serialize_i32(self, value: i32) -> BridgeResult<String> {
-        Ok(value.to_string())
+    fn serialize_i32(self, value: i32) -> BridgeResult<OwnedAtom<'ctx>> {
+        atom_from_i64(self.ctx, i64::from(value))
     }
 
-    fn serialize_i64(self, value: i64) -> BridgeResult<String> {
+    fn serialize_i64(self, value: i64) -> BridgeResult<OwnedAtom<'ctx>> {
         if (MIN_SAFE_I64..=MAX_SAFE_I64).contains(&value) {
-            Ok(value.to_string())
+            atom_from_i64(self.ctx, value)
         } else {
             Err(non_string_key("bigint"))
         }
     }
 
-    fn serialize_i128(self, value: i128) -> BridgeResult<String> {
+    fn serialize_i128(self, value: i128) -> BridgeResult<OwnedAtom<'ctx>> {
         let Ok(narrow) = i64::try_from(value) else {
             return Err(non_string_key("bigint"));
         };
         self.serialize_i64(narrow)
     }
 
-    fn serialize_u8(self, value: u8) -> BridgeResult<String> {
-        Ok(value.to_string())
+    fn serialize_u8(self, value: u8) -> BridgeResult<OwnedAtom<'ctx>> {
+        atom_from_u32(self.ctx, u32::from(value))
     }
 
-    fn serialize_u16(self, value: u16) -> BridgeResult<String> {
-        Ok(value.to_string())
+    fn serialize_u16(self, value: u16) -> BridgeResult<OwnedAtom<'ctx>> {
+        atom_from_u32(self.ctx, u32::from(value))
     }
 
-    fn serialize_u32(self, value: u32) -> BridgeResult<String> {
-        Ok(value.to_string())
+    fn serialize_u32(self, value: u32) -> BridgeResult<OwnedAtom<'ctx>> {
+        atom_from_u32(self.ctx, value)
     }
 
-    fn serialize_u64(self, value: u64) -> BridgeResult<String> {
+    fn serialize_u64(self, value: u64) -> BridgeResult<OwnedAtom<'ctx>> {
         if value <= MAX_SAFE_U64 {
-            Ok(value.to_string())
+            atom_from_u64(self.ctx, value)
         } else {
             Err(non_string_key("bigint"))
         }
     }
 
-    fn serialize_u128(self, value: u128) -> BridgeResult<String> {
+    fn serialize_u128(self, value: u128) -> BridgeResult<OwnedAtom<'ctx>> {
         let Ok(narrow) = u64::try_from(value) else {
             return Err(non_string_key("bigint"));
         };
         self.serialize_u64(narrow)
     }
 
-    fn serialize_f32(self, value: f32) -> BridgeResult<String> {
+    fn serialize_f32(self, value: f32) -> BridgeResult<OwnedAtom<'ctx>> {
         self.serialize_f64(f64::from(value))
     }
 
-    fn serialize_f64(self, value: f64) -> BridgeResult<String> {
+    fn serialize_f64(self, value: f64) -> BridgeResult<OwnedAtom<'ctx>> {
         if let Some(integer) = parse_safe_integer(value) {
-            return Ok(integer.to_string());
+            return atom_from_i64(self.ctx, integer);
         }
         // Use QuickJS for NaN/Infinity/scientific notation so map keys match JS `String(n)`.
+        let ctx_ptr = self.ctx.as_raw().as_ptr();
         let raw = number_to_js_raw(value);
-        let cstr = RawCStr::from_value(self.ctx, raw)
-            .ok_or_else(|| BridgeError::take_exception(self.ctx))?;
-        let bytes = cstr.as_bytes();
-        Ok(std::str::from_utf8(bytes).map_or_else(
-            |_| String::from_utf8_lossy(bytes).into_owned(),
-            str::to_owned,
-        ))
+        // SAFETY: `ctx_ptr` is live and `raw` is an unboxed primitive float/int JSValue.
+        let atom = unsafe { qjs::JS_ValueToAtom(ctx_ptr, raw) };
+        if atom == qjs::JS_ATOM_NULL {
+            return Err(BridgeError::take_exception(self.ctx));
+        }
+        Ok(OwnedAtom {
+            ctx: ctx_ptr,
+            atom,
+            _ctx: PhantomData,
+        })
     }
 
-    fn serialize_char(self, value: char) -> BridgeResult<String> {
-        Ok(value.to_string())
+    fn serialize_char(self, value: char) -> BridgeResult<OwnedAtom<'ctx>> {
+        let mut buf = [0_u8; 4];
+        atom_from_str(self.ctx, value.encode_utf8(&mut buf))
     }
 
-    fn serialize_str(self, value: &str) -> BridgeResult<String> {
-        Ok(value.to_owned())
+    fn serialize_str(self, value: &str) -> BridgeResult<OwnedAtom<'ctx>> {
+        atom_from_str(self.ctx, value)
     }
 
-    fn serialize_bytes(self, _value: &[u8]) -> BridgeResult<String> {
+    fn serialize_bytes(self, _value: &[u8]) -> BridgeResult<OwnedAtom<'ctx>> {
         Err(non_string_key("Uint8Array"))
     }
 
-    fn serialize_none(self) -> BridgeResult<String> {
+    fn serialize_none(self) -> BridgeResult<OwnedAtom<'ctx>> {
         Err(non_string_key("null"))
     }
 
-    fn serialize_some<T: ?Sized + Serialize>(self, value: &T) -> BridgeResult<String> {
+    fn serialize_some<T: ?Sized + Serialize>(self, value: &T) -> BridgeResult<OwnedAtom<'ctx>> {
         value.serialize(self)
     }
 
-    fn serialize_unit(self) -> BridgeResult<String> {
+    fn serialize_unit(self) -> BridgeResult<OwnedAtom<'ctx>> {
         Err(non_string_key("null"))
     }
 
-    fn serialize_unit_struct(self, _name: &'static str) -> BridgeResult<String> {
+    fn serialize_unit_struct(self, _name: &'static str) -> BridgeResult<OwnedAtom<'ctx>> {
         Err(non_string_key("null"))
     }
 
@@ -801,15 +887,15 @@ impl Serializer for MapKeySerializer<'_, '_> {
         _name: &'static str,
         _variant_index: u32,
         variant: &'static str,
-    ) -> BridgeResult<String> {
-        Ok(variant.to_owned())
+    ) -> BridgeResult<OwnedAtom<'ctx>> {
+        atom_from_str(self.ctx, variant)
     }
 
     fn serialize_newtype_struct<T: ?Sized + Serialize>(
         self,
         _name: &'static str,
         value: &T,
-    ) -> BridgeResult<String> {
+    ) -> BridgeResult<OwnedAtom<'ctx>> {
         value.serialize(self)
     }
 
@@ -819,7 +905,7 @@ impl Serializer for MapKeySerializer<'_, '_> {
         _variant_index: u32,
         _variant: &'static str,
         _value: &T,
-    ) -> BridgeResult<String> {
+    ) -> BridgeResult<OwnedAtom<'ctx>> {
         Err(non_string_key("object"))
     }
 

@@ -9,16 +9,16 @@ use std::cell::{Cell, RefCell};
 use std::ffi::{CString, c_char, c_int};
 use std::mem::MaybeUninit;
 use std::rc::Rc;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
 use crate::source::ExtensionFileSource;
 use rquickjs::function::Opt;
 use rquickjs::{Array, Ctx, Exception, Function, Object, Runtime, TypedArray, Value, qjs};
 
-use thinpack_napi::wtf8_to_string;
+use crate::wtf8_to_string;
 
 use super::convert::value_into_raw;
-use super::modules::{RegisteredModules, nul_terminated_source, rewrite_link_error_value};
+use super::modules::{RegisteredModules, rewrite_link_error_value, with_nul_terminated_source};
 
 pub use self::bytecode_cache::set_bytecode_cache_dir;
 use self::bytecode_cache::{bytecode_cache_path, read_cached_bytecode, write_cached_bytecode};
@@ -62,6 +62,7 @@ pub(crate) fn install_core_facade<'js>(
     promise_hook: WeakPromiseHookController,
     wasm: &Rc<RefCell<super::wasm::WasmState>>,
     napi: &Rc<RefCell<thinpack_napi::NativeAddonState>>,
+    memory_counters: Arc<super::ab_tracker::MemoryCounters>,
 ) -> rquickjs::Result<()> {
     let helpers: Object<'js> = ctx.globals().get("__engineCore")?;
     helpers.set("coreEvalContext", eval_context_function(ctx)?)?;
@@ -71,7 +72,10 @@ pub(crate) fn install_core_facade<'js>(
     )?;
     helpers.set("coreRequireEsm", require_esm_function(ctx, registered)?)?;
     helpers.set("coreGetPromiseDetails", promise_details_function(ctx)?)?;
-    helpers.set("coreMemoryUsage", memory_usage_function(ctx)?)?;
+    helpers.set(
+        "coreMemoryUsage",
+        memory_usage_function(ctx, memory_counters)?,
+    )?;
     helpers.set(
         "coreReportUnhandledException",
         report_unhandled_exception_function(ctx)?,
@@ -315,8 +319,9 @@ pub(crate) fn compile_script(
     {
         return Ok(cached);
     }
-    let bytes = nul_terminated_source(source);
-    let compiled = compile_global_source_nul(ctx, &bytes, filename)?;
+    let compiled = with_nul_terminated_source(source, |bytes| {
+        compile_global_source_nul(ctx, bytes, filename)
+    })?;
     if let Some(path) = &cache_path {
         write_cached_bytecode(ctx.as_raw().as_ptr(), path, compiled);
     }
@@ -457,7 +462,10 @@ fn promise_details_function<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Function<'j
     )
 }
 
-fn memory_usage_function<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Function<'js>> {
+fn memory_usage_function<'js>(
+    ctx: &Ctx<'js>,
+    counters: Arc<super::ab_tracker::MemoryCounters>,
+) -> rquickjs::Result<Function<'js>> {
     Function::new(
         ctx.clone(),
         move |call_ctx: Ctx<'js>| -> rquickjs::Result<Value<'js>> {
@@ -472,15 +480,15 @@ fn memory_usage_function<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Function<'js>>
                 qjs::JS_ComputeMemoryUsage(runtime_ptr, stats.as_mut_ptr());
                 stats.assume_init()
             };
+            let external = i64::try_from(counters.external_bytes()).unwrap_or(i64::MAX);
+            let shared = i64::try_from(counters.shared_bytes()).unwrap_or(i64::MAX);
+            let array_buffers = external.saturating_add(shared);
             let object = Object::new(call_ctx)?;
             object.set("physicalTotal", stats.malloc_size)?;
             object.set("heapTotal", stats.malloc_size)?;
             object.set("heapUsed", stats.memory_used_size)?;
-            // QuickJS's `binary_object_size` monotonically sums transient
-            // `JS_ReadObject2` input lengths (e.g. `.qbc` cache reads and
-            // structured clone decodes) and is never released; external bytes
-            // come from the ArrayBuffer tracker in `bootstrap.js`.
-            object.set("external", 0_i64)?;
+            object.set("external", external)?;
+            object.set("arrayBuffers", array_buffers)?;
             object.set("mallocLimit", stats.malloc_limit)?;
             Ok(object.into_value())
         },
@@ -664,7 +672,7 @@ mod tests {
             }
         }
 
-        let suffix = super::super::secure_fs::random_suffix().expect("random suffix");
+        let suffix = super::bytecode_cache::random_suffix().expect("random suffix");
         let root = TempRoot(std::env::temp_dir().join(format!("thinpack-bc-unit-{suffix}")));
         std::fs::create_dir(&root.0).expect("create temp dir");
         let cache_file = root.0.join("entry.qbc");

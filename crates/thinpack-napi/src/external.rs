@@ -189,15 +189,27 @@ pub(crate) extern "C" fn napi_get_value_external(
     })
 }
 
-fn tag_bytes(tag: &NapiTypeTag) -> String {
-    format!("{:016x}{:016x}", tag.lower, tag.upper)
+fn encode_tag(tag: &NapiTypeTag) -> [u8; 32] {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = [0_u8; 32];
+    for (base, word) in [(0_usize, tag.lower), (16_usize, tag.upper)] {
+        for index in 0..16 {
+            let shift = (15 - index) * 4;
+            out[base + index] = HEX[usize::try_from((word >> shift) & 0xf).unwrap_or(0)];
+        }
+    }
+    out
 }
 
-fn read_tag(env: &NapiEnv, object: qjs::JSValue) -> Result<Option<String>, i32> {
+fn check_stored_tag(
+    env: &NapiEnv,
+    object: qjs::JSValue,
+    expected: Option<&[u8; 32]>,
+) -> Result<bool, i32> {
     let value = env.check_owned(unsafe { qjs::JS_GetProperty(env.ctx, object, env.tag_atom) })?;
     let value = OwnedValue::new(env, value);
     if unsafe { qjs::JS_VALUE_GET_NORM_TAG(value.raw()) } == qjs::JS_TAG_UNDEFINED {
-        return Ok(None);
+        return Ok(false);
     }
     let mut length = 0_u64;
     let pointer = unsafe { qjs::JS_ToCStringLen2(env.ctx, &raw mut length, value.raw(), false) };
@@ -207,11 +219,15 @@ fn read_tag(env: &NapiEnv, object: qjs::JSValue) -> Result<Option<String>, i32> 
     let bytes = unsafe {
         std::slice::from_raw_parts(pointer.cast::<u8>(), usize::try_from(length).unwrap_or(0))
     };
-    let tag = std::str::from_utf8(bytes).ok().map(ToOwned::to_owned);
+    let valid_utf8 = std::str::from_utf8(bytes).is_ok();
+    let matches = expected.is_none_or(|expected| bytes == expected.as_slice());
     unsafe {
         qjs::JS_FreeCString(env.ctx, pointer);
     }
-    tag.map_or(Err(NAPI_INVALID_ARG), |tag| Ok(Some(tag)))
+    if !valid_utf8 {
+        return Err(NAPI_INVALID_ARG);
+    }
+    Ok(matches)
 }
 
 #[unsafe(no_mangle)]
@@ -225,11 +241,11 @@ pub(crate) extern "C" fn napi_type_tag_object(
             return Err(NAPI_INVALID_ARG);
         }
         let object = require_object(object_value)?;
-        if read_tag(env, object)?.is_some() {
+        if check_stored_tag(env, object, None)? {
             return Err(NAPI_INVALID_ARG);
         }
         let tag = unsafe { *type_tag };
-        let encoded = tag_bytes(&tag);
+        let encoded = encode_tag(&tag);
         let tag_value = env.check_owned(unsafe {
             qjs::JS_NewStringLen(env.ctx, encoded.as_ptr().cast(), qjs_len(encoded.len()))
         })?;
@@ -258,7 +274,8 @@ pub(crate) extern "C" fn napi_check_object_type_tag(
             return Err(NAPI_OBJECT_EXPECTED);
         }
         let tag = unsafe { *type_tag };
-        let matches = read_tag(env, raw)?.is_some_and(|stored| stored == tag_bytes(&tag));
+        let encoded = encode_tag(&tag);
+        let matches = check_stored_tag(env, raw, Some(&encoded))?;
         write_out(result, matches)
     })
 }

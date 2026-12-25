@@ -11,12 +11,6 @@ use crate::value::OpValue;
 
 const MAX_SAFE_F64: f64 = 9_007_199_254_740_991.0;
 
-const VIEW_GETTERS_EXPR: &str = "(function() {\
-  const d = Object.getOwnPropertyDescriptor;\
-  const dv = DataView.prototype;\
-  return [d(dv, 'byteLength').get, d(dv, 'byteOffset').get, d(dv, 'buffer').get];\
-})()";
-
 #[derive(Clone, Copy)]
 struct ViewGetterValues {
     byte_length: qjs::JSValue,
@@ -47,46 +41,97 @@ impl Drop for ViewGetters {
     }
 }
 
-fn lookup_view_getters(ctx: &Ctx<'_>) -> rquickjs::Result<ViewGetters> {
-    let arr: Array<'_> = ctx.eval(VIEW_GETTERS_EXPR)?;
-    let get = |index: usize| -> rquickjs::Result<qjs::JSValue> {
-        let value: Value<'_> = arr.get(index)?;
-        if !value.is_function() {
+unsafe fn own_property_getter(
+    ctx_ptr: *mut qjs::JSContext,
+    proto: qjs::JSValue,
+    name: &std::ffi::CStr,
+) -> rquickjs::Result<qjs::JSValue> {
+    let mut desc = std::mem::MaybeUninit::<qjs::JSPropertyDescriptor>::uninit();
+    // SAFETY: `ctx_ptr`, `proto`, and `name` are live.
+    let atom = unsafe { qjs::JS_NewAtom(ctx_ptr, name.as_ptr()) };
+    if atom == qjs::JS_ATOM_NULL {
+        return Err(rquickjs::Error::Exception);
+    }
+    // SAFETY: `ctx_ptr`, `proto`, and `atom` are live.
+    let found = unsafe { qjs::JS_GetOwnProperty(ctx_ptr, desc.as_mut_ptr(), proto, atom) };
+    // SAFETY: `atom` is owned here.
+    unsafe { qjs::JS_FreeAtom(ctx_ptr, atom) };
+    if found <= 0 {
+        return Err(if found < 0 {
+            rquickjs::Error::Exception
+        } else {
+            rquickjs::Error::Unknown
+        });
+    }
+    // SAFETY: `JS_GetOwnProperty` initialized `desc` when returning `1`.
+    let desc = unsafe { desc.assume_init() };
+    // SAFETY: release unused descriptor fields; keep `desc.getter` if it is a function.
+    unsafe {
+        qjs::JS_FreeValue(ctx_ptr, desc.value);
+        qjs::JS_FreeValue(ctx_ptr, desc.setter);
+        if !qjs::JS_IsFunction(ctx_ptr, desc.getter) {
+            qjs::JS_FreeValue(ctx_ptr, desc.getter);
             return Err(rquickjs::Error::Unknown);
         }
-        Ok(value_into_raw(ctx, value))
-    };
+    }
+    Ok(desc.getter)
+}
+
+fn lookup_view_getters(ctx: &Ctx<'_>) -> rquickjs::Result<ViewGetters> {
     let ctx_ptr = ctx.as_raw().as_ptr();
-    // SAFETY: `ctx_ptr` is live and belongs to a single `JSRuntime`.
-    let rt = unsafe { qjs::JS_GetRuntime(ctx_ptr) };
-    let byte_length = get(0)?;
-    let byte_offset = match get(1) {
-        Ok(value) => value,
-        Err(error) => {
-            // SAFETY: `byte_length` is owned here and not yet wrapped in `ViewGetters`.
-            unsafe { qjs::JS_FreeValueRT(rt, byte_length) };
-            return Err(error);
+    // SAFETY: `ctx_ptr` is live and belongs to a single `JSRuntime`; read
+    // `DataView.prototype` accessor getters directly via C API without `ctx.eval`.
+    let (rt, proto) = unsafe {
+        let rt = qjs::JS_GetRuntime(ctx_ptr);
+        let global = qjs::JS_GetGlobalObject(ctx_ptr);
+        let dv_ctor = qjs::JS_GetPropertyStr(ctx_ptr, global, c"DataView".as_ptr());
+        qjs::JS_FreeValue(ctx_ptr, global);
+        if qjs::JS_IsException(dv_ctor) {
+            return Err(rquickjs::Error::Exception);
         }
+        let proto = qjs::JS_GetPropertyStr(ctx_ptr, dv_ctor, c"prototype".as_ptr());
+        qjs::JS_FreeValue(ctx_ptr, dv_ctor);
+        if qjs::JS_IsException(proto) {
+            return Err(rquickjs::Error::Exception);
+        }
+        (rt, proto)
     };
-    let buffer = match get(2) {
-        Ok(value) => value,
-        Err(error) => {
-            // SAFETY: both fields are owned here and not yet wrapped in `ViewGetters`.
-            unsafe {
-                qjs::JS_FreeValueRT(rt, byte_length);
-                qjs::JS_FreeValueRT(rt, byte_offset);
+    let result = (|| -> rquickjs::Result<ViewGetters> {
+        // SAFETY: `ctx_ptr` and `proto` are live.
+        let byte_length = unsafe { own_property_getter(ctx_ptr, proto, c"byteLength") }?;
+        // SAFETY: `ctx_ptr` and `proto` are live.
+        let byte_offset = match unsafe { own_property_getter(ctx_ptr, proto, c"byteOffset") } {
+            Ok(value) => value,
+            Err(error) => {
+                // SAFETY: `byte_length` is owned here and not yet wrapped in `ViewGetters`.
+                unsafe { qjs::JS_FreeValueRT(rt, byte_length) };
+                return Err(error);
             }
-            return Err(error);
-        }
-    };
-    Ok(ViewGetters {
-        rt,
-        values: ViewGetterValues {
-            byte_length,
-            byte_offset,
-            buffer,
-        },
-    })
+        };
+        // SAFETY: `ctx_ptr` and `proto` are live.
+        let buffer = match unsafe { own_property_getter(ctx_ptr, proto, c"buffer") } {
+            Ok(value) => value,
+            Err(error) => {
+                // SAFETY: both fields are owned here and not yet wrapped in `ViewGetters`.
+                unsafe {
+                    qjs::JS_FreeValueRT(rt, byte_length);
+                    qjs::JS_FreeValueRT(rt, byte_offset);
+                }
+                return Err(error);
+            }
+        };
+        Ok(ViewGetters {
+            rt,
+            values: ViewGetterValues {
+                byte_length,
+                byte_offset,
+                buffer,
+            },
+        })
+    })();
+    // SAFETY: `proto` is uniquely owned here.
+    unsafe { qjs::JS_FreeValue(ctx_ptr, proto) };
+    result
 }
 
 pub(crate) fn install_view_getters(ctx: &Ctx<'_>) -> rquickjs::Result<()> {
@@ -366,7 +411,7 @@ pub(crate) fn js_string_to_rust(value: &JsString<'_>) -> rquickjs::Result<String
 
 fn js_string_into_rust(value: JsString<'_>) -> rquickjs::Result<String> {
     let cstring = value.to_cstring()?;
-    Ok(thinpack_napi::wtf8_to_string(cstring.as_bytes()))
+    Ok(crate::wtf8_to_string(cstring.as_bytes()))
 }
 
 pub(crate) fn js_value_to_op_value_raw(value: Value<'_>) -> Result<OpValue, ConversionError> {
@@ -688,6 +733,9 @@ pub(crate) fn make_js_error_with<'js>(
     make_error: &Function<'js>,
     error: &JsError,
 ) -> rquickjs::Result<Value<'js>> {
+    if error.code.is_none() && error.stack.is_none() && error.properties.is_empty() {
+        return make_error.call((error.name.as_str(), error.message.as_str()));
+    }
     make_error.call((
         error.name.as_str(),
         error.message.as_str(),
@@ -719,39 +767,14 @@ pub fn throw_js_error(ctx: &Ctx<'_>, error: &JsError) -> rquickjs::Error {
 /// Returns an `rquickjs::Error` if error or promise construction fails.
 pub fn make_rejected_promise<'js>(ctx: &Ctx<'js>, error: &JsError) -> rquickjs::Result<Value<'js>> {
     let err = make_js_error(ctx, error)?;
-    let mut err_raw = err.as_raw();
-    let mut resolving = [qjs::JS_UNDEFINED, qjs::JS_UNDEFINED];
     let ctx_ptr = ctx.as_raw().as_ptr();
-    // SAFETY: `ctx_ptr` is live and `resolving` has space for two owned JSValues.
-    let promise = unsafe { qjs::JS_NewPromiseCapability(ctx_ptr, resolving.as_mut_ptr()) };
+    // SAFETY: `ctx_ptr` is live and `err` stays rooted across `JS_NewSettledPromise`,
+    // which borrows `err.as_raw()` and returns a new owned rejected Promise or `JS_EXCEPTION`.
+    let promise = unsafe { qjs::JS_NewSettledPromise(ctx_ptr, true, err.as_raw()) };
     // SAFETY: `JS_IsException` only inspects the value tag.
     if unsafe { qjs::JS_IsException(promise) } {
         return Err(rquickjs::Error::Exception);
     }
-    // SAFETY: `resolving[1]` is the reject function; `err` keeps `err_raw` alive across the call.
-    let res = unsafe {
-        qjs::JS_Call(
-            ctx_ptr,
-            resolving[1],
-            qjs::JS_UNDEFINED,
-            1,
-            &raw mut err_raw,
-        )
-    };
-    // SAFETY: `resolving` entries are owned JSValues returned by `JS_NewPromiseCapability`.
-    unsafe {
-        qjs::JS_FreeValue(ctx_ptr, resolving[0]);
-        qjs::JS_FreeValue(ctx_ptr, resolving[1]);
-    }
-    // SAFETY: `JS_IsException` only inspects the value tag.
-    if unsafe { qjs::JS_IsException(res) } {
-        // SAFETY: `promise` is owned by this function.
-        unsafe { qjs::JS_FreeValue(ctx_ptr, promise) };
-        return Err(rquickjs::Error::Exception);
-    }
-    // SAFETY: `res` is owned and discarded; `promise` transfers ownership to `Value`.
-    unsafe {
-        qjs::JS_FreeValue(ctx_ptr, res);
-        Ok(Value::from_raw(ctx.clone(), promise))
-    }
+    // SAFETY: `promise` is a freshly created owned JSValue belonging to `ctx`.
+    Ok(unsafe { Value::from_raw(ctx.clone(), promise) })
 }

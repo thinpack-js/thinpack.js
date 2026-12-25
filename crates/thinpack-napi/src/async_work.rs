@@ -269,15 +269,7 @@ pub(crate) extern "C" fn napi_make_callback(
         if !unsafe { qjs::JS_IsFunction(env.ctx, func) } {
             return Err(NAPI_FUNCTION_EXPECTED);
         }
-        if argc > 0 && argument_values.is_null() {
-            return Err(NAPI_INVALID_ARG);
-        }
-        let mut arguments = Vec::with_capacity(argc);
-        if argc > 0 {
-            for &handle in unsafe { std::slice::from_raw_parts(argument_values, argc) } {
-                arguments.push(NapiEnv::value(handle)?);
-            }
-        }
+        let mut arguments = super::functions::callback_arguments(argc, argument_values)?;
         let argc = i32::try_from(arguments.len()).map_err(|_| NAPI_INVALID_ARG)?;
         let value = env.check_owned(unsafe {
             qjs::JS_Call(env.ctx, func, recv, argc, arguments.as_mut_ptr())
@@ -293,8 +285,10 @@ pub(crate) extern "C" fn napi_make_callback(
     })
 }
 
+/// Opaque marker type for callback-scope tokens encoded without heap allocation.
+#[repr(C)]
 pub(crate) struct NapiCallbackScope {
-    env: *mut NapiEnv,
+    _private: [u8; 0],
 }
 
 #[unsafe(no_mangle)]
@@ -315,9 +309,9 @@ pub(crate) extern "C" fn napi_open_callback_scope(
         {
             return Err(NAPI_INVALID_ARG);
         }
-        env.state.borrow_mut().callback_scopes += 1;
-        let scope = Box::into_raw(Box::new(NapiCallbackScope { env: env.ptr() }));
-        write_out(result, scope)
+        let token = super::env::alloc_scope_token();
+        env.state.borrow_mut().callback_scopes.push(token);
+        write_out(result, ptr::without_provenance_mut(token))
     })
 }
 
@@ -330,16 +324,16 @@ pub(crate) extern "C" fn napi_close_callback_scope(
         if scope.is_null() {
             return Err(NAPI_INVALID_ARG);
         }
-        let scope = unsafe { Box::from_raw(scope) };
-        if scope.env != env.ptr() {
-            return Err(NAPI_INVALID_ARG);
-        }
+        let token = scope.addr();
         let mut state = env.state.borrow_mut();
-        if state.callback_scopes == 0 {
+        if state.callback_scopes.last() == Some(&token) {
+            state.callback_scopes.pop();
+            return Ok(());
+        }
+        if state.callback_scopes.contains(&token) {
             return Err(NAPI_CALLBACK_SCOPE_MISMATCH);
         }
-        state.callback_scopes -= 1;
-        Ok(())
+        Err(NAPI_INVALID_ARG)
     })
 }
 

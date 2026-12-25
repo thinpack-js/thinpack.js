@@ -14,7 +14,7 @@ use crate::imports::{self, Extern, Imports};
 use crate::instance::Instance;
 use crate::module::Module;
 use crate::types::FuncType;
-use crate::value::{ExternRef, Value};
+use crate::value::{ExternRef, HostExternRef, Value};
 
 /// WASM operand stack size passed to WAMR.
 ///
@@ -41,8 +41,14 @@ pub(crate) struct StoreInner {
     // `FuncRef`, `Table`, or `Instance` holding `Rc<StoreInner>` keeps the
     // callback environment alive for the full lifetime of the WAMR store.
     // `StoreInner::drop` deletes `self.raw` before Rust drops struct fields,
-    // so `host_envs` is released strictly after `wasm_store_delete`.
+    // so `host_envs` and `host_extern_refs` are released strictly after
+    // `wasm_store_delete`.
     host_envs: RefCell<Vec<Rc<HostFnEnv>>>,
+    #[expect(
+        clippy::vec_box,
+        reason = "opaque HostExternRef pointers handed to WAMR must remain stable across growth"
+    )]
+    host_extern_refs: RefCell<Vec<Box<HostExternRef>>>,
     _engine: Rc<EngineInner>,
 }
 
@@ -53,6 +59,13 @@ impl StoreInner {
 
     pub(crate) fn retain_host_env(&self, env: Rc<HostFnEnv>) {
         self.host_envs.borrow_mut().push(env);
+    }
+
+    pub(crate) fn alloc_extern_ref(&self, host_info: *mut c_void) -> ExternRef {
+        let host_ref = HostExternRef::new_boxed(host_info);
+        let raw = ptr::NonNull::from(host_ref.as_ref());
+        self.host_extern_refs.borrow_mut().push(host_ref);
+        ExternRef::from_host_ref(raw)
     }
 }
 
@@ -128,6 +141,7 @@ impl WasmEngine {
             inner: Rc::new(StoreInner {
                 raw,
                 host_envs: RefCell::new(Vec::new()),
+                host_extern_refs: RefCell::new(Vec::new()),
                 _engine: Rc::clone(&self.inner),
             }),
         })
@@ -384,9 +398,10 @@ impl WasmStore {
         Ok(Global::from_host(raw_global, ty, Rc::clone(&self.inner)))
     }
 
-    /// Creates an opaque host reference for use as a WebAssembly `externref`.
+    /// Creates an opaque host reference for use as a WebAssembly `externref`,
+    /// owned by this store and freed when the store drops.
     #[must_use]
     pub fn extern_ref(&self, host_info: *mut c_void) -> ExternRef {
-        ExternRef::new(host_info)
+        self.inner.alloc_extern_ref(host_info)
     }
 }

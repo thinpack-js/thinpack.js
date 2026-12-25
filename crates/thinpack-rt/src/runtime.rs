@@ -4,7 +4,9 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use thinpack_core::internal_env;
-use thinpack_core::worker::{WorkerContext, WorkerEntry};
+use thinpack_core::worker::WorkerContext;
+#[cfg(feature = "node-worker-threads")]
+use thinpack_core::worker::WorkerEntry;
 use thinpack_core::{
     Assets, BACKEND, BuiltinSources, Error, Invocation, IsMainIsolate, IsolateInputs, Runtime,
 };
@@ -211,8 +213,18 @@ pub(crate) fn run_packed(pack: &Arc<Pack>) -> ExitCode {
         return ExitCode::FAILURE;
     }
 
-    if let Some(library) = pack.asset(thinpack_pack::WASM_LIBRARY_ASSET) {
-        thinpack_core::install_wasm_library(library.into_owned());
+    if pack
+        .manifest
+        .assets
+        .iter()
+        .any(|asset| asset.key == thinpack_pack::WASM_LIBRARY_ASSET)
+    {
+        let pack_for_wasm = Arc::clone(pack);
+        thinpack_engine::install_wasm_library_loader(move || {
+            pack_for_wasm
+                .asset(thinpack_pack::WASM_LIBRARY_ASSET)
+                .map(std::borrow::Cow::into_owned)
+        });
     }
 
     let (fs, assets) = match packed_parts(pack) {
@@ -259,7 +271,7 @@ pub(crate) fn warm_from_executable(path: &Path) -> Result<usize, Box<dyn std::er
 
 pub(crate) fn warm(pack: &Arc<Pack>) -> Result<usize, Box<dyn std::error::Error>> {
     validate_pack(pack)?;
-    crate::cache::prepare_bytecode_cache();
+    prepare_bytecode_cache();
     let input = Main::File(PathBuf::from(&pack.manifest.entry));
     let (fs, assets) = packed_parts(pack)?;
     let mut scripts = Vec::new();
@@ -296,8 +308,20 @@ pub(crate) fn warm(pack: &Arc<Pack>) -> Result<usize, Box<dyn std::error::Error>
     Ok(compiled)
 }
 
+fn prepare_bytecode_cache() {
+    if std::env::var_os("THINPACK_NO_BC_CACHE").is_some()
+        || std::env::var_os("THINPACK_BC_CACHE_DIR").is_some()
+    {
+        return;
+    }
+    let Ok(root) = thinpack_secure_fs::cache_root() else {
+        return;
+    };
+    thinpack_core::set_bytecode_cache_dir(Some(root.join("bytecode")));
+}
+
 fn prepare_run(fs: &ModuleFs, assets: &Assets) {
-    crate::cache::prepare_bytecode_cache();
+    prepare_bytecode_cache();
     #[cfg(feature = "node-worker-threads")]
     if registry::selected("worker_threads") {
         let worker_fs = fs.clone();

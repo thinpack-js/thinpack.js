@@ -19,8 +19,6 @@ use thinpack_pack::Pack;
 
 mod bootstrap;
 
-mod cache;
-
 mod dotenv;
 
 mod error_format;

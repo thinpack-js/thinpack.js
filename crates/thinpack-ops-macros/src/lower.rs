@@ -86,7 +86,7 @@ fn lower_sync(parsed: &ParsedOp, name: &str, handler: &Ident) -> TokenStream {
     let params = if state.is_some() {
         quote!(
             __ctx: &::thinpack_ops::rquickjs::Ctx<'_>,
-            __state: ::thinpack_ops::SharedOpState,
+            __state: &::thinpack_ops::SharedOpState,
             #args_ident: &[::thinpack_ops::rquickjs::qjs::JSValue]
         )
     } else {
@@ -96,7 +96,7 @@ fn lower_sync(parsed: &ParsedOp, name: &str, handler: &Ident) -> TokenStream {
         )
     };
     let constructor = if state.is_some() {
-        quote!(::thinpack_ops::OpDecl::direct_sync_with_shared_state)
+        quote!(::thinpack_ops::OpDecl::direct_sync_with_shared_state_ref)
     } else {
         quote!(::thinpack_ops::OpDecl::direct_sync)
     };
@@ -191,7 +191,7 @@ fn sync_arguments(
             OpInput::State { kind } => call_args.push(match kind {
                 StateKind::Ref => quote!(&*__state_guard),
                 StateKind::Mut => quote!(&mut *__state_guard),
-                StateKind::Shared => quote!(__state),
+                StateKind::Shared => quote!(::std::rc::Rc::clone(__state)),
             }),
             OpInput::Value(value) => {
                 let local = format_ident!("__arg{index}");

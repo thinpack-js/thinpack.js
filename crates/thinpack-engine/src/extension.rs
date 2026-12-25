@@ -29,6 +29,8 @@ pub type SharedOpState = Rc<RefCell<OpState>>;
 pub(crate) type DirectSyncHandler = fn(&Ctx<'_>, &[qjs::JSValue]) -> Result<qjs::JSValue, JsError>;
 pub(crate) type DirectSyncSharedStateHandler =
     fn(&Ctx<'_>, SharedOpState, &[qjs::JSValue]) -> Result<qjs::JSValue, JsError>;
+pub(crate) type DirectSyncSharedStateRefHandler =
+    fn(&Ctx<'_>, &SharedOpState, &[qjs::JSValue]) -> Result<qjs::JSValue, JsError>;
 pub(crate) type DirectAsyncHandler =
     fn(&Ctx<'_>, &[qjs::JSValue]) -> Result<DirectOpFuture, JsError>;
 pub(crate) type DirectAsyncSharedStateHandler =
@@ -49,6 +51,7 @@ pub enum OpMode {
 pub(crate) enum OpHandler {
     Sync(DirectSyncHandler),
     SyncWithSharedState(DirectSyncSharedStateHandler),
+    SyncWithSharedStateRef(DirectSyncSharedStateRefHandler),
     Async(DirectAsyncHandler, bool),
     AsyncWithSharedState(DirectAsyncSharedStateHandler, bool),
 }
@@ -71,13 +74,22 @@ impl OpDecl {
         Self::new(name, OpHandler::Sync(handler))
     }
 
-    /// Declares a direct synchronous op receiving a shared [`OpState`] handle.
+    /// Declares a direct synchronous op receiving an owned shared [`OpState`] handle.
     #[must_use]
     pub const fn direct_sync_with_shared_state(
         name: &'static str,
         handler: DirectSyncSharedStateHandler,
     ) -> Self {
         Self::new(name, OpHandler::SyncWithSharedState(handler))
+    }
+
+    /// Declares a direct synchronous op borrowing a shared [`OpState`] handle without cloning `Rc`.
+    #[must_use]
+    pub const fn direct_sync_with_shared_state_ref(
+        name: &'static str,
+        handler: DirectSyncSharedStateRefHandler,
+    ) -> Self {
+        Self::new(name, OpHandler::SyncWithSharedStateRef(handler))
     }
 
     /// Declares a direct async op backed by raw `rquickjs` values.
@@ -106,7 +118,9 @@ impl OpDecl {
     #[must_use]
     pub const fn mode(&self) -> OpMode {
         match self.handler {
-            OpHandler::Sync(_) | OpHandler::SyncWithSharedState(_) => OpMode::Sync,
+            OpHandler::Sync(_)
+            | OpHandler::SyncWithSharedState(_)
+            | OpHandler::SyncWithSharedStateRef(_) => OpMode::Sync,
             OpHandler::Async(_, false) | OpHandler::AsyncWithSharedState(_, false) => OpMode::Async,
             OpHandler::Async(_, true) | OpHandler::AsyncWithSharedState(_, true) => OpMode::Lazy,
         }

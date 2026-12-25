@@ -89,6 +89,11 @@ pub(crate) struct ModuleStore {
     require_esm_facades: FxHashMap<String, String>,
     /// Monotonic suffix that keeps synthetic facade specifiers collision-free.
     next_require_esm_facade: u64,
+    /// Shared lazy getter/setter pair installed as `import.meta.resolve` so
+    /// declaring a module allocates neither a closure nor an owned base string
+    /// unless `import.meta.resolve` is actually accessed.
+    pub(super) import_meta_resolve_accessors:
+        Option<(Persistent<Function<'static>>, Persistent<Function<'static>>)>,
 }
 
 impl ModuleStore {
@@ -379,6 +384,7 @@ impl RegisteredModules {
 
     pub(crate) fn clear_compile_import_callbacks(&self) {
         self.compile_callbacks.borrow_mut().clear();
+        self.modules.borrow_mut().import_meta_resolve_accessors = None;
     }
 
     fn host_loader(&self) -> Option<Rc<dyn ModuleLoader>> {
@@ -568,12 +574,32 @@ unsafe extern "C" fn take_pending_module_ptr(
     PENDING_MODULE_PTR.with(Cell::take)
 }
 
-/// Returns `source` with a trailing NUL as required by `QuickJS`'s `JS_Eval` input contract.
-pub(crate) fn nul_terminated_source(source: &str) -> Vec<u8> {
-    let mut bytes = Vec::with_capacity(source.len() + 1);
-    bytes.extend_from_slice(source.as_bytes());
-    bytes.push(0);
-    bytes
+/// Invokes `f` with a NUL-terminated byte buffer containing `source`, reusing a
+/// thread-local scratch buffer to avoid heap allocation per compiled script/module.
+pub(crate) fn with_nul_terminated_source<R>(source: &str, f: impl FnOnce(&[u8]) -> R) -> R {
+    const MAX_RETAINED_CAP: usize = 256 * 1024;
+    thread_local! {
+        static SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+    }
+    SCRATCH.with(|cell| {
+        if let Ok(mut buf) = cell.try_borrow_mut() {
+            buf.clear();
+            buf.reserve(source.len() + 1);
+            buf.extend_from_slice(source.as_bytes());
+            buf.push(0);
+            let result = f(&buf);
+            buf.clear();
+            if buf.capacity() > MAX_RETAINED_CAP {
+                buf.shrink_to(MAX_RETAINED_CAP);
+            }
+            result
+        } else {
+            let mut bytes = Vec::with_capacity(source.len() + 1);
+            bytes.extend_from_slice(source.as_bytes());
+            bytes.push(0);
+            f(&bytes)
+        }
+    })
 }
 
 fn declare_module_source(
@@ -615,20 +641,21 @@ fn declare_module_ptr(
         .len()
         .try_into()
         .expect("module source length fits QuickJS size_t");
-    let bytes = nul_terminated_source(source);
     let ctx_ptr = ctx.as_raw().as_ptr();
-    // SAFETY: `ctx_ptr` is the live context owned by `ctx`; `bytes` is NUL-terminated
-    // and stays alive for the call, `filename` is NUL-terminated, and compile-only
-    // `JS_Eval` copies the source before returning.
-    let value = unsafe {
-        qjs::JS_Eval(
-            ctx_ptr,
-            bytes.as_ptr().cast::<c_char>(),
-            source_len,
-            filename.as_ptr(),
-            flags,
-        )
-    };
+    let value = with_nul_terminated_source(source, |bytes| {
+        // SAFETY: `ctx_ptr` is the live context owned by `ctx`; `bytes` is NUL-terminated
+        // and stays alive for the call, `filename` is NUL-terminated, and compile-only
+        // `JS_Eval` copies the source before returning.
+        unsafe {
+            qjs::JS_Eval(
+                ctx_ptr,
+                bytes.as_ptr().cast::<c_char>(),
+                source_len,
+                filename.as_ptr(),
+                flags,
+            )
+        }
+    });
     // SAFETY: `JS_VALUE_GET_NORM_TAG` only reads the tag of the returned `JSValue`.
     let tag = unsafe { qjs::JS_VALUE_GET_NORM_TAG(value) };
     if tag == qjs::JS_TAG_EXCEPTION {

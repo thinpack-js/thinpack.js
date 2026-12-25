@@ -96,6 +96,10 @@ pub(crate) struct PendingRejections {
 }
 
 impl PendingRejections {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
     pub(crate) fn contains_key(&self, key: u64) -> bool {
         self.entries.contains_key(&key)
     }

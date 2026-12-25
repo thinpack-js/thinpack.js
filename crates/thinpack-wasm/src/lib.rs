@@ -56,7 +56,7 @@
 //! let module = store.compile(&bytes)?;
 //! let instance = store.instantiate(&module, Imports::new())?;
 //! let function = instance.func("f")?;
-//! assert_eq!(function.call(&[])?, vec![Value::I32(42)]);
+//! assert_eq!(function.call(&[])?.as_slice(), &[Value::I32(42)]);
 //! # Ok(())
 //! # }
 //! ```
@@ -100,9 +100,8 @@
 //!   via [`TrapFrame`].
 //! - Imported globals are snapshotted by upstream WAMR at instantiation; later
 //!   host updates are not reflected back into an already-instantiated module.
-//! - `externref` values are opaque host pointers. Host boxes are retained
-//!   until the current thread exits because WAMR may keep raw pointers in
-//!   tables, globals and instance maps after a Rust handle is dropped.
+//! - `externref` values are opaque host pointers. Host boxes are owned by their
+//!   originating [`WasmStore`] and released when that store drops.
 //! - Upstream `wasm_table_set` does not map a null `externref` pointer to
 //!   WAMR's internal null reference; host-side [`Table::get`] still returns
 //!   `None` after a null set, but wasm code observing that stored reference
@@ -129,7 +128,7 @@ mod value;
 
 pub use engine::{WasmEngine, WasmStore};
 pub use error::{Error, TrapFrame};
-pub use ffi::{install_embedded_library, install_library_path};
+pub use ffi::{install_embedded_library, install_embedded_library_loader, install_library_path};
 pub use function::Function;
 pub use global::Global;
 pub use imports::{Extern, Imports};

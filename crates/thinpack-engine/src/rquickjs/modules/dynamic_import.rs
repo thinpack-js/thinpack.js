@@ -170,18 +170,6 @@ unsafe fn finish_dynamic_import_namespace(
     token: qjs::JSValue,
     ptr: NonNull<qjs::JSModuleDef>,
 ) {
-    let mut resolving = [qjs::JS_UNDEFINED, qjs::JS_UNDEFINED];
-    // SAFETY: `ctx_ptr` is a live context and `resolving` has two slots for the
-    // resolve and reject functions created by `JS_NewPromiseCapability`.
-    let promise = unsafe { qjs::JS_NewPromiseCapability(ctx_ptr, resolving.as_mut_ptr()) };
-    // SAFETY: `promise` is a raw JSValue that may be the exception sentinel.
-    if unsafe { qjs::JS_IsException(promise) } {
-        // SAFETY: a pending exception was stored in `ctx_ptr`.
-        let exception = unsafe { qjs::JS_GetException(ctx_ptr) };
-        // SAFETY: consumes `token` and returns the exception to the caller.
-        unsafe { finish_dynamic_import_error(ctx_ptr, token, exception) };
-        return;
-    }
     // SAFETY: `ptr` is a live module definition in `ctx_ptr`.
     let namespace = unsafe { qjs::JS_GetModuleNamespace(ctx_ptr, ptr.as_ptr()) };
     // SAFETY: `namespace` may be the exception sentinel (e.g. link failure).
@@ -194,49 +182,22 @@ unsafe fn finish_dynamic_import_namespace(
         // SAFETY: duplicate so `finish_dynamic_import_error` owns its reference.
         let error = unsafe { qjs::JS_DupValue(ctx_ptr, exception.as_raw()) };
         drop(exception);
-        // SAFETY: free the owned promise and resolver functions before returning.
-        unsafe {
-            qjs::JS_FreeValue(ctx_ptr, promise);
-            qjs::JS_FreeValue(ctx_ptr, resolving[0]);
-            qjs::JS_FreeValue(ctx_ptr, resolving[1]);
-        }
         // SAFETY: consumes `token` and returns the exception to the caller.
         unsafe { finish_dynamic_import_error(ctx_ptr, token, error) };
         return;
     }
-    let mut argument = namespace;
-    // SAFETY: `resolving[0]` is the resolve function of the promise, `argument`
-    // is an owned namespace value, and `JS_Call` borrows all arguments.
-    let result = unsafe {
-        qjs::JS_Call(
-            ctx_ptr,
-            resolving[0],
-            qjs::JS_UNDEFINED,
-            1,
-            &raw mut argument,
-        )
-    };
-    // SAFETY: `result` may be the exception sentinel.
-    if unsafe { qjs::JS_IsException(result) } {
+    // SAFETY: `ctx_ptr` is live and `namespace` stays alive across `JS_NewSettledPromise`,
+    // which borrows `namespace` and returns an owned resolved Promise or `JS_EXCEPTION`.
+    let promise = unsafe { qjs::JS_NewSettledPromise(ctx_ptr, false, namespace) };
+    // SAFETY: `namespace` is owned locally and no longer needed.
+    unsafe { qjs::JS_FreeValue(ctx_ptr, namespace) };
+    // SAFETY: `promise` may be the exception sentinel.
+    if unsafe { qjs::JS_IsException(promise) } {
         // SAFETY: a pending exception was stored in `ctx_ptr`.
         let exception = unsafe { qjs::JS_GetException(ctx_ptr) };
-        // SAFETY: release the namespace, resolver functions, and promise.
-        unsafe {
-            qjs::JS_FreeValue(ctx_ptr, namespace);
-            qjs::JS_FreeValue(ctx_ptr, resolving[0]);
-            qjs::JS_FreeValue(ctx_ptr, resolving[1]);
-            qjs::JS_FreeValue(ctx_ptr, promise);
-        }
         // SAFETY: consumes `token` and returns the exception to the caller.
         unsafe { finish_dynamic_import_error(ctx_ptr, token, exception) };
         return;
-    }
-    // SAFETY: `result`, `namespace`, and the resolver functions are owned.
-    unsafe {
-        qjs::JS_FreeValue(ctx_ptr, result);
-        qjs::JS_FreeValue(ctx_ptr, namespace);
-        qjs::JS_FreeValue(ctx_ptr, resolving[0]);
-        qjs::JS_FreeValue(ctx_ptr, resolving[1]);
     }
     // SAFETY: `promise` is an owned resolved promise; `token` and `promise` are
     // consumed by QuickJS.

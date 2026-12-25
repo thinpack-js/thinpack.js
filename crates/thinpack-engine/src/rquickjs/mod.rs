@@ -208,6 +208,7 @@ use crate::source::ExtensionFileSource;
 use crate::state::{CoreState, SettledOp};
 use crate::value::{OpValue, PromiseId};
 
+mod ab_tracker;
 mod convert;
 mod core;
 mod error;
@@ -215,8 +216,8 @@ mod esm_detect;
 mod host;
 mod modules;
 mod ops;
+mod regexp_legacy;
 mod sab;
-mod secure_fs;
 mod structured_clone;
 #[cfg(test)]
 mod tests;
@@ -236,6 +237,14 @@ pub use self::modules::JsModuleHost;
 /// Registers embedded WAMR shared-library bytes for `WebAssembly`.
 pub fn install_wasm_library(bytes: Vec<u8>) {
     thinpack_wasm::install_embedded_library(bytes);
+}
+
+/// Registers a lazy loader for embedded WAMR shared-library bytes so startup
+/// does not eagerly copy or decompress the library when `WebAssembly` is unused.
+pub fn install_wasm_library_loader(
+    loader: impl FnOnce() -> Option<Vec<u8>> + Send + Sync + 'static,
+) {
+    thinpack_wasm::install_embedded_library_loader(loader);
 }
 
 /// Registers a host path to a WAMR shared library for `WebAssembly`.
@@ -427,14 +436,11 @@ fn notify_handled_rejection<'js>(
 
 /// Engine state owned by [`crate::RuntimeCore`].
 pub(crate) struct RQuickJsRuntime {
-    pub(crate) runtime: Runtime,
     pub(crate) context: rquickjs::Context,
+    pub(crate) runtime: Runtime,
     pub(crate) unhandled_rejections: Rc<RefCell<RejectionState>>,
     pub(crate) pending_rejections: Rc<RefCell<PendingRejections>>,
     registered: RegisteredModules,
-    /// Owns the `RegisteredModules` value pointed to by the runtime's dynamic
-    /// import hook opaque pointer.
-    _dynamic_import_state: Box<RegisteredModules>,
     pub(crate) timers: Rc<RefCell<TimerStore>>,
     dispatcher: Rc<RefCell<Option<OpDispatcher>>>,
     callbacks: Rc<RefCell<host::CallbackTable>>,
@@ -446,6 +452,17 @@ pub(crate) struct RQuickJsRuntime {
     napi: Rc<RefCell<thinpack_napi::NativeAddonState>>,
     pub(crate) bridge: Rc<RefCell<BridgeHelpers>>,
     pub(crate) last_formatted_exception: RefCell<Option<String>>,
+    /// Owns the `RegisteredModules` value pointed to by the runtime's dynamic
+    /// import hook opaque pointer; declared after `context`/`runtime` so it
+    /// outlives `JS_FreeRuntime`.
+    dynamic_import_state: Box<RegisteredModules>,
+    /// Owns the native `RegExp.prototype.exec` closure state; cleared in `Drop`
+    /// before `JS_FreeRuntime` runs.
+    regexp_legacy: Box<regexp_legacy::RegExpLegacyState>,
+    /// Owns the per-runtime `ArrayBuffer`/`SharedArrayBuffer` byte counters and
+    /// opaque pointer target for `tracked_ab_realloc` and `sab_free`; declared
+    /// LAST so finalizers running during `JS_FreeRuntime` see a live tracker.
+    ab_tracker: Box<ab_tracker::ArrayBufferTracker>,
     #[cfg(test)]
     fail_install_after: Cell<Option<usize>>,
 }
@@ -455,6 +472,8 @@ impl Drop for RQuickJsRuntime {
         self.promise_hook.detach();
         self.context.with(|ctx| remove_view_getters(&ctx));
         self.bridge.borrow_mut().clear();
+        self.regexp_legacy.clear();
+        self.ab_tracker.clear_values();
         self.pending_rejections.borrow_mut().clear();
         self.callbacks.borrow_mut().clear();
         self.registered.clear_compile_import_callbacks();
@@ -483,6 +502,20 @@ impl fmt::Debug for RQuickJsRuntime {
 
 impl RQuickJsRuntime {
     pub(crate) fn new() -> Result<Self, RQuickJsError> {
+        // Allocate opaque targets before `Runtime`/`Context` so even an early
+        // error return drops QuickJS before these boxes are freed.
+        let ab_tracker = Box::new(ab_tracker::ArrayBufferTracker::default());
+        let regexp_legacy = Box::new(regexp_legacy::RegExpLegacyState::default());
+        let modules = Rc::new(RefCell::new(ModuleStore::default()));
+        let module_loader = Rc::new(RefCell::new(None));
+        let registered = RegisteredModules {
+            modules: Rc::clone(&modules),
+            loader: Rc::clone(&module_loader),
+            in_host_call: Rc::new(Cell::new(false)),
+            compile_callbacks: Rc::new(RefCell::new(FxHashMap::default())),
+        };
+        let dynamic_import_state = Box::new(registered.clone());
+
         let runtime = Runtime::new().map_err(RQuickJsError::Engine)?;
         let unhandled_rejections = Rc::new(RefCell::new(RejectionState::default()));
         let pending_rejections = Rc::new(RefCell::new(PendingRejections::default()));
@@ -493,8 +526,6 @@ impl RQuickJsRuntime {
             Rc::clone(&pending_rejections),
             Rc::clone(&bridge),
         );
-        let modules = Rc::new(RefCell::new(ModuleStore::default()));
-        let module_loader = Rc::new(RefCell::new(None));
         let timers = Rc::new(RefCell::new(TimerStore::default()));
         let dispatcher = Rc::new(RefCell::new(None));
         let callbacks = Rc::new(RefCell::new(host::CallbackTable::default()));
@@ -503,12 +534,6 @@ impl RQuickJsRuntime {
         let promise_hooks = Rc::new(RefCell::new(core::PromiseHooksState::default()));
         let wasm_state = Rc::new(RefCell::new(wasm::WasmState::default()));
         let napi_state = Rc::new(RefCell::new(thinpack_napi::NativeAddonState::default()));
-        let registered = RegisteredModules {
-            modules: Rc::clone(&modules),
-            loader: Rc::clone(&module_loader),
-            in_host_call: Rc::new(Cell::new(false)),
-            compile_callbacks: Rc::new(RefCell::new(FxHashMap::default())),
-        };
         runtime.set_loader(registered.clone(), registered.clone());
         let promise_hooks_active = Rc::new(Cell::new(false));
         let context = rquickjs::Context::full(&runtime).map_err(RQuickJsError::Engine)?;
@@ -525,49 +550,10 @@ impl RQuickJsRuntime {
         modules
             .borrow_mut()
             .set_promise_hook(promise_hook.downgrade());
-        let dynamic_import_state = Box::new(registered.clone());
-        let dynamic_import_opaque = (&raw const *dynamic_import_state)
-            .cast_mut()
-            .cast::<std::ffi::c_void>();
-        let loaded_bridge = context.with(|ctx| {
-            let install = || -> rquickjs::Result<BridgeHelpers> {
-                // SAFETY: `ctx` is live and `dynamic_import_opaque` points to a
-                // heap allocation owned by `RQuickJsRuntime` for the runtime's
-                // entire lifetime.
-                unsafe {
-                    let runtime_ptr = qjs::JS_GetRuntime(ctx.as_raw().as_ptr());
-                    qjs::JS_SetDynamicImportFunc(
-                        runtime_ptr,
-                        Some(modules::dynamic_import_hook),
-                        dynamic_import_opaque,
-                    );
-                }
-                sab::install_shared_array_buffer_hooks(&ctx);
-                install_view_getters(&ctx)?;
-                core::eval_script_with_name(&ctx, BOOTSTRAP.specifier, bootstrap_source())?;
-                install_promise_bridge(&ctx, &dispatcher)?;
-                install_module_hooks(&ctx, &modules)?;
-                install_timer_bridge(&ctx, &timers)?;
-                core::install_core_facade(
-                    &ctx,
-                    &registered,
-                    &callbacks,
-                    &realms,
-                    &runtime,
-                    &promise_hooks,
-                    &promise_hooks_active,
-                    promise_hook.downgrade(),
-                    &wasm_state,
-                    &napi_state,
-                )?;
-                BridgeHelpers::load(&ctx)
-            };
-            install().map_err(|error| map_engine_error(&ctx, error))
-        })?;
-        *bridge.borrow_mut() = loaded_bridge;
-        Ok(Self {
-            runtime,
+
+        let rt = Self {
             context,
+            runtime,
             unhandled_rejections,
             pending_rejections,
             registered,
@@ -582,10 +568,64 @@ impl RQuickJsRuntime {
             napi: napi_state,
             bridge,
             last_formatted_exception: RefCell::new(None),
-            _dynamic_import_state: dynamic_import_state,
+            dynamic_import_state,
+            regexp_legacy,
+            ab_tracker,
             #[cfg(test)]
             fail_install_after: Cell::new(None),
-        })
+        };
+        rt.install_bootstrap(&promise_hooks_active)?;
+        Ok(rt)
+    }
+
+    fn install_bootstrap(
+        &self,
+        promise_hooks_active: &Rc<Cell<bool>>,
+    ) -> Result<(), RQuickJsError> {
+        let dynamic_import_opaque = (&raw const *self.dynamic_import_state)
+            .cast_mut()
+            .cast::<std::ffi::c_void>();
+        let loaded_bridge = self.context.with(|ctx| {
+            let install = || -> rquickjs::Result<BridgeHelpers> {
+                // SAFETY: `ctx` is live and `dynamic_import_opaque` points to a
+                // heap allocation owned by `RQuickJsRuntime` for the runtime's
+                // entire lifetime.
+                unsafe {
+                    let runtime_ptr = qjs::JS_GetRuntime(ctx.as_raw().as_ptr());
+                    qjs::JS_SetDynamicImportFunc(
+                        runtime_ptr,
+                        Some(modules::dynamic_import_hook),
+                        dynamic_import_opaque,
+                    );
+                }
+                sab::install_shared_array_buffer_hooks(&ctx, &self.ab_tracker);
+                ab_tracker::install_array_buffer_tracker(&ctx, &self.ab_tracker)?;
+                install_view_getters(&ctx)?;
+                core::eval_script_with_name(&ctx, BOOTSTRAP.specifier, bootstrap_source())?;
+                let helpers = engine_helpers(&ctx)?;
+                regexp_legacy::install_regexp_legacy_hook(&ctx, &helpers, &self.regexp_legacy)?;
+                install_promise_bridge(&ctx, &self.dispatcher)?;
+                install_module_hooks(&ctx, &self.registered.modules)?;
+                install_timer_bridge(&ctx, &self.timers)?;
+                core::install_core_facade(
+                    &ctx,
+                    &self.registered,
+                    &self.callbacks,
+                    &self.realms,
+                    &self.runtime,
+                    &self.promise_hooks,
+                    promise_hooks_active,
+                    self.promise_hook.downgrade(),
+                    &self.wasm,
+                    &self.napi,
+                    self.ab_tracker.counters(),
+                )?;
+                BridgeHelpers::load(&ctx)
+            };
+            install().map_err(|error| map_engine_error(&ctx, error))
+        })?;
+        *self.bridge.borrow_mut() = loaded_bridge;
+        Ok(())
     }
 
     #[cfg(test)]
@@ -745,18 +785,22 @@ impl RQuickJsRuntime {
     pub(crate) fn drain_jobs(&self) -> Result<usize, RQuickJsError> {
         *self.last_formatted_exception.borrow_mut() = None;
         let had_jobs = self.runtime.is_job_pending();
-        self.context.with(|ctx| match ctx.drain_jobs() {
-            Ok(()) => Ok(usize::from(had_jobs)),
-            Err(job_error) => {
-                let value = job_error.into_value(&ctx).map_err(|error| {
-                    map_engine_error_recording(&ctx, error, &self.last_formatted_exception)
-                })?;
-                let (exception, formatted) = exception_details_with_formatted(&value);
-                *self.last_formatted_exception.borrow_mut() = formatted;
-                Err(RQuickJsError::JsException(exception))
-            }
-        })?;
-        flush_pending_rejections(self)?;
+        if had_jobs {
+            self.context.with(|ctx| match ctx.drain_jobs() {
+                Ok(()) => Ok(()),
+                Err(job_error) => {
+                    let value = job_error.into_value(&ctx).map_err(|error| {
+                        map_engine_error_recording(&ctx, error, &self.last_formatted_exception)
+                    })?;
+                    let (exception, formatted) = exception_details_with_formatted(&value);
+                    *self.last_formatted_exception.borrow_mut() = formatted;
+                    Err(RQuickJsError::JsException(exception))
+                }
+            })?;
+        }
+        if !self.pending_rejections.borrow().is_empty() {
+            flush_pending_rejections(self)?;
+        }
         Ok(usize::from(had_jobs))
     }
 
@@ -768,6 +812,14 @@ impl RQuickJsRuntime {
         self.timers.borrow().has_refed()
     }
 
+    pub(crate) fn has_queued_immediates(&self) -> bool {
+        self.timers.borrow().has_immediates()
+    }
+
+    pub(crate) fn next_immediate_cutoff(&self) -> u32 {
+        self.timers.borrow().next_id()
+    }
+
     pub(crate) fn run_due_timer(&self, now: Instant) -> Result<bool, RQuickJsError> {
         let Some((id, repeating)) = self.timers.borrow_mut().take_due_timer(now) else {
             return Ok(false);
@@ -775,8 +827,8 @@ impl RQuickJsRuntime {
         fire_timer(self, id, repeating)
     }
 
-    pub(crate) fn run_immediate(&self) -> Result<bool, RQuickJsError> {
-        let Some(id) = self.timers.borrow_mut().take_immediate() else {
+    pub(crate) fn run_immediate_before(&self, cutoff_id: u32) -> Result<bool, RQuickJsError> {
+        let Some(id) = self.timers.borrow_mut().take_immediate_before(cutoff_id) else {
             return Ok(false);
         };
         fire_timer(self, id, false)

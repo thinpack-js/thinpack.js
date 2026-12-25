@@ -1,7 +1,55 @@
 use std::borrow::Cow;
-use std::ffi::CString;
+use std::cell::RefCell;
+use std::ffi::c_char;
 
 use rquickjs::qjs;
+
+struct RawContext {
+    rt: *mut qjs::JSRuntime,
+    ctx: *mut qjs::JSContext,
+}
+
+impl RawContext {
+    fn new() -> Option<Self> {
+        // SAFETY: isolated compile-only QuickJS runtime/context; freed on thread exit.
+        unsafe {
+            let rt = qjs::JS_NewRuntime();
+            if rt.is_null() {
+                return None;
+            }
+            let ctx = qjs::JS_NewContextRaw(rt);
+            let guard = Self { rt, ctx };
+            if guard.ctx.is_null() {
+                return None;
+            }
+            if qjs::JS_AddIntrinsicEval(guard.ctx) < 0 {
+                return None;
+            }
+            qjs::JS_AddIntrinsicRegExpCompiler(guard.ctx);
+            Some(guard)
+        }
+    }
+}
+
+impl Drop for RawContext {
+    fn drop(&mut self) {
+        // SAFETY: `ctx` belongs to `rt` and both are uniquely owned here.
+        unsafe {
+            if !self.ctx.is_null() {
+                qjs::JS_FreeContext(self.ctx);
+            }
+            if !self.rt.is_null() {
+                qjs::JS_FreeRuntime(self.rt);
+            }
+        }
+    }
+}
+
+thread_local! {
+    /// Cached compile-only `QuickJS` parser context reused across `is_esm_syntax` calls
+    /// on the same thread, avoiding `JS_NewRuntime`/`JS_FreeRuntime` per probe.
+    static PARSE_CONTEXT: RefCell<Option<RawContext>> = const { RefCell::new(None) };
+}
 
 fn contains_keyword(source: &str, keyword: &str) -> bool {
     let bytes = source.as_bytes();
@@ -27,28 +75,13 @@ fn contains_keyword(source: &str, keyword: &str) -> bool {
 /// `false`, and syntax that only parses as a module returns `true`.
 #[must_use]
 pub fn is_esm_syntax(source: &str) -> bool {
-    struct RawContext {
-        rt: *mut qjs::JSRuntime,
-        ctx: *mut qjs::JSContext,
-    }
-    impl Drop for RawContext {
-        fn drop(&mut self) {
-            // SAFETY: `ctx` belongs to `rt` and both are uniquely owned here.
-            unsafe {
-                if !self.ctx.is_null() {
-                    qjs::JS_FreeContext(self.ctx);
-                }
-                if !self.rt.is_null() {
-                    qjs::JS_FreeRuntime(self.rt);
-                }
-            }
-        }
-    }
-
     if !contains_keyword(source, "import")
         && !contains_keyword(source, "export")
         && !contains_keyword(source, "await")
     {
+        return false;
+    }
+    if memchr::memchr(0, source.as_bytes()).is_some() {
         return false;
     }
     let stripped = source
@@ -56,81 +89,84 @@ pub fn is_esm_syntax(source: &str) -> bool {
         .map_or(Cow::Borrowed(source), |rest| {
             Cow::Owned(format!("//{rest}"))
         });
-    let wrapped =
-        format!("(function (exports, require, module, __filename, __dirname) {{{stripped}\n}})");
-    let (Ok(cjs), Ok(esm)) = (CString::new(wrapped), CString::new(stripped.as_ref())) else {
+    let mut cjs = String::with_capacity(stripped.len() + 68);
+    cjs.push_str("(function (exports, require, module, __filename, __dirname) {");
+    cjs.push_str(&stripped);
+    cjs.push_str("\n})\0");
+    let mut esm = String::with_capacity(stripped.len() + 1);
+    esm.push_str(&stripped);
+    esm.push('\0');
+    let (Ok(cjs_len), Ok(esm_len)) = (
+        qjs::size_t::try_from(cjs.len() - 1),
+        qjs::size_t::try_from(esm.len() - 1),
+    ) else {
         return false;
     };
 
-    // SAFETY: mirrors QuickJS-NG's `JS_DetectModule` with an isolated raw
-    // runtime/context for compile-only parsing; `RawContext` frees both on drop.
-    unsafe {
-        let rt = qjs::JS_NewRuntime();
-        if rt.is_null() {
-            return false;
-        }
-        let ctx = qjs::JS_NewContextRaw(rt);
-        let guard = RawContext { rt, ctx };
-        if guard.ctx.is_null() {
-            return false;
-        }
-        if qjs::JS_AddIntrinsicEval(guard.ctx) < 0 {
-            return false;
-        }
-        qjs::JS_AddIntrinsicRegExpCompiler(guard.ctx);
-
-        let (Ok(cjs_len), Ok(esm_len)) = (
-            qjs::size_t::try_from(cjs.as_bytes().len()),
-            qjs::size_t::try_from(esm.as_bytes().len()),
-        ) else {
+    PARSE_CONTEXT.with(|cell| {
+        let Ok(mut slot) = cell.try_borrow_mut() else {
             return false;
         };
-        let filename = c"[esm detect]";
-        let cjs_flags = (qjs::JS_EVAL_TYPE_GLOBAL | qjs::JS_EVAL_FLAG_COMPILE_ONLY).cast_signed();
-        let cjs_val = qjs::JS_Eval(
-            guard.ctx,
-            cjs.as_ptr(),
-            cjs_len,
-            filename.as_ptr(),
-            cjs_flags,
-        );
-        let cjs_failed = qjs::JS_IsException(cjs_val);
-        qjs::JS_FreeValue(guard.ctx, cjs_val);
-        if !cjs_failed {
-            return false;
+        if slot.is_none() {
+            *slot = RawContext::new();
         }
-        qjs::JS_FreeValue(guard.ctx, qjs::JS_GetException(guard.ctx));
+        let Some(guard) = slot.as_ref() else {
+            return false;
+        };
 
-        let esm_flags = (qjs::JS_EVAL_TYPE_MODULE | qjs::JS_EVAL_FLAG_COMPILE_ONLY).cast_signed();
-        let esm_val = qjs::JS_Eval(
-            guard.ctx,
-            esm.as_ptr(),
-            esm_len,
-            filename.as_ptr(),
-            esm_flags,
-        );
-        if !qjs::JS_IsException(esm_val) {
+        // SAFETY: mirrors QuickJS-NG's `JS_DetectModule` with a cached isolated
+        // compile-only context; every allocated JSValue/exception is freed before
+        // returning so no state leaks across probes.
+        unsafe {
+            let filename = c"[esm detect]";
+            let cjs_flags =
+                (qjs::JS_EVAL_TYPE_GLOBAL | qjs::JS_EVAL_FLAG_COMPILE_ONLY).cast_signed();
+            let cjs_val = qjs::JS_Eval(
+                guard.ctx,
+                cjs.as_ptr().cast::<c_char>(),
+                cjs_len,
+                filename.as_ptr(),
+                cjs_flags,
+            );
+            let cjs_failed = qjs::JS_IsException(cjs_val);
+            qjs::JS_FreeValue(guard.ctx, cjs_val);
+            if !cjs_failed {
+                return false;
+            }
+            qjs::JS_FreeValue(guard.ctx, qjs::JS_GetException(guard.ctx));
+
+            let esm_flags =
+                (qjs::JS_EVAL_TYPE_MODULE | qjs::JS_EVAL_FLAG_COMPILE_ONLY).cast_signed();
+            let esm_val = qjs::JS_Eval(
+                guard.ctx,
+                esm.as_ptr().cast::<c_char>(),
+                esm_len,
+                filename.as_ptr(),
+                esm_flags,
+            );
+            if !qjs::JS_IsException(esm_val) {
+                qjs::JS_FreeValue(guard.ctx, esm_val);
+                return true;
+            }
             qjs::JS_FreeValue(guard.ctx, esm_val);
-            return true;
+            let exc = qjs::JS_GetException(guard.ctx);
+            let mut len: qjs::size_t = 0;
+            let msg_ptr = qjs::JS_ToCStringLen2(guard.ctx, &raw mut len, exc, false);
+            let is_esm = if msg_ptr.is_null() {
+                false
+            } else {
+                let detected = usize::try_from(len).is_ok_and(|byte_len| {
+                    let bytes = std::slice::from_raw_parts(msg_ptr.cast::<u8>(), byte_len);
+                    std::str::from_utf8(bytes)
+                        .is_ok_and(|msg| msg.contains("ReferenceError: could not load module"))
+                });
+                qjs::JS_FreeCString(guard.ctx, msg_ptr);
+                detected
+            };
+            qjs::JS_FreeValue(guard.ctx, exc);
+            is_esm
         }
-        qjs::JS_FreeValue(guard.ctx, esm_val);
-        let exc = qjs::JS_GetException(guard.ctx);
-        let mut len: qjs::size_t = 0;
-        let msg_ptr = qjs::JS_ToCStringLen2(guard.ctx, &raw mut len, exc, false);
-        let is_esm = if msg_ptr.is_null() {
-            false
-        } else {
-            let detected = usize::try_from(len).is_ok_and(|byte_len| {
-                let bytes = std::slice::from_raw_parts(msg_ptr.cast::<u8>(), byte_len);
-                std::str::from_utf8(bytes)
-                    .is_ok_and(|msg| msg.contains("ReferenceError: could not load module"))
-            });
-            qjs::JS_FreeCString(guard.ctx, msg_ptr);
-            detected
-        };
-        qjs::JS_FreeValue(guard.ctx, exc);
-        is_esm
-    }
+    })
 }
 
 #[cfg(test)]

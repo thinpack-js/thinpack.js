@@ -380,6 +380,29 @@
     if (state.uncloneable !== null && state.uncloneable.has(value)) {
       throw dataCloneError("Cannot clone object of unsupported type.");
     }
+    if (state.inRealmHostObjects !== null &&
+        (tag === "[object Blob]" || tag === "[object File]")) {
+      const BlobCtor = globalThis.Blob;
+      if (typeof BlobCtor === "function" && value instanceof BlobCtor) {
+        let clonedBlob = new BlobCtor([value], { type: value.type });
+        if (tag === "[object File]") {
+          const FileCtor = globalThis.File;
+          if (typeof FileCtor === "function" && value instanceof FileCtor) {
+            clonedBlob = new FileCtor([clonedBlob], value.name, {
+              type: value.type,
+              lastModified: value.lastModified,
+            });
+          }
+        }
+        const placeholder = {};
+        state.seen.set(value, placeholder);
+        const index = state.inRealmHostObjects.length;
+        state.inRealmHostObjects.push(clonedBlob);
+        state.entries.push({ kind: "hostObject", index });
+        state.placeholders.push(placeholder);
+        return placeholder;
+      }
+    }
     if (hostObjectBrand in value) {
       const method = value[hostObjectBrand];
       if (typeof method === "function") {
@@ -616,13 +639,14 @@
     engineCore.coreRequireEsm(String(specifier)));
   hidden(core, "loadNativeAddon", (filename, bytes) =>
     engineCore.coreLoadNativeAddon(String(filename), bytes));
-  hidden(core, "serialize", (value, options) => {
+  const serializeValue = (value, options, inRealmHostObjects) => {
     const parsed = parseSerializeOptions(options);
     const state = {
       seen: new MapCtor(),
       entries: [],
       placeholders: [],
       hostIndices: parsed.hostIndices,
+      inRealmHostObjects,
       uncloneable: parsed.uncloneable,
       forStorage: parsed.forStorage,
     };
@@ -637,11 +661,10 @@
     const bytes = engineCore.coreEncodeStructuredClone(envelope);
     for (const buffer of parsed.transferList) {
       engineCore.coreDetachArrayBuffer(buffer);
-      engineCore.markArrayBufferDetached(buffer);
     }
     return bytes;
-  });
-  hidden(core, "deserialize", (bytes, options) => {
+  };
+  const deserializeValue = (bytes, options) => {
     const parsed = parseDeserializeOptions(options);
     const view = bytesView(bytes);
     const decodedResult = engineCore.coreDecodeStructuredClone(view);
@@ -690,18 +713,50 @@
     } finally {
       if (pinId !== 0) engineCore.coreFinishStructuredCloneDecode(pinId);
     }
-  });
+  };
+  const structuredCloneImpl = (value, options) => {
+    let transferList;
+    if (options !== undefined && options !== null) {
+      if (typeof options !== "object" && typeof options !== "function") {
+        throw new TypeErrorCtor('The "options" argument must be of type object.');
+      }
+      const transfer = options.transfer;
+      if (transfer !== undefined) {
+        transferList = [];
+        const seenBuffers = new SetCtor();
+        for (const item of transfer) {
+          if (!(item instanceof ArrayBufferCtor)) {
+            throw dataCloneError("Cannot transfer object of unsupported type.");
+          }
+          if (seenBuffers.has(item)) {
+            throw dataCloneError("Transfer list contains duplicate ArrayBuffer.");
+          }
+          seenBuffers.add(item);
+          transferList.push(item);
+        }
+      }
+    }
+    if ((value === null ||
+         (typeof value !== "object" && typeof value !== "function" && typeof value !== "symbol")) &&
+        (transferList === undefined || transferList.length === 0)) {
+      return value;
+    }
+    const inRealmHostObjects = [];
+    const bytes = serializeValue(
+      value,
+      transferList !== undefined ? { transferredArrayBuffers: transferList } : undefined,
+      inRealmHostObjects,
+    );
+    return deserializeValue(
+      bytes,
+      inRealmHostObjects.length > 0 ? { hostObjects: inRealmHostObjects } : undefined,
+    );
+  };
+  hidden(core, "serialize", (value, options) => serializeValue(value, options, null));
+  hidden(core, "deserialize", deserializeValue);
+  hidden(core, "structuredClone", structuredCloneImpl);
   hidden(core, "getPromiseDetails", engineCore.coreGetPromiseDetails);
-  hidden(core, "memoryUsage", () => {
-    const usage = engineCore.coreMemoryUsage();
-    const tracked = engineCore.arrayBufferUsage();
-    // `external` tracks non-shared ArrayBuffer storage from the bootstrap
-    // facade; `engineCore.coreMemoryUsage().external` is zeroed so transient
-    // QuickJS `JS_ReadObject2` bytecode/clone reads do not inflate it.
-    usage.external += tracked.external;
-    usage.arrayBuffers = tracked.arrayBuffers;
-    return usage;
-  });
+  hidden(core, "memoryUsage", engineCore.coreMemoryUsage);
   hidden(core, "hostObjectBrand", hostObjectBrand);
   hidden(core, "getAsyncContext", () => asyncContext);
   hidden(core, "setAsyncContext", (value) => {

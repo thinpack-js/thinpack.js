@@ -65,7 +65,7 @@ impl From<Memory> for Extern {
 /// objects stay alive with the instance and all handles exported from it.
 #[derive(Debug, Default)]
 pub struct Imports {
-    entries: FxHashMap<(String, String), Extern>,
+    entries: FxHashMap<String, FxHashMap<String, Extern>>,
 }
 
 impl Imports {
@@ -79,20 +79,24 @@ impl Imports {
     ///
     /// Defining the same pair twice replaces the previous value.
     pub fn define(&mut self, module: &str, name: &str, value: impl Into<Extern>) -> &mut Self {
-        self.entries
-            .insert((module.to_owned(), name.to_owned()), value.into());
+        let entry = if let Some(module_map) = self.entries.get_mut(module) {
+            module_map
+        } else {
+            self.entries.entry(module.to_owned()).or_default()
+        };
+        entry.insert(name.to_owned(), value.into());
         self
     }
 
     pub(crate) fn find(&self, module: &str, name: &str) -> Option<&Extern> {
-        if self.entries.is_empty() {
-            return None;
-        }
-        self.entries.get(&(module.to_owned(), name.to_owned()))
+        self.entries.get(module)?.get(name)
     }
 
     pub(crate) fn into_values(self) -> Vec<Extern> {
-        self.entries.into_values().collect()
+        self.entries
+            .into_values()
+            .flat_map(FxHashMap::into_values)
+            .collect()
     }
 }
 

@@ -429,27 +429,32 @@ impl RuntimeCore {
         }
 
         let mut worked = self.drain_jobs()? > 0;
+        let mut sleep = std::pin::pin!(tokio::time::sleep(std::time::Duration::ZERO));
+        let mut armed_deadline: Option<Instant> = None;
 
         loop {
-            let active_promises = self.state.borrow().has_refed_promise();
-            let active_timers = self.runtime.has_refed_timers_or_immediates();
-            if !active_promises && !active_timers {
+            if !self.has_active_handles() {
                 return Ok(if worked { Turn::Work } else { Turn::Idle });
             }
 
-            if self.run_due_callback(false)? || self.run_due_callback(true)? {
+            if self.run_due_timer_at(Instant::now())? || self.run_immediate_before(u32::MAX)? {
                 return Ok(Turn::Work);
             }
 
             let deadline = self.runtime.next_timer_deadline();
-            let sleep =
-                std::pin::pin!(deadline.map(|deadline| tokio::time::sleep_until(deadline.into())));
+            let timer = deadline.map(|deadline| {
+                if armed_deadline != Some(deadline) {
+                    sleep.as_mut().reset(deadline.into());
+                    armed_deadline = Some(deadline);
+                }
+                sleep.as_mut()
+            });
             let wait = WaitForEvent {
                 // Poll pending op futures even when their promises are unrefed: a refed
                 // timer may keep the loop alive while an unrefed watcher still delivers
-                // work. Liveness is decided by `active_promises`/`active_timers` above.
+                // work. Liveness is decided by `has_active_handles` above.
                 next_op: Some(&self.state),
-                timer: sleep.as_pin_mut(),
+                timer,
             };
             match wait.await {
                 LoopWait::Settled => {
@@ -457,7 +462,10 @@ impl RuntimeCore {
                     self.drain_jobs()?;
                     return Ok(Turn::Work);
                 }
-                LoopWait::Timer => worked = true,
+                LoopWait::Timer => {
+                    armed_deadline = None;
+                    worked = true;
+                }
                 LoopWait::NoWork => return Ok(if worked { Turn::Work } else { Turn::Idle }),
             }
         }
@@ -467,21 +475,118 @@ impl RuntimeCore {
     /// # Errors
     /// Returns [`CoreError::Backend`] on backend failure.
     pub async fn run_until_idle(&mut self) -> Result<LoopExit, CoreError> {
+        let mut sleep = std::pin::pin!(tokio::time::sleep(std::time::Duration::ZERO));
+        let mut armed_deadline: Option<Instant> = None;
+
         loop {
-            match self.turn().await? {
-                Turn::Work => tokio::task::yield_now().await,
-                Turn::Idle => return Ok(LoopExit::Idle),
-                Turn::Exit(code) => return Ok(LoopExit::Exit(code)),
+            if let Some(code) = self.exit_code {
+                return Ok(LoopExit::Exit(code));
+            }
+            self.drain_jobs()?;
+            if let Some(code) = self.exit_code {
+                return Ok(LoopExit::Exit(code));
+            }
+            if !self.has_active_handles() {
+                return Ok(LoopExit::Idle);
+            }
+
+            // Drain all currently due timers in order, draining microtasks after
+            // each callback to preserve Node timer/microtask interleaving.
+            let mut ran_callback = false;
+            let now = Instant::now();
+            while self.has_active_handles() && self.run_due_timer_at(now)? {
+                ran_callback = true;
+                if let Some(code) = self.exit_code {
+                    return Ok(LoopExit::Exit(code));
+                }
+            }
+
+            // Drain one snapshot batch of queued immediates; immediates scheduled
+            // by callbacks run on the next iteration after I/O and timers.
+            if self.runtime.has_queued_immediates() {
+                let cutoff_id = self.runtime.next_immediate_cutoff();
+                while self.has_active_handles() && self.run_immediate_before(cutoff_id)? {
+                    ran_callback = true;
+                    if let Some(code) = self.exit_code {
+                        return Ok(LoopExit::Exit(code));
+                    }
+                }
+            }
+
+            if !self.has_active_handles() {
+                return Ok(LoopExit::Idle);
+            }
+
+            // If callbacks scheduled more immediates or another timer is already
+            // due, keep spinning without allocating a sleep. When async ops are
+            // also pending on a `current_thread` runtime, yield once per batch so
+            // Tokio's reactor can deliver I/O readiness without starving.
+            let more_sync_work = self.runtime.has_queued_immediates()
+                || self
+                    .runtime
+                    .next_timer_deadline()
+                    .is_some_and(|deadline| deadline <= Instant::now());
+            if ran_callback && more_sync_work {
+                if self.state.borrow().has_pending_ops() {
+                    tokio::task::yield_now().await;
+                    if self.poll_ready_ops_once().await {
+                        self.flush_settlements()?;
+                        self.drain_jobs()?;
+                    }
+                }
+                continue;
+            }
+
+            let deadline = self.runtime.next_timer_deadline();
+            let timer = deadline.map(|deadline| {
+                if armed_deadline != Some(deadline) {
+                    sleep.as_mut().reset(deadline.into());
+                    armed_deadline = Some(deadline);
+                }
+                sleep.as_mut()
+            });
+            let wait = WaitForEvent {
+                next_op: Some(&self.state),
+                timer,
+            };
+            match wait.await {
+                LoopWait::Settled => {
+                    self.flush_settlements()?;
+                    self.drain_jobs()?;
+                }
+                LoopWait::Timer => {
+                    armed_deadline = None;
+                }
+                LoopWait::NoWork => return Ok(LoopExit::Idle),
             }
         }
     }
 
-    fn run_due_callback(&self, immediate: bool) -> Result<bool, CoreError> {
-        let result = if immediate {
-            self.runtime.run_immediate()
-        } else {
-            self.runtime.run_due_timer(Instant::now())
-        };
+    fn has_active_handles(&self) -> bool {
+        self.state.borrow().has_refed_promise() || self.runtime.has_refed_timers_or_immediates()
+    }
+
+    async fn poll_ready_ops_once(&self) -> bool {
+        std::future::poll_fn(|cx| {
+            Poll::Ready(matches!(
+                self.state.borrow_mut().poll_pending_ops(cx),
+                Poll::Ready(true)
+            ))
+        })
+        .await
+    }
+
+    fn run_due_timer_at(&self, now: Instant) -> Result<bool, CoreError> {
+        let result = self.runtime.run_due_timer(now);
+        let ran = self.finish_backend_call(result.map_err(CoreError::Backend))?;
+        if ran {
+            self.drain_jobs()?;
+        }
+        Ok(ran)
+    }
+
+    fn run_immediate_before(&self, cutoff_id: u32) -> Result<bool, CoreError> {
+        let result = self.runtime.run_immediate_before(cutoff_id);
         let ran = self.finish_backend_call(result.map_err(CoreError::Backend))?;
         if ran {
             self.drain_jobs()?;

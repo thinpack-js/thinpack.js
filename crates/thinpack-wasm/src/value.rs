@@ -1,6 +1,5 @@
 //! WebAssembly runtime values and reference handles.
 
-use std::cell::RefCell;
 use std::ffi::c_void;
 use std::fmt;
 use std::marker::PhantomData;
@@ -20,7 +19,7 @@ use crate::types::ValType;
 /// through `host_info` so `wasm_table_set`'s ref-kind check accepts the
 /// opaque host pointer without any WAMR modification.
 #[repr(C)]
-struct HostExternRef {
+pub(crate) struct HostExternRef {
     store: *mut c_void,
     kind: u32,
     host_info: *mut c_void,
@@ -29,44 +28,24 @@ struct HostExternRef {
 
 const WASM_REF_FOREIGN: u32 = 0;
 
-struct HostExternRefs(Vec<*mut HostExternRef>);
-
-impl HostExternRefs {
-    const fn new() -> Self {
-        Self(Vec::new())
+impl HostExternRef {
+    pub(crate) fn new_boxed(host_info: *mut c_void) -> Box<Self> {
+        Box::new(Self {
+            store: ptr::null_mut(),
+            kind: WASM_REF_FOREIGN,
+            host_info,
+            finalizer: ptr::null_mut(),
+        })
     }
-}
-
-impl Drop for HostExternRefs {
-    fn drop(&mut self) {
-        for &reference in &self.0 {
-            // SAFETY: every pointer was produced by `Box::into_raw` in
-            // `ExternRef::new` and has not been freed elsewhere.
-            drop(unsafe { Box::from_raw(reference) });
-        }
-    }
-}
-
-thread_local! {
-    // WAMR's externref table maps external objects to raw host pointers and
-    // can return those pointers later from wasm code or tables. Keeping the
-    // opaque host boxes alive for the lifetime of the thread makes those
-    // pointers valid without relying on per-value alias tracking.
-    static HOST_EXTERN_REFS: RefCell<HostExternRefs> =
-        const { RefCell::new(HostExternRefs::new()) };
 }
 
 /// An opaque host reference carried as a WebAssembly `externref`.
 ///
 /// WAMR's wasm-c-api represents `externref` values as opaque host pointers.
-/// An `ExternRef` wraps host-provided metadata (`host_info`) in a box retained
-/// until the current thread exits, because wasm globals, tables and argument
-/// lists may keep the raw pointer after the Rust handle is dropped.
+/// An `ExternRef` wraps host-provided metadata (`host_info`) in a box owned by
+/// the originating [`crate::WasmStore`] and released when that store drops.
 ///
-/// The host pointer is never dereferenced by this crate. Host objects are not
-/// released when a wasm reference disappears; embedders that need prompt
-/// finalization must manage that themselves (for example with their own
-/// reference-counted payload behind `host_info`).
+/// The host pointer is never dereferenced by this crate.
 #[derive(Clone, Copy)]
 pub struct ExternRef {
     raw: NonNull<HostExternRef>,
@@ -74,18 +53,7 @@ pub struct ExternRef {
 }
 
 impl ExternRef {
-    /// Creates a new opaque host reference carrying `host_info`.
-    #[must_use]
-    pub fn new(host_info: *mut c_void) -> Self {
-        let host_ref = Box::new(HostExternRef {
-            store: ptr::null_mut(),
-            kind: WASM_REF_FOREIGN,
-            host_info,
-            finalizer: ptr::null_mut(),
-        });
-        let raw = NonNull::from(host_ref.as_ref());
-        let owned = Box::into_raw(host_ref);
-        HOST_EXTERN_REFS.with(|refs| refs.borrow_mut().0.push(owned));
+    pub(crate) const fn from_host_ref(raw: NonNull<HostExternRef>) -> Self {
         Self {
             raw,
             _not_send: PhantomData,
@@ -95,8 +63,8 @@ impl ExternRef {
     /// Returns the host metadata pointer supplied when this reference was created.
     #[must_use]
     pub const fn host_info(&self) -> *mut c_void {
-        // SAFETY: `raw` points to a box owned by the thread-local registry and
-        // this handle cannot leave its thread.
+        // SAFETY: `raw` points to a box owned by the originating `StoreInner`
+        // for the lifetime of the store, and this handle cannot leave its thread.
         unsafe { self.raw.as_ref().host_info }
     }
 

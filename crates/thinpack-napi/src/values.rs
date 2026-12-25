@@ -729,26 +729,66 @@ pub(super) fn parse_bigint_words(
             return env.check_owned(unsafe { qjs::JS_NewBigInt64(env.ctx, signed) });
         }
     }
-    let mut digits = String::new();
-    let _ = write!(digits, "{:x}", words[end - 1]);
-    for word in words[..end - 1].iter().rev() {
-        let _ = write!(digits, "{word:016x}");
-    }
-    let literal = if sign_bit != 0 {
-        format!("-0x{digits}n")
+    let text = if sign_bit == 0 {
+        let mut hex = String::with_capacity(2 + end * 16);
+        let _ = write!(hex, "0x{:x}", words[end - 1]);
+        for word in words[..end - 1].iter().rev() {
+            let _ = write!(hex, "{word:016x}");
+        }
+        hex
     } else {
-        format!("0x{digits}n")
+        const BASE: u128 = 1_000_000_000_000_000_000;
+        let mut limbs: smallvec::SmallVec<[u64; 4]> = smallvec::SmallVec::from_slice(&words[..end]);
+        let mut chunks: smallvec::SmallVec<[u64; 4]> = smallvec::SmallVec::new();
+        while !limbs.is_empty() {
+            let mut rem = 0_u128;
+            for limb in limbs.iter_mut().rev() {
+                let cur = (rem << 64) | u128::from(*limb);
+                *limb = u64::try_from(cur / BASE).unwrap_or(0);
+                rem = cur % BASE;
+            }
+            chunks.push(u64::try_from(rem).unwrap_or(0));
+            while limbs.last() == Some(&0) {
+                limbs.pop();
+            }
+        }
+        let mut dec = String::with_capacity(1 + chunks.len() * 18);
+        dec.push('-');
+        if let Some(&most_sig) = chunks.last() {
+            let _ = write!(dec, "{most_sig}");
+            for &chunk in chunks[..chunks.len() - 1].iter().rev() {
+                let _ = write!(dec, "{chunk:018}");
+            }
+        }
+        dec
     };
-    let mut source = literal.into_bytes();
-    let length = source.len();
-    source.push(0);
+    let global = OwnedValue::new(
+        env,
+        env.check_owned(unsafe { qjs::JS_GetGlobalObject(env.ctx) })?,
+    );
+    let bigint_ctor = OwnedValue::new(
+        env,
+        env.check_owned(unsafe {
+            qjs::JS_GetPropertyStr(env.ctx, global.raw(), c"BigInt".as_ptr())
+        })?,
+    );
+    if !unsafe { qjs::JS_IsFunction(env.ctx, bigint_ctor.raw()) } {
+        return Err(NAPI_GENERIC_FAILURE);
+    }
+    let text_val = OwnedValue::new(
+        env,
+        env.check_owned(unsafe {
+            qjs::JS_NewStringLen(env.ctx, text.as_ptr().cast(), qjs_len(text.len()))
+        })?,
+    );
+    let mut arg = text_val.raw();
     let value = unsafe {
-        qjs::JS_Eval(
+        qjs::JS_Call(
             env.ctx,
-            source.as_ptr().cast(),
-            qjs_len(length),
-            c"<napi_create_bigint_words>".as_ptr(),
-            i32::try_from(qjs::JS_EVAL_TYPE_GLOBAL).unwrap_or(0),
+            bigint_ctor.raw(),
+            qjs::JS_UNDEFINED,
+            1,
+            &raw mut arg,
         )
     };
     env.check_owned(value)

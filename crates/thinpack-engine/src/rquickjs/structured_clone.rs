@@ -104,7 +104,7 @@ pub(crate) fn install_helpers<'js>(
     ctx: &Ctx<'js>,
     helpers: &rquickjs::Object<'js>,
 ) -> rquickjs::Result<()> {
-    let sab_class_id = lookup_sab_class_id(ctx);
+    let sab_class_id = super::ab_tracker::probe_sab_class_id(ctx);
     helpers.set("coreEncodeStructuredClone", encode_function(ctx)?)?;
     helpers.set("coreDecodeStructuredClone", decode_function(ctx)?)?;
     helpers.set(
@@ -116,27 +116,6 @@ pub(crate) fn install_helpers<'js>(
         validate_shared_array_buffer_function(ctx, sab_class_id)?,
     )?;
     helpers.set("coreDetachArrayBuffer", detach_array_buffer_function(ctx)?)
-}
-
-fn lookup_sab_class_id(ctx: &Ctx<'_>) -> Option<qjs::JSClassID> {
-    let probe: Value<'_> = match ctx
-        .eval("(typeof SharedArrayBuffer === 'function') ? new SharedArrayBuffer(0) : null")
-    {
-        Ok(value) => value,
-        Err(error) => {
-            if matches!(error, rquickjs::Error::Exception) {
-                let _ = ctx.catch();
-            }
-            return None;
-        }
-    };
-    if !probe.is_object() {
-        return None;
-    }
-    // SAFETY: `probe` is a live `SharedArrayBuffer` object in `ctx`;
-    // `JS_GetClassID` only reads its class id.
-    let class_id = unsafe { qjs::JS_GetClassID(probe.as_raw()) };
-    (class_id != qjs::JS_INVALID_CLASS_ID).then_some(class_id)
 }
 
 fn encode_function<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Function<'js>> {

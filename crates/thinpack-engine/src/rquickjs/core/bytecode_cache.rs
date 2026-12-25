@@ -6,8 +6,22 @@ use std::path::{Path, PathBuf};
 use std::sync::{PoisonError, RwLock};
 
 use rquickjs::{Ctx, qjs};
+#[cfg(unix)]
+use thinpack_secure_fs::effective_uid;
+use thinpack_secure_fs::prepare_private_directory;
 
-use super::super::secure_fs;
+pub(super) fn random_suffix() -> Result<String, getrandom::Error> {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+
+    let mut bytes = [0_u8; 16];
+    getrandom::fill(&mut bytes)?;
+    let mut suffix = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        suffix.push(char::from(HEX[usize::from(byte >> 4)]));
+        suffix.push(char::from(HEX[usize::from(byte & 0x0f)]));
+    }
+    Ok(suffix)
+}
 
 enum EnvBytecodeCache {
     Disabled,
@@ -227,7 +241,7 @@ pub(super) fn read_cached_bytecode(ctx: &Ctx<'_>, path: &Path) -> Option<qjs::JS
     {
         use std::os::unix::fs::MetadataExt as _;
 
-        if metadata.uid() != secure_fs::effective_uid() || metadata.mode() & 0o777 != 0o600 {
+        if metadata.uid() != effective_uid() || metadata.mode() & 0o777 != 0o600 {
             return None;
         }
     }
@@ -257,7 +271,7 @@ pub(super) fn write_cached_bytecode(
     let Some(directory) = path.parent() else {
         return;
     };
-    if secure_fs::prepare_private_directory(directory, true).is_err() {
+    if prepare_private_directory(directory, true).is_err() {
         return;
     }
     let _ = write_private_cache_file(directory, path, &bytes);
@@ -288,7 +302,7 @@ pub(super) fn write_private_cache_file(
     bytes: &[u8],
 ) -> std::io::Result<()> {
     for _ in 0..16 {
-        let suffix = secure_fs::random_suffix().map_err(std::io::Error::other)?;
+        let suffix = random_suffix().map_err(std::io::Error::other)?;
         let temporary = directory.join(format!(".bytecode-{suffix}.tmp"));
         let mut options = std::fs::OpenOptions::new();
         options.write(true).create_new(true);

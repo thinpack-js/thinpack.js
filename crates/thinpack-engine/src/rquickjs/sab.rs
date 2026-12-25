@@ -16,6 +16,8 @@ use rquickjs::qjs;
 use rquickjs::qjs::size_t;
 use rustc_hash::FxHashMap;
 
+use super::ab_tracker::ArrayBufferTracker;
+
 /// Alignment sufficient for `Atomics` and all built-in typed array element types.
 const SAB_ALIGNMENT: usize = 16;
 
@@ -34,31 +36,37 @@ fn registry() -> MutexGuard<'static, FxHashMap<usize, BackingStore>> {
         .unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Increments the reference count of a backing store allocated by [`sab_alloc`].
+/// Increments the reference count of a backing store allocated by [`sab_alloc`],
+/// returning its tracked byte size if managed by the shared registry.
 ///
 /// Unknown pointers are ignored: they belong to an external owner whose lifetime
 /// `QuickJS` manages elsewhere.
-pub(crate) fn dup_backing_store(address: usize) {
+pub(crate) fn dup_backing_store(address: usize) -> usize {
     let mut stores = registry();
     if let Some(store) = stores.get_mut(&address) {
         store.refs = store.refs.saturating_add(1);
+        return store.layout.size();
     }
+    0
 }
 
-/// Releases one reference to a backing store and frees it when the count reaches zero.
+/// Releases one reference to a backing store and frees it when the count reaches zero,
+/// returning its tracked byte size if managed by the shared registry.
 ///
 /// Unknown pointers are ignored for the same reason as in [`dup_backing_store`].
-pub(crate) fn free_backing_store(address: usize) {
-    let layout = {
+pub(crate) fn free_backing_store(address: usize) -> usize {
+    let (size, layout) = {
         let mut stores = registry();
         let Some(store) = stores.get_mut(&address) else {
-            return;
+            return 0;
         };
+        let size = store.layout.size();
         if store.refs > 1 {
             store.refs -= 1;
-            return;
+            return size;
         }
-        stores.remove(&address).map(|store| store.layout)
+        let layout = stores.remove(&address).map(|store| store.layout);
+        (size, layout)
     };
     if let Some(layout) = layout {
         // SAFETY: `address` was allocated by `alloc_zeroed` with `layout` in
@@ -68,9 +76,10 @@ pub(crate) fn free_backing_store(address: usize) {
             dealloc(ptr::with_exposed_provenance_mut::<u8>(address), layout);
         }
     }
+    size
 }
 
-unsafe extern "C" fn sab_alloc(_opaque: *mut c_void, size: size_t) -> *mut c_void {
+unsafe extern "C" fn sab_alloc(opaque: *mut c_void, size: size_t) -> *mut c_void {
     let Ok(size) = usize::try_from(size) else {
         return ptr::null_mut();
     };
@@ -88,33 +97,48 @@ unsafe extern "C" fn sab_alloc(_opaque: *mut c_void, size: size_t) -> *mut c_voi
         allocation.expose_provenance(),
         BackingStore { layout, refs: 1 },
     );
+    if !opaque.is_null() {
+        // SAFETY: `opaque` points to the `ArrayBufferTracker` owned by the
+        // runtime for its entire lifetime.
+        unsafe { (&*opaque.cast::<ArrayBufferTracker>()).add_shared(size) };
+    }
     allocation.cast::<c_void>()
 }
 
-unsafe extern "C" fn sab_free(_opaque: *mut c_void, pointer: *mut c_void) {
+unsafe extern "C" fn sab_free(opaque: *mut c_void, pointer: *mut c_void) {
     if pointer.is_null() {
         return;
     }
-    free_backing_store(pointer.expose_provenance());
+    let size = free_backing_store(pointer.expose_provenance());
+    if size != 0 && !opaque.is_null() {
+        // SAFETY: `opaque` points to the `ArrayBufferTracker` owned by the
+        // runtime for its entire lifetime (including during `JS_FreeRuntime`).
+        unsafe { (&*opaque.cast::<ArrayBufferTracker>()).sub_shared(size) };
+    }
 }
 
-unsafe extern "C" fn sab_dup(_opaque: *mut c_void, pointer: *mut c_void) {
+unsafe extern "C" fn sab_dup(opaque: *mut c_void, pointer: *mut c_void) {
     if pointer.is_null() {
         return;
     }
-    dup_backing_store(pointer.expose_provenance());
+    let size = dup_backing_store(pointer.expose_provenance());
+    if size != 0 && !opaque.is_null() {
+        // SAFETY: `opaque` points to the `ArrayBufferTracker` owned by the
+        // runtime for its entire lifetime.
+        unsafe { (&*opaque.cast::<ArrayBufferTracker>()).add_shared(size) };
+    }
 }
 
 /// Installs the process-global shared backing-store functions on the context's runtime.
 ///
 /// Must run before any JavaScript executes in the runtime so both JS-created and
 /// deserialized `SharedArrayBuffer`s use the shared registry.
-pub(crate) fn install_shared_array_buffer_hooks(ctx: &Ctx<'_>) {
+pub(crate) fn install_shared_array_buffer_hooks(ctx: &Ctx<'_>, tracker: &ArrayBufferTracker) {
     let functions = qjs::JSSharedArrayBufferFunctions {
         sab_alloc: Some(sab_alloc),
         sab_free: Some(sab_free),
         sab_dup: Some(sab_dup),
-        sab_opaque: ptr::null_mut(),
+        sab_opaque: ptr::from_ref(tracker).cast_mut().cast::<c_void>(),
     };
     let ctx_ptr = ctx.as_raw().as_ptr();
     // SAFETY: `ctx_ptr` is a live context owned by the runtime for the duration

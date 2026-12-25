@@ -106,7 +106,7 @@ impl Function {
     /// Returns [`Error::ArgumentCountMismatch`] or [`Error::TypeMismatch`] if
     /// the arguments do not match the function signature, and
     /// [`Error::Trap`] if execution traps or a host callback fails.
-    pub fn call(&self, args: &[Value]) -> Result<Vec<Value>, Error> {
+    pub fn call(&self, args: &[Value]) -> Result<SmallVec<[Value; 4]>, Error> {
         if let Some(ty) = self.unsupported_value {
             return Err(Error::UnsupportedValue(ty));
         }
@@ -155,7 +155,7 @@ impl Function {
             return Err(Error::Trap { message, frames });
         }
 
-        let mut results = Vec::with_capacity(raw_results.len());
+        let mut results = SmallVec::with_capacity(raw_results.len());
         for (raw, expected) in raw_results.iter().zip(self.ty.results()) {
             let value = Value::from_raw(raw)?;
             if value.ty() != *expected {
@@ -246,14 +246,14 @@ unsafe extern "C" fn host_trampoline(
     ptr::null_mut()
 }
 
-fn read_host_args(args: *const RawVec) -> Result<Vec<Value>, Error> {
+fn read_host_args(args: *const RawVec) -> Result<SmallVec<[Value; 8]>, Error> {
     if args.is_null() {
-        return Ok(Vec::new());
+        return Ok(SmallVec::new());
     }
     // SAFETY: WAMR passes a valid params vector to the host callback.
     let raw = unsafe { &*args };
     if raw.num_elems == 0 {
-        return Ok(Vec::new());
+        return Ok(SmallVec::new());
     }
     if raw.data.is_null() {
         return Err(Error::InvalidMetadata);

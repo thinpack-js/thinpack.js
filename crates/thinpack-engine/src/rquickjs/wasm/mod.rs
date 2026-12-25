@@ -12,7 +12,6 @@ mod marshaling;
 
 use std::borrow::Cow;
 use std::cell::RefCell;
-use std::ffi::c_void;
 use std::ptr;
 use std::rc::Rc;
 use std::sync::LazyLock;
@@ -145,14 +144,15 @@ impl WasmState {
         Ok(store)
     }
 
-    pub(super) fn intern_host_ref<'js>(
+    pub(super) fn intern_host_extern_ref<'js>(
         &mut self,
         ctx: &Ctx<'js>,
         value: Value<'js>,
-    ) -> *mut c_void {
+    ) -> Result<ExternRef, String> {
+        let store = self.ensure_store()?;
         let index = self.host_refs.len() + 1;
         self.host_refs.push(Persistent::save(ctx, value));
-        ptr::without_provenance_mut(index)
+        Ok(store.extern_ref(ptr::without_provenance_mut(index)))
     }
 
     pub(super) fn host_ref(&self, reference: &ExternRef) -> Option<Persistent<Value<'static>>> {

@@ -885,26 +885,9 @@ impl IntoQjs for &str {
 /// registering an external Rust backing store and GC finalizer callback.
 const INLINE_COPY_BYTES_LIMIT: usize = 256;
 
-extern "C" fn realloc_boxed_slice(
-    _rt: *mut qjs::JSRuntime,
-    opaque: *mut c_void,
-    ptr: *mut c_void,
-    size: qjs::size_t,
-) -> *mut c_void {
-    if size != 0 {
-        return std::ptr::null_mut();
-    }
-    let len = opaque.addr();
-    // SAFETY: `ptr` and `len` were leaked from `Box<[u8]>` in `bytes_to_uint8_array_raw`,
-    // and QuickJS invokes `realloc_func(..., 0)` exactly once on finalization or detach.
-    unsafe {
-        drop(Box::from_raw(std::ptr::slice_from_raw_parts_mut(
-            ptr.cast::<u8>(),
-            len,
-        )));
-    }
-    std::ptr::null_mut()
-}
+/// Minimum capacity at which spare slack (> 4x `len`) is shrunk before
+/// transferring ownership of a `Vec<u8>` to `QuickJS`.
+const SHRINK_CAPACITY_THRESHOLD: usize = 4096;
 
 extern "C" fn realloc_vec_u8(
     _rt: *mut qjs::JSRuntime,
@@ -915,18 +898,18 @@ extern "C" fn realloc_vec_u8(
     if size != 0 {
         return std::ptr::null_mut();
     }
-    let cap_cell = opaque.cast::<usize>();
-    // SAFETY: `cap_cell` and `ptr` were leaked from `Box<usize>` and `Vec<u8>` in
-    // `bytes_to_uint8_array_raw`, and QuickJS invokes `realloc_func(..., 0)` exactly once.
-    // `u8` has no drop glue, so reconstructing with `len = 0` frees the exact allocation.
+    let cap = opaque.addr();
+    // SAFETY: `ptr` and `cap` (`> 0`) were transferred from `Vec<u8>` in
+    // `bytes_to_uint8_array_raw`, and QuickJS invokes `realloc_func(..., 0)`
+    // exactly once on finalization or detach. `u8` has no drop glue, so
+    // reconstructing with `len = 0` frees the exact allocation.
     unsafe {
-        let cap = *Box::from_raw(cap_cell);
         drop(Vec::from_raw_parts(ptr.cast::<u8>(), 0, cap));
     }
     std::ptr::null_mut()
 }
 
-fn bytes_to_uint8_array_raw(ctx: &Ctx<'_>, bytes: Vec<u8>) -> Result<qjs::JSValue, JsError> {
+fn bytes_to_uint8_array_raw(ctx: &Ctx<'_>, mut bytes: Vec<u8>) -> Result<qjs::JSValue, JsError> {
     let ctx_ptr = ctx.as_raw().as_ptr();
     let raw_len = qjs::size_t::try_from(bytes.len())
         .map_err(|_| range_error("byte buffer length exceeds platform size_t"))?;
@@ -947,64 +930,40 @@ fn bytes_to_uint8_array_raw(ctx: &Ctx<'_>, bytes: Vec<u8>) -> Result<qjs::JSValu
         return Ok(ta_raw);
     }
 
+    if bytes.capacity() >= SHRINK_CAPACITY_THRESHOLD
+        && bytes.capacity() > bytes.len().saturating_mul(4)
+    {
+        bytes.shrink_to_fit();
+    }
+
     // Wrap as an ArrayBuffer first so `JS_NewArrayBuffer` failure unambiguously
     // means QuickJS never took ownership (avoiding any double-free risk).
-    let mut ab_raw = if bytes.len() == bytes.capacity() {
-        let boxed = bytes.into_boxed_slice();
-        let len = boxed.len();
-        let ptr = Box::into_raw(boxed).cast::<u8>();
-        let opaque = std::ptr::without_provenance_mut(len);
-        // SAFETY: `ctx_ptr` is live; `ptr` and `len` come from a leaked `Box<[u8]>`.
-        // QuickJS does not invoke `realloc_boxed_slice` if `JS_NewArrayBuffer` fails.
-        let ab = unsafe {
-            qjs::JS_NewArrayBuffer(
-                ctx_ptr,
-                ptr,
-                raw_len,
-                0,
-                Some(realloc_boxed_slice),
-                opaque,
-                false,
-            )
-        };
-        // SAFETY: `JS_IsException` only inspects the value tag.
-        if unsafe { qjs::JS_IsException(ab) } {
-            // SAFETY: `JS_NewArrayBuffer` failed before attaching `realloc_boxed_slice`.
-            unsafe {
-                drop(Box::from_raw(std::ptr::slice_from_raw_parts_mut(ptr, len)));
-            }
-            return Err(catch_alloc_error(ctx, "failed to allocate Uint8Array"));
-        }
-        ab
-    } else {
-        let mut bytes = std::mem::ManuallyDrop::new(bytes);
-        let cap = bytes.capacity();
-        let ptr = bytes.as_mut_ptr();
-        let cap_cell = Box::into_raw(Box::new(cap));
-        // SAFETY: `ctx_ptr` is live; `ptr`/`cap` and `cap_cell` transfer to QuickJS on success.
-        // QuickJS does not invoke `realloc_vec_u8` if `JS_NewArrayBuffer` fails.
-        let ab = unsafe {
-            qjs::JS_NewArrayBuffer(
-                ctx_ptr,
-                ptr,
-                raw_len,
-                0,
-                Some(realloc_vec_u8),
-                cap_cell.cast::<c_void>(),
-                false,
-            )
-        };
-        // SAFETY: `JS_IsException` only inspects the value tag.
-        if unsafe { qjs::JS_IsException(ab) } {
-            // SAFETY: `JS_NewArrayBuffer` failed before attaching `realloc_vec_u8`.
-            unsafe {
-                drop(Box::from_raw(cap_cell));
-                drop(Vec::from_raw_parts(ptr, 0, cap));
-            }
-            return Err(catch_alloc_error(ctx, "failed to allocate Uint8Array"));
-        }
-        ab
+    let mut bytes = std::mem::ManuallyDrop::new(bytes);
+    let cap = bytes.capacity();
+    let ptr = bytes.as_mut_ptr();
+    let opaque = std::ptr::without_provenance_mut(cap);
+    // SAFETY: `ctx_ptr` is live; `ptr` and `cap` (`> INLINE_COPY_BYTES_LIMIT > 0`)
+    // transfer to QuickJS on success. QuickJS does not invoke `realloc_vec_u8`
+    // if `JS_NewArrayBuffer` fails.
+    let mut ab_raw = unsafe {
+        qjs::JS_NewArrayBuffer(
+            ctx_ptr,
+            ptr,
+            raw_len,
+            0,
+            Some(realloc_vec_u8),
+            opaque,
+            false,
+        )
     };
+    // SAFETY: `JS_IsException` only inspects the value tag.
+    if unsafe { qjs::JS_IsException(ab_raw) } {
+        // SAFETY: `JS_NewArrayBuffer` failed before attaching `realloc_vec_u8`.
+        unsafe {
+            drop(Vec::from_raw_parts(ptr, 0, cap));
+        }
+        return Err(catch_alloc_error(ctx, "failed to allocate Uint8Array"));
+    }
 
     // SAFETY: `ctx_ptr` is live and `ab_raw` is an owned ArrayBuffer; `JS_NewTypedArray`
     // duplicates `ab_raw` internally rather than consuming it.

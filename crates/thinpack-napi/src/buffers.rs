@@ -1,5 +1,5 @@
 use std::cell::RefCell;
-use std::ffi::{CStr, c_char, c_int, c_void};
+use std::ffi::{CStr, c_int, c_void};
 use std::ptr::{self, NonNull};
 use std::rc::Rc;
 
@@ -106,36 +106,43 @@ unsafe fn clear_pending_exception(env: &NapiEnv) {
 
 /// `napi_create_buffer*` produces a Buffer in Node, which is a `Uint8Array` that
 /// inherits from `Buffer.prototype`. `QuickJS` has no separate Buffer class, so
-/// give the fresh `Uint8Array` the runtime's `Buffer` prototype when one exists.
+/// cache and apply the runtime's `Buffer.prototype` lazily on `NapiEnv`.
 fn adopt_buffer_prototype(env: &NapiEnv, value: qjs::JSValue) -> qjs::JSValue {
-    unsafe {
+    let cached = env.buffer_prototype.get().or_else(|| unsafe {
         let global = qjs::JS_GetGlobalObject(env.ctx);
         if qjs::JS_VALUE_GET_NORM_TAG(global) == qjs::JS_TAG_EXCEPTION {
             clear_pending_exception(env);
-            return value;
+            return None;
         }
         let constructor = qjs::JS_GetPropertyStr(env.ctx, global, c"Buffer".as_ptr());
         qjs::JS_FreeValue(env.ctx, global);
         if qjs::JS_VALUE_GET_NORM_TAG(constructor) == qjs::JS_TAG_EXCEPTION {
             clear_pending_exception(env);
-            return value;
+            return None;
         }
         if qjs::JS_VALUE_GET_NORM_TAG(constructor) != qjs::JS_TAG_OBJECT {
             qjs::JS_FreeValue(env.ctx, constructor);
-            return value;
+            return None;
         }
         let prototype = qjs::JS_GetPropertyStr(env.ctx, constructor, c"prototype".as_ptr());
         qjs::JS_FreeValue(env.ctx, constructor);
         if qjs::JS_VALUE_GET_NORM_TAG(prototype) == qjs::JS_TAG_EXCEPTION {
             clear_pending_exception(env);
-            return value;
+            return None;
         }
-        if qjs::JS_VALUE_GET_NORM_TAG(prototype) == qjs::JS_TAG_OBJECT
-            && qjs::JS_SetPrototype(env.ctx, value, prototype) < 0
-        {
+        if qjs::JS_VALUE_GET_NORM_TAG(prototype) != qjs::JS_TAG_OBJECT {
+            qjs::JS_FreeValue(env.ctx, prototype);
+            return None;
+        }
+        env.buffer_prototype.set(Some(prototype));
+        Some(prototype)
+    });
+    if let Some(prototype) = cached
+        && unsafe { qjs::JS_SetPrototype(env.ctx, value, prototype) } < 0
+    {
+        unsafe {
             clear_pending_exception(env);
         }
-        qjs::JS_FreeValue(env.ctx, prototype);
     }
     value
 }
@@ -236,7 +243,13 @@ pub(crate) extern "C" fn napi_create_external_buffer(
             }
             return Err(env.capture_exception());
         }
-        env.state.borrow_mut().external_buffers.push(weak);
+        {
+            let mut state = env.state.borrow_mut();
+            state
+                .external_buffers
+                .retain(|entry| entry.strong_count() > 0);
+            state.external_buffers.push(weak);
+        }
         let raw = adopt_buffer_prototype(env, raw);
         env.result_handle(result, raw)
     })
@@ -384,37 +397,6 @@ pub(super) const fn utf16_units<'a>(
     Ok(unsafe { std::slice::from_raw_parts(string, length) })
 }
 
-fn wtf8_from_utf16(units: &[u16]) -> Vec<u8> {
-    let mut output = Vec::with_capacity(units.len());
-    let mut index = 0;
-    while index < units.len() {
-        let unit = units[index];
-        let code_point = if (0xD800..=0xDBFF).contains(&unit)
-            && index + 1 < units.len()
-            && (0xDC00..=0xDFFF).contains(&units[index + 1])
-        {
-            let low = units[index + 1];
-            index += 2;
-            0x1_0000 + ((u32::from(unit) - 0xD800) << 10) + (u32::from(low) - 0xDC00)
-        } else {
-            index += 1;
-            u32::from(unit)
-        };
-        let mut buffer = [0_u8; 4];
-        let encoded: &[u8] = if let Some(character) = char::from_u32(code_point) {
-            character.encode_utf8(&mut buffer).as_bytes()
-        } else {
-            // Lone surrogates use QuickJS's WTF-8 representation.
-            buffer[0] = 0xE0 | u8::try_from(code_point >> 12).unwrap_or(0);
-            buffer[1] = 0x80 | u8::try_from((code_point >> 6) & 0x3F).unwrap_or(0);
-            buffer[2] = 0x80 | u8::try_from(code_point & 0x3F).unwrap_or(0);
-            &buffer[..3]
-        };
-        output.extend_from_slice(encoded);
-    }
-    output
-}
-
 #[unsafe(no_mangle)]
 pub(crate) extern "C" fn napi_create_string_utf16(
     env: *mut NapiEnv,
@@ -425,14 +407,8 @@ pub(crate) extern "C" fn napi_create_string_utf16(
     napi_call(env, |env| {
         require_out(result)?;
         let units = utf16_units(string, length)?;
-        let bytes = wtf8_from_utf16(units);
-        let value = unsafe {
-            qjs::JS_NewStringLen(
-                env.ctx,
-                bytes.as_ptr().cast::<c_char>(),
-                qjs_len(bytes.len()),
-            )
-        };
+        let value =
+            unsafe { qjs::JS_NewStringUTF16(env.ctx, units.as_ptr(), qjs_len(units.len())) };
         let value = env.check_owned(value)?;
         env.result_handle(result, value)
     })
@@ -696,7 +672,13 @@ pub(crate) extern "C" fn napi_create_external_arraybuffer(
             }
             return Err(env.capture_exception());
         }
-        env.state.borrow_mut().external_buffers.push(weak);
+        {
+            let mut state = env.state.borrow_mut();
+            state
+                .external_buffers
+                .retain(|entry| entry.strong_count() > 0);
+            state.external_buffers.push(weak);
+        }
         env.result_handle(result, raw)
     })
 }

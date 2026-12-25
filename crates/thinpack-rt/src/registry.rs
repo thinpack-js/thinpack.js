@@ -1,6 +1,7 @@
 use thinpack_core::IsolateInputs;
 use thinpack_engine::Extension;
 
+#[allow(unused_macros, reason = "a minimal template can omit every builtin")]
 macro_rules! register {
     (push $krate:path, $extensions:ident, $isolate:ident) => {{
         use $krate as builtin;

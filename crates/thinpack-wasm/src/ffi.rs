@@ -2,7 +2,7 @@
 //! WAMR shared library.
 
 use std::env;
-use std::ffi::{OsString, c_int, c_void};
+use std::ffi::{c_int, c_void};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write as _};
 use std::mem::size_of;
@@ -380,9 +380,12 @@ struct Runtime {
 
 static RUNTIME: OnceLock<Result<Runtime, String>> = OnceLock::new();
 
+type EmbeddedLoader = Box<dyn FnOnce() -> Option<Vec<u8>> + Send + Sync>;
+
 enum ProvidedLibrary {
     Path(PathBuf),
     Embedded(Vec<u8>),
+    EmbeddedLazy(std::sync::Mutex<Option<EmbeddedLoader>>),
 }
 
 static PROVIDED_LIBRARY: OnceLock<ProvidedLibrary> = OnceLock::new();
@@ -393,6 +396,19 @@ static PROVIDED_LIBRARY: OnceLock<ProvidedLibrary> = OnceLock::new();
 /// WebAssembly operation first needs the runtime.
 pub fn install_embedded_library(bytes: Vec<u8>) {
     let _ = PROVIDED_LIBRARY.set(ProvidedLibrary::Embedded(bytes));
+}
+
+/// Registers a lazy loader for an embedded WAMR shared library image.
+///
+/// Unlike [`install_embedded_library`], the closure is only invoked on the first
+/// WebAssembly operation that initializes the runtime, avoiding eager multi-MB
+/// copies on startup when WebAssembly is unused.
+pub fn install_embedded_library_loader(
+    loader: impl FnOnce() -> Option<Vec<u8>> + Send + Sync + 'static,
+) {
+    let _ = PROVIDED_LIBRARY.set(ProvidedLibrary::EmbeddedLazy(std::sync::Mutex::new(Some(
+        Box::new(loader),
+    ))));
 }
 
 /// Registers a host path to a WAMR shared library for the process.
@@ -417,7 +433,7 @@ fn api() -> &'static WamrApi {
 
 enum CandidateLocation {
     Path(PathBuf),
-    Embedded(&'static [u8]),
+    Embedded(std::borrow::Cow<'static, [u8]>),
 }
 
 struct Candidate {
@@ -613,8 +629,21 @@ fn library_candidates() -> Vec<Candidate> {
             }),
             ProvidedLibrary::Embedded(bytes) => candidates.push(Candidate {
                 description: format!("embedded WAMR 2.4.6 library ({} bytes)", bytes.len()),
-                location: CandidateLocation::Embedded(bytes.as_slice()),
+                location: CandidateLocation::Embedded(std::borrow::Cow::Borrowed(bytes.as_slice())),
             }),
+            ProvidedLibrary::EmbeddedLazy(loader) => {
+                let bytes = loader
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take()
+                    .and_then(|load| load());
+                if let Some(bytes) = bytes {
+                    candidates.push(Candidate {
+                        description: format!("embedded WAMR 2.4.6 library ({} bytes)", bytes.len()),
+                        location: CandidateLocation::Embedded(std::borrow::Cow::Owned(bytes)),
+                    });
+                }
+            }
         }
     }
     if let Ok(executable) = env::current_exe()
@@ -720,24 +749,13 @@ fn write_embedded_library(bytes: &[u8], directory: &Path, path: &Path) -> io::Re
 }
 
 fn embedded_library_directories() -> Vec<PathBuf> {
-    embedded_library_directories_from(
-        env::var_os("THINPACK_CACHE"),
-        dirs::cache_dir(),
-        &env::temp_dir(),
-    )
+    embedded_library_directories_from(thinpack_secure_fs::cache_root().ok(), &env::temp_dir())
 }
 
-fn embedded_library_directories_from(
-    thinpack_cache: Option<OsString>,
-    system_cache: Option<PathBuf>,
-    temp_dir: &Path,
-) -> Vec<PathBuf> {
+fn embedded_library_directories_from(cache_root: Option<PathBuf>, temp_dir: &Path) -> Vec<PathBuf> {
     let mut directories = Vec::new();
-    if let Some(root) = thinpack_cache.filter(|value| !value.is_empty()) {
-        directories.push(PathBuf::from(root).join("wasm"));
-    }
-    if let Some(root) = system_cache.filter(|path| !path.as_os_str().is_empty()) {
-        directories.push(root.join("thinpack").join("wasm"));
+    if let Some(root) = cache_root.filter(|path| !path.as_os_str().is_empty()) {
+        directories.push(root.join("wasm"));
     }
     directories.push(fallback_library_directory_in(temp_dir));
     directories.dedup();
@@ -926,7 +944,6 @@ pub(crate) fn new_trap(store: *mut RawStore, message: &str) -> *mut RawTrap {
 
 #[cfg(test)]
 mod tests {
-    use std::ffi::OsString;
     #[cfg(unix)]
     use std::fs;
     use std::path::{Path, PathBuf};
@@ -969,28 +986,20 @@ mod tests {
     fn embedded_library_directories_follow_cache_precedence() {
         let temp = Path::new("/tmp");
         assert_eq!(
-            embedded_library_directories_from(
-                Some(OsString::from("/cache")),
-                Some(PathBuf::from("/xdg")),
-                temp,
-            ),
+            embedded_library_directories_from(Some(PathBuf::from("/cache")), temp),
             vec![
                 Path::new("/cache").join("wasm"),
-                Path::new("/xdg").join("thinpack").join("wasm"),
                 fallback_library_directory_in(temp),
             ]
         );
 
         assert_eq!(
-            embedded_library_directories_from(None, Some(PathBuf::from("/xdg")), temp),
-            vec![
-                Path::new("/xdg").join("thinpack").join("wasm"),
-                fallback_library_directory_in(temp),
-            ]
+            embedded_library_directories_from(None, temp),
+            vec![fallback_library_directory_in(temp)]
         );
 
         assert_eq!(
-            embedded_library_directories_from(Some(OsString::new()), Some(PathBuf::new()), temp),
+            embedded_library_directories_from(Some(PathBuf::new()), temp),
             vec![fallback_library_directory_in(temp)]
         );
     }

@@ -1,12 +1,14 @@
-use std::cell::{RefCell, UnsafeCell};
+use std::cell::{Cell, RefCell, UnsafeCell};
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::fmt;
 use std::marker::PhantomData;
 use std::ptr;
 use std::rc::Weak;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use rquickjs::qjs;
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashMap;
+use smallvec::SmallVec;
 
 use super::buffers::ExternalBufferState;
 use super::external::FinalizerState;
@@ -271,15 +273,18 @@ impl HandleArena {
         handle
     }
 
-    fn drain_values(&mut self, mark: usize) -> Vec<qjs::JSValue> {
-        let values = (mark..self.len)
-            .map(|index| {
-                let slot = self.chunks[index / HANDLE_CHUNK_LEN][index % HANDLE_CHUNK_LEN].get();
-                // SAFETY: `self.len` is truncated to `mark` immediately below and `self` is
-                // borrowed exclusively, so no handle in `mark..self.len` remains live.
-                unsafe { ptr::replace(&raw mut (*slot).value, qjs::JS_UNDEFINED) }
-            })
-            .collect();
+    fn drain_values(&mut self, mark: usize) -> SmallVec<[qjs::JSValue; 16]> {
+        let count = self.len.saturating_sub(mark);
+        if count == 0 {
+            return SmallVec::new();
+        }
+        let mut values = SmallVec::with_capacity(count);
+        for index in mark..self.len {
+            let slot = self.chunks[index / HANDLE_CHUNK_LEN][index % HANDLE_CHUNK_LEN].get();
+            // SAFETY: `self.len` is truncated to `mark` immediately below and `self` is
+            // borrowed exclusively, so no handle in `mark..self.len` remains live.
+            values.push(unsafe { ptr::replace(&raw mut (*slot).value, qjs::JS_UNDEFINED) });
+        }
         self.len = mark;
         values
     }
@@ -288,17 +293,22 @@ impl HandleArena {
         &mut self,
         mark: usize,
         new_depth: usize,
-    ) -> (Vec<qjs::JSValue>, Vec<*mut HandleSlot>) {
+    ) -> (SmallVec<[qjs::JSValue; 16]>, SmallVec<[*mut HandleSlot; 4]>) {
         let values = self.drain_values(mark);
-        let escaped = self
-            .escaped
-            .extract_if(.., |(depth, _)| *depth > new_depth)
-            .map(|(_, handle)| handle)
-            .collect();
+        let escaped = if self.escaped.is_empty() {
+            SmallVec::new()
+        } else {
+            self.escaped
+                .extract_if(.., |(depth, _)| *depth > new_depth)
+                .map(|(_, handle)| handle)
+                .collect()
+        };
         (values, escaped)
     }
 
-    pub(super) fn drain_all(&mut self) -> (Vec<qjs::JSValue>, Vec<*mut HandleSlot>) {
+    pub(super) fn drain_all(
+        &mut self,
+    ) -> (SmallVec<[qjs::JSValue; 16]>, SmallVec<[*mut HandleSlot; 4]>) {
         let values = self.drain_values(0);
         self.chunks.clear();
         let escaped = self.escaped.drain(..).map(|(_, handle)| handle).collect();
@@ -306,10 +316,28 @@ impl HandleArena {
     }
 }
 
+static NEXT_SCOPE_TOKEN: AtomicUsize = AtomicUsize::new(1);
+
+pub(super) fn alloc_scope_token() -> usize {
+    loop {
+        let token = NEXT_SCOPE_TOKEN.fetch_add(1, Ordering::Relaxed);
+        if token != 0 {
+            return token;
+        }
+    }
+}
+
+pub(super) struct ScopeMark {
+    handle_mark: usize,
+    token: usize,
+    escapable: bool,
+    escaped: bool,
+}
+
 #[derive(Default)]
 pub(super) struct EnvState {
     pub(super) handles: HandleArena,
-    pub(super) scope_marks: Vec<usize>,
+    pub(super) scope_marks: Vec<ScopeMark>,
     pub(super) pending_exception: Option<qjs::JSValue>,
     pub(super) wraps: FxHashMap<i32, WrapEntry>,
     pub(super) next_wrap_id: i32,
@@ -325,12 +353,13 @@ pub(super) struct EnvState {
     pub(super) external_memory: i64,
     pub(super) async_cleanup_hooks: FxHashMap<usize, Box<AsyncCleanupHookEntry>>,
     pub(super) async_contexts: FxHashMap<usize, Box<AsyncContextState>>,
-    pub(super) callback_scopes: usize,
-    pub(super) escaped_scopes: FxHashSet<usize>,
+    pub(super) callback_scopes: Vec<usize>,
 }
 
+/// Opaque marker type for handle-scope tokens encoded without heap allocation.
+#[repr(C)]
 pub(crate) struct NapiHandleScope {
-    env: *mut NapiEnv,
+    _private: [u8; 0],
 }
 
 pub struct NapiEnv {
@@ -343,6 +372,7 @@ pub struct NapiEnv {
     finalizers_symbol: qjs::JSValue,
     pub(super) finalizers_atom: qjs::JSAtom,
     pub(super) value_class: qjs::JSClassID,
+    pub(super) buffer_prototype: Cell<Option<qjs::JSValue>>,
     filename: CString,
     last_error: RefCell<NapiExtendedErrorInfo>,
     node_version: NapiNodeVersion,
@@ -430,6 +460,7 @@ impl NapiEnv {
             finalizers_symbol,
             finalizers_atom,
             value_class,
+            buffer_prototype: Cell::new(None),
             filename,
             last_error: RefCell::new(NapiExtendedErrorInfo {
                 error_message: ptr::null(),
@@ -490,15 +521,6 @@ impl NapiEnv {
         state.external_memory
     }
 
-    pub(super) fn make_escaped_handle(&self, value: qjs::JSValue) -> *mut HandleSlot {
-        let duplicate = unsafe { qjs::JS_DupValue(self.ctx, value) };
-        let mut state = self.state.borrow_mut();
-        let Some(owner_depth) = state.scope_marks.len().checked_sub(1) else {
-            return state.handles.push(duplicate);
-        };
-        state.handles.push_escaped(owner_depth, duplicate)
-    }
-
     pub(super) const fn ptr(&self) -> *mut Self {
         let pointer: *const Self = self;
         pointer.cast_mut()
@@ -506,11 +528,33 @@ impl NapiEnv {
 
     pub(super) fn push_scope(&self) {
         let mut state = self.state.borrow_mut();
-        let mark = state.handles.len();
-        state.scope_marks.push(mark);
+        let handle_mark = state.handles.len();
+        state.scope_marks.push(ScopeMark {
+            handle_mark,
+            token: 0,
+            escapable: false,
+            escaped: false,
+        });
     }
 
-    fn free_handles(&self, values: Vec<qjs::JSValue>, escaped: Vec<*mut HandleSlot>) {
+    fn push_tagged_scope(&self, escapable: bool) -> usize {
+        let token = alloc_scope_token();
+        let mut state = self.state.borrow_mut();
+        let handle_mark = state.handles.len();
+        state.scope_marks.push(ScopeMark {
+            handle_mark,
+            token,
+            escapable,
+            escaped: false,
+        });
+        token
+    }
+
+    fn free_handles(
+        &self,
+        values: SmallVec<[qjs::JSValue; 16]>,
+        escaped: SmallVec<[*mut HandleSlot; 4]>,
+    ) {
         for value in values {
             unsafe {
                 qjs::JS_FreeValue(self.ctx, value);
@@ -526,16 +570,75 @@ impl NapiEnv {
     }
 
     pub(super) fn pop_scope(&self) -> bool {
-        let (values, escaped) = {
+        let drained = {
             let mut state = self.state.borrow_mut();
             let Some(mark) = state.scope_marks.pop() else {
                 return false;
             };
             let new_depth = state.scope_marks.len();
-            state.handles.drain_from(mark, new_depth)
+            if mark.handle_mark == state.handles.len() && state.handles.escaped.is_empty() {
+                None
+            } else {
+                Some(state.handles.drain_from(mark.handle_mark, new_depth))
+            }
         };
-        self.free_handles(values, escaped);
+        if let Some((values, escaped)) = drained {
+            self.free_handles(values, escaped);
+        }
         true
+    }
+
+    fn close_tagged_scope(&self, token: usize, escapable: bool) -> Result<(), i32> {
+        let drained = {
+            let mut state = self.state.borrow_mut();
+            let matches_top = state
+                .scope_marks
+                .last()
+                .is_some_and(|mark| mark.token == token && mark.escapable == escapable);
+            if !matches_top {
+                let exists = state
+                    .scope_marks
+                    .iter()
+                    .any(|mark| mark.token == token && mark.escapable == escapable);
+                return Err(if exists {
+                    NAPI_HANDLE_SCOPE_MISMATCH
+                } else {
+                    NAPI_INVALID_ARG
+                });
+            }
+            let mark = state.scope_marks.pop().ok_or(NAPI_HANDLE_SCOPE_MISMATCH)?;
+            let new_depth = state.scope_marks.len();
+            if mark.handle_mark == state.handles.len() && state.handles.escaped.is_empty() {
+                None
+            } else {
+                Some(state.handles.drain_from(mark.handle_mark, new_depth))
+            }
+        };
+        if let Some((values, escaped)) = drained {
+            self.free_handles(values, escaped);
+        }
+        Ok(())
+    }
+
+    fn escape_tagged_scope(
+        &self,
+        token: usize,
+        value: qjs::JSValue,
+    ) -> Result<*mut HandleSlot, i32> {
+        let mut state = self.state.borrow_mut();
+        let Some(index) = state
+            .scope_marks
+            .iter()
+            .rposition(|mark| mark.token == token && mark.escapable)
+        else {
+            return Err(NAPI_INVALID_ARG);
+        };
+        if state.scope_marks[index].escaped {
+            return Err(NAPI_ESCAPE_CALLED_TWICE);
+        }
+        state.scope_marks[index].escaped = true;
+        let duplicate = unsafe { qjs::JS_DupValue(self.ctx, value) };
+        Ok(state.handles.push_escaped(index, duplicate))
     }
 
     pub(super) fn make_handle(&self, value: qjs::JSValue) -> *mut HandleSlot {
@@ -722,8 +825,7 @@ impl NapiEnv {
         }
         self.state.borrow_mut().async_works.clear();
         self.state.borrow_mut().async_contexts.clear();
-        self.state.borrow_mut().callback_scopes = 0;
-        self.state.borrow_mut().escaped_scopes.clear();
+        self.state.borrow_mut().callback_scopes.clear();
         let threadsafe_functions =
             std::mem::take(&mut self.state.borrow_mut().threadsafe_functions);
         for (_, tsfn) in threadsafe_functions {
@@ -740,6 +842,11 @@ impl NapiEnv {
         if let Some(exception) = self.state.borrow_mut().pending_exception.take() {
             unsafe {
                 qjs::JS_FreeValue(self.ctx, exception);
+            }
+        }
+        if let Some(proto) = self.buffer_prototype.take() {
+            unsafe {
+                qjs::JS_FreeValue(self.ctx, proto);
             }
         }
         unsafe {
@@ -932,9 +1039,8 @@ pub(crate) extern "C" fn napi_open_handle_scope(
 ) -> i32 {
     napi_call(env, |env| {
         require_out(result)?;
-        env.push_scope();
-        let scope = Box::into_raw(Box::new(NapiHandleScope { env: env.ptr() }));
-        write_out(result, scope)
+        let token = env.push_tagged_scope(false);
+        write_out(result, ptr::without_provenance_mut(token))
     })
 }
 
@@ -947,15 +1053,7 @@ pub(crate) extern "C" fn napi_close_handle_scope(
         if scope.is_null() {
             return Err(NAPI_INVALID_ARG);
         }
-        let scope = unsafe { Box::from_raw(scope) };
-        if scope.env != env.ptr() {
-            return Err(NAPI_INVALID_ARG);
-        }
-        if env.pop_scope() {
-            Ok(())
-        } else {
-            Err(NAPI_HANDLE_SCOPE_MISMATCH)
-        }
+        env.close_tagged_scope(scope.addr(), false)
     })
 }
 
@@ -1027,8 +1125,10 @@ pub(crate) extern "C" fn napi_get_instance_data(
     })
 }
 
+/// Opaque marker type for escapable handle-scope tokens encoded without heap allocation.
+#[repr(C)]
 pub(crate) struct NapiEscapableHandleScope {
-    env: *mut NapiEnv,
+    _private: [u8; 0],
 }
 
 #[unsafe(no_mangle)]
@@ -1038,9 +1138,8 @@ pub(crate) extern "C" fn napi_open_escapable_handle_scope(
 ) -> i32 {
     napi_call(env, |env| {
         require_out(result)?;
-        env.push_scope();
-        let scope = Box::into_raw(Box::new(NapiEscapableHandleScope { env: env.ptr() }));
-        write_out(result, scope)
+        let token = env.push_tagged_scope(true);
+        write_out(result, ptr::without_provenance_mut(token))
     })
 }
 
@@ -1053,17 +1152,7 @@ pub(crate) extern "C" fn napi_close_escapable_handle_scope(
         if scope.is_null() {
             return Err(NAPI_INVALID_ARG);
         }
-        let key = scope as usize;
-        let scope = unsafe { Box::from_raw(scope) };
-        if scope.env != env.ptr() {
-            return Err(NAPI_INVALID_ARG);
-        }
-        env.state.borrow_mut().escaped_scopes.remove(&key);
-        if env.pop_scope() {
-            Ok(())
-        } else {
-            Err(NAPI_HANDLE_SCOPE_MISMATCH)
-        }
+        env.close_tagged_scope(scope.addr(), true)
     })
 }
 
@@ -1078,16 +1167,9 @@ pub(crate) extern "C" fn napi_escape_handle(
         if scope.is_null() {
             return Err(NAPI_INVALID_ARG);
         }
-        let scope = unsafe { &*scope };
-        if scope.env != env.ptr() {
-            return Err(NAPI_INVALID_ARG);
-        }
-        let key = ptr::from_ref(scope) as usize;
-        if !env.state.borrow_mut().escaped_scopes.insert(key) {
-            return Err(NAPI_ESCAPE_CALLED_TWICE);
-        }
         let raw = NapiEnv::value(escapee)?;
         require_out(result)?;
-        write_out(result, env.make_escaped_handle(raw))
+        let handle = env.escape_tagged_scope(scope.addr(), raw)?;
+        write_out(result, handle)
     })
 }

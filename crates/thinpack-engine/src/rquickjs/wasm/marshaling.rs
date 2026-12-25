@@ -8,9 +8,8 @@ use rquickjs::{Array, Ctx, Exception, Function, Object, Persistent, Value, qjs};
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 use thinpack_wasm::{
-    Error as WasmError, Extern, ExternRef, ExternType, FuncType, Function as WasmFunction, Global,
-    GlobalType, Imports, Instance, Memory, Table, TableType, ValType, Value as WasmValue,
-    WasmStore,
+    Error as WasmError, Extern, ExternType, FuncType, Function as WasmFunction, Global, GlobalType,
+    Imports, Instance, Memory, Table, TableType, ValType, Value as WasmValue, WasmStore,
 };
 
 use super::super::host::active_context;
@@ -547,8 +546,11 @@ pub(super) fn js_to_wasm_value<'js>(
             if value.is_null() || value.is_undefined() {
                 Ok(WasmValue::ExternRef(None))
             } else {
-                let pointer = state.borrow_mut().intern_host_ref(ctx, value.clone());
-                Ok(WasmValue::ExternRef(Some(ExternRef::new(pointer))))
+                let reference = state
+                    .borrow_mut()
+                    .intern_host_extern_ref(ctx, value.clone())
+                    .map_err(|message| Exception::throw_message(ctx, &message))?;
+                Ok(WasmValue::ExternRef(Some(reference)))
             }
         }
         ValType::V128 | ValType::FuncRef => Err(Exception::throw_type(

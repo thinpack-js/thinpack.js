@@ -17,7 +17,8 @@ use crate::dispatch::{InstalledOp, OpDispatcher};
 use crate::error::JsError;
 use crate::extension::{
     DirectAsyncHandler, DirectAsyncSharedStateHandler, DirectOpFuture, DirectOpOutput,
-    DirectSyncHandler, DirectSyncSharedStateHandler, OpHandler, SharedOpState,
+    DirectSyncHandler, DirectSyncSharedStateHandler, DirectSyncSharedStateRefHandler, OpHandler,
+    SharedOpState,
 };
 use crate::runtime::OpOutcome;
 use crate::state::CoreState;
@@ -92,6 +93,11 @@ struct DirectSyncSharedData {
     op_state: SharedOpState,
 }
 
+struct DirectSyncSharedRefData {
+    call: DirectSyncSharedStateRefHandler,
+    op_state: SharedOpState,
+}
+
 struct DirectAsyncData {
     call: DirectAsyncHandler,
     state: Rc<RefCell<CoreState>>,
@@ -141,35 +147,16 @@ fn make_settled_direct_promise<'js>(
         },
         Err(error) => return make_rejected_promise(ctx, &error),
     };
-    let mut arg_raw = value.as_raw();
-    let mut resolving = [qjs::JS_UNDEFINED, qjs::JS_UNDEFINED];
     let ctx_ptr = ctx.as_raw().as_ptr();
-    // SAFETY: `ctx_ptr` is live and `resolving` has space for two owned JSValues.
-    let promise = unsafe { qjs::JS_NewPromiseCapability(ctx_ptr, resolving.as_mut_ptr()) };
+    // SAFETY: `ctx_ptr` is live and `value` stays rooted across `JS_NewSettledPromise`,
+    // which borrows `value.as_raw()` and returns a new owned Promise or `JS_EXCEPTION`.
+    let promise = unsafe { qjs::JS_NewSettledPromise(ctx_ptr, is_reject, value.as_raw()) };
     // SAFETY: `JS_IsException` only inspects the value tag.
     if unsafe { qjs::JS_IsException(promise) } {
         return Err(rquickjs::Error::Exception);
     }
-    let settle_fn = resolving[usize::from(is_reject)];
-    // SAFETY: `settle_fn` is the resolve (0) or reject (1) function returned by
-    // `JS_NewPromiseCapability`; `value` keeps `arg_raw` alive across the call.
-    let res = unsafe { qjs::JS_Call(ctx_ptr, settle_fn, qjs::JS_UNDEFINED, 1, &raw mut arg_raw) };
-    // SAFETY: `resolving` entries are owned JSValues returned by `JS_NewPromiseCapability`.
-    unsafe {
-        qjs::JS_FreeValue(ctx_ptr, resolving[0]);
-        qjs::JS_FreeValue(ctx_ptr, resolving[1]);
-    }
-    // SAFETY: `JS_IsException` only inspects the value tag.
-    if unsafe { qjs::JS_IsException(res) } {
-        // SAFETY: `promise` is owned by this function.
-        unsafe { qjs::JS_FreeValue(ctx_ptr, promise) };
-        return Err(rquickjs::Error::Exception);
-    }
-    // SAFETY: `res` is owned and discarded; `promise` transfers ownership to `Value`.
-    unsafe {
-        qjs::JS_FreeValue(ctx_ptr, res);
-        Ok(Value::from_raw(ctx.clone(), promise))
-    }
+    // SAFETY: `promise` is a freshly created owned JSValue belonging to `ctx`.
+    Ok(unsafe { Value::from_raw(ctx.clone(), promise) })
 }
 
 fn create_pending_js_promise<'js>(
@@ -279,8 +266,9 @@ unsafe extern "C" fn direct_sync_trampoline(
     let call: DirectSyncHandler =
         unsafe { std::mem::transmute::<*mut c_void, DirectSyncHandler>(opaque) };
     // SAFETY: `arg_values` is valid for `arg_count` elements during this call.
+    // Stateless sync ops have no `OpState` handle and cannot reach `HostCallbacks`,
+    // so entering `ActiveContextGuard` is unnecessary.
     let args = unsafe { call_args(arg_count, arg_values) };
-    let _active = super::host::ActiveContextGuard::enter(&ctx);
     match call(&ctx, args) {
         Ok(raw) => raw,
         Err(error) => throw_direct_error(&ctx, &error),
@@ -310,6 +298,34 @@ unsafe extern "C" fn direct_sync_shared_trampoline(
     let args = unsafe { call_args(arg_count, arg_values) };
     let _active = super::host::ActiveContextGuard::enter(&ctx);
     match (data.call)(&ctx, Rc::clone(&data.op_state), args) {
+        Ok(raw) => raw,
+        Err(error) => throw_direct_error(&ctx, &error),
+    }
+}
+
+unsafe extern "C" fn direct_sync_shared_ref_trampoline(
+    ctx_ptr: *mut qjs::JSContext,
+    _this_val: qjs::JSValue,
+    arg_count: c_int,
+    arg_values: *mut qjs::JSValue,
+    _magic: c_int,
+    opaque: *mut c_void,
+) -> qjs::JSValue {
+    let Some(ctx_nn) = NonNull::new(ctx_ptr) else {
+        return qjs::JS_EXCEPTION;
+    };
+    // SAFETY: QuickJS holds the runtime lock during C callbacks.
+    let ctx = unsafe { Ctx::from_raw(ctx_nn) };
+    if opaque.is_null() {
+        let _ = Exception::throw_internal(&ctx, "missing op trampoline state");
+        return qjs::JS_EXCEPTION;
+    }
+    // SAFETY: `opaque` points to a `DirectSyncSharedRefData` owned by the closure.
+    let data = unsafe { &*opaque.cast::<DirectSyncSharedRefData>() };
+    // SAFETY: `arg_values` is valid for `arg_count` elements during this call.
+    let args = unsafe { call_args(arg_count, arg_values) };
+    let _active = super::host::ActiveContextGuard::enter(&ctx);
+    match (data.call)(&ctx, &data.op_state, args) {
         Ok(raw) => raw,
         Err(error) => throw_direct_error(&ctx, &error),
     }
@@ -462,6 +478,16 @@ fn make_direct_op_function<'js>(
                 DirectSyncSharedData { call, op_state },
             )
         }
+        OpHandler::SyncWithSharedStateRef(call) => {
+            let state = binding.dispatcher().core_state();
+            let op_state = Rc::clone(&state.borrow().op_state);
+            new_c_closure_boxed(
+                ctx,
+                Some(direct_sync_shared_ref_trampoline),
+                0,
+                DirectSyncSharedRefData { call, op_state },
+            )
+        }
         OpHandler::Async(call, lazy) => {
             let state = binding.dispatcher().core_state();
             new_c_closure_boxed(
@@ -512,6 +538,10 @@ pub(crate) fn invoke_direct_host_in_ctx(
         OpHandler::SyncWithSharedState(call) => {
             let op_state = Rc::clone(&state.borrow().op_state);
             direct_sync_host_result(ctx, call(ctx, op_state, &raw_args))
+        }
+        OpHandler::SyncWithSharedStateRef(call) => {
+            let op_state = Rc::clone(&state.borrow().op_state);
+            direct_sync_host_result(ctx, call(ctx, &op_state, &raw_args))
         }
         OpHandler::Async(call, lazy) => direct_async_host_result(state, call(ctx, &raw_args), lazy),
         OpHandler::AsyncWithSharedState(call, lazy) => {
@@ -575,24 +605,6 @@ impl Drop for AtomRollbackGuard {
     }
 }
 
-struct SnapshotGuard {
-    ctx_ptr: *mut qjs::JSContext,
-    entries: Vec<(qjs::JSAtom, Option<qjs::JSValue>)>,
-}
-
-impl Drop for SnapshotGuard {
-    fn drop(&mut self) {
-        for (atom, value) in self.entries.drain(..) {
-            if let Some(val) = value {
-                // SAFETY: `val` is an owned JSValue returned by `JS_GetProperty`.
-                unsafe { qjs::JS_FreeValue(self.ctx_ptr, val) };
-            }
-            // SAFETY: `atom` was returned by `JS_NewAtomLen` on `self.ctx_ptr`.
-            unsafe { qjs::JS_FreeAtom(self.ctx_ptr, atom) };
-        }
-    }
-}
-
 fn intern_op_atom(ctx_ptr: *mut qjs::JSContext, name: &str) -> rquickjs::Result<qjs::JSAtom> {
     let len = qjs::size_t::try_from(name.len()).expect("op name length fits QuickJS size_t");
     // SAFETY: `ctx_ptr` is live and `name` stays valid for `JS_NewAtomLen`.
@@ -601,25 +613,6 @@ fn intern_op_atom(ctx_ptr: *mut qjs::JSContext, name: &str) -> rquickjs::Result<
         return Err(rquickjs::Error::Exception);
     }
     Ok(atom)
-}
-
-fn ops_is_empty(ctx_ptr: *mut qjs::JSContext, ops_raw: qjs::JSValue) -> rquickjs::Result<bool> {
-    let flags = c_int::try_from(qjs::JS_GPN_STRING_MASK | qjs::JS_GPN_SYMBOL_MASK)
-        .expect("JS_GPN flags fit in c_int");
-    let mut tab: *mut qjs::JSPropertyEnum = std::ptr::null_mut();
-    let mut len: u32 = 0;
-    // SAFETY: `ctx_ptr` and `ops_raw` are live; `JS_GetOwnPropertyNames` initializes
-    // `tab` and `len` on success.
-    if unsafe { qjs::JS_GetOwnPropertyNames(ctx_ptr, &raw mut tab, &raw mut len, ops_raw, flags) }
-        < 0
-    {
-        return Err(rquickjs::Error::Exception);
-    }
-    if !tab.is_null() {
-        // SAFETY: `tab` and `len` were returned by `JS_GetOwnPropertyNames` on `ctx_ptr`.
-        unsafe { qjs::JS_FreePropertyEnum(ctx_ptr, tab, len) };
-    }
-    Ok(len == 0)
 }
 
 pub(crate) fn commit_op_functions<'js>(
@@ -634,87 +627,34 @@ pub(crate) fn commit_op_functions<'js>(
     let ctx_ptr = ctx.as_raw().as_ptr();
     let ops_raw = ops.as_raw();
 
-    if ops_is_empty(ctx_ptr, ops_raw)? {
-        let mut applied = AtomRollbackGuard {
-            ctx_ptr,
-            atoms: Vec::with_capacity(prepared.len()),
-        };
-        for (name, function) in prepared {
-            let Ok(atom) = intern_op_atom(ctx_ptr, name) else {
-                for prev_atom in applied.atoms.iter().rev() {
-                    // SAFETY: `ops_raw` and `prev_atom` are live; best-effort rollback.
-                    let _ = unsafe { qjs::JS_DeleteProperty(ctx_ptr, ops_raw, *prev_atom, 0) };
-                }
-                return Err(rquickjs::Error::Exception);
-            };
-            let raw = value_into_raw(ctx, function.into_value());
-            // SAFETY: `ops_raw` is live, `atom` is borrowed, and `JS_SetProperty`
-            // consumes `raw` on both success and failure.
-            if unsafe { qjs::JS_SetProperty(ctx_ptr, ops_raw, atom, raw) } < 0 {
-                // SAFETY: `atom` is owned here and not yet pushed into `applied`.
-                unsafe { qjs::JS_FreeAtom(ctx_ptr, atom) };
-                for prev_atom in applied.atoms.iter().rev() {
-                    // SAFETY: `ops_raw` and `prev_atom` are live; best-effort rollback.
-                    let _ = unsafe { qjs::JS_DeleteProperty(ctx_ptr, ops_raw, *prev_atom, 0) };
-                }
-                return Err(rquickjs::Error::Exception);
-            }
-            applied.atoms.push(atom);
-        }
-        return Ok(());
-    }
-
-    let mut snapshot = SnapshotGuard {
+    // `RuntimeCore::register_extension` rejects duplicate op names before
+    // calling `install_ops`, so every entry in `prepared` is a new property on
+    // `__thinpack.ops` and rollback only needs to delete the newly added atoms.
+    let mut applied = AtomRollbackGuard {
         ctx_ptr,
-        entries: Vec::with_capacity(prepared.len()),
+        atoms: Vec::with_capacity(prepared.len()),
     };
-    for (name, _) in &prepared {
-        let atom = intern_op_atom(ctx_ptr, name)?;
-        // SAFETY: `ctx_ptr`, `ops_raw`, and `atom` are live.
-        let exists = unsafe { qjs::JS_HasProperty(ctx_ptr, ops_raw, atom) };
-        if exists < 0 {
-            // SAFETY: `atom` is owned here and not yet pushed to `snapshot`.
-            unsafe { qjs::JS_FreeAtom(ctx_ptr, atom) };
-            return Err(rquickjs::Error::Exception);
-        }
-        let previous = if exists > 0 {
-            // SAFETY: `ctx_ptr`, `ops_raw`, and `atom` are live; `JS_GetProperty`
-            // returns an owned JSValue or `JS_EXCEPTION`.
-            let value = unsafe { qjs::JS_GetProperty(ctx_ptr, ops_raw, atom) };
-            // SAFETY: `JS_IsException` only inspects the value tag.
-            if unsafe { qjs::JS_IsException(value) } {
-                // SAFETY: `atom` is owned here and not yet pushed to `snapshot`.
-                unsafe { qjs::JS_FreeAtom(ctx_ptr, atom) };
-                return Err(rquickjs::Error::Exception);
+    for (name, function) in prepared {
+        let Ok(atom) = intern_op_atom(ctx_ptr, name) else {
+            for prev_atom in applied.atoms.iter().rev() {
+                // SAFETY: `ops_raw` and `prev_atom` are live; best-effort rollback.
+                let _ = unsafe { qjs::JS_DeleteProperty(ctx_ptr, ops_raw, *prev_atom, 0) };
             }
-            Some(value)
-        } else {
-            None
+            return Err(rquickjs::Error::Exception);
         };
-        snapshot.entries.push((atom, previous));
-    }
-
-    for (applied, ((_, function), &(atom, _))) in
-        prepared.into_iter().zip(&snapshot.entries).enumerate()
-    {
         let raw = value_into_raw(ctx, function.into_value());
-        // SAFETY: `ops_raw` is live, `atom` is owned by `snapshot`, and
-        // `JS_SetProperty` consumes `raw` on both success and failure.
+        // SAFETY: `ops_raw` is live, `atom` is borrowed, and `JS_SetProperty`
+        // consumes `raw` on both success and failure.
         if unsafe { qjs::JS_SetProperty(ctx_ptr, ops_raw, atom, raw) } < 0 {
-            for &(prev_atom, prev_value) in snapshot.entries.iter().take(applied).rev() {
-                if let Some(value) = prev_value {
-                    // SAFETY: `value` is owned by `snapshot`; duplicate transfers
-                    // ownership to `JS_SetProperty` for best-effort rollback.
-                    let dup = unsafe { qjs::JS_DupValue(ctx_ptr, value) };
-                    // SAFETY: `ops_raw` and `prev_atom` are live; `JS_SetProperty` consumes `dup`.
-                    let _ = unsafe { qjs::JS_SetProperty(ctx_ptr, ops_raw, prev_atom, dup) };
-                } else {
-                    // SAFETY: `ops_raw` and `prev_atom` are live; best-effort rollback.
-                    let _ = unsafe { qjs::JS_DeleteProperty(ctx_ptr, ops_raw, prev_atom, 0) };
-                }
+            // SAFETY: `atom` is owned here and not yet pushed into `applied`.
+            unsafe { qjs::JS_FreeAtom(ctx_ptr, atom) };
+            for prev_atom in applied.atoms.iter().rev() {
+                // SAFETY: `ops_raw` and `prev_atom` are live; best-effort rollback.
+                let _ = unsafe { qjs::JS_DeleteProperty(ctx_ptr, ops_raw, *prev_atom, 0) };
             }
             return Err(rquickjs::Error::Exception);
         }
+        applied.atoms.push(atom);
     }
     Ok(())
 }

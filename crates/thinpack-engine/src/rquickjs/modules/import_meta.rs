@@ -1,22 +1,110 @@
 use std::borrow::Cow;
+use std::ffi::c_int;
 use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
 
-use rquickjs::{Coerced, Ctx, Function, Value, qjs};
+use rquickjs::function::This;
+use rquickjs::{Coerced, Ctx, Function, Object, Persistent, Value, qjs};
 use url::Url;
 
 use super::{JsModuleHost, RegisteredModules, throw_module_error};
 use crate::{file_url_from_path, path_from_file_url as file_url_path};
 
-pub(super) fn populate_import_meta<'js>(
+fn get_or_init_resolve_accessors<'js>(
     ctx: &Ctx<'js>,
+    registered: &RegisteredModules,
+) -> rquickjs::Result<(Function<'js>, Function<'js>)> {
+    if let Some((getter, setter)) = registered
+        .modules
+        .borrow()
+        .import_meta_resolve_accessors
+        .clone()
+    {
+        return Ok((getter.restore(ctx)?, setter.restore(ctx)?));
+    }
+    let resolver = registered.clone();
+    let getter = Function::new(
+        ctx.clone(),
+        move |call_ctx: Ctx<'js>,
+              This(meta): This<Object<'js>>|
+              -> rquickjs::Result<Function<'js>> {
+            let base: String = meta.get("url")?;
+            let resolver = resolver.clone();
+            let resolve = Function::new(
+                call_ctx.clone(),
+                move |ctx: Ctx<'js>, specifier: Coerced<String>| -> rquickjs::Result<String> {
+                    resolve_import_meta_specifier(&ctx, &resolver, &base, &specifier)
+                },
+            )?;
+            let ctx_ptr = call_ctx.as_raw().as_ptr();
+            // Cache the bound resolve function as a regular own data property so
+            // subsequent reads and destructured `const { resolve } = import.meta`
+            // pay zero getter overhead.
+            // SAFETY: `ctx_ptr`, `meta`, and `resolve` are live in `call_ctx`;
+            // `JS_DefinePropertyValueStr` consumes the duplicated value.
+            unsafe {
+                let dup = qjs::JS_DupValue(ctx_ptr, resolve.as_value().as_raw());
+                let flags = c_int::try_from(qjs::JS_PROP_C_W_E).unwrap_or(0);
+                if qjs::JS_DefinePropertyValueStr(
+                    ctx_ptr,
+                    meta.as_raw(),
+                    c"resolve".as_ptr(),
+                    dup,
+                    flags,
+                ) < 0
+                {
+                    return Err(rquickjs::Error::Exception);
+                }
+            }
+            Ok(resolve)
+        },
+    )?;
+    let setter = Function::new(
+        ctx.clone(),
+        move |call_ctx: Ctx<'js>,
+              This(meta): This<Object<'js>>,
+              value: Value<'js>|
+              -> rquickjs::Result<()> {
+            let ctx_ptr = call_ctx.as_raw().as_ptr();
+            // SAFETY: `ctx_ptr`, `meta`, and `value` are live in `call_ctx`;
+            // `JS_DefinePropertyValueStr` consumes the duplicated value.
+            unsafe {
+                let dup = qjs::JS_DupValue(ctx_ptr, value.as_raw());
+                let flags = c_int::try_from(qjs::JS_PROP_C_W_E).unwrap_or(0);
+                if qjs::JS_DefinePropertyValueStr(
+                    ctx_ptr,
+                    meta.as_raw(),
+                    c"resolve".as_ptr(),
+                    dup,
+                    flags,
+                ) < 0
+                {
+                    return Err(rquickjs::Error::Exception);
+                }
+            }
+            Ok(())
+        },
+    )?;
+    registered
+        .modules
+        .borrow_mut()
+        .import_meta_resolve_accessors = Some((
+        Persistent::save(ctx, getter.clone()),
+        Persistent::save(ctx, setter.clone()),
+    ));
+    Ok((getter, setter))
+}
+
+pub(super) fn populate_import_meta(
+    ctx: &Ctx<'_>,
     name: &str,
     ptr: NonNull<qjs::JSModuleDef>,
     registered: &RegisteredModules,
 ) -> rquickjs::Result<()> {
+    let ctx_ptr = ctx.as_raw().as_ptr();
     // SAFETY: `ctx` and `ptr` are live in the same context; `JS_GetImportMeta`
     // returns the module's lazily-created import.meta object as an owned value.
-    let value = unsafe { qjs::JS_GetImportMeta(ctx.as_raw().as_ptr(), ptr.as_ptr()) };
+    let value = unsafe { qjs::JS_GetImportMeta(ctx_ptr, ptr.as_ptr()) };
     // SAFETY: `JS_VALUE_GET_NORM_TAG` only reads the tag of the returned value.
     if unsafe { qjs::JS_VALUE_GET_NORM_TAG(value) } == qjs::JS_TAG_EXCEPTION {
         return Err(rquickjs::Error::Exception);
@@ -29,8 +117,8 @@ pub(super) fn populate_import_meta<'js>(
     let is_main = registered.modules.borrow().main_module.as_deref() == Some(name);
     meta.set("main", is_main)?;
     meta.set("url", name)?;
-    if let Ok(url) = Url::parse(name)
-        && url.scheme() == "file"
+    if name.starts_with("file://")
+        && let Ok(url) = Url::parse(name)
         && let Some(path) = file_url_path(&url)
     {
         if let Some(text) = path.to_str() {
@@ -40,15 +128,25 @@ pub(super) fn populate_import_meta<'js>(
             meta.set("dirname", parent)?;
         }
     }
-    let base = name.to_owned();
-    let resolver = registered.clone();
-    let resolve = Function::new(
-        ctx.clone(),
-        move |ctx: Ctx<'js>, specifier: Coerced<String>| -> rquickjs::Result<String> {
-            resolve_import_meta_specifier(&ctx, &resolver, &base, &specifier)
-        },
-    )?;
-    meta.set("resolve", resolve)?;
+    let (getter, setter) = get_or_init_resolve_accessors(ctx, registered)?;
+    // SAFETY: `ctx_ptr`, `meta`, `getter`, and `setter` are live in `ctx`.
+    // `JS_DefinePropertyGetSet` consumes the duplicated getter and setter references.
+    unsafe {
+        let atom = qjs::JS_NewAtom(ctx_ptr, c"resolve".as_ptr());
+        if atom == qjs::JS_ATOM_NULL {
+            return Err(rquickjs::Error::Exception);
+        }
+        let get_raw = qjs::JS_DupValue(ctx_ptr, getter.as_value().as_raw());
+        let set_raw = qjs::JS_DupValue(ctx_ptr, setter.as_value().as_raw());
+        let flags =
+            c_int::try_from(qjs::JS_PROP_CONFIGURABLE | qjs::JS_PROP_ENUMERABLE).unwrap_or(0);
+        let rc =
+            qjs::JS_DefinePropertyGetSet(ctx_ptr, meta.as_raw(), atom, get_raw, set_raw, flags);
+        qjs::JS_FreeAtom(ctx_ptr, atom);
+        if rc < 0 {
+            return Err(rquickjs::Error::Exception);
+        }
+    }
     Ok(())
 }
 
