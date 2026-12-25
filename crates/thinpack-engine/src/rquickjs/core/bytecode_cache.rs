@@ -409,6 +409,30 @@ fn is_owned_regular_cache_file(metadata: &std::fs::Metadata) -> bool {
     !is_reparse_or_symlink(metadata) && metadata.is_file()
 }
 
+/// In-place shellsort (Knuth gaps) by `(mtime, path)` ascending to avoid
+/// monomorphizing `core::slice::sort::stable::driftsort` for this cold pruning path.
+/// Entries are siblings in one directory, so raw `OsStr` ordering matches `Path`
+/// ordering without pulling in `std::path::compare_components`.
+fn sort_cache_entries(entries: &mut [(PathBuf, u64, SystemTime)]) {
+    let mut gap = 1;
+    while gap < entries.len() / 3 {
+        gap = gap * 3 + 1;
+    }
+    while gap > 0 {
+        for i in gap..entries.len() {
+            let mut j = i;
+            while j >= gap
+                && (entries[j].2, entries[j].0.as_os_str())
+                    < (entries[j - gap].2, entries[j - gap].0.as_os_str())
+            {
+                entries.swap(j, j - gap);
+                j -= gap;
+            }
+        }
+        gap /= 3;
+    }
+}
+
 /// Evicts the oldest `.qbc` files (by mtime) in `directory` until total `.qbc`
 /// size is at or below `max_bytes`, respecting private-directory and symlink checks.
 fn prune_bytecode_cache(directory: &Path, max_bytes: u64, preserve: Option<&Path>) -> usize {
@@ -420,7 +444,10 @@ fn prune_bytecode_cache(directory: &Path, max_bytes: u64, preserve: Option<&Path
     };
     let mut entries = Vec::new();
     let mut total_bytes = 0u64;
-    for entry in read_dir.flatten() {
+    for entry in read_dir {
+        let Ok(entry) = entry else {
+            continue;
+        };
         let path = entry.path();
         if path.extension() == Some(OsStr::new("qbc"))
             && let Ok(meta) = std::fs::symlink_metadata(&path)
@@ -433,13 +460,14 @@ fn prune_bytecode_cache(directory: &Path, max_bytes: u64, preserve: Option<&Path
     if total_bytes <= max_bytes {
         return 0;
     }
-    entries.sort_by(|l, r| l.2.cmp(&r.2).then_with(|| l.0.cmp(&r.0)));
+    sort_cache_entries(&mut entries);
+    let preserve_os = preserve.map(Path::as_os_str);
     let mut removed = 0usize;
     for (path, len, _) in entries {
         if total_bytes <= max_bytes {
             break;
         }
-        if preserve.is_some_and(|keep| keep == path) {
+        if preserve_os == Some(path.as_os_str()) {
             continue;
         }
         match std::fs::remove_file(&path) {
@@ -518,7 +546,7 @@ mod tests {
 
     use super::{
         BYTES_PER_MIB, DEFAULT_MAX_CACHE_BYTES, is_env_flag_enabled, parse_max_cache_bytes,
-        prune_bytecode_cache, random_suffix,
+        prune_bytecode_cache, random_suffix, sort_cache_entries,
     };
 
     struct TempDir(PathBuf);
@@ -628,5 +656,27 @@ mod tests {
         fs::write(&loose_file, vec![3; 500]).unwrap();
         assert_eq!(prune_bytecode_cache(&loose, 100, None), 0);
         assert!(loose_file.exists());
+    }
+
+    #[test]
+    fn sort_cache_entries_orders_by_mtime_then_path() {
+        let base = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000);
+        let mut entries = vec![
+            (PathBuf::from("c.qbc"), 1, base + Duration::from_secs(20)),
+            (PathBuf::from("b.qbc"), 2, base + Duration::from_secs(10)),
+            (PathBuf::from("a.qbc"), 3, base + Duration::from_secs(10)),
+            (PathBuf::from("d.qbc"), 4, base),
+            (PathBuf::from("e.qbc"), 5, base + Duration::from_secs(10)),
+            (PathBuf::from("0.qbc"), 6, base + Duration::from_secs(20)),
+        ];
+        sort_cache_entries(&mut entries);
+        let names: Vec<_> = entries
+            .iter()
+            .map(|(p, _, _)| p.to_str().unwrap())
+            .collect();
+        assert_eq!(
+            names,
+            ["d.qbc", "a.qbc", "b.qbc", "e.qbc", "0.qbc", "c.qbc"]
+        );
     }
 }

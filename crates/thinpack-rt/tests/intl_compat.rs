@@ -320,6 +320,23 @@ assert.throws(() => new Intl.NumberFormat('en-US', { roundingMode: 'bogus' }), R
 assert.throws(() => new Intl.NumberFormat('en-US').formatRange(NaN, 5), RangeError);
 assert.throws(() => new Intl.NumberFormat('en-US').formatRange(undefined, 5), TypeError);
 assert.throws(() => Intl.NumberFormat.prototype.format, TypeError);
+
+// Call-without-new and ES6 subclassing for callable Intl constructors.
+assert.equal(Intl.NumberFormat('en-US').format(1234), '1,234');
+assert.equal(Intl.DateTimeFormat('en-US', { timeZone: 'UTC', year: 'numeric' }).format(new Date(0)), '1970');
+assert.equal(Intl.Collator('en-US', { numeric: true }).compare('a2', 'a10'), -1);
+class SubNF extends Intl.NumberFormat {}
+class SubDTF extends Intl.DateTimeFormat {}
+class SubCol extends Intl.Collator {}
+const subNf = new SubNF('en-US');
+assert.ok(subNf instanceof SubNF && subNf instanceof Intl.NumberFormat);
+assert.equal(subNf.format(42), '42');
+const subDtf = new SubDTF('en-US', { timeZone: 'UTC', year: 'numeric' });
+assert.ok(subDtf instanceof SubDTF && subDtf instanceof Intl.DateTimeFormat);
+assert.equal(subDtf.format(new Date(0)), '1970');
+const subCol = new SubCol('en-US', { numeric: true });
+assert.ok(subCol instanceof SubCol && subCol instanceof Intl.Collator);
+assert.equal(subCol.compare('a2', 'a10'), -1);
 ";
 
 const PLURAL_RULES_SCRIPT: &str = r"

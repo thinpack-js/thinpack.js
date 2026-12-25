@@ -8,14 +8,13 @@
 
 use std::alloc::{Layout, alloc_zeroed, dealloc, realloc};
 use std::cell::{Cell, RefCell};
-use std::ffi::{CStr, c_int, c_void};
+use std::ffi::{CStr, c_char, c_int, c_void};
 use std::mem::MaybeUninit;
 use std::ptr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use rquickjs::{Ctx, qjs};
-use rustc_hash::FxHashMap;
 
 /// Alignment sufficient for `Float64Array`, `BigInt64Array`, and `Atomics`.
 const AB_ALIGN: usize = 16;
@@ -37,74 +36,56 @@ const TYPED_ARRAY_COUNT: usize = 12;
 struct TypedArraySpec {
     name: &'static CStr,
     shift: u32,
-    ctor: unsafe extern "C" fn(
-        *mut qjs::JSContext,
-        qjs::JSValue,
-        c_int,
-        *mut qjs::JSValue,
-    ) -> qjs::JSValue,
 }
 
 const TYPED_ARRAY_SPECS: [TypedArraySpec; TYPED_ARRAY_COUNT] = [
     TypedArraySpec {
         name: c"Uint8ClampedArray",
         shift: 0,
-        ctor: typed_array_ctor::<0>,
     },
     TypedArraySpec {
         name: c"Int8Array",
         shift: 0,
-        ctor: typed_array_ctor::<1>,
     },
     TypedArraySpec {
         name: c"Uint8Array",
         shift: 0,
-        ctor: typed_array_ctor::<2>,
     },
     TypedArraySpec {
         name: c"Int16Array",
         shift: 1,
-        ctor: typed_array_ctor::<3>,
     },
     TypedArraySpec {
         name: c"Uint16Array",
         shift: 1,
-        ctor: typed_array_ctor::<4>,
     },
     TypedArraySpec {
         name: c"Int32Array",
         shift: 2,
-        ctor: typed_array_ctor::<5>,
     },
     TypedArraySpec {
         name: c"Uint32Array",
         shift: 2,
-        ctor: typed_array_ctor::<6>,
     },
     TypedArraySpec {
         name: c"BigInt64Array",
         shift: 3,
-        ctor: typed_array_ctor::<7>,
     },
     TypedArraySpec {
         name: c"BigUint64Array",
         shift: 3,
-        ctor: typed_array_ctor::<8>,
     },
     TypedArraySpec {
         name: c"Float16Array",
         shift: 1,
-        ctor: typed_array_ctor::<9>,
     },
     TypedArraySpec {
         name: c"Float32Array",
         shift: 2,
-        ctor: typed_array_ctor::<10>,
     },
     TypedArraySpec {
         name: c"Float64Array",
         shift: 3,
-        ctor: typed_array_ctor::<11>,
     },
 ];
 
@@ -124,6 +105,14 @@ impl MemoryCounters {
         self.shared_bytes.load(Ordering::Relaxed)
     }
 
+    fn sub_atomic(counter: &AtomicUsize, bytes: usize) {
+        if bytes != 0 {
+            let _ = counter.try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+                Some(current.saturating_sub(bytes))
+            });
+        }
+    }
+
     fn add_external(&self, bytes: usize) {
         if bytes != 0 {
             self.external_bytes.fetch_add(bytes, Ordering::Relaxed);
@@ -131,13 +120,7 @@ impl MemoryCounters {
     }
 
     fn sub_external(&self, bytes: usize) {
-        if bytes != 0 {
-            let _ =
-                self.external_bytes
-                    .try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
-                        Some(current.saturating_sub(bytes))
-                    });
-        }
+        Self::sub_atomic(&self.external_bytes, bytes);
     }
 
     pub(crate) fn add_shared(&self, bytes: usize) {
@@ -147,13 +130,7 @@ impl MemoryCounters {
     }
 
     pub(crate) fn sub_shared(&self, bytes: usize) {
-        if bytes != 0 {
-            let _ = self
-                .shared_bytes
-                .try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
-                    Some(current.saturating_sub(bytes))
-                });
-        }
+        Self::sub_atomic(&self.shared_bytes, bytes);
     }
 }
 
@@ -237,14 +214,19 @@ thread_local! {
     /// Single-entry hot cache for the common case of one runtime per thread.
     static LAST_TRACKER: Cell<(*mut qjs::JSRuntime, *const ArrayBufferTracker)> =
         const { Cell::new((ptr::null_mut(), ptr::null())) };
-    static TRACKER_MAP: RefCell<FxHashMap<usize, *const ArrayBufferTracker>> =
-        RefCell::new(FxHashMap::default());
+    static TRACKERS: RefCell<Vec<(*mut qjs::JSRuntime, *const ArrayBufferTracker)>> =
+        const { RefCell::new(Vec::new()) };
 }
 
 fn register_tracker(rt: *mut qjs::JSRuntime, tracker: *const ArrayBufferTracker) {
     LAST_TRACKER.set((rt, tracker));
-    TRACKER_MAP.with(|map| {
-        map.borrow_mut().insert(rt as usize, tracker);
+    TRACKERS.with(|list| {
+        let mut list = list.borrow_mut();
+        if let Some(entry) = list.iter_mut().find(|entry| entry.0 == rt) {
+            entry.1 = tracker;
+        } else {
+            list.push((rt, tracker));
+        }
     });
 }
 
@@ -254,8 +236,11 @@ fn unregister_tracker(rt: *mut qjs::JSRuntime) {
             last.set((ptr::null_mut(), ptr::null()));
         }
     });
-    TRACKER_MAP.with(|map| {
-        map.borrow_mut().remove(&(rt as usize));
+    TRACKERS.with(|list| {
+        let mut list = list.borrow_mut();
+        if let Some(pos) = list.iter().position(|entry| entry.0 == rt) {
+            list.swap_remove(pos);
+        }
     });
 }
 
@@ -269,7 +254,12 @@ unsafe fn lookup_tracker(ctx: *mut qjs::JSContext) -> Option<&'static ArrayBuffe
         // by the live `RQuickJsRuntime` for `rt`.
         return Some(unsafe { &*cached_ptr });
     }
-    let ptr = TRACKER_MAP.with(|map| map.borrow().get(&(rt as usize)).copied())?;
+    let ptr = TRACKERS.with(|list| {
+        list.borrow()
+            .iter()
+            .find(|entry| entry.0 == rt)
+            .map(|entry| entry.1)
+    })?;
     LAST_TRACKER.set((rt, ptr));
     // SAFETY: `ptr` points to the `Box<ArrayBufferTracker>` owned by the live
     // `RQuickJsRuntime` for `rt`.
@@ -659,18 +649,26 @@ unsafe fn try_clone_same_typed_array(
     Some(ret)
 }
 
-unsafe extern "C" fn typed_array_ctor<const KIND: usize>(
+unsafe extern "C" fn typed_array_ctor(
     ctx: *mut qjs::JSContext,
     new_target: qjs::JSValue,
     arg_count: c_int,
     arg_values: *mut qjs::JSValue,
+    magic: c_int,
 ) -> qjs::JSValue {
+    let Some(kind) = usize::try_from(magic)
+        .ok()
+        .filter(|&kind| kind < TYPED_ARRAY_COUNT)
+    else {
+        // SAFETY: `ctx` is live.
+        return unsafe { qjs::JS_ThrowInternalError(ctx, c"invalid typed array kind".as_ptr()) };
+    };
     // SAFETY: `ctx` is live for the duration of this QuickJS constructor call.
     let Some(tracker) = (unsafe { lookup_tracker(ctx) }) else {
         // SAFETY: `ctx` is live.
         return unsafe { qjs::JS_ThrowInternalError(ctx, c"tracker missing".as_ptr()) };
     };
-    let native_ctor = tracker.native_ta_ctors.get()[KIND];
+    let native_ctor = tracker.native_ta_ctors.get()[kind];
     if arg_count <= 0 {
         // SAFETY: 0-arg TypedArray has 0 bytes; delegate directly to native ctor.
         return unsafe {
@@ -698,7 +696,7 @@ unsafe extern "C" fn typed_array_ctor<const KIND: usize>(
         // Fast path 2: copying from same-type TypedArray (`new Uint8Array(otherUint8Array)`).
         // SAFETY: `JS_GetTypedArrayType` only inspects `first`'s class id.
         let src_kind = unsafe { qjs::JS_GetTypedArrayType(first) };
-        if src_kind == c_int::try_from(KIND).unwrap_or(-1) {
+        if src_kind == magic {
             // SAFETY: `ctx`, `tracker`, `native_ctor`, `new_target`, and `first` are live.
             let cloned =
                 unsafe { try_clone_same_typed_array(ctx, tracker, native_ctor, new_target, first) };
@@ -726,22 +724,14 @@ unsafe extern "C" fn typed_array_ctor<const KIND: usize>(
             qjs::JS_CallConstructor2(ctx, native_ctor, new_target, 0, ptr::null_mut())
         };
     }
-    let shift = TYPED_ARRAY_SPECS[KIND].shift;
-    let Some(byte_len) = len.checked_shl(shift) else {
-        // Delegate overflow to native constructor so QuickJS throws its exact RangeError.
+    let Some(byte_len_usize) = len
+        .checked_shl(TYPED_ARRAY_SPECS[kind].shift)
+        .filter(|&bytes| bytes <= MAX_ARRAY_BUFFER_LEN)
+        .and_then(|bytes| usize::try_from(bytes).ok())
+    else {
+        // Delegate overflow/out-of-range length to native constructor so QuickJS
+        // throws its exact RangeError.
         // SAFETY: `ctx`, `native_ctor`, `new_target`, `arg_values` are live.
-        return unsafe {
-            qjs::JS_CallConstructor2(ctx, native_ctor, new_target, arg_count, arg_values)
-        };
-    };
-    if byte_len > MAX_ARRAY_BUFFER_LEN {
-        // SAFETY: delegate out-of-range length to native constructor.
-        return unsafe {
-            qjs::JS_CallConstructor2(ctx, native_ctor, new_target, arg_count, arg_values)
-        };
-    }
-    let Ok(byte_len_usize) = usize::try_from(byte_len) else {
-        // SAFETY: delegate overflow to native constructor.
         return unsafe {
             qjs::JS_CallConstructor2(ctx, native_ctor, new_target, arg_count, arg_values)
         };
@@ -757,6 +747,46 @@ unsafe extern "C" fn typed_array_ctor<const KIND: usize>(
     // SAFETY: `ab` is owned locally; `ret` holds its own reference on success.
     unsafe { qjs::JS_FreeValue(ctx, ab) };
     ret
+}
+
+/// Rust equivalent of `QuickJS`'s inline `JS_NewCFunctionMagic` for
+/// `JS_CFUNC_constructor_magic`.
+///
+/// # Safety
+/// `ctx` must be a live `QuickJS` context pointer, and `name` must be a valid
+/// NUL-terminated C string readable for the duration of this call.
+unsafe fn new_c_constructor_magic(
+    ctx: *mut qjs::JSContext,
+    func: unsafe extern "C" fn(
+        *mut qjs::JSContext,
+        qjs::JSValue,
+        c_int,
+        *mut qjs::JSValue,
+        c_int,
+    ) -> qjs::JSValue,
+    name: *const c_char,
+    length: c_int,
+    magic: c_int,
+) -> qjs::JSValue {
+    let cfunc = qjs::JSCFunctionType {
+        constructor_magic: Some(func),
+    };
+    // SAFETY: `QuickJS`'s inline `JS_NewCFunctionMagic` writes `func` into the
+    // `JSCFunctionType` union and passes `cfunc.generic` to `JS_NewCFunction2`.
+    // When `cproto == JS_CFUNC_constructor_magic`, QuickJS stores the pointer
+    // verbatim into `p->u.cfunc.c_function` and invokes it exclusively through
+    // `generic_magic(ctx, new_target, argc, argv, magic)`, matching `func`'s ABI.
+    // Caller guarantees `ctx` and `name` are live and valid.
+    unsafe {
+        qjs::JS_NewCFunction2(
+            ctx,
+            cfunc.generic,
+            name,
+            length,
+            qjs::JSCFunctionEnum_JS_CFUNC_constructor_magic,
+            magic,
+        )
+    }
 }
 
 /// Copies all own static properties (string and symbol keys, excluding
@@ -958,13 +988,12 @@ unsafe fn install_typed_array_ctors(
                     qjs::JS_FreeValue(ctx_ptr, ta_proto);
                     return Err(rquickjs::Error::Exception);
                 }
-                let ta_ctor = qjs::JS_NewCFunction2(
+                let ta_ctor = new_c_constructor_magic(
                     ctx_ptr,
-                    Some(spec.ctor),
+                    typed_array_ctor,
                     spec.name.as_ptr(),
                     3,
-                    qjs::JSCFunctionEnum_JS_CFUNC_constructor,
-                    0,
+                    c_int::try_from(index).unwrap_or(0),
                 );
                 if qjs::JS_IsException(ta_ctor) {
                     qjs::JS_FreeValue(ctx_ptr, ta_proto);
@@ -1041,5 +1070,72 @@ pub(crate) fn install_array_buffer_tracker(
             tracker.clear_values();
         }
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{OpValue, RuntimeCore};
+
+    #[test]
+    fn magic_typed_array_ctors_match_all_12_kinds_and_multi_runtime_lookup() {
+        let mut rt_a = RuntimeCore::new().expect("rt_a");
+        let mut rt_b = RuntimeCore::new().expect("rt_b");
+
+        let script = r"
+            const specs = [
+                [Uint8ClampedArray, 1, 7],
+                [Int8Array, 1, -7],
+                [Uint8Array, 1, 200],
+                [Int16Array, 2, -1234],
+                [Uint16Array, 2, 54321],
+                [Int32Array, 4, -123456],
+                [Uint32Array, 4, 3000000000],
+                [BigInt64Array, 8, -99n],
+                [BigUint64Array, 8, 99n],
+                [Float16Array, 2, 1.5],
+                [Float32Array, 4, 2.5],
+                [Float64Array, 8, 3.25],
+            ];
+            for (const [Ctor, bpe, sample] of specs) {
+                const a = new Ctor(4);
+                if (a.byteLength !== 4 * bpe) throw new Error(Ctor.name + ' byteLength');
+                a[2] = sample;
+                const b = new Ctor(a);
+                if (b.byteLength !== 4 * bpe || b[2] !== a[2] || b.buffer === a.buffer) {
+                    throw new Error(Ctor.name + ' clone');
+                }
+                let threw = false;
+                try { Ctor(4); } catch (err) { threw = err instanceof TypeError; }
+                if (!threw) throw new Error(Ctor.name + ' without new');
+                class Sub extends Ctor {}
+                const s = new Sub(2);
+                if (!(s instanceof Sub) || !(s instanceof Ctor) || s.byteLength !== 2 * bpe) {
+                    throw new Error(Ctor.name + ' subclass');
+                }
+            }
+            'ok'
+        ";
+
+        assert_eq!(
+            rt_a.evaluate(script).expect("rt_a eval"),
+            OpValue::Text("ok".to_owned())
+        );
+        assert_eq!(
+            rt_b.evaluate(script).expect("rt_b eval"),
+            OpValue::Text("ok".to_owned())
+        );
+        // Re-evaluate on `rt_a` after `rt_b` to exercise the thread-local fallback path.
+        assert_eq!(
+            rt_a.evaluate("new Float64Array(3).byteLength")
+                .expect("rt_a again"),
+            OpValue::Number(24.0)
+        );
+        drop(rt_b);
+        assert_eq!(
+            rt_a.evaluate("new Uint16Array(5).byteLength")
+                .expect("rt_a after drop"),
+            OpValue::Number(10.0)
+        );
     }
 }

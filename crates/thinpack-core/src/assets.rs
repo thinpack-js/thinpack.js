@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 use std::sync::Arc;
 
-use thinpack_pack::{Error, Pack};
+use thinpack_pack::{AssetRecord, Error, Pack};
 
 #[derive(Clone, Debug)]
 pub struct Assets(Option<Arc<PackedAssets>>);
@@ -48,8 +48,7 @@ impl Assets {
             .windows(2)
             .all(|pair| assets[pair[0]].key < assets[pair[1]].key);
         if !is_strictly_sorted {
-            indices.sort_unstable_by(|&a, &b| assets[a].key.cmp(&assets[b].key).then(a.cmp(&b)));
-            indices.dedup_by(|later, earlier| assets[*later].key == assets[*earlier].key);
+            sort_and_dedup_asset_indices(&mut indices, assets);
         }
 
         Ok(Self(Some(Arc::new(PackedAssets {
@@ -93,5 +92,66 @@ impl Assets {
                 .iter()
                 .map(|&index| assets.pack.manifest.assets[index].key.as_str())
         })
+    }
+}
+
+/// In-place shellsort (Knuth gaps) by `(key, index)` followed by first-wins
+/// deduplication. Avoids monomorphizing `core::slice::sort::unstable::quicksort`
+/// for this rare unsorted-manifest fallback.
+fn sort_and_dedup_asset_indices(indices: &mut Vec<usize>, assets: &[AssetRecord]) {
+    let mut gap = 1;
+    while gap < indices.len() / 3 {
+        gap = gap * 3 + 1;
+    }
+    while gap > 0 {
+        for i in gap..indices.len() {
+            let item = indices[i];
+            let mut j = i;
+            while j >= gap {
+                let prev = indices[j - gap];
+                if (assets[item].key.as_str(), item) < (assets[prev].key.as_str(), prev) {
+                    indices[j] = prev;
+                    j -= gap;
+                } else {
+                    break;
+                }
+            }
+            indices[j] = item;
+        }
+        gap /= 3;
+    }
+    indices.dedup_by(|later, earlier| assets[*later].key == assets[*earlier].key);
+}
+
+#[cfg(test)]
+mod tests {
+    use thinpack_pack::AssetRecord;
+
+    use super::sort_and_dedup_asset_indices;
+
+    fn record(key: &str) -> AssetRecord {
+        AssetRecord {
+            key: key.to_owned(),
+            offset: 0,
+            length: 0,
+        }
+    }
+
+    #[test]
+    fn sort_and_dedup_preserves_first_wins_order() {
+        let assets = vec![
+            record("z.txt"),
+            record("b.txt"),
+            record("a.txt"),
+            record("b.txt"),
+            record("m.txt"),
+            record("a.txt"),
+            record("c.txt"),
+        ];
+        let mut indices: Vec<usize> = (0..assets.len()).collect();
+        sort_and_dedup_asset_indices(&mut indices, &assets);
+        assert_eq!(indices, [2, 1, 6, 4, 0]);
+        let keys: Vec<_> = indices.iter().map(|&i| assets[i].key.as_str()).collect();
+        assert_eq!(keys, ["a.txt", "b.txt", "c.txt", "m.txt", "z.txt"]);
     }
 }
