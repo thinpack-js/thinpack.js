@@ -148,6 +148,19 @@ fn i2osp(value: &BoxedUint, length: usize) -> Vec<u8> {
     output
 }
 
+/// Fixed-width constant-time I2OSP over `BoxedUint::to_be_bytes()` so leading zero bytes
+/// of decrypted RSA representatives are never leaked by variable-time trimming.
+fn i2osp_ct(value: &BoxedUint, length: usize) -> Vec<u8> {
+    let bytes = value.to_be_bytes();
+    if bytes.len() >= length {
+        bytes[bytes.len() - length..].to_vec()
+    } else {
+        let mut output = vec![0u8; length];
+        output[length - bytes.len()..].copy_from_slice(&bytes);
+        output
+    }
+}
+
 pub(super) fn public_transform(key: &PublicKey, input: &[u8]) -> Result<Vec<u8>, JsErrorBox> {
     let representative = os2ip(input, key.n_bits_precision())?;
     if representative >= *key.n().as_ref() {
@@ -165,7 +178,7 @@ pub(super) fn private_transform(key: &PrivateKey, input: &[u8]) -> Result<Vec<u8
     let mut rng = SysRng;
     let result = rsa_decrypt_and_check(key, Some(&mut rng), &representative)
         .map_err(|_| private_operation_failed())?;
-    Ok(i2osp(&result, key.size()))
+    Ok(i2osp_ct(&result, key.size()))
 }
 
 fn fill_nonzero(buffer: &mut [u8]) -> Result<(), JsErrorBox> {
@@ -374,15 +387,14 @@ fn oaep_decrypt(
     if representative >= *key.n().as_ref() {
         return Err(data_too_large_for_modulus());
     }
-    if oaep_hash == mgf1_hash {
-        return oaep_with_digest!(oaep_hash, label, |scheme| {
-            key.decrypt_blinded(&mut SysRng, scheme, ciphertext)
-                .map_err(|_| oaep_decoding_error())
-        });
-    }
 
-    // Constant-time RFC 8017 §7.1.2 cross-digest OAEP unpadding (no secret-dependent early exits).
-    let mut encoded = private_transform(key, ciphertext)?;
+    // Constant-time RFC 8017 §7.1.2 OAEP unpadding for both same-digest and cross-digest
+    // inputs. Enforces `em[0] == 0` in constant time (unlike `rsa 0.10`'s `Oaep::decrypt`,
+    // which ignores `em[0]`) and uses fixed-width `i2osp_ct` to prevent Manger timing leaks.
+    let mut rng = SysRng;
+    let decrypted = rsa_decrypt_and_check(key, Some(&mut rng), &representative)
+        .map_err(|_| oaep_decoding_error())?;
+    let mut encoded = i2osp_ct(&decrypted, k);
     let first_ok = encoded[0].ct_eq(&0u8);
     let (_, payload) = encoded.split_at_mut(1);
     let (seed, db) = payload.split_at_mut(h_len);
@@ -605,4 +617,52 @@ pub(super) fn op_crypto_rsa_cipher(
     rsa_cipher(
         operation, key_der, data, padding, oaep_hash, mgf1_hash, oaep_label,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn oaep_decrypt_rejects_nonzero_leading_byte_for_same_and_cross_digest() {
+        let private = PrivateKey::new(&mut SysRng, 1024).expect("rsa keygen");
+        let public = PublicKey::from(&private);
+        let k = public.size();
+        let message = b"rfc8017-em0-check";
+        let label = b"lbl";
+
+        for (oaep_hash, mgf1_hash) in [
+            (OaepDigest::Sha256, OaepDigest::Sha256),
+            (OaepDigest::Sha256, OaepDigest::Sha1),
+        ] {
+            let valid_ct =
+                oaep_encrypt(&public, message, oaep_hash, mgf1_hash, label).expect("encrypt");
+            let pt =
+                oaep_decrypt(&private, &valid_ct, oaep_hash, mgf1_hash, label).expect("decrypt");
+            assert_eq!(pt, message);
+
+            // Craft an encoded message with identical valid OAEP payload except `em[0] = 1`.
+            let h_len = oaep_hash.digest_len();
+            let mut em = vec![0u8; k];
+            em[0] = 1;
+            let (_, payload) = em.split_at_mut(1);
+            let (seed, db) = payload.split_at_mut(h_len);
+            seed.fill(0x42);
+            let label_hash = hash::hash(oaep_hash.name(), label).expect("label hash");
+            db[..h_len].copy_from_slice(&label_hash);
+            let sep = db.len() - message.len() - 1;
+            db[sep] = 1;
+            db[sep + 1..].copy_from_slice(message);
+            mgf1_xor(db, seed, mgf1_hash.name()).expect("mgf1 db");
+            mgf1_xor(seed, db, mgf1_hash.name()).expect("mgf1 seed");
+            let malleable_ct = public_transform(&public, &em).expect("raw encrypt");
+
+            let err = oaep_decrypt(&private, &malleable_ct, oaep_hash, mgf1_hash, label)
+                .expect_err("em[0] != 0 must be rejected");
+            assert!(
+                err.to_string().contains("ERR_OSSL_RSA_OAEP_DECODING_ERROR"),
+                "unexpected error: {err}"
+            );
+        }
+    }
 }

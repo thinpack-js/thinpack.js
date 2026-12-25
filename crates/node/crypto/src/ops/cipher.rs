@@ -674,10 +674,13 @@ impl GcmState {
         self.started = true;
         match self.runtime {
             GcmRuntime::RingVerified { verified_tag, .. } => {
-                if self.tag == Some(verified_tag) {
+                if self
+                    .tag
+                    .is_some_and(|tag| bool::from(tag.ct_eq(&verified_tag)))
+                {
                     Ok(Vec::new())
                 } else {
-                    Err(cipher_error("ERR_CRYPTO_BAD_DECRYPT"))
+                    Err(cipher_error("ERR_CRYPTO_INVALID_AUTH_TAG"))
                 }
             }
             GcmRuntime::Pending => {
@@ -1093,7 +1096,11 @@ mod tests {
         let mut wrong_tag = tag.clone();
         wrong_tag[0] ^= 0xff;
         dec_bad.set_tag(&wrong_tag).expect("wrong tag");
-        assert!(dec_bad.finalize().is_err());
+        let err = dec_bad.finalize().expect_err("tag overwrite must fail");
+        assert!(
+            err.to_string().contains("ERR_CRYPTO_INVALID_AUTH_TAG"),
+            "unexpected error: {err}"
+        );
 
         // Multi-chunk decrypt with tag pre-set falls back cleanly to streaming GCM.
         let mut dec_stream = GcmState::new(&key, &iv, false).expect("dec_stream");

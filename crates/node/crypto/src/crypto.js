@@ -618,6 +618,7 @@
     }
 
     _destroy(error, callback) {
+      this.#finalized = true;
       if (this.#stateId !== null) {
         const id = this.#stateId;
         this.#stateId = null;
@@ -920,12 +921,14 @@
   class Sign {
     #digest;
     #stateId = null;
+    #finalized = false;
 
     constructor(algorithm) {
       this.#digest = signDigest(algorithm);
     }
 
     update(data, inputEncoding) {
+      if (this.#finalized) throw invalidCipherState("update");
       if (this.#stateId === null) {
         this.#stateId = ops.op_crypto_hash_create(this.#digest);
         hashFinalizer.register(this, this.#stateId, this);
@@ -935,11 +938,14 @@
     }
 
     sign(key, outputEncoding) {
+      if (this.#finalized) throw invalidCipherState("sign");
       if (this.#stateId === null) {
+        this.#finalized = true;
         return output(signData(this.#digest, EMPTY_BYTES, key), outputEncoding);
       }
       const info = signKeyInfo(key);
       const algorithm = signingOperation(this.#digest, info);
+      this.#finalized = true;
       const id = this.#stateId;
       this.#stateId = null;
       hashFinalizer.unregister(this);
@@ -958,12 +964,14 @@
   class Verify {
     #digest;
     #stateId = null;
+    #finalized = false;
 
     constructor(algorithm) {
       this.#digest = signDigest(algorithm);
     }
 
     update(data, inputEncoding) {
+      if (this.#finalized) throw invalidCipherState("update");
       if (this.#stateId === null) {
         this.#stateId = ops.op_crypto_hash_create(this.#digest);
         hashFinalizer.register(this, this.#stateId, this);
@@ -973,14 +981,17 @@
     }
 
     verify(key, signature, signatureEncoding) {
+      if (this.#finalized) throw invalidCipherState("verify");
       const bytes = typeof signature === "string" && signatureEncoding !== undefined
         ? Buffer.from(signature, signatureEncoding)
         : decode(signature, signatureEncoding);
       if (this.#stateId === null) {
+        this.#finalized = true;
         return verifyData(this.#digest, EMPTY_BYTES, key, bytes);
       }
       const info = verifyKeyInfo(key);
       const algorithm = signingOperation(this.#digest, info);
+      this.#finalized = true;
       const id = this.#stateId;
       this.#stateId = null;
       hashFinalizer.unregister(this);
@@ -1771,7 +1782,7 @@
           if (normalizeAlgorithm(name) !== "hmac") {
             throw notImplemented(`crypto.subtle.verify(${name})`);
           }
-          const candidate = toBytes(signature);
+          const candidate = toBytes(signature).slice();
           const expected = await ops.op_crypto_hmac_async(
             hmacHash(key, algorithm),
             key._key,

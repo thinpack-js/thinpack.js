@@ -487,7 +487,13 @@
       queueMicrotask(() => callback(opError(error)));
       return;
     }
-    complete(promise, callback);
+    promise.then(
+      (output) => callback(null, wrap(output)),
+      (error) => {
+        ops.op_zlib_stream_destroy(id);
+        callback(opError(error));
+      },
+    );
   };
 
   const stream = (Ctor) => (options) => new Ctor(options);

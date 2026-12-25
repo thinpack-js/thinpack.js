@@ -74,23 +74,29 @@ impl<'ctx> PreparedCall<'ctx> {
         let len = usize::try_from(raw_len)
             .map_err(|_| JsError::range_error("FFI argument array length out of range"))?;
 
+        let read_count = parameters.len().min(len);
+        // Phase 1: read every JS argument property before borrowing any buffer pointer so
+        // a getter at index `j > i` cannot detach or resize a buffer borrowed at index `i`.
+        let mut raw_items: SmallVec<[OwnedJsValue<'ctx>; 8]> = SmallVec::with_capacity(read_count);
+        for index in 0..read_count {
+            let idx = u32::try_from(index)
+                .map_err(|_| JsError::range_error("FFI argument index exceeds u32"))?;
+            // SAFETY: `ctx_ptr` is live and `arguments` is a rooted array in `ctx`.
+            let item = unsafe { qjs::JS_GetPropertyUint32(ctx_ptr, arguments, idx) };
+            // SAFETY: `JS_IsException` only inspects the value tag.
+            if unsafe { qjs::JS_IsException(item) } {
+                return Err(take_qjs_exception(ctx, "failed to read FFI argument"));
+            }
+            raw_items.push(OwnedJsValue::new(ctx_ptr, item));
+        }
+
+        // Phase 2: convert arguments and extract raw pointers with no further JS property reads.
         let mut args = SmallVec::with_capacity(parameters.len());
         let mut strings = SmallVec::new();
         let mut roots = SmallVec::new();
-        for (index, &kind) in parameters.iter().enumerate() {
-            let owned = if index < len {
-                let idx = u32::try_from(index)
-                    .map_err(|_| JsError::range_error("FFI argument index exceeds u32"))?;
-                // SAFETY: `ctx_ptr` is live and `arguments` is a rooted array in `ctx`.
-                let item = unsafe { qjs::JS_GetPropertyUint32(ctx_ptr, arguments, idx) };
-                // SAFETY: `JS_IsException` only inspects the value tag.
-                if unsafe { qjs::JS_IsException(item) } {
-                    return Err(take_qjs_exception(ctx, "failed to read FFI argument"));
-                }
-                Some(OwnedJsValue::new(ctx_ptr, item))
-            } else {
-                None
-            };
+        let mut raw_iter = raw_items.into_iter();
+        for &kind in parameters {
+            let owned = raw_iter.next();
             args.push(convert_argument(
                 ctx,
                 kind,
@@ -291,32 +297,50 @@ fn number_to_f64(ctx: &Ctx<'_>, raw: qjs::JSValue) -> Result<f64, JsError> {
     }
 }
 
+const fn buffer_ptr_or_null(slice: ptr::NonNull<[u8]>) -> *const c_void {
+    if slice.is_empty() {
+        ptr::null()
+    } else {
+        slice.as_ptr().cast::<u8>().cast::<c_void>().cast_const()
+    }
+}
+
 fn borrow_buffer_pointer(
     ctx: &Ctx<'_>,
     raw: qjs::JSValue,
 ) -> Option<Result<*const c_void, JsError>> {
     // SAFETY: `JS_IsArrayBuffer` only inspects the class id of an object value.
     if unsafe { qjs::JS_IsArrayBuffer(raw) } {
+        // SAFETY: `raw` is verified to be an `ArrayBuffer`.
+        if unsafe { qjs::JS_IsImmutableArrayBuffer(raw) } != 0 {
+            return Some(Err(JsError::type_error(
+                "expected a live mutable non-shared ArrayBuffer",
+            )));
+        }
         return Some(
             array_buffer_raw(ctx, raw)
-                .map(|slice| slice.as_ptr().cast::<u8>().cast::<c_void>().cast_const())
-                .ok_or_else(|| JsError::type_error("expected a live non-shared ArrayBuffer")),
+                .map(buffer_ptr_or_null)
+                .ok_or_else(|| {
+                    JsError::type_error("expected a live mutable non-shared ArrayBuffer")
+                }),
         );
     }
     // SAFETY: `JS_GetTypedArrayType` only inspects the class id of an object value.
     if unsafe { qjs::JS_GetTypedArrayType(raw) } >= 0 {
         return Some(
-            typed_array_raw_inner(ctx, raw, false)
-                .map(|slice| slice.as_ptr().cast::<u8>().cast::<c_void>().cast_const())
-                .ok_or_else(|| JsError::type_error("expected a live non-shared TypedArray")),
+            typed_array_raw_inner(ctx, raw, true)
+                .map(buffer_ptr_or_null)
+                .ok_or_else(|| {
+                    JsError::type_error("expected a live mutable non-shared TypedArray")
+                }),
         );
     }
     // SAFETY: `JS_IsDataView` only inspects the class id of an object value.
     if unsafe { qjs::JS_IsDataView(raw) } {
         return Some(
-            data_view_raw(ctx, raw, false)
-                .map(|slice| slice.as_ptr().cast::<u8>().cast::<c_void>().cast_const())
-                .ok_or_else(|| JsError::type_error("expected a live non-shared DataView")),
+            data_view_raw(ctx, raw, true)
+                .map(buffer_ptr_or_null)
+                .ok_or_else(|| JsError::type_error("expected a live mutable non-shared DataView")),
         );
     }
     None
@@ -428,6 +452,7 @@ fn convert_argument<'ctx>(
 #[cfg(test)]
 mod tests {
     use std::borrow::Cow;
+    use std::ffi::c_void;
     use std::rc::Rc;
 
     use thinpack_engine::{Extension, OpValue, RuntimeCore};
@@ -562,6 +587,83 @@ mod tests {
         assert_eq!(
             result,
             OpValue::Text("bigint:1000000000255|bigint:999999999945".to_owned())
+        );
+    }
+
+    extern "C" fn is_null_ptr(pointer: *const c_void, _len: usize) -> u32 {
+        u32::from(pointer.is_null())
+    }
+
+    #[test]
+    fn zero_length_buffers_pass_null_and_getter_detach_or_immutable_buffers_are_rejected() {
+        let (mut core, mutate_handle, _) = setup_runtime();
+        let (params, res, cif) = parse_signature(FfiDefinition {
+            parameters: vec!["buffer".to_owned(), "usize".to_owned()],
+            result: "uint32".to_owned(),
+        })
+        .expect("sig");
+        let mut op_state = core.op_state_mut();
+        let ffi_state = op_state.borrow_mut::<FfiState>();
+        let null_check_handle = u32::try_from(ffi_state.functions.len()).expect("handle");
+        ffi_state.functions.push(Some(Rc::new(FfiFunction {
+            _library: None,
+            address: is_null_ptr as *const () as usize,
+            cif,
+            parameters: params,
+            result: res,
+        })));
+        drop(op_state);
+
+        let script = format!(
+            r#"
+            const {{ op_ffi_call }} = globalThis.__thinpack.core.ops;
+
+            // Zero-length TypedArray, ArrayBuffer, and DataView must pass NULL (not 0x1).
+            const zU8 = op_ffi_call({null_check_handle}, [new Uint8Array(0), 0n]);
+            const zAb = op_ffi_call({null_check_handle}, [new ArrayBuffer(0), 0n]);
+            const zDv = op_ffi_call({null_check_handle}, [new DataView(new ArrayBuffer(0)), 0n]);
+
+            // Getter at index 1 detaching arguments[0] must be caught before borrowing pointers.
+            const victim = new Uint8Array([1, 2, 3, 4]);
+            const args = [victim];
+            Object.defineProperty(args, "1", {{
+              get() {{
+                victim.buffer.transfer();
+                return 4n;
+              }},
+              enumerable: true,
+              configurable: true,
+            }});
+            args.length = 2;
+            let detachErr = null;
+            try {{
+              op_ffi_call({mutate_handle}, args);
+            }} catch (e) {{
+              detachErr = e.name;
+            }}
+
+            // Immutable ArrayBuffer must be rejected for mutable buffer arguments.
+            let immutErr = "unsupported";
+            if (typeof ArrayBuffer.prototype.transferToImmutable === "function") {{
+              const immut = new ArrayBuffer(4).transferToImmutable();
+              immutErr = null;
+              try {{
+                op_ffi_call({mutate_handle}, [immut, 4n]);
+              }} catch (e) {{
+                immutErr = e.name;
+              }}
+            }}
+
+            JSON.stringify({{ zU8, zAb, zDv, detachErr, immutErr }});
+            "#
+        );
+        let result = core.evaluate(&script).expect("eval");
+        assert_eq!(
+            result,
+            OpValue::Text(
+                r#"{"zU8":1,"zAb":1,"zDv":1,"detachErr":"TypeError","immutErr":"TypeError"}"#
+                    .to_owned()
+            )
         );
     }
 }
