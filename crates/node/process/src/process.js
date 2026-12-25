@@ -8,8 +8,8 @@
   const pid = Number(pidText);
   let processIds;
   const readProcessIds = () => processIds ??= ops.op_process_ids();
-  const argv = fields(ops.op_process_argv());
-  const executable = argv[0];
+  const [rawArgv0 = "", ...argv] = fields(ops.op_process_argv());
+  const executable = argv[0] ?? rawArgv0;
   const invocation = ops.op_thinpack_invocation?.();
   if (typeof invocation === "string" && invocation.length > 0) {
     argv.splice(1, 0, invocation);
@@ -17,7 +17,7 @@
   const argv0Override = ops.op_thinpack_argv0?.();
   const argv0 = typeof argv0Override === "string" && argv0Override.length > 0
     ? argv0Override
-    : executable;
+    : rawArgv0;
   const execArgvRaw = ops.op_thinpack_exec_argv?.();
   const execArgv = typeof execArgvRaw === "string" ? fields(execArgvRaw) : [];
   globalThis.__thinpack_async_hooks_active ??= 0;

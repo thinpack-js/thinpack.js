@@ -2150,4 +2150,271 @@ console.log('self exec flags and env file ok');
         capabilities: &["assert", "child_process", "fs", "path"],
         error: None,
     },
+    PackedTest {
+        name: "packed::process-exec-path",
+        directory: "process-exec-path",
+        entry: "/__thinpack__/main.cjs",
+        files: &[(
+            "/__thinpack__/main.cjs",
+            r"
+const assert = require('node:assert/strict');
+const { spawnSync } = require('node:child_process');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const proc = require('node:process');
+
+const mode = process.argv[2];
+if (mode === 'probe') {
+  const chdirTarget = process.argv[3];
+  const initialExecPath = process.execPath;
+  process.chdir(chdirTarget);
+  assert.equal(process.execPath, initialExecPath);
+  assert.equal(proc.execPath, initialExecPath);
+  assert.equal(process.argv[0], initialExecPath);
+  assert.equal(path.isAbsolute(process.execPath), true);
+  assert.equal(fs.statSync(process.execPath).isFile(), true);
+  // Spawning process.execPath after chdir must succeed even when this process
+  // was started via relative path, $PATH, or symlink.
+  const nested = spawnSync(process.execPath, ['ping'], { encoding: 'utf8' });
+  assert.equal(nested.status, 0, nested.stderr);
+  assert.equal(nested.stdout.trim(), 'pong');
+  console.log(JSON.stringify({
+    execPath: process.execPath,
+    argv0: process.argv0,
+    argvZero: process.argv[0],
+  }));
+} else if (mode === 'ping') {
+  console.log('pong');
+} else {
+  const exe = process.execPath;
+  assert.equal(path.isAbsolute(exe), true);
+  assert.equal(fs.statSync(exe).isFile(), true);
+  assert.equal(process.argv[0], exe);
+  const exeReal = fs.realpathSync(exe);
+  const exeDir = path.dirname(exe);
+  const exeBase = path.basename(exe);
+  const otherDir = fs.mkdtempSync(path.join(os.tmpdir(), 'thinpack-execpath-'));
+  try {
+    // 1. Invoked via relative path `./<binary>`, then chdir to another directory.
+    const relCmd = process.platform === 'win32' ? `.\\${exeBase}` : `./${exeBase}`;
+    const rel = spawnSync(relCmd, ['probe', otherDir], {
+      cwd: exeDir,
+      encoding: 'utf8',
+    });
+    assert.equal(rel.status, 0, rel.stderr);
+    const relData = JSON.parse(rel.stdout.trim());
+    assert.equal(path.isAbsolute(relData.execPath), true);
+    assert.equal(fs.realpathSync(relData.execPath), exeReal);
+    assert.equal(relData.argvZero, relData.execPath);
+    assert.equal(relData.argv0, relCmd);
+
+    // 2. Invoked via bare binary name through $PATH, then chdir to another directory.
+    const pathSep = process.platform === 'win32' ? ';' : ':';
+    const existingPath = process.env.PATH ?? process.env.Path ?? '';
+    const pathEnv = {
+      ...process.env,
+      PATH: `${exeDir}${pathSep}${existingPath}`,
+    };
+    const viaPath = spawnSync(exeBase, ['probe', otherDir], {
+      cwd: otherDir,
+      env: pathEnv,
+      encoding: 'utf8',
+    });
+    assert.equal(viaPath.status, 0, viaPath.stderr);
+    const pathData = JSON.parse(viaPath.stdout.trim());
+    assert.equal(path.isAbsolute(pathData.execPath), true);
+    assert.equal(fs.realpathSync(pathData.execPath), exeReal);
+    assert.equal(pathData.argvZero, pathData.execPath);
+    assert.equal(pathData.argv0, exeBase);
+
+    // 3. Invoked via a symlink on POSIX: execPath resolves to the real executable
+    //    while process.argv0 preserves the symlink invocation spelling.
+    if (process.platform !== 'win32') {
+      const linkDir = fs.mkdtempSync(path.join(os.tmpdir(), 'thinpack-execlink-'));
+      try {
+        const linkName = 'aliased-cli';
+        fs.symlinkSync(exe, path.join(linkDir, linkName));
+        const linkCmd = `./${linkName}`;
+        const viaLink = spawnSync(linkCmd, ['probe', otherDir], {
+          cwd: linkDir,
+          encoding: 'utf8',
+        });
+        assert.equal(viaLink.status, 0, viaLink.stderr);
+        const linkData = JSON.parse(viaLink.stdout.trim());
+        assert.equal(path.isAbsolute(linkData.execPath), true);
+        assert.equal(fs.realpathSync(linkData.execPath), exeReal);
+        assert.equal(linkData.argvZero, linkData.execPath);
+        assert.equal(linkData.argv0, linkCmd);
+      } finally {
+        fs.rmSync(linkDir, { recursive: true, force: true });
+      }
+    }
+    console.log('process execPath ok');
+  } finally {
+    fs.rmSync(otherDir, { recursive: true, force: true });
+  }
+}
+",
+        )],
+        capabilities: &["assert", "child_process", "fs", "os", "path", "process"],
+        error: None,
+    },
+    PackedTest {
+        name: "packed::structured-clone-errors",
+        directory: "structured-clone-errors",
+        entry: "/__thinpack__/main.cjs",
+        files: &[(
+            "/__thinpack__/main.cjs",
+            r"
+const assert = require('node:assert/strict');
+const {
+  BroadcastChannel,
+  MessageChannel,
+  Worker,
+  markAsUncloneable,
+  receiveMessageOnPort,
+} = require('node:worker_threads');
+
+(async () => {
+  // 1. Ensure unrs-resolver is NOT hijacked in packed binaries.
+  assert.throws(
+    () => require('unrs-resolver'),
+    (error) => error.code === 'MODULE_NOT_FOUND',
+  );
+
+  // 2. globalThis.structuredClone for Error, native subclasses, AggregateError,
+  //    DOMException, custom Error subclasses, and cycles.
+  const domErr = new DOMException('operation aborted', 'AbortError');
+  const customDom = new DOMException('custom detail', 'CustomDOMError');
+  const rootCause = new RangeError('out of range');
+  const cyc = new TypeError('cyclic-type', { cause: rootCause });
+  cyc.cause = cyc;
+  const agg = new AggregateError([new SyntaxError('bad syntax'), domErr], 'aggregate', {
+    cause: rootCause,
+  });
+  agg.errors.push(agg);
+
+  class CustomError extends Error {
+    constructor(msg, opts) {
+      super(msg, opts);
+      this.name = 'CustomError';
+      this.extra = 123;
+    }
+  }
+  const customErr = new CustomError('from custom', { cause: domErr });
+
+  const payload = {
+    evalErr: new EvalError('e'),
+    refErr: new ReferenceError('r'),
+    uriErr: new URIError('u'),
+    cyc,
+    agg,
+    domErr,
+    customDom,
+    customErr,
+  };
+
+  const verifyClone = (out) => {
+    assert.ok(out.evalErr instanceof EvalError);
+    assert.equal(out.evalErr.message, 'e');
+    assert.ok(out.refErr instanceof ReferenceError);
+    assert.ok(out.uriErr instanceof URIError);
+
+    assert.ok(out.cyc instanceof TypeError);
+    assert.equal(out.cyc.message, 'cyclic-type');
+    assert.equal(out.cyc.cause, out.cyc);
+    assert.equal(typeof out.cyc.stack, 'string');
+
+    assert.ok(out.agg instanceof AggregateError);
+    assert.equal(out.agg.message, 'aggregate');
+    assert.equal(out.agg.errors.length, 3);
+    assert.ok(out.agg.errors[0] instanceof SyntaxError);
+    assert.equal(out.agg.errors[0].message, 'bad syntax');
+    assert.equal(out.agg.errors[1], out.domErr);
+    assert.equal(out.agg.errors[2], out.agg);
+    assert.ok(out.agg.cause instanceof RangeError);
+    assert.equal(out.agg.cause.message, 'out of range');
+
+    assert.ok(out.domErr instanceof DOMException);
+    assert.equal(out.domErr.name, 'AbortError');
+    assert.equal(out.domErr.message, 'operation aborted');
+    assert.equal(out.domErr.code, 20);
+    assert.equal(typeof out.domErr.stack, 'string');
+
+    assert.ok(out.customDom instanceof DOMException);
+    assert.equal(out.customDom.name, 'CustomDOMError');
+    assert.equal(out.customDom.message, 'custom detail');
+    assert.equal(out.customDom.code, 0);
+
+    assert.equal(Object.getPrototypeOf(out.customErr), Error.prototype);
+    assert.equal(out.customErr.name, 'Error');
+    assert.equal(out.customErr.message, 'from custom');
+    assert.equal(out.customErr.cause, out.domErr);
+    assert.equal(out.customErr.extra, undefined);
+  };
+
+  verifyClone(structuredClone(payload));
+
+  // markAsUncloneable rejects Error and DOMException.
+  const markedErr = new Error('no');
+  markAsUncloneable(markedErr);
+  assert.throws(() => structuredClone(markedErr), { name: 'DataCloneError', code: 25 });
+  const markedDom = new DOMException('no', 'NotFoundError');
+  markAsUncloneable(markedDom);
+  assert.throws(() => structuredClone(markedDom), { name: 'DataCloneError', code: 25 });
+
+  // 3. MessageChannel roundtrip.
+  const { port1, port2 } = new MessageChannel();
+  port1.postMessage(payload);
+  verifyClone(receiveMessageOnPort(port2).message);
+  port1.close();
+  port2.close();
+
+  // 4. BroadcastChannel roundtrip.
+  const bc1 = new BroadcastChannel('err-clone-bc');
+  const bc2 = new BroadcastChannel('err-clone-bc');
+  const bcReceived = new Promise((resolve) => {
+    bc2.onmessage = (event) => resolve(event.data);
+  });
+  bc1.postMessage(payload);
+  verifyClone(await bcReceived);
+  bc1.close();
+  bc2.close();
+
+  // 5. Worker thread (workerData + postMessage + parentPort.postMessage) roundtrip.
+  const worker = new Worker(`
+    const assert = require('node:assert/strict');
+    const { parentPort, workerData } = require('node:worker_threads');
+    assert.ok(workerData.agg instanceof AggregateError);
+    assert.equal(workerData.agg.errors[2], workerData.agg);
+    assert.ok(workerData.domErr instanceof DOMException);
+    assert.equal(workerData.domErr.code, 20);
+    assert.equal(workerData.cyc.cause, workerData.cyc);
+    parentPort.once('message', (msg) => {
+      assert.ok(msg.agg instanceof AggregateError);
+      assert.ok(msg.domErr instanceof DOMException);
+      assert.equal(msg.domErr.code, 20);
+      parentPort.postMessage(msg);
+    });
+  `, { eval: true, workerData: payload });
+
+  const workerReply = new Promise((resolve, reject) => {
+    worker.once('error', reject);
+    worker.once('message', resolve);
+  });
+  worker.postMessage(payload);
+  verifyClone(await workerReply);
+  await worker.terminate();
+
+  console.log('structured clone errors ok');
+})().catch((error) => {
+  console.error(error);
+  process.exit(1);
+});
+",
+        )],
+        capabilities: &["assert", "worker_threads"],
+        error: None,
+    },
 ];

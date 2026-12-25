@@ -274,4 +274,94 @@ if ("amaro" in process.versions || "zlib" in process.versions) {
             )
             .expect("v8/crypto/fetch/ffi/sqlite gates");
     }
+
+    #[op2]
+    #[string]
+    fn op_thinpack_argv0() -> String {
+        "custom-argv0-override".to_owned()
+    }
+
+    fn argv0_override_extension() -> Extension {
+        const OPS: &[OpDecl] = &[op_thinpack_argv0()];
+        Extension {
+            name: "thinpack_test_argv0_override",
+            ops: Cow::Borrowed(OPS),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn exec_path_uses_current_exe_while_argv0_preserves_raw_argv0() {
+        let expected_exec = std::env::current_exe()
+            .expect("current_exe")
+            .to_string_lossy()
+            .into_owned();
+        let expected_argv0 = std::env::args_os()
+            .next()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        assert!(
+            std::path::Path::new(&expected_exec).is_absolute(),
+            "current_exe should be absolute: {expected_exec}"
+        );
+        assert!(
+            std::fs::metadata(&expected_exec).is_ok(),
+            "current_exe should exist on disk: {expected_exec}"
+        );
+
+        let mut runtime = process_runtime(&[], false);
+        runtime
+            .execute_script(
+                "<check-exec-path>",
+                &format!(
+                    r"
+const expectedExec = {expected_exec:?};
+const expectedArgv0 = {expected_argv0:?};
+if (process.execPath !== expectedExec) {{
+  throw new Error(`execPath mismatch: ${{process.execPath}} !== ${{expectedExec}}`);
+}}
+if (process.argv[0] !== expectedExec) {{
+  throw new Error(`argv[0] mismatch: ${{process.argv[0]}} !== ${{expectedExec}}`);
+}}
+if (process.argv0 !== expectedArgv0) {{
+  throw new Error(`argv0 mismatch: ${{process.argv0}} !== ${{expectedArgv0}}`);
+}}
+"
+                ),
+            )
+            .expect("execPath and argv0");
+    }
+
+    #[test]
+    fn argv0_override_preserves_resolved_exec_path() {
+        let expected_exec = std::env::current_exe()
+            .expect("current_exe")
+            .to_string_lossy()
+            .into_owned();
+        let mut extensions = vec![
+            loader_stub(),
+            argv0_override_extension(),
+            io::init(),
+            init(),
+        ];
+        let builtins = BuiltinSources::collect(&mut extensions);
+        let mut runtime =
+            Runtime::new(extensions, builtins, Rc::new(NoopModuleLoader)).expect("start runtime");
+        runtime
+            .execute_script(
+                "<check-argv0-override>",
+                &format!(
+                    r#"
+const expectedExec = {expected_exec:?};
+if (process.execPath !== expectedExec || process.argv[0] !== expectedExec) {{
+  throw new Error(`execPath/argv[0] mismatch: ${{process.execPath}} / ${{process.argv[0]}}`);
+}}
+if (process.argv0 !== "custom-argv0-override") {{
+  throw new Error(`argv0 override mismatch: ${{process.argv0}}`);
+}}
+"#
+                ),
+            )
+            .expect("argv0 override");
+    }
 }

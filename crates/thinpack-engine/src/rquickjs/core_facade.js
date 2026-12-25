@@ -16,7 +16,10 @@
     hiddenDescriptor.value = undefined;
     return result;
   };
-  const ErrorCtor = Error, TypeErrorCtor = TypeError;
+  const ErrorCtor = Error, EvalErrorCtor = EvalError, RangeErrorCtor = RangeError;
+  const ReferenceErrorCtor = ReferenceError, SyntaxErrorCtor = SyntaxError;
+  const TypeErrorCtor = TypeError, URIErrorCtor = URIError;
+  const AggregateErrorCtor = AggregateError;
   const MapCtor = Map, WeakMapCtor = WeakMap, WeakSetCtor = WeakSet;
   const SetCtor = Set, PromiseCtor = Promise;
   const ArrayCtor = Array, arrayIsArray = Array.isArray;
@@ -26,10 +29,22 @@
   const Uint8ArrayCtor = Uint8Array;
   const NumberCtor = Number, numberIsFinite = Number.isFinite, mathFloor = Math.floor;
   const numberIsInteger = Number.isInteger;
+  const objectCreate = Object.create;
+  const objectGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
   const objectKeys = Object.keys;
   const objectToString = Object.prototype.toString;
   const objectHasOwn = Object.prototype.hasOwnProperty;
   const reflectApply = Reflect.apply;
+  const coreIsError = engineCore.coreIsError;
+  const errorConstructors = objectCreate(null);
+  errorConstructors.Error = ErrorCtor;
+  errorConstructors.EvalError = EvalErrorCtor;
+  errorConstructors.RangeError = RangeErrorCtor;
+  errorConstructors.ReferenceError = ReferenceErrorCtor;
+  errorConstructors.SyntaxError = SyntaxErrorCtor;
+  errorConstructors.TypeError = TypeErrorCtor;
+  errorConstructors.URIError = URIErrorCtor;
+  errorConstructors.AggregateError = AggregateErrorCtor;
   const hostObjectBrand = Symbol.for("Deno.core.hostObject");
   const TIMEOUT = 0, INTERVAL = 1, IMMEDIATE = 2;
   const TIMEOUT_MAX = 2147483647;
@@ -180,9 +195,14 @@
 
   const ENVELOPE_KIND = "thinpack.structured-clone";
   const ENVELOPE_VERSION = 1;
+  const domExceptionCtor = () =>
+    globalThis.__thinpack_dom_exception ?? globalThis.DOMException;
+  const isDomException = (value) => {
+    const ctor = domExceptionCtor();
+    return typeof ctor === "function" && value instanceof ctor;
+  };
   const dataCloneError = (message) => {
-    const DOMExceptionCtor =
-      globalThis.__thinpack_dom_exception ?? globalThis.DOMException;
+    const DOMExceptionCtor = domExceptionCtor();
     if (typeof DOMExceptionCtor === "function") {
       return new DOMExceptionCtor(message, "DataCloneError");
     }
@@ -196,6 +216,11 @@
   const defineOwn = (target, key, value) => {
     objectDefineProperty(target, key, {
       value, writable: true, enumerable: true, configurable: true,
+    });
+  };
+  const defineErrorProp = (target, key, value) => {
+    objectDefineProperty(target, key, {
+      value, writable: true, enumerable: false, configurable: true,
     });
   };
   const parseSerializeOptions = (options) => {
@@ -329,9 +354,6 @@
       cloneForSerialize(value.buffer, state);
       return value;
     }
-    if (value instanceof ErrorCtor) {
-      throw dataCloneError("Error objects could not be cloned");
-    }
     if (value instanceof DateCtor) return value;
     if (value instanceof RegExpCtor) {
       const placeholder = {};
@@ -379,6 +401,64 @@
     }
     if (state.uncloneable !== null && state.uncloneable.has(value)) {
       throw dataCloneError("Cannot clone object of unsupported type.");
+    }
+    if (coreIsError(value)) {
+      if (isDomException(value)) {
+        const placeholder = {};
+        state.seen.set(value, placeholder);
+        const rawName = value.name;
+        const name = rawName === undefined ? "Error" : `${rawName}`;
+        const rawMessage = value.message;
+        const message = rawMessage === undefined ? "" : `${rawMessage}`;
+        const rawStack = value.stack;
+        const stack = typeof rawStack === "string" ? rawStack : undefined;
+        state.entries.push({
+          kind: "domException",
+          name,
+          message,
+          stack,
+        });
+        state.placeholders.push(placeholder);
+        return placeholder;
+      }
+      const placeholder = {};
+      state.seen.set(value, placeholder);
+      const rawName = value.name;
+      const name =
+        typeof rawName === "string" && errorConstructors[rawName] !== undefined
+          ? rawName
+          : "Error";
+      const messageDesc = objectGetOwnPropertyDescriptor(value, "message");
+      const hasMessage = messageDesc !== undefined && "value" in messageDesc;
+      const message = hasMessage ? `${messageDesc.value}` : undefined;
+      const rawStack = value.stack;
+      const stack = typeof rawStack === "string" ? rawStack : undefined;
+      const entry = {
+        kind: "error",
+        name,
+        hasMessage,
+        message,
+        stack,
+        hasCause: false,
+        cause: undefined,
+        hasErrors: false,
+        errors: undefined,
+      };
+      if (name === "AggregateError") {
+        const errorsDesc = objectGetOwnPropertyDescriptor(value, "errors");
+        if (errorsDesc !== undefined && "value" in errorsDesc) {
+          entry.hasErrors = true;
+          entry.errors = cloneForSerialize(errorsDesc.value, state);
+        }
+      }
+      const causeDesc = objectGetOwnPropertyDescriptor(value, "cause");
+      if (causeDesc !== undefined && "value" in causeDesc) {
+        entry.hasCause = true;
+        entry.cause = cloneForSerialize(causeDesc.value, state);
+      }
+      state.entries.push(entry);
+      state.placeholders.push(placeholder);
+      return placeholder;
     }
     if (state.inRealmHostObjects !== null &&
         (tag === "[object Blob]" || tag === "[object File]")) {
@@ -503,6 +583,51 @@
         const regExp = new RegExpCtor(entry.source, entry.flags);
         state.memo.set(value, regExp);
         return regExp;
+      }
+      if (entry.kind === "domException") {
+        const DOMExceptionCtor = domExceptionCtor();
+        if (typeof DOMExceptionCtor !== "function") {
+          throw new TypeErrorCtor(
+            "could not deserialize value: DOMException is not available",
+          );
+        }
+        if (typeof entry.name !== "string" || typeof entry.message !== "string" ||
+            (entry.stack !== undefined && typeof entry.stack !== "string")) {
+          throw new TypeErrorCtor("could not deserialize value: invalid DOMException payload");
+        }
+        const domError = new DOMExceptionCtor(entry.message, entry.name);
+        defineErrorProp(domError, "stack", entry.stack);
+        state.memo.set(value, domError);
+        return domError;
+      }
+      if (entry.kind === "error") {
+        const ctor = typeof entry.name === "string"
+          ? errorConstructors[entry.name]
+          : undefined;
+        if (ctor === undefined || typeof entry.hasMessage !== "boolean" ||
+            (entry.hasMessage && typeof entry.message !== "string") ||
+            (entry.stack !== undefined && typeof entry.stack !== "string") ||
+            typeof entry.hasCause !== "boolean" ||
+            typeof entry.hasErrors !== "boolean") {
+          throw new TypeErrorCtor("could not deserialize value: invalid Error payload");
+        }
+        const err = ctor === AggregateErrorCtor
+          ? new AggregateErrorCtor([])
+          : new ctor();
+        state.memo.set(value, err);
+        if (entry.hasMessage) defineErrorProp(err, "message", entry.message);
+        defineErrorProp(err, "stack", entry.stack);
+        if (ctor === AggregateErrorCtor) {
+          if (entry.hasErrors) {
+            defineErrorProp(err, "errors", resolveDeserialized(entry.errors, state));
+          } else {
+            delete err.errors;
+          }
+        }
+        if (entry.hasCause) {
+          defineErrorProp(err, "cause", resolveDeserialized(entry.cause, state));
+        }
+        return err;
       }
       if (entry.kind === "dataView") {
         if (!numberIsInteger(entry.byteOffset) || !numberIsInteger(entry.byteLength)) {

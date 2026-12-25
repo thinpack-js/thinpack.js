@@ -1464,7 +1464,6 @@ fn core_structured_clone_roundtrips_and_rejects_unsupported_values() {
             rejectName(new WeakMap()),
             rejectName(new WeakSet()),
             rejectName(Promise.resolve(1)),
-            rejectName(new Error("boom")),
           ].join("|");
 
           const uncloneable = new WeakSet();
@@ -1493,7 +1492,7 @@ fn core_structured_clone_roundtrips_and_rejects_unsupported_values() {
     assert_eq!(
         eval_text(&mut core, "globalThis.cloneRejectSummary"),
         "DataCloneError|DataCloneError|DataCloneError|DataCloneError|DataCloneError|\
-         DataCloneError|DataCloneError"
+         DataCloneError"
     );
     assert_eq!(
         eval_text(&mut core, "globalThis.uncloneableSummary"),

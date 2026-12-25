@@ -35,15 +35,26 @@ pub(crate) const OPS: &[OpDecl] = &[
     op_process_report_write(),
 ];
 
+fn resolve_exec_path(raw_argv0: &str) -> String {
+    std::env::current_exe().map_or_else(
+        |_| raw_argv0.to_owned(),
+        |path| path.to_string_lossy().into_owned(),
+    )
+}
+
 #[op2]
 #[string]
 pub(crate) fn op_process_argv(state: &OpState) -> String {
     let mut arguments = std::env::args_os().map(|arg| arg.to_string_lossy().into_owned());
-    let executable = arguments.next().unwrap_or_default();
+    let raw_argv0 = arguments.next().unwrap_or_default();
+    let executable = resolve_exec_path(&raw_argv0);
+    // Element 0 carries the original raw OS `argv[0]` for `process.argv0`;
+    // element 1 onward is `process.argv` with the resolved executable path at
+    // `process.argv[0]` (and `process.execPath`), matching Node.js semantics.
     if let Some(context) = state.try_borrow::<WorkerContext>() {
-        let mut argv = vec![executable];
-        argv.extend(context.argv.iter().cloned());
-        return argv.join("\0");
+        let mut fields = vec![raw_argv0, executable];
+        fields.extend(context.argv.iter().cloned());
+        return fields.join("\0");
     }
     let (packed, script_argv_consumed) = state
         .try_borrow::<Invocation>()
@@ -56,15 +67,16 @@ pub(crate) fn op_process_argv(state: &OpState) -> String {
     // and every OS argument belongs to the app, except the leading arguments
     // the runtime consumed for the script being executed.
     let rest: Vec<String> = arguments.skip(script_argv_consumed).collect();
-    let argv: Vec<String> =
+    let fields: Vec<String> =
         if !packed && matches!(rest.first().map(String::as_str), Some("-e" | "--eval")) {
-            std::iter::once(executable)
+            [raw_argv0, executable]
+                .into_iter()
                 .chain(rest.into_iter().skip(2))
                 .collect()
         } else {
-            std::iter::once(executable).chain(rest).collect()
+            [raw_argv0, executable].into_iter().chain(rest).collect()
         };
-    argv.join("\0")
+    fields.join("\0")
 }
 
 #[op2]
