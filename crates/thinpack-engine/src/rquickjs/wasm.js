@@ -21,6 +21,7 @@
   const PromiseCtor = Promise;
   const WeakMapCtor = WeakMap;
   const WeakSetCtor = WeakSet;
+  const MapCtor = Map;
   const StringCtor = String;
   const Uint8ArrayCtor = Uint8Array;
   const PAGE_SIZE = 65536;
@@ -239,6 +240,16 @@
       if (shared && typeof SharedArrayBufferCtor !== "function") {
         throw new TypeErrorCtor("WebAssembly.Memory: Shared memory is not supported");
       }
+      if (!shared) {
+        const id = native.tryCreateHostMemory(
+          initial,
+          hasMaximum ? maximum : undefined,
+        );
+        if (id > 0) {
+          memoryHandles.set(this, { id });
+          return;
+        }
+      }
       const bytes = initial * PAGE_SIZE;
       const buffer = shared
         ? new SharedArrayBufferCtor(bytes)
@@ -270,7 +281,7 @@
           "WebAssembly.Memory.grow(): Maximum memory size exceeded",
         );
       }
-      if (pages === 0) return state.pages;
+      if (pages === 0 && state.shared) return state.pages;
       const oldPages = state.pages;
       const newPages = oldPages + pages;
       const newBytes = newPages * PAGE_SIZE;
@@ -461,7 +472,7 @@
     }
   }
 
-  const wrapExport = (desc) => {
+  const wrapExport = (desc, importedMemories) => {
     if (desc.kind === "function") {
       const id = desc.id;
       const fn = function (...args) {
@@ -477,6 +488,9 @@
       return fn;
     }
     if (desc.kind === "memory") {
+      if (importedMemories !== undefined && importedMemories.has(desc.id)) {
+        return importedMemories.get(desc.id);
+      }
       const memory = objectCreate(Memory.prototype);
       memoryHandles.set(memory, { id: desc.id });
       return memory;
@@ -498,13 +512,14 @@
 
   const resolveImports = (imports, specs) => {
     const normalized = [];
+    const importedMemories = new MapCtor();
     if (specs.length === 0) {
       if (imports !== undefined &&
           (imports === null ||
            (typeof imports !== "object" && typeof imports !== "function"))) {
         throw new TypeErrorCtor("WebAssembly.Instance(): Argument 1 must be an object");
       }
-      return normalized;
+      return { normalized, importedMemories };
     }
     if (imports === undefined) {
       throw new TypeErrorCtor(
@@ -573,7 +588,16 @@
           );
         }
         const handle = memoryHandles.get(value);
-        normalized.push({ kind: "memory", id: handle === undefined ? 0 : handle.id });
+        if (handle !== undefined) {
+          importedMemories.set(handle.id, value);
+          normalized.push({ kind: "memory", id: handle.id });
+          continue;
+        }
+        const state = memoryStates.get(value);
+        const label = state !== undefined && state.shared ? "shared memory" : "memory";
+        throw new LinkError(
+          `WebAssembly.Instance(): Import #${i} "${spec.module}" "${spec.name}": imported ${label} is not supported by this WebAssembly runtime`,
+        );
       } else if (spec.kind === "table") {
         if (!(value instanceof Table)) {
           throw new LinkError(
@@ -588,7 +612,7 @@
         );
       }
     }
-    return normalized;
+    return { normalized, importedMemories };
   };
 
   class Instance {
@@ -600,13 +624,13 @@
         );
       }
       const specs = native.moduleImportSpecs(handle.id);
-      const normalized = resolveImports(imports, specs);
+      const { normalized, importedMemories } = resolveImports(imports, specs);
       const descs = native.instantiate(handle.id, normalized);
       const exports = objectCreate(null);
       for (let i = 0; i < descs.length; i++) {
         const desc = descs[i];
         objectDefineProperty(exports, desc.name, {
-          value: wrapExport(desc),
+          value: wrapExport(desc, importedMemories),
           writable: false,
           enumerable: true,
           configurable: false,

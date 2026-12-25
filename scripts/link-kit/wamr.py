@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""Fetch and build the pinned WAMR shared library for a link kit."""
+"""Fetch and build the pinned WAMR shared or static library for a link kit."""
 
+import argparse
 import hashlib
 import os
 from pathlib import Path
@@ -67,8 +68,10 @@ def source_tree(name, url, digest, cache):
     return root
 
 
-def platform_for(target):
+def platform_for(target, *, static=False):
     if target.endswith("-unknown-linux-gnu"):
+        return "linux"
+    if static and target.endswith("-unknown-linux-musl"):
         return "linux"
     if target.endswith("-apple-darwin"):
         return "darwin"
@@ -163,8 +166,8 @@ def patched_source_tree(wamr_root, cache):
     return patched_root
 
 
-def build(kit, target, *, copy_notices=True):
-    platform = platform_for(target)
+def build(kit, target, *, copy_notices=True, static=False):
+    platform = platform_for(target, static=static)
     if platform is None:
         return None
     cache = Path(os.environ.get("THINPACK_WAMR_CACHE", Path.home() / ".cache" / "thinpack-wamr"))
@@ -186,6 +189,7 @@ def build(kit, target, *, copy_notices=True):
             "-S", str(ROOT / "scripts/link-kit/wamr"),
             "-B", str(build_dir),
             "-DCMAKE_BUILD_TYPE=Release",
+            f"-DTHINPACK_WAMR_STATIC={'ON' if static else 'OFF'}",
             f"-DWAMR_ROOT_DIR={wamr_root}",
             f"-DSIMDE_ROOT_DIR={simde_root}",
             f"-DWAMR_BUILD_PLATFORM={platform}",
@@ -198,12 +202,13 @@ def build(kit, target, *, copy_notices=True):
             options.append(
                 f"-DCMAKE_PROJECT_thinpack_wamr_INCLUDE={(ROOT / 'scripts/link-kit/wamr-asm.cmake').as_posix()}"
             )
-            compiler = os.environ.get("CC") or "x86_64-w64-mingw32-clang"
-            archive = Path(sp.check_output(
-                [compiler, "--print-file-name=libwinpthread.a"], text=True).strip())
-            if not archive.is_absolute() or not archive.is_file():
-                raise ValueError(f"cannot locate LLVM-MinGW static winpthreads archive via {compiler}")
-            options.append(f"-DWAMR_WINPTHREAD_LIBRARY={archive.as_posix()}")
+            if not static:
+                compiler = os.environ.get("CC") or "x86_64-w64-mingw32-clang"
+                archive = Path(sp.check_output(
+                    [compiler, "--print-file-name=libwinpthread.a"], text=True).strip())
+                if not archive.is_absolute() or not archive.is_file():
+                    raise ValueError(f"cannot locate LLVM-MinGW static winpthreads archive via {compiler}")
+                options.append(f"-DWAMR_WINPTHREAD_LIBRARY={archive.as_posix()}")
             toolchain = os.environ.get("CMAKE_TOOLCHAIN_FILE")
             if toolchain:
                 options.append(f"-DCMAKE_TOOLCHAIN_FILE={Path(toolchain).as_posix()}")
@@ -212,21 +217,28 @@ def build(kit, target, *, copy_notices=True):
         run_quiet(
             ["cmake", "--build", str(build_dir), "--config", "Release", "--parallel", jobs]
         )
-        if platform == "windows":
-            candidates = sorted(build_dir.rglob("iwasm.dll"))
+        if static:
+            name = "libiwasm.a"
+            candidates = sorted(build_dir.rglob(name))
+            subdir = "inputs"
+        elif platform == "windows":
             name = "iwasm.dll"
+            candidates = sorted(build_dir.rglob(name))
+            subdir = "lib"
         elif platform == "darwin":
-            candidates = sorted(build_dir.rglob("libiwasm.dylib"))
             name = "libiwasm.dylib"
+            candidates = sorted(build_dir.rglob(name))
+            subdir = "lib"
         else:
-            candidates = sorted(build_dir.rglob("libiwasm.so"))
             name = "libiwasm.so"
+            candidates = sorted(build_dir.rglob(name))
+            subdir = "lib"
         if not candidates:
             raise ValueError(f"WAMR build did not produce {name}")
-        destination = Path(kit) / "lib" / name
+        destination = Path(kit) / subdir / name
         destination.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(candidates[0], destination)
-        if platform == "darwin":
+        if not static and platform == "darwin":
             # Arm64's linker ad-hoc signs the dylib already, so `codesign --force`
             # prints "replacing existing signature" to stderr. Cargo forwards the
             # linker driver's stderr as a warning, which release builds deny;
@@ -249,3 +261,37 @@ def build(kit, target, *, copy_notices=True):
                 target_path.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(source, target_path)
     return destination
+
+
+def build_static(kit, target, *, copy_notices=True):
+    """Build the static `libiwasm.a` archive for a link kit."""
+    return build(kit, target, copy_notices=copy_notices, static=True)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--kit", required=True, help="Output link-kit directory")
+    parser.add_argument("--target", required=True, help="Rust target triple")
+    parser.add_argument(
+        "--static",
+        action="store_true",
+        help="Build static inputs/libiwasm.a instead of a shared library",
+    )
+    parser.add_argument(
+        "--no-notices",
+        action="store_true",
+        help="Skip copying WAMR/SIMDe license notices",
+    )
+    args = parser.parse_args(argv)
+    output = build(
+        args.kit,
+        args.target,
+        copy_notices=not args.no_notices,
+        static=args.static,
+    )
+    if output is not None:
+        print(output)
+
+
+if __name__ == "__main__":
+    main()

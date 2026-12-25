@@ -1,20 +1,30 @@
 [package]
 name = "thinpack-wasm"
-description = "Standalone WebAssembly runtime wrapping an external WAMR wasm-c-api library"
+description = "Standalone WebAssembly runtime wrapping WAMR's wasm-c-api library"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = ["dynamic-wamr"]
+dynamic-wamr = [
+    "dep:libloading",
+    "dep:tempfile",
+    "dep:thinpack-secure-fs",
+    "dep:libc",
+]
+static-wamr = []
+
 [dependencies]
-libloading.workspace = true
+libloading = { workspace = true, optional = true }
 rustc-hash.workspace = true
 smallvec.workspace = true
-tempfile.workspace = true
-thinpack-secure-fs.workspace = true
+tempfile = { workspace = true, optional = true }
+thinpack-secure-fs = { workspace = true, optional = true }
 thiserror.workspace = true
 
 [target.'cfg(unix)'.dependencies]
-libc = "0.2"
+libc = { version = "0.2", optional = true }
 
 [lints]
 workspace = true

@@ -158,6 +158,10 @@ pub enum Error {
     /// A WAMR object copy or reference allocation failed.
     #[error("WebAssembly object allocation failed")]
     AllocationFailed,
+    /// The loaded WAMR library does not implement host-allocated linear
+    /// memories (`wasm_memory_new` returned an unbacked stub).
+    #[error("host-created WebAssembly memory is not supported by this WebAssembly runtime")]
+    HostMemoryUnsupported,
 }
 
 impl Error {

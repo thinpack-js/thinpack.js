@@ -1,12 +1,11 @@
-//! Engine-neutral WebAssembly runtime wrapping an external WAMR shared
-//! library through its wasm-c-api.
+//! Engine-neutral WebAssembly runtime wrapping WAMR's wasm-c-api.
 //!
-//! This crate dynamically loads an unmodified, interpreter-only WebAssembly
-//! Micro Runtime (WAMR) shared library at runtime with `libloading`. It does
-//! not compile or link any WAMR C code into its consumers. Packed executables
-//! can register an embedded library image (materialized to a per-user cache
-//! file on first use), and host runtimes can register a path. Candidates are
-//! searched in this order:
+//! By default (`dynamic-wamr` feature), this crate dynamically loads a
+//! WebAssembly Micro Runtime (WAMR) shared library at runtime with
+//! `libloading` without compiling or linking any WAMR C code into its
+//! consumers. Packed executables can register an embedded library image
+//! (materialized to a per-user cache file on first use), and host runtimes can
+//! register a path. Candidates are searched in this order:
 //!
 //! 1. the path in the `THINPACK_WAMR_LIB` environment variable,
 //! 2. the library registered with [`install_embedded_library`] or
@@ -15,9 +14,13 @@
 //!    platform equivalents),
 //! 4. the platform loader's search path using the same library names.
 //!
-//! The loaded library and resolved wasm-c-api function table are kept for the
-//! process lifetime. If no suitable library can be loaded, or a required
-//! upstream wasm-c-api symbol is missing, [`WasmEngine::new`] returns
+//! When built with the `static-wamr` feature, the crate binds WAMR's C API
+//! symbols directly via `extern "C"` (expected to be provided at link time by
+//! `libiwasm.a`) and skips `libloading` and runtime shared-library extraction.
+//!
+//! When dynamically loaded, the library and resolved wasm-c-api function table
+//! are kept for the process lifetime. If no suitable library can be loaded, or
+//! a required wasm-c-api symbol is missing, [`WasmEngine::new`] returns
 //! [`Error::RuntimeUnavailable`] with the attempted locations instead of
 //! panicking.
 //!
@@ -25,11 +28,11 @@
 //!
 //! - validating and compiling wasm binaries into [`Module`] handles,
 //! - querying import/export function, global, table and memory metadata,
-//! - instantiating modules with host-imported functions and globals,
+//! - instantiating modules with host-imported functions, globals and memories,
 //! - calling functions with `i32`, `i64`, `f32`, `f64` and `externref` values,
-//! - reading and writing exported memories, and
-//! - getting/setting globals and getting/setting tables (including `funcref`
-//!   and `externref` table elements).
+//! - creating, reading, writing and growing linear memories, and
+//! - getting/setting globals and getting/setting/growing tables (including
+//!   `funcref` and `externref` table elements).
 //!
 //! The API is single-threaded and not `Send`/`Sync`, matching WAMR's
 //! wasm-c-api store model. Handles own their C wrappers and keep the store
@@ -63,15 +66,16 @@
 //!
 //! # Limitations
 //!
-//! This crate wraps **unmodified upstream WAMR 2.4.6** loaded from an external
-//! shared library, so gaps in WAMR's official wasm-c-api are exposed as
-//! documented API limitations rather than patched in C:
+//! This crate wraps **WAMR 2.4.6** with Thinpack's minimal host-side patches
+//! (`table-grow.patch`, `memory-grow.patch`, and `memory-import.patch`):
 //!
-//! - The external WAMR library is expected to be built interpreter-only with
-//!   the fast interpreter, SIMD, bulk memory and reference types enabled;
-//!   this crate supports no AOT, JIT, WASI or multi-module support.
-//! - WAMR's wasm-c-api does not link imported memories or tables from host
-//!   objects; instantiation reports [`Error::UnsupportedImport`] for those.
+//! - The WAMR library is expected to be built interpreter-only with the fast
+//!   interpreter, SIMD, bulk memory and reference types enabled; this crate
+//!   supports no AOT, JIT, WASI or multi-module support.
+//! - WAMR's wasm-c-api does not link imported tables from host objects;
+//!   instantiation reports [`Error::UnsupportedImport`] for table imports.
+//!   Imported memories (host-created via [`WasmStore::host_memory`] or
+//!   exported by another instance in the same store) are supported.
 //! - Host-created globals linked through the C API support numeric types only
 //!   (`i32`, `i64`, `f32`, `f64`). Module-exported globals support numeric and
 //!   `externref` values.
@@ -82,18 +86,12 @@
 //!   parameters/results, and `v128`/`funcref` globals, return
 //!   [`Error::UnsupportedValue`]. Types remain visible in module metadata.
 //!   `externref` function calls and globals work; `funcref` table get/set works.
-//! - Upstream host-side `wasm_memory_grow` and `wasm_table_grow` are stubs that
-//!   always report failure. [`Memory::grow`] and [`Table::grow`] therefore
-//!   return [`Error::MemoryGrowFailed`] / [`Error::TableGrowFailed`] even for
-//!   valid modules; wasm `memory.grow` and `table.grow` instructions still work
-//!   inside modules that contain them.
-//! - Unpatched WAMR relocates linear memory on wasm `memory.grow`, so the
-//!   pointer from [`Memory::data_ptr`] is not stable across calls that can
-//!   grow memory. Read/write methods copy bytes.
-//! - Upstream WAMR collapses memories to a single page for modules that do not
-//!   contain a `memory.grow` instruction (when multi-module support is off),
-//!   which can make [`Memory::size`] report 1 page even when the module
-//!   declared more initial pages; byte length is preserved.
+//! - Host-side [`Memory::grow`] and [`Table::grow`] require Thinpack's
+//!   `memory-grow.patch` / `table-grow.patch`; against unpatched upstream WAMR
+//!   2.4.6 they return [`Error::MemoryGrowFailed`] / [`Error::TableGrowFailed`].
+//! - Linear memory can relocate on `memory.grow`, so the pointer from
+//!   [`Memory::data_ptr`] is not stable across calls that can grow memory.
+//!   Read/write methods copy bytes.
 //! - Upstream wasm-c-api does not expose compile-error details, function
 //!   indices, async termination, or a memory-grow notification hook. Trap
 //!   call-stack frames from `wasm_trap_trace` are exposed on [`Error::Trap`]
@@ -112,6 +110,13 @@
 //!   their own memory allocator rather than relying on WAMR's libc-builtin
 //!   heap.
 #![deny(missing_docs)]
+#![cfg_attr(
+    all(feature = "static-wamr", feature = "dynamic-wamr"),
+    allow(
+        unused_crate_dependencies,
+        reason = "static-wamr takes precedence over default dynamic-wamr when both features are enabled"
+    )
+)]
 
 mod engine;
 mod error;

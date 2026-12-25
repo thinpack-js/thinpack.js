@@ -104,12 +104,10 @@ pub(super) fn map_instantiate_error(
             "LinkError",
             &format!("WebAssembly.Instance(): incompatible import {module}.{name}"),
         ),
-        WasmError::UnsupportedImport { module, name, .. } => throw_wasm_error(
+        WasmError::UnsupportedImport { module, name, kind } => throw_wasm_error(
             ctx,
             "LinkError",
-            &format!(
-                "WebAssembly.Instance(): imported memory/table {module}.{name} is not supported"
-            ),
+            &format!("WebAssembly.Instance(): imported {kind:?} {module}.{name} is not supported"),
         ),
         WasmError::StoreMismatch => throw_wasm_error(
             ctx,

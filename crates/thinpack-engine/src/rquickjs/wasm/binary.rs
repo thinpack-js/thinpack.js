@@ -46,7 +46,7 @@ fn wasm_section_bytes(bytes: &[u8]) -> Vec<(u8, &[u8])> {
     sections
 }
 
-pub(super) fn export_function_indices(bytes: &[u8]) -> FxHashMap<String, u32> {
+fn export_indices_by_kind(bytes: &[u8], target_kind: u8) -> FxHashMap<String, u32> {
     let mut indices = FxHashMap::default();
     for (id, section) in wasm_section_bytes(bytes) {
         if id != 7 {
@@ -76,12 +76,20 @@ pub(super) fn export_function_indices(bytes: &[u8]) -> FxHashMap<String, u32> {
                 break;
             };
             offset += len;
-            if kind == 0 {
+            if kind == target_kind {
                 indices.insert(name, index);
             }
         }
     }
     indices
+}
+
+pub(super) fn export_function_indices(bytes: &[u8]) -> FxHashMap<String, u32> {
+    export_indices_by_kind(bytes, 0)
+}
+
+pub(super) fn export_memory_indices(bytes: &[u8]) -> FxHashMap<String, u32> {
+    export_indices_by_kind(bytes, 2)
 }
 
 pub(super) fn custom_sections<'a>(bytes: &'a [u8], wanted: &str) -> Vec<&'a [u8]> {

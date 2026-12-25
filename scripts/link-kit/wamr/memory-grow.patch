@@ -1,0 +1,84 @@
+Host-side WebAssembly.Memory.prototype.grow support for the interpreter.
+
+Upstream WAMR 2.4.6's wasm_memory_grow() is a stub that always returns false,
+even though the interpreter already implements linear memory growth for the
+memory.grow instruction via wasm_enlarge_memory_with_idx(). Route host-side
+growth through the same interpreter helper.
+
+Also disable the single-module 1-page collapse heuristic in wasm_loader.c when
+a module contains no memory.grow opcode: host-side memory.grow() and imported
+memories can still observe page counts and grow the memory from outside the
+module, so linear memories must keep standard 64 KiB pages and their declared
+min/max limits.
+
+diff --git a/core/iwasm/common/wasm_c_api.c b/core/iwasm/common/wasm_c_api.c
+--- a/core/iwasm/common/wasm_c_api.c
++++ b/core/iwasm/common/wasm_c_api.c
+@@ -4468,10 +4468,21 @@
+ bool
+ wasm_memory_grow(wasm_memory_t *memory, wasm_memory_pages_t delta)
+ {
+-    (void)memory;
+-    (void)delta;
+-    LOG_WARNING("Calling wasm_memory_grow() by host is not supported."
+-                "Only allow growing a memory via the opcode memory.grow");
++    if (!memory || !memory->inst_comm_rt) {
++        return false;
++    }
++
++#if WASM_ENABLE_INTERP != 0
++    if (memory->inst_comm_rt->module_type == Wasm_Module_Bytecode) {
++        WASMModuleInstance *module_inst =
++            (WASMModuleInstance *)memory->inst_comm_rt;
++        return wasm_enlarge_memory_with_idx(module_inst, delta,
++                                            memory->memory_idx_rt);
++    }
++#endif
++
++    LOG_WARNING("Calling wasm_memory_grow() by host is not supported for this "
++                "module type.");
+     return false;
+ }
+ 
+diff --git a/core/iwasm/interpreter/wasm_loader.c b/core/iwasm/interpreter/wasm_loader.c
+--- a/core/iwasm/interpreter/wasm_loader.c
++++ b/core/iwasm/interpreter/wasm_loader.c
+@@ -6552,37 +6552,6 @@
+             }
+         }
+ #endif /* WASM_ENABLE_SHRUNK_MEMORY != 0 */
+-
+-#if WASM_ENABLE_MULTI_MODULE == 0
+-        if (module->import_memory_count) {
+-            WASMMemoryImport *memory_import =
+-                &module->import_memories[0].u.memory;
+-            /* Only resize the memory to one big page if num_bytes_per_page is
+-             * in valid range of uint32 */
+-            if (memory_import->mem_type.init_page_count < DEFAULT_MAX_PAGES) {
+-                memory_import->mem_type.num_bytes_per_page *=
+-                    memory_import->mem_type.init_page_count;
+-
+-                if (memory_import->mem_type.init_page_count > 0)
+-                    memory_import->mem_type.init_page_count =
+-                        memory_import->mem_type.max_page_count = 1;
+-                else
+-                    memory_import->mem_type.init_page_count =
+-                        memory_import->mem_type.max_page_count = 0;
+-            }
+-        }
+-        if (module->memory_count) {
+-            WASMMemory *memory = &module->memories[0];
+-            /* Only resize(shrunk) the memory size if num_bytes_per_page is in
+-             * valid range of uint32 */
+-            if (memory->init_page_count < DEFAULT_MAX_PAGES) {
+-                memory->num_bytes_per_page *= memory->init_page_count;
+-                if (memory->init_page_count > 0)
+-                    memory->init_page_count = memory->max_page_count = 1;
+-                else
+-                    memory->init_page_count = memory->max_page_count = 0;
+-            }
+-        }
+-#endif
+     }
+ 
+ #if WASM_ENABLE_MEMORY64 != 0

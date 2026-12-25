@@ -1,0 +1,436 @@
+Host-created WebAssembly.Memory and imported memory binding for wasm-c-api.
+
+Upstream WAMR 2.4.6's wasm_memory_new() only allocates an empty wrapper without
+backing linear memory, and wasm_instance_new_with_args() ignores
+WASM_EXTERN_MEMORY imports so instantiation fails in check_linked_symbol().
+
+This patch:
+1. Backs wasm_memory_new() with a store-owned WASMModuleInstance holding a live
+   WASMMemoryInstance (freed during wasm_store_delete() after all module
+   instances have been deinstantiated), so wasm_memory_data/size/grow/copy work
+   identically on standalone host memories and exported module memories.
+2. Preserves whether a memory declared an explicit maximum (has_max_page_count)
+   for exact WebAssembly limits subtyping during WASM_EXTERN_MEMORY linking.
+3. Links WASM_EXTERN_MEMORY imports in wasm_instance_new_with_args_ex(),
+   aliasing module_inst->memories[idx] to the imported WASMMemoryInstance* and
+   clearing the temporary module link immediately after instantiation.
+4. Skips freeing aliased imported memories in memories_deinstantiate() so
+   borrowed memories are never double-freed while host/exporting owners keep
+   them alive and base-pointer updates from wasm_enlarge_memory stay in sync.
+
+diff --git a/core/iwasm/common/wasm_c_api_internal.h b/core/iwasm/common/wasm_c_api_internal.h
+--- a/core/iwasm/common/wasm_c_api_internal.h
++++ b/core/iwasm/common/wasm_c_api_internal.h
+@@ -31,6 +31,7 @@
+ struct wasm_store_t {
+     /* maybe should remove the list */
+     wasm_module_vec_t *modules;
+     wasm_instance_vec_t *instances;
+     Vector *foreigns;
++    Vector *host_memories;
+ };
+ 
+diff --git a/core/iwasm/interpreter/wasm.h b/core/iwasm/interpreter/wasm.h
+--- a/core/iwasm/interpreter/wasm.h
++++ b/core/iwasm/interpreter/wasm.h
+@@ -581,12 +581,15 @@
+ #endif
+ } WASMTableImport;
+ 
++struct WASMMemoryInstance;
++
+ typedef struct WASMMemoryImport {
+     char *module_name;
+     char *field_name;
+     WASMMemoryType mem_type;
+ #if WASM_ENABLE_MULTI_MODULE != 0
+     WASMModule *import_module;
+     WASMMemory *import_memory_linked;
+ #endif
++    struct WASMMemoryInstance *c_api_memory_linked;
+ } WASMMemoryImport;
+ 
+diff --git a/core/iwasm/interpreter/wasm_runtime.h b/core/iwasm/interpreter/wasm_runtime.h
+--- a/core/iwasm/interpreter/wasm_runtime.h
++++ b/core/iwasm/interpreter/wasm_runtime.h
+@@ -129,9 +129,12 @@
+     /* Reference count of the memory instance:
+          0: non-shared memory, > 0: shared memory */
+     bh_atomic_16_t ref_count;
+ 
+-    /* Four-byte paddings to ensure the layout of WASMMemoryInstance is the same
+-     * in both 64-bit and 32-bit */
+-    uint8 _paddings[4];
++    /* Whether an explicit maximum page count was declared */
++    uint8 has_max_page_count;
++
++    /* Three-byte paddings to ensure the layout of WASMMemoryInstance is the
++     * same in both 64-bit and 32-bit */
++    uint8 _paddings[3];
+ 
+     /* Number bytes per page */
+diff --git a/core/iwasm/interpreter/wasm_runtime.c b/core/iwasm/interpreter/wasm_runtime.c
+--- a/core/iwasm/interpreter/wasm_runtime.c
++++ b/core/iwasm/interpreter/wasm_runtime.c
+@@ -240,6 +240,12 @@
+     if (memories) {
+         for (i = 0; i < count; i++) {
+             if (memories[i]) {
++                if (module_inst->module
++                    && i < module_inst->module->import_memory_count
++                    && memories[i]
++                           != &module_inst->global_table_data
++                                   .memory_instances[i]) {
++                    continue;
++                }
+ #if WASM_ENABLE_MULTI_MODULE != 0
+                 WASMModule *module = module_inst->module;
+                 if (i < module->import_memory_count
+@@ -444,6 +450,7 @@
+     }
+ 
+     memory->module_type = Wasm_Module_Bytecode;
++    memory->has_max_page_count = (flags & MAX_PAGE_COUNT_FLAG) ? 1 : 0;
+     memory->num_bytes_per_page = num_bytes_per_page;
+     memory->cur_page_count = init_page_count;
+     memory->max_page_count = max_page_count;
+@@ -525,6 +532,11 @@
+     /* instantiate memories from import section */
+     import = module->import_memories;
+     for (i = 0; i < module->import_memory_count; i++, import++, memory++) {
++        if (import->u.memory.c_api_memory_linked != NULL) {
++            memories[mem_index++] = import->u.memory.c_api_memory_linked;
++            continue;
++        }
++
+         uint32 num_bytes_per_page =
+             import->u.memory.mem_type.num_bytes_per_page;
+         uint32 init_page_count = import->u.memory.mem_type.init_page_count;
+@@ -2016,6 +2028,7 @@
+     for (i = 0; i < module->import_memory_count; i++) {
+         WASMMemoryImport *memory = &((module->import_memories + i)->u.memory);
+ 
+         if (!wasm_runtime_is_built_in_module(memory->module_name)
++            && !memory->c_api_memory_linked
+ #if WASM_ENABLE_MULTI_MODULE != 0
+             && !memory->import_memory_linked
+ #endif
+diff --git a/core/iwasm/common/wasm_c_api.c b/core/iwasm/common/wasm_c_api.c
+--- a/core/iwasm/common/wasm_c_api.c
++++ b/core/iwasm/common/wasm_c_api.c
+@@ -710,6 +710,12 @@
+         goto failed;
+     }
+ 
++    if (!(store->host_memories = malloc_internal(sizeof(Vector)))
++        || !(bh_vector_init(store->host_memories, 8,
++                            sizeof(WASMModuleInstanceCommon *), true))) {
++        goto failed;
++    }
++
+     WASM_C_DUMP_PROC_MEM();
+ 
+     return store;
+@@ -725,6 +731,29 @@
+     }
+ 
+     DEINIT_VEC(store->instances, wasm_instance_vec_delete);
++    if (store->host_memories) {
++        size_t i;
++        for (i = 0; i < store->host_memories->num_elems; i++) {
++            WASMModuleInstanceCommon *host_inst_comm = NULL;
++            if (bh_vector_get(store->host_memories, i, &host_inst_comm)
++                && host_inst_comm) {
++#if WASM_ENABLE_INTERP != 0
++                if (host_inst_comm->module_type == Wasm_Module_Bytecode) {
++                    WASMModuleInstance *host_inst =
++                        (WASMModuleInstance *)host_inst_comm;
++                    if (host_inst->memories) {
++                        if (host_inst->memories[0]
++                            && host_inst->memories[0]->memory_data) {
++                            wasm_deallocate_linear_memory(
++                                host_inst->memories[0]);
++                        }
++                        wasm_runtime_free(host_inst->memories);
++                    }
++                    wasm_runtime_free(host_inst);
++                }
++#endif
++            }
++        }
++        bh_vector_destroy(store->host_memories);
++        wasm_runtime_free(store->host_memories);
++    }
+     DEINIT_VEC(store->modules, wasm_module_vec_delete);
+     if (store->foreigns) {
+         bh_vector_destroy(store->foreigns);
+@@ -2581,7 +2610,10 @@
+                 module_name_rt = import->u.names.module_name;
+                 field_name_rt = import->u.names.field_name;
+                 min_page = import->u.memory.mem_type.init_page_count;
+-                max_page = import->u.memory.mem_type.max_page_count;
++                max_page = (import->u.memory.mem_type.flags
++                            & MAX_PAGE_COUNT_FLAG)
++                               ? import->u.memory.mem_type.max_page_count
++                               : wasm_limits_max_default;
+             }
+ #endif
+ 
+@@ -4235,9 +4267,85 @@
+ wasm_memory_t *
+ wasm_memory_new(wasm_store_t *store, const wasm_memorytype_t *type)
+ {
++    wasm_memory_t *memory = NULL;
++#if WASM_ENABLE_INTERP != 0
++    WASMModuleInstance *host_inst = NULL;
++    WASMMemoryInstance *mem_inst = NULL;
++    uint32 init_pages, max_pages;
++    bool has_max;
++    uint64 memory_data_size = 0;
++    WASMModuleInstanceCommon *host_inst_comm = NULL;
++#endif
++
+     bh_assert(singleton_engine);
++
++    if (!store || !type) {
++        return NULL;
++    }
++
++#if WASM_ENABLE_INTERP != 0
++    init_pages = type->limits.min;
++    has_max = type->limits.max != wasm_limits_max_default;
++    max_pages = has_max ? type->limits.max : DEFAULT_MAX_PAGES;
++
++    if (init_pages > DEFAULT_MAX_PAGES || max_pages > DEFAULT_MAX_PAGES
++        || init_pages > max_pages) {
++        return NULL;
++    }
++
++    if (!(memory = wasm_memory_new_basic(store, type))) {
++        return NULL;
++    }
++
++    if (!(host_inst = malloc_internal(sizeof(WASMModuleInstance)))) {
++        goto failed;
++    }
++
++    if (!(host_inst->memories =
++              malloc_internal(sizeof(WASMMemoryInstance *)))) {
++        goto failed;
++    }
++
++    mem_inst = &host_inst->global_table_data.memory_instances[0];
++    host_inst->module_type = Wasm_Module_Bytecode;
++    host_inst->memory_count = 1;
++    host_inst->memories[0] = mem_inst;
++
++    if (wasm_allocate_linear_memory(&mem_inst->memory_data, false, false,
++                                    DEFAULT_NUM_BYTES_PER_PAGE, init_pages,
++                                    max_pages, &memory_data_size)
++        != BHT_OK) {
++        goto failed;
++    }
++
++    mem_inst->module_type = Wasm_Module_Bytecode;
++    mem_inst->has_max_page_count = has_max ? 1 : 0;
++    mem_inst->num_bytes_per_page = DEFAULT_NUM_BYTES_PER_PAGE;
++    mem_inst->cur_page_count = init_pages;
++    mem_inst->max_page_count = max_pages;
++    mem_inst->memory_data_size = memory_data_size;
++    mem_inst->memory_data_end =
++        mem_inst->memory_data ? mem_inst->memory_data + memory_data_size : NULL;
++    if (memory_data_size > 0) {
++        wasm_runtime_set_mem_bound_check_bytes(mem_inst, memory_data_size);
++    }
++
++    host_inst_comm = (WASMModuleInstanceCommon *)host_inst;
++    if (!bh_vector_append(store->host_memories, &host_inst_comm)) {
++        goto failed;
++    }
++
++    memory->inst_comm_rt = host_inst_comm;
++    memory->memory_idx_rt = 0;
++    return memory;
++
++failed:
++    if (host_inst) {
++        if (host_inst->memories) {
++            if (host_inst->memories[0] && host_inst->memories[0]->memory_data) {
++                wasm_deallocate_linear_memory(host_inst->memories[0]);
++            }
++            wasm_runtime_free(host_inst->memories);
++        }
++        wasm_runtime_free(host_inst);
++    }
++    wasm_memory_delete(memory);
++    return NULL;
++#else
+     return wasm_memory_new_basic(store, type);
++#endif
+ }
+ 
+@@ -4287,7 +4395,9 @@
+         WASMMemoryInstance *memory_interp =
+             ((WASMModuleInstance *)inst_comm_rt)->memories[memory_idx_rt];
+         min_pages = memory_interp->cur_page_count;
+-        max_pages = memory_interp->max_page_count;
++        max_pages = memory_interp->has_max_page_count
++                        ? memory_interp->max_page_count
++                        : wasm_limits_max_default;
+         init_flag = true;
+     }
+ #endif
+@@ -4565,6 +4675,70 @@
+     return true;
+ }
+ 
++static bool
++interp_link_memory(const WASMModule *module_interp, uint16 memory_idx_rt,
++                   wasm_memory_t *import)
++{
++    WASMImport *imported_memory_interp = NULL;
++    WASMModuleInstance *src_inst = NULL;
++    WASMMemoryInstance *src_memory = NULL;
++    const WASMMemoryType *req = NULL;
++    bool req_has_max, req_shared, req_memory64;
++
++    bh_assert(module_interp && import);
++    if (memory_idx_rt >= module_interp->import_memory_count) {
++        return false;
++    }
++    bh_assert(WASM_EXTERN_MEMORY == import->kind);
++
++    imported_memory_interp = module_interp->import_memories + memory_idx_rt;
++    bh_assert(imported_memory_interp);
++    bh_assert(imported_memory_interp->kind == IMPORT_KIND_MEMORY);
++
++    if (!import->inst_comm_rt
++        || import->inst_comm_rt->module_type != Wasm_Module_Bytecode) {
++        return false;
++    }
++
++    src_inst = (WASMModuleInstance *)import->inst_comm_rt;
++    if (!src_inst->memories || import->memory_idx_rt >= src_inst->memory_count
++        || !src_inst->memories[import->memory_idx_rt]) {
++        return false;
++    }
++
++    src_memory = src_inst->memories[import->memory_idx_rt];
++    req = &imported_memory_interp->u.memory.mem_type;
++    req_has_max = (req->flags & MAX_PAGE_COUNT_FLAG) != 0;
++    req_shared = (req->flags & SHARED_MEMORY_FLAG) != 0;
++    req_memory64 = (req->flags & MEMORY64_FLAG) != 0;
++
++    if ((src_memory->is_shared_memory != 0) != req_shared
++        || (src_memory->is_memory64 != 0) != req_memory64) {
++        return false;
++    }
++
++    if (src_memory->cur_page_count < req->init_page_count) {
++        return false;
++    }
++
++    if (req_has_max
++        && (!src_memory->has_max_page_count
++            || src_memory->max_page_count > req->max_page_count)) {
++        return false;
++    }
++
++    imported_memory_interp->u.memory.c_api_memory_linked = src_memory;
++    return true;
++}
++
++static void
++interp_clear_linked_memories(const WASMModule *module_interp)
++{
++    uint32 i;
++    if (!module_interp || !module_interp->import_memories) {
++        return;
++    }
++    for (i = 0; i < module_interp->import_memory_count; i++) {
++        module_interp->import_memories[i].u.memory.c_api_memory_linked = NULL;
++    }
++}
++
+ static bool
+ interp_process_export(wasm_store_t *store,
+                       const WASMModuleInstance *inst_interp,
+@@ -4839,13 +5013,13 @@
+ do_link(const wasm_instance_t *inst, const wasm_module_t *module,
+         const wasm_extern_vec_t *imports)
+ {
+-    uint32 i, import_func_i, import_global_i;
++    uint32 i, import_func_i, import_global_i, import_memory_i;
+ 
+     bh_assert(inst && module);
+ 
+     /* we have run a module_type check before. */
+ 
+-    for (i = 0, import_func_i = 0, import_global_i = 0; i < imports->num_elems;
+-         i++) {
++    for (i = 0, import_func_i = 0, import_global_i = 0, import_memory_i = 0;
++         i < imports->num_elems; i++) {
+         wasm_extern_t *import = imports->data[i];
+ 
+         if (!import) {
+@@ -4900,8 +5074,23 @@
+                 break;
+             }
+             case WASM_EXTERN_MEMORY:
++            {
++                bool ret = false;
++#if WASM_ENABLE_INTERP != 0
++                if ((*module)->module_type == Wasm_Module_Bytecode) {
++                    ret = interp_link_memory(MODULE_INTERP(module),
++                                             import_memory_i,
++                                             wasm_extern_as_memory(import));
++                }
++#endif
++                if (!ret) {
++                    LOG_WARNING("link memory #%d failed", import_memory_i);
++                    goto failed;
++                }
++
++                import_memory_i++;
++                break;
++            }
+             case WASM_EXTERN_TABLE:
+             {
+                 LOG_WARNING("doesn't support import memories and tables for "
+@@ -4994,6 +5183,11 @@
+ 
+     instance->inst_comm_rt = wasm_runtime_instantiate_ex(
+         *module, inst_args, sub_error_buf, sizeof(sub_error_buf));
++#if WASM_ENABLE_INTERP != 0
++    if ((*module)->module_type == Wasm_Module_Bytecode) {
++        interp_clear_linked_memories(MODULE_INTERP(module));
++    }
++#endif
+     if (!instance->inst_comm_rt) {
+         goto failed;
+     }
+@@ -5075,8 +5269,10 @@
+                     instance->inst_comm_rt;
+                 break;
+             case WASM_EXTERN_MEMORY:
+-                wasm_extern_as_memory(import)->inst_comm_rt =
+-                    instance->inst_comm_rt;
++                if (!wasm_extern_as_memory(import)->inst_comm_rt) {
++                    wasm_extern_as_memory(import)->inst_comm_rt =
++                        instance->inst_comm_rt;
++                }
+                 break;
+             case WASM_EXTERN_TABLE:
+                 wasm_extern_as_table(import)->inst_comm_rt =
+@@ -5150,6 +5346,11 @@
+     return instance;
+ 
+ failed:
++#if WASM_ENABLE_INTERP != 0
++    if ((*module)->module_type == Wasm_Module_Bytecode) {
++        interp_clear_linked_memories(MODULE_INTERP(module));
++    }
++#endif
+     snprintf(error_buf, sizeof(error_buf), "%s failed: %s", __FUNCTION__,
+              sub_error_buf);
+     if (trap != NULL) {

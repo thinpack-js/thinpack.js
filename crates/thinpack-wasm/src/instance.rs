@@ -161,7 +161,23 @@ impl Instance {
                 index,
                 ffi::wasm_extern_as_memory,
                 ffi::wasm_memory_copy,
-                Memory::from_export,
+                |raw, store, imports| {
+                    // SAFETY: `raw` is a live copied memory handle;
+                    // `wasm_memory_type` returns an owned type copy or null.
+                    let raw_type = ffi::wasm_memory_type(raw);
+                    let max_pages = if raw_type.is_null() {
+                        match self.exports[index].ty {
+                            ExternType::Memory(mem_ty) => mem_ty.limits.max,
+                            _ => None,
+                        }
+                    } else {
+                        let parsed = crate::types::read_memory_type(raw_type);
+                        // SAFETY: `raw_type` is owned by this call.
+                        ffi::wasm_memorytype_delete(raw_type);
+                        parsed.ok().and_then(|mem_ty| mem_ty.limits.max)
+                    };
+                    Memory::from_export(raw, max_pages, store, imports)
+                },
             )
         }
     }

@@ -5,6 +5,8 @@ if (NOT WAMR_ROOT_DIR OR NOT SIMDE_ROOT_DIR)
   message(FATAL_ERROR "WAMR_ROOT_DIR and SIMDE_ROOT_DIR are required")
 endif ()
 
+option(THINPACK_WAMR_STATIC "Build static libiwasm.a instead of a shared library" OFF)
+
 set(FETCHCONTENT_SOURCE_DIR_SIMDE "${SIMDE_ROOT_DIR}" CACHE PATH "" FORCE)
 
 if (NOT DEFINED WAMR_BUILD_PLATFORM)
@@ -50,23 +52,34 @@ include(${WAMR_ROOT_DIR}/build-scripts/runtime_lib.cmake)
 
 if (WIN32)
   # win_atomic.cpp only has code with shared memory enabled, which Thinpack's
-  # WAMR build does not need; keeping the DLL C-only avoids a C++ runtime dependency.
+  # WAMR build does not need; keeping the library C-only avoids a C++ runtime
+  # dependency.
   list(FILTER WAMR_RUNTIME_LIB_SOURCE EXCLUDE REGEX "win_atomic\\.cpp$")
 endif ()
 
-add_library(vmlib SHARED ${WAMR_RUNTIME_LIB_SOURCE})
-if (WIN32)
+if (THINPACK_WAMR_STATIC)
+  add_library(vmlib STATIC ${WAMR_RUNTIME_LIB_SOURCE})
   target_compile_definitions(vmlib PRIVATE
-    "WASM_API_EXTERN=__declspec(dllexport)"
-    COMPILING_WASM_RUNTIME_API
+    WASM_API_EXTERN=
+    WASM_RUNTIME_API_EXTERN=
   )
 else ()
-  target_compile_definitions(vmlib PRIVATE WASM_API_EXTERN=)
+  add_library(vmlib SHARED ${WAMR_RUNTIME_LIB_SOURCE})
+  if (WIN32)
+    target_compile_definitions(vmlib PRIVATE
+      "WASM_API_EXTERN=__declspec(dllexport)"
+      COMPILING_WASM_RUNTIME_API
+    )
+  else ()
+    target_compile_definitions(vmlib PRIVATE WASM_API_EXTERN=)
+  endif ()
 endif ()
 
 if (CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
   target_compile_options(vmlib PRIVATE
     -Os
+    -ffunction-sections
+    -fdata-sections
     -fno-asynchronous-unwind-tables
     -fno-unwind-tables
   )
@@ -76,7 +89,12 @@ if (CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
 endif ()
 
 set_target_properties(vmlib PROPERTIES OUTPUT_NAME iwasm)
-if (WIN32)
+
+if (THINPACK_WAMR_STATIC)
+  if (WIN32 AND MINGW)
+    set_target_properties(vmlib PROPERTIES PREFIX "lib" SUFFIX ".a")
+  endif ()
+elseif (WIN32)
   set_target_properties(vmlib PROPERTIES PREFIX "")
   # win_clock.c calls NtQueryTimerResolution from ntdll. MinGW's clock_gettime
   # resolves to clock_gettime64 from winpthreads, which the clang driver does

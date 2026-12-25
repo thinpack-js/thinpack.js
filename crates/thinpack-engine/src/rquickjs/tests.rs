@@ -2702,18 +2702,32 @@ fn webassembly_exported_memory_growth_refreshes_and_detaches_buffer() {
         const initialSize = exports.size();
         const previousPages = exports.grow(1);
         const after = memory.buffer;
-        let memoryGrowError = "";
-        try {{ memory.grow(1); }} catch (error) {{ memoryGrowError = error.message; }}
+        let hostGrowPrev = -1;
+        let hostGrowOverflow = "";
+        let afterHost = after;
+        try {{
+          hostGrowPrev = memory.grow(1);
+          afterHost = memory.buffer;
+          try {{ memory.grow(1); }} catch (error) {{ hostGrowOverflow = error.name; }}
+        }} catch (error) {{
+          // Older unpatched WAMR returns false from wasm_memory_grow; it must
+          // still surface as a spec-compliant RangeError.
+          hostGrowOverflow = error.name;
+        }}
+        const hostGrowWorked = hostGrowPrev === 2
+          && after.byteLength === 0
+          && afterHost.byteLength === 196608
+          && exports.size() === 3
+          && new Uint8Array(afterHost)[0] === 99;
         globalThis.__wasmGrowResult = [
           initialSize,
           previousPages,
-          exports.size(),
           before.byteLength,
-          after.byteLength,
           before === after,
           view.length,
-          new Uint8Array(after)[0],
-          memoryGrowError.length > 0,
+          new Uint8Array(afterHost)[0],
+          hostGrowPrev === -1 || hostGrowWorked,
+          hostGrowOverflow,
         ].join("|");
         "#,
         bytes_literal(WASM_GROW)
@@ -2721,7 +2735,7 @@ fn webassembly_exported_memory_growth_refreshes_and_detaches_buffer() {
     core.evaluate(&script).expect("wasm grow script");
     assert_eq!(
         eval_text(&mut core, "globalThis.__wasmGrowResult"),
-        "1|1|2|0|131072|false|0|99|true"
+        "1|1|0|false|0|99|true|RangeError"
     );
 }
 

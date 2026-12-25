@@ -12,8 +12,9 @@ use crate::function::{self, Function, HostFnEnv};
 use crate::global::{self, Global};
 use crate::imports::{self, Extern, Imports};
 use crate::instance::Instance;
+use crate::memory::Memory;
 use crate::module::Module;
-use crate::types::FuncType;
+use crate::types::{FuncType, Limits, memory_limits_compatible};
 use crate::value::{ExternRef, HostExternRef, Value};
 
 /// WASM operand stack size passed to WAMR.
@@ -225,18 +226,19 @@ impl WasmStore {
 
     /// Instantiates `module` with the supplied host imports.
     ///
-    /// The module must have been compiled by this store. Imported functions
-    /// and globals are supported; WAMR's wasm-c-api build cannot link imported
-    /// memories or tables, so those imports fail with
+    /// The module must have been compiled by this store. Imported functions,
+    /// globals and memories are supported; WAMR's wasm-c-api build cannot link
+    /// imported tables, so table imports fail with
     /// [`Error::UnsupportedImport`].
     ///
     /// # Errors
     ///
-    /// Returns [`Error::StoreMismatch`] when `module` belongs to another store,
-    /// [`Error::ImportMissing`], [`Error::ImportTypeMismatch`] or
-    /// [`Error::UnsupportedImport`] for invalid imports, [`Error::Trap`] if
-    /// instantiation traps (such as in a start function), and
-    /// [`Error::Instantiate`] when WAMR rejects instantiation without a trap.
+    /// Returns [`Error::StoreMismatch`] when `module` or an imported memory
+    /// belongs to another store, [`Error::ImportMissing`],
+    /// [`Error::ImportTypeMismatch`] or [`Error::UnsupportedImport`] for
+    /// invalid imports, [`Error::Trap`] if instantiation traps (such as in a
+    /// start function), and [`Error::Instantiate`] when WAMR rejects
+    /// instantiation without a trap.
     pub fn instantiate(&self, module: &Module, imports: Imports) -> Result<Instance, Error> {
         if !Rc::ptr_eq(&self.inner, module.store()) {
             return Err(Error::StoreMismatch);
@@ -267,7 +269,17 @@ impl WasmStore {
                     }
                     raw_imports.push(global.as_extern_ptr());
                 }
-                (crate::types::ExternType::Memory(_) | crate::types::ExternType::Table(_), _) => {
+                (crate::types::ExternType::Memory(expected), Extern::Memory(memory)) => {
+                    if !Rc::ptr_eq(&self.inner, memory.store_ref()) {
+                        return Err(Error::StoreMismatch);
+                    }
+                    if !memory_limits_compatible(memory.size(), memory.max_pages(), expected.limits)
+                    {
+                        return Err(imports::import_type_mismatch(&import.module, &import.name));
+                    }
+                    raw_imports.push(memory.as_extern_ptr());
+                }
+                (crate::types::ExternType::Table(_), _) => {
                     return Err(Error::UnsupportedImport {
                         module: import.module.clone(),
                         name: import.name.clone(),
@@ -396,6 +408,60 @@ impl WasmStore {
             return Err(Error::AllocationFailed);
         }
         Ok(Global::from_host(raw_global, ty, Rc::clone(&self.inner)))
+    }
+
+    /// Creates a host-owned linear memory import with the given page limits.
+    ///
+    /// The returned [`Memory`] is owned by this store and can be read, written,
+    /// grown, cloned via [`Memory::try_clone`], and imported into one or more
+    /// instances in the same store.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::AllocationFailed`] if `limits` are invalid (such as
+    /// `min > max` or exceeding WebAssembly's 65,536-page maximum) or if WAMR
+    /// cannot allocate the backing linear memory, and
+    /// [`Error::HostMemoryUnsupported`] when running against an unpatched WAMR
+    /// library whose `wasm_memory_new` stub does not allocate linear memory.
+    pub fn host_memory(&self, limits: Limits) -> Result<Memory, Error> {
+        const MAX_MEMORY_PAGES: u32 = 65_536;
+        if limits.min > MAX_MEMORY_PAGES
+            || limits
+                .max
+                .is_some_and(|max| max > MAX_MEMORY_PAGES || limits.min > max)
+        {
+            return Err(Error::AllocationFailed);
+        }
+        let raw_limits = ffi::RawLimits {
+            min: limits.min,
+            max: limits.max.unwrap_or(u32::MAX),
+        };
+        // SAFETY: `raw_limits` is a valid initialized `wasm_limits_t`.
+        let raw_type = unsafe { ffi::wasm_memorytype_new(ptr::from_ref(&raw_limits)) };
+        if raw_type.is_null() {
+            return Err(Error::AllocationFailed);
+        }
+        // SAFETY: the store is live and `raw_type` is a valid memory type.
+        let raw_memory = unsafe { ffi::wasm_memory_new(self.store_ptr(), raw_type) };
+        // SAFETY: `wasm_memory_new` copied the type, so the temporary type can
+        // be released.
+        unsafe { ffi::wasm_memorytype_delete(raw_type) };
+        if raw_memory.is_null() {
+            return Err(Error::AllocationFailed);
+        }
+        let memory = Memory::from_host(raw_memory, limits.max, Rc::clone(&self.inner));
+        // Detect unpatched upstream WAMR where `wasm_memory_new` returns a
+        // wrapper with no backing linear memory (`inst_comm_rt == NULL`).
+        let has_backing = if limits.min > 0 {
+            memory.data_size() > 0
+        } else {
+            // SAFETY: `raw_memory` is live and owned by `memory`.
+            unsafe { ffi::wasm_memory_grow(raw_memory, 0) }
+        };
+        if !has_backing {
+            return Err(Error::HostMemoryUnsupported);
+        }
+        Ok(memory)
     }
 
     /// Creates an opaque host reference for use as a WebAssembly `externref`,

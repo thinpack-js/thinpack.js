@@ -15,8 +15,8 @@ use thinpack_wasm::{
 use super::super::host::active_context;
 use super::errors::{map_link_error, throw_wasm_error};
 use super::{
-    GlobalRecord, MemoryRecord, ModuleRecord, TableRecord, WasmState, parse_val_type,
-    refresh_memory_buffers, val_type_name,
+    GlobalRecord, MemoryRecord, ModuleRecord, TableRecord, WasmState, lookup_record,
+    parse_val_type, refresh_memory_buffers, val_type_name,
 };
 
 pub(super) enum PendingExport {
@@ -29,6 +29,10 @@ pub(super) enum PendingExport {
     Memory {
         name: String,
         memory: Memory,
+    },
+    ExistingMemory {
+        name: String,
+        id: u32,
     },
     Global {
         name: String,
@@ -59,7 +63,7 @@ pub(super) fn resolve_imports<'js>(
     store: &Rc<WasmStore>,
     record: &ModuleRecord,
     normalized_imports: &Array<'js>,
-) -> rquickjs::Result<Imports> {
+) -> rquickjs::Result<(Imports, Vec<u32>)> {
     let module_imports = record.module.imports();
     if module_imports.len() != normalized_imports.len() {
         return Err(throw_wasm_error(
@@ -69,6 +73,7 @@ pub(super) fn resolve_imports<'js>(
         ));
     }
     let mut imports = Imports::new();
+    let mut imported_memory_ids = Vec::new();
     for (index, import) in module_imports.iter().enumerate() {
         let entry_value: Value<'js> = normalized_imports.get(index)?;
         let Some(entry) = entry_value.as_object() else {
@@ -86,12 +91,31 @@ pub(super) fn resolve_imports<'js>(
             (ExternType::Global(expected), "global") => Extern::Global(create_import_global(
                 ctx, state, store, *expected, entry, index, import,
             )?),
-            (ExternType::Memory(_), "memory") | (ExternType::Table(_), "table") => {
+            (ExternType::Memory(expected), "memory") => {
+                let memory_id: u32 = entry.get("id")?;
+                let record = lookup_record(ctx, state, |s| &s.memories, memory_id, "memory")?;
+                let cloned = record.memory.try_clone().map_err(|error| {
+                    map_link_error(ctx, &error, index, &import.module, &import.name)
+                })?;
+                if !memory_limits_match(cloned.size(), cloned.ty().limits.max, expected.limits) {
+                    return Err(throw_wasm_error(
+                        ctx,
+                        "LinkError",
+                        &format!(
+                            "WebAssembly.Instance(): Import #{index} \"{}\" \"{}\": imported memory has incompatible limits",
+                            import.module, import.name
+                        ),
+                    ));
+                }
+                imported_memory_ids.push(memory_id);
+                Extern::Memory(cloned)
+            }
+            (ExternType::Table(_), "table") => {
                 return Err(throw_wasm_error(
                     ctx,
                     "LinkError",
                     &format!(
-                        "WebAssembly.Instance(): Import #{index} \"{}\" \"{}\": imported {kind} is not supported by this WebAssembly runtime",
+                        "WebAssembly.Instance(): Import #{index} \"{}\" \"{}\": imported table is not supported by this WebAssembly runtime",
                         import.module, import.name
                     ),
                 ));
@@ -109,7 +133,22 @@ pub(super) fn resolve_imports<'js>(
         };
         imports.define(&import.module, &import.name, imported);
     }
-    Ok(imports)
+    Ok((imports, imported_memory_ids))
+}
+
+const fn memory_limits_match(
+    actual_pages: u32,
+    actual_max: Option<u32>,
+    expected: thinpack_wasm::Limits,
+) -> bool {
+    if actual_pages < expected.min {
+        return false;
+    }
+    match (expected.max, actual_max) {
+        (None, _) => true,
+        (Some(expected_max), Some(actual_max)) => actual_max <= expected_max,
+        (Some(_), None) => false,
+    }
 }
 
 fn create_host_function<'js>(
@@ -185,6 +224,8 @@ pub(super) fn collect_exports(
     ctx: &Ctx<'_>,
     instance: &Instance,
     func_indices: &FxHashMap<String, u32>,
+    memory_indices: &FxHashMap<String, u32>,
+    imported_memory_ids: &[u32],
 ) -> rquickjs::Result<Vec<PendingExport>> {
     let mut pending = Vec::with_capacity(instance.exports().len());
     for export in instance.exports() {
@@ -204,6 +245,17 @@ pub(super) fn collect_exports(
                 });
             }
             ExternType::Memory(_) => {
+                if let Some(&mem_idx) = memory_indices.get(&export.name)
+                    && let Some(&existing_id) = usize::try_from(mem_idx)
+                        .ok()
+                        .and_then(|idx| imported_memory_ids.get(idx))
+                {
+                    pending.push(PendingExport::ExistingMemory {
+                        name: export.name.clone(),
+                        id: existing_id,
+                    });
+                    continue;
+                }
                 let memory = instance
                     .memory(&export.name)
                     .map_err(|error| throw_wasm_error(ctx, "RuntimeError", &error.to_string()))?;
@@ -245,7 +297,6 @@ pub(super) fn register_exports(
     let mut descriptors = Vec::with_capacity(pending.len());
     let mut state = state.borrow_mut();
     for export in pending {
-        let id = state.alloc_id();
         match export {
             PendingExport::Func {
                 name,
@@ -253,6 +304,7 @@ pub(super) fn register_exports(
                 ty,
                 function_name,
             } => {
+                let id = state.alloc_id();
                 let length = ty.params().len();
                 state.funcs.insert(id, Rc::new(function));
                 descriptors.push(ExportDescriptor {
@@ -267,6 +319,7 @@ pub(super) fn register_exports(
                 });
             }
             PendingExport::Memory { name, memory } => {
+                let id = state.alloc_id();
                 state.memories.insert(
                     id,
                     Rc::new(MemoryRecord {
@@ -285,7 +338,20 @@ pub(super) fn register_exports(
                     element: "",
                 });
             }
+            PendingExport::ExistingMemory { name, id } => {
+                descriptors.push(ExportDescriptor {
+                    name,
+                    kind: "memory",
+                    id,
+                    function_name: String::new(),
+                    length: 0,
+                    value_type: "",
+                    mutable: false,
+                    element: "",
+                });
+            }
             PendingExport::Global { name, global, ty } => {
+                let id = state.alloc_id();
                 state
                     .globals
                     .insert(id, Rc::new(GlobalRecord { global, ty }));
@@ -301,6 +367,7 @@ pub(super) fn register_exports(
                 });
             }
             PendingExport::Table { name, table, ty } => {
+                let id = state.alloc_id();
                 state.tables.insert(
                     id,
                     Rc::new(TableRecord {

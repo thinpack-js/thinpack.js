@@ -10,8 +10,8 @@ use std::path::Path;
 use std::rc::Rc;
 
 use thinpack_wasm::{
-    Error, ExternKind, ExternType, FuncType, Function, GlobalType, Imports, ValType, Value,
-    WasmEngine, WasmStore,
+    Error, ExternKind, ExternType, FuncType, Function, GlobalType, Imports, Limits, PAGE_SIZE,
+    ValType, Value, WasmEngine, WasmStore,
 };
 
 const RETURN_42: [u8; 34] = [
@@ -239,8 +239,22 @@ fn host_function_and_memory_operations() {
 
         assert_eq!(memory.data_ptr(), base);
         assert_eq!(memory.read(10, 3).expect("read memory"), vec![7, 8, 9]);
-        // Upstream WAMR 2.4.6's wasm-c-api does not expose host-side memory grow.
+        // HOST_MEMORY_MODULE declares (memory 1 2) with no internal memory.grow.
+        assert_eq!(memory.grow(1), Ok(1));
+        assert_eq!(memory.size(), 2);
+        assert_eq!(memory.data_size(), 2 * PAGE_SIZE);
+        assert_eq!(memory.read(10, 3).expect("read after grow"), vec![7, 8, 9]);
+        memory.write(PAGE_SIZE + 5, &[42]).expect("write new page");
+        assert_eq!(
+            read8
+                .call(&[Value::I32(i32::try_from(PAGE_SIZE + 5).expect("offset"))])
+                .expect("read8 grown page")
+                .as_slice(),
+            &[Value::I32(42)]
+        );
+        // Growing past declared max (2) must fail.
         assert!(matches!(memory.grow(1), Err(Error::MemoryGrowFailed)));
+        assert_eq!(memory.size(), 2);
     });
 }
 
@@ -690,4 +704,515 @@ fn extern_ref_keeps_store_alive_and_rejects_cross_store_table_set() {
         table.set(0, Value::ExternRef(Some(detached_ref))),
         Err(Error::StoreMismatch)
     );
+}
+
+fn push_u32_leb(out: &mut Vec<u8>, mut value: u32) {
+    loop {
+        let mut byte = u8::try_from(value & 0x7f).expect("7-bit value");
+        value >>= 7;
+        if value != 0 {
+            byte |= 0x80;
+        }
+        out.push(byte);
+        if value == 0 {
+            break;
+        }
+    }
+}
+
+fn push_i32_sleb(out: &mut Vec<u8>, mut value: i32) {
+    loop {
+        let mut byte = u8::try_from(value & 0x7f).expect("7-bit value");
+        value >>= 7;
+        let done = (value == 0 && (byte & 0x40) == 0) || (value == -1 && (byte & 0x40) != 0);
+        if !done {
+            byte |= 0x80;
+        }
+        out.push(byte);
+        if done {
+            break;
+        }
+    }
+}
+
+fn push_section(module: &mut Vec<u8>, id: u8, payload: &[u8]) {
+    module.push(id);
+    push_u32_leb(module, u32::try_from(payload.len()).expect("section len"));
+    module.extend_from_slice(payload);
+}
+
+fn push_name(out: &mut Vec<u8>, name: &str) {
+    push_u32_leb(out, u32::try_from(name.len()).expect("name len"));
+    out.extend_from_slice(name.as_bytes());
+}
+
+fn push_limits(out: &mut Vec<u8>, min: u32, max: Option<u32>) {
+    if let Some(max) = max {
+        out.push(0x01);
+        push_u32_leb(out, min);
+        push_u32_leb(out, max);
+    } else {
+        out.push(0x00);
+        push_u32_leb(out, min);
+    }
+}
+
+/// Builds a module that imports `env.mem` with `(min, max)`, optionally
+/// initializes `data` at `data_offset`, re-exports `memory`, and exports
+/// `load8(i32) -> i32`, `store8(i32, i32)`, `size() -> i32`, and `grow(i32) -> i32`.
+fn build_imported_memory_module(
+    min: u32,
+    max: Option<u32>,
+    active_data: Option<(u32, &[u8])>,
+    include_grow_op: bool,
+) -> Vec<u8> {
+    let mut wasm = vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
+
+    // Type section:
+    // 0: (i32) -> (i32)  [load8, grow]
+    // 1: (i32, i32) -> () [store8]
+    // 2: () -> (i32)     [size]
+    push_section(
+        &mut wasm,
+        1,
+        &[
+            3, 0x60, 1, 0x7f, 1, 0x7f, 0x60, 2, 0x7f, 0x7f, 0, 0x60, 0, 1, 0x7f,
+        ],
+    );
+
+    // Import section: env.mem (memory min [max])
+    let mut import_sec = vec![1];
+    push_name(&mut import_sec, "env");
+    push_name(&mut import_sec, "mem");
+    import_sec.push(0x02); // memory
+    push_limits(&mut import_sec, min, max);
+    push_section(&mut wasm, 2, &import_sec);
+
+    // Function section
+    let func_types: &[u8] = if include_grow_op {
+        &[4, 0, 1, 2, 0]
+    } else {
+        &[3, 0, 1, 2]
+    };
+    push_section(&mut wasm, 3, func_types);
+
+    // Export section
+    let mut export_sec = vec![if include_grow_op { 5 } else { 4 }];
+    push_name(&mut export_sec, "memory");
+    export_sec.extend_from_slice(&[0x02, 0]);
+    push_name(&mut export_sec, "load8");
+    export_sec.extend_from_slice(&[0x00, 0]);
+    push_name(&mut export_sec, "store8");
+    export_sec.extend_from_slice(&[0x00, 1]);
+    push_name(&mut export_sec, "size");
+    export_sec.extend_from_slice(&[0x00, 2]);
+    if include_grow_op {
+        push_name(&mut export_sec, "grow");
+        export_sec.extend_from_slice(&[0x00, 3]);
+    }
+    push_section(&mut wasm, 7, &export_sec);
+
+    // Code section
+    let mut code_sec = vec![if include_grow_op { 4 } else { 3 }];
+    // load8: local.get 0; i32.load8_u 0 0; end
+    code_sec.extend_from_slice(&[7, 0, 0x20, 0, 0x2d, 0, 0, 0x0b]);
+    // store8: local.get 0; local.get 1; i32.store8 0 0; end
+    code_sec.extend_from_slice(&[9, 0, 0x20, 0, 0x20, 1, 0x3a, 0, 0, 0x0b]);
+    // size: memory.size 0; end
+    code_sec.extend_from_slice(&[4, 0, 0x3f, 0, 0x0b]);
+    if include_grow_op {
+        // grow: local.get 0; memory.grow 0; end
+        code_sec.extend_from_slice(&[6, 0, 0x20, 0, 0x40, 0, 0x0b]);
+    }
+    push_section(&mut wasm, 10, &code_sec);
+
+    // Optional active data segment
+    if let Some((offset, bytes)) = active_data {
+        let mut data_sec = vec![1, 0x00, 0x41];
+        push_i32_sleb(&mut data_sec, i32::try_from(offset).expect("i32 offset"));
+        data_sec.push(0x0b);
+        push_u32_leb(&mut data_sec, u32::try_from(bytes.len()).expect("data len"));
+        data_sec.extend_from_slice(bytes);
+        push_section(&mut wasm, 11, &data_sec);
+    }
+
+    wasm
+}
+
+/// Builds a module with a defined exported memory `(min, max)` and no
+/// `memory.grow` opcode, plus `load8(i32) -> i32` and `size() -> i32`.
+fn build_defined_memory_module(min: u32, max: Option<u32>) -> Vec<u8> {
+    let mut wasm = vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
+    push_section(&mut wasm, 1, &[2, 0x60, 1, 0x7f, 1, 0x7f, 0x60, 0, 1, 0x7f]);
+    push_section(&mut wasm, 3, &[2, 0, 1]);
+    let mut mem_sec = vec![1];
+    push_limits(&mut mem_sec, min, max);
+    push_section(&mut wasm, 5, &mem_sec);
+    let mut export_sec = vec![3];
+    push_name(&mut export_sec, "memory");
+    export_sec.extend_from_slice(&[0x02, 0]);
+    push_name(&mut export_sec, "load8");
+    export_sec.extend_from_slice(&[0x00, 0]);
+    push_name(&mut export_sec, "size");
+    export_sec.extend_from_slice(&[0x00, 1]);
+    push_section(&mut wasm, 7, &export_sec);
+    push_section(
+        &mut wasm,
+        10,
+        &[2, 7, 0, 0x20, 0, 0x2d, 0, 0, 0x0b, 4, 0, 0x3f, 0, 0x0b],
+    );
+    wasm
+}
+
+#[test]
+fn host_memory_grow_preserves_page_count_without_wasm_grow_opcode() {
+    with_store(|store| {
+        let wasm = build_defined_memory_module(2, Some(4));
+        let module = store.compile(&wasm).expect("compile");
+        let instance = store
+            .instantiate(&module, Imports::new())
+            .expect("instantiate");
+        let memory = instance.memory("memory").expect("memory");
+        let size_fn = instance.func("size").expect("size");
+        let load8 = instance.func("load8").expect("load8");
+
+        assert_eq!(memory.size(), 2);
+        assert_eq!(memory.data_size(), 2 * PAGE_SIZE);
+        assert_eq!(
+            memory.ty().limits,
+            Limits {
+                min: 2,
+                max: Some(4)
+            }
+        );
+        assert_eq!(
+            size_fn.call(&[]).expect("size").as_slice(),
+            &[Value::I32(2)]
+        );
+
+        assert_eq!(memory.grow(0), Ok(2));
+        assert_eq!(memory.grow(2), Ok(2));
+        assert_eq!(memory.size(), 4);
+        assert_eq!(memory.data_size(), 4 * PAGE_SIZE);
+        assert_eq!(
+            size_fn.call(&[]).expect("size").as_slice(),
+            &[Value::I32(4)]
+        );
+
+        let offset = 3 * PAGE_SIZE + 17;
+        memory.write(offset, &[0x5a]).expect("write page 3");
+        assert_eq!(
+            load8
+                .call(&[Value::I32(i32::try_from(offset).expect("offset"))])
+                .expect("load8")
+                .as_slice(),
+            &[Value::I32(0x5a)]
+        );
+        assert_eq!(memory.grow(1), Err(Error::MemoryGrowFailed));
+        assert_eq!(memory.size(), 4);
+    });
+}
+
+fn call_i32(func: &Function, args: &[Value]) -> i32 {
+    match func.call(args).expect("call wasm func").as_slice() {
+        [Value::I32(value)] => *value,
+        other => panic!("expected single i32 result, got {other:?}"),
+    }
+}
+
+#[test]
+fn host_memory_import_and_multi_instance_sharing() {
+    with_store(|store| {
+        let host_mem = store
+            .host_memory(Limits {
+                min: 1,
+                max: Some(3),
+            })
+            .expect("host memory");
+        assert_eq!(host_mem.size(), 1);
+        assert_eq!(host_mem.data_size(), PAGE_SIZE);
+        assert_eq!(
+            host_mem.ty().limits,
+            Limits {
+                min: 1,
+                max: Some(3)
+            }
+        );
+        host_mem.write(4, &[11, 22, 33]).expect("seed host memory");
+
+        let writer_mod = store
+            .compile(&build_imported_memory_module(
+                1,
+                Some(3),
+                Some((64, b"hello")),
+                true,
+            ))
+            .expect("compile writer");
+        let reader_mod = store
+            .compile(&build_imported_memory_module(1, None, None, false))
+            .expect("compile reader");
+
+        let mut writer_imports = Imports::new();
+        writer_imports.define("env", "mem", host_mem.try_clone().expect("clone writer"));
+        let writer = store
+            .instantiate(&writer_mod, writer_imports)
+            .expect("instantiate writer");
+
+        let mut reader_imports = Imports::new();
+        reader_imports.define("env", "mem", host_mem.try_clone().expect("clone reader"));
+        let reader = store
+            .instantiate(&reader_mod, reader_imports)
+            .expect("instantiate reader");
+
+        let w_load = writer.func("load8").expect("writer load8");
+        let w_store = writer.func("store8").expect("writer store8");
+        let w_size = writer.func("size").expect("writer size");
+        let w_grow = writer.func("grow").expect("writer grow");
+        let r_load = reader.func("load8").expect("reader load8");
+        let r_store = reader.func("store8").expect("reader store8");
+        let r_size = reader.func("size").expect("reader size");
+
+        // Pre-instantiation bytes and active data segment are visible everywhere.
+        assert_eq!(host_mem.read(64, 5).expect("read active data"), b"hello");
+        assert_eq!(call_i32(&w_load, &[Value::I32(5)]), 22);
+        assert_eq!(call_i32(&r_load, &[Value::I32(64)]), i32::from(b'h'));
+
+        // Writes in writer are visible in reader and host handle.
+        w_store
+            .call(&[Value::I32(100), Value::I32(0x7e)])
+            .expect("store8");
+        assert_eq!(host_mem.read(100, 1).expect("read"), vec![0x7e]);
+        assert_eq!(call_i32(&r_load, &[Value::I32(100)]), 0x7e);
+
+        // Host grow updates both instances and re-exported memory.
+        let exported = writer.memory("memory").expect("re-exported memory");
+        assert_eq!(host_mem.grow(1), Ok(1));
+        assert_eq!(exported.size(), 2);
+        assert_eq!(call_i32(&w_size, &[]), 2);
+        assert_eq!(call_i32(&r_size, &[]), 2);
+
+        // Wasm memory.grow in writer updates host handle and reader.
+        assert_eq!(call_i32(&w_grow, &[Value::I32(1)]), 2);
+        assert_eq!(host_mem.size(), 3);
+        assert_eq!(exported.size(), 3);
+        assert_eq!(call_i32(&r_size, &[]), 3);
+
+        let page2_addr = i32::try_from(2 * PAGE_SIZE + 9).expect("offset");
+        r_store
+            .call(&[Value::I32(page2_addr), Value::I32(0xab)])
+            .expect("store page 2");
+        assert_eq!(
+            host_mem.read(2 * PAGE_SIZE + 9, 1).expect("read page 2"),
+            vec![0xab]
+        );
+        assert_eq!(call_i32(&w_load, &[Value::I32(page2_addr)]), 0xab);
+
+        // Exceeding max fails in both host and Wasm.
+        assert_eq!(host_mem.grow(1), Err(Error::MemoryGrowFailed));
+        assert_eq!(call_i32(&w_grow, &[Value::I32(1)]), -1);
+    });
+}
+
+#[test]
+fn zero_page_host_memory_grows_and_writes() {
+    with_store(|store| {
+        let zero_mem = store
+            .host_memory(Limits {
+                min: 0,
+                max: Some(2),
+            })
+            .expect("zero-page host memory");
+        assert_eq!(zero_mem.size(), 0);
+        assert_eq!(zero_mem.data_size(), 0);
+        assert!(zero_mem.data_ptr().is_null());
+        assert_eq!(zero_mem.grow(0), Ok(0));
+        assert_eq!(zero_mem.grow(1), Ok(0));
+        assert_eq!(zero_mem.size(), 1);
+        assert!(!zero_mem.data_ptr().is_null());
+        zero_mem.write(0, &[99]).expect("write after grow from 0");
+        assert_eq!(zero_mem.read(0, 1).expect("read"), vec![99]);
+    });
+}
+
+#[test]
+fn imported_memory_limits_and_store_validation() {
+    let Some(engine) = engine() else {
+        return;
+    };
+    let store = engine.store().expect("store");
+    let need_2_4 = store
+        .compile(&build_imported_memory_module(2, Some(4), None, false))
+        .expect("compile need_2_4");
+
+    // 1. min too small fails, then succeeds after growing from 1 -> 2.
+    let small_mem = store
+        .host_memory(Limits {
+            min: 1,
+            max: Some(4),
+        })
+        .expect("small mem");
+    let mut bad_min = Imports::new();
+    bad_min.define("env", "mem", small_mem.try_clone().expect("clone"));
+    assert!(matches!(
+        store.instantiate(&need_2_4, bad_min),
+        Err(Error::ImportTypeMismatch { .. })
+    ));
+    assert_eq!(small_mem.grow(1), Ok(1));
+    let mut grown_ok = Imports::new();
+    grown_ok.define("env", "mem", small_mem);
+    let inst = store
+        .instantiate(&need_2_4, grown_ok)
+        .expect("grown memory satisfies min");
+    assert_eq!(
+        inst.func("size")
+            .expect("size")
+            .call(&[])
+            .expect("call")
+            .as_slice(),
+        &[Value::I32(2)]
+    );
+
+    // 2. max larger than required fails.
+    let wide_mem = store
+        .host_memory(Limits {
+            min: 2,
+            max: Some(8),
+        })
+        .expect("wide mem");
+    let mut bad_max = Imports::new();
+    bad_max.define("env", "mem", wide_mem);
+    assert!(matches!(
+        store.instantiate(&need_2_4, bad_max),
+        Err(Error::ImportTypeMismatch { .. })
+    ));
+
+    // 3. unbounded memory cannot satisfy bounded import (even max = 65536).
+    let unbounded = store
+        .host_memory(Limits { min: 2, max: None })
+        .expect("unbounded mem");
+    let mut bad_unbounded = Imports::new();
+    bad_unbounded.define("env", "mem", unbounded.try_clone().expect("clone"));
+    assert!(matches!(
+        store.instantiate(&need_2_4, bad_unbounded),
+        Err(Error::ImportTypeMismatch { .. })
+    ));
+    let need_2_65536 = store
+        .compile(&build_imported_memory_module(2, Some(65_536), None, false))
+        .expect("compile need_2_65536");
+    let mut bad_unbounded_65536 = Imports::new();
+    bad_unbounded_65536.define("env", "mem", unbounded);
+    assert!(matches!(
+        store.instantiate(&need_2_65536, bad_unbounded_65536),
+        Err(Error::ImportTypeMismatch { .. })
+    ));
+
+    // 4. cross-store memory import is rejected.
+    let other_store = engine.store().expect("other store");
+    let foreign_mem = other_store
+        .host_memory(Limits {
+            min: 2,
+            max: Some(4),
+        })
+        .expect("foreign mem");
+    let mut cross_store = Imports::new();
+    cross_store.define("env", "mem", foreign_mem);
+    assert!(matches!(
+        store.instantiate(&need_2_4, cross_store),
+        Err(Error::StoreMismatch)
+    ));
+}
+
+#[test]
+fn exported_memory_import_isolation_and_failed_instantiation() {
+    with_store(|store| {
+        // Exported memory from one instance imported into another instance.
+        let def_mod = store
+            .compile(&build_defined_memory_module(1, Some(3)))
+            .expect("compile def");
+        let def_inst = store
+            .instantiate(&def_mod, Imports::new())
+            .expect("instantiate def");
+        let def_mem = def_inst.memory("memory").expect("def memory");
+        def_mem.write(3, &[0x42]).expect("write def memory");
+        let imp_mod = store
+            .compile(&build_imported_memory_module(1, Some(3), None, true))
+            .expect("compile imp");
+        let mut imp_imports = Imports::new();
+        imp_imports.define("env", "mem", def_mem.try_clone().expect("clone def_mem"));
+        let imp_inst = store
+            .instantiate(&imp_mod, imp_imports)
+            .expect("instantiate imp with exported memory");
+        assert_eq!(
+            imp_inst
+                .func("load8")
+                .expect("load8")
+                .call(&[Value::I32(3)])
+                .expect("call")
+                .as_slice(),
+            &[Value::I32(0x42)]
+        );
+        assert_eq!(
+            imp_inst
+                .func("grow")
+                .expect("grow")
+                .call(&[Value::I32(1)])
+                .expect("call")
+                .as_slice(),
+            &[Value::I32(1)]
+        );
+        assert_eq!(def_mem.size(), 2);
+
+        // Re-instantiating the same module with two independent memories keeps them isolated.
+        let first_mem = store
+            .host_memory(Limits {
+                min: 1,
+                max: Some(3),
+            })
+            .expect("first_mem");
+        let second_mem = store
+            .host_memory(Limits {
+                min: 1,
+                max: Some(3),
+            })
+            .expect("second_mem");
+        let mut first_imports = Imports::new();
+        first_imports.define("env", "mem", first_mem.try_clone().expect("clone"));
+        let first_inst = store
+            .instantiate(&imp_mod, first_imports)
+            .expect("first_inst");
+        let mut second_imports = Imports::new();
+        second_imports.define("env", "mem", second_mem.try_clone().expect("clone"));
+        let second_inst = store
+            .instantiate(&imp_mod, second_imports)
+            .expect("second_inst");
+        first_inst
+            .func("store8")
+            .expect("store8")
+            .call(&[Value::I32(0), Value::I32(0x11)])
+            .expect("store first");
+        second_inst
+            .func("store8")
+            .expect("store8")
+            .call(&[Value::I32(0), Value::I32(0x22)])
+            .expect("store second");
+        assert_eq!(first_mem.read(0, 1).expect("read first"), vec![0x11]);
+        assert_eq!(second_mem.read(0, 1).expect("read second"), vec![0x22]);
+
+        // Out-of-bounds active data segment fails instantiation without freeing host memory.
+        let oob_mod = store
+            .compile(&build_imported_memory_module(
+                1,
+                Some(3),
+                Some((u32::try_from(PAGE_SIZE).expect("page"), b"x")),
+                false,
+            ))
+            .expect("compile oob");
+        let mut oob_imports = Imports::new();
+        oob_imports.define("env", "mem", first_mem.try_clone().expect("clone"));
+        assert!(store.instantiate(&oob_mod, oob_imports).is_err());
+        assert_eq!(
+            first_mem.read(0, 1).expect("read first after failed inst"),
+            vec![0x11]
+        );
+    });
 }

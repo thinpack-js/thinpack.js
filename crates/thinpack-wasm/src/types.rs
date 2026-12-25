@@ -4,9 +4,9 @@ use std::slice;
 
 use crate::error::Error;
 use crate::ffi::{
-    self, RawExportType, RawExternType, RawFuncType, RawImportType, RawLimits, RawModule, RawVec,
-    WASM_EXTERN_FUNC, WASM_EXTERN_GLOBAL, WASM_EXTERN_MEMORY, WASM_EXTERN_TABLE, WASM_EXTERNREF,
-    WASM_F32, WASM_F64, WASM_FUNCREF, WASM_I32, WASM_I64, WASM_V128,
+    self, RawExportType, RawExternType, RawFuncType, RawImportType, RawLimits, RawMemoryType,
+    RawModule, RawVec, WASM_EXTERN_FUNC, WASM_EXTERN_GLOBAL, WASM_EXTERN_MEMORY, WASM_EXTERN_TABLE,
+    WASM_EXTERNREF, WASM_F32, WASM_F64, WASM_FUNCREF, WASM_I32, WASM_I64, WASM_V128,
 };
 
 /// A WebAssembly value type.
@@ -336,6 +336,30 @@ fn read_limits(raw: *const RawLimits) -> Result<Limits, Error> {
         min: limits.min,
         max: (limits.max != u32::MAX).then_some(limits.max),
     })
+}
+
+pub(crate) unsafe fn read_memory_type(raw: *const RawMemoryType) -> Result<MemoryType, Error> {
+    if raw.is_null() {
+        return Err(Error::InvalidMetadata);
+    }
+    // SAFETY: `raw` is a live memory type pointer.
+    let limits = read_limits(unsafe { ffi::wasm_memorytype_limits(raw) })?;
+    Ok(MemoryType { limits })
+}
+
+pub(crate) const fn memory_limits_compatible(
+    actual_pages: u32,
+    actual_max: Option<u32>,
+    expected: Limits,
+) -> bool {
+    if actual_pages < expected.min {
+        return false;
+    }
+    match (expected.max, actual_max) {
+        (None, _) => true,
+        (Some(expected_max), Some(actual_max)) => actual_max <= expected_max,
+        (Some(_), None) => false,
+    }
 }
 
 unsafe fn read_extern_type(raw: *const RawExternType) -> Result<ExternType, Error> {

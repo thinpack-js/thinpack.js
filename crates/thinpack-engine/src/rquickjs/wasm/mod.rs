@@ -23,11 +23,12 @@ use rquickjs::{
 use rustc_hash::FxHashMap;
 use thinpack_wasm::{
     Error as WasmError, ExternRef, ExternType, Function as WasmFunction, Global, GlobalType,
-    Instance, Memory, Module, Table, TableType, ValType, Value as WasmValue, WasmEngine, WasmStore,
+    Instance, Limits, Memory, Module, Table, TableType, ValType, Value as WasmValue, WasmEngine,
+    WasmStore,
 };
 
 use super::host::ActiveContextGuard;
-use binary::{custom_sections, export_function_indices};
+use binary::{custom_sections, export_function_indices, export_memory_indices};
 use errors::{
     map_call_error, map_compile_error, map_global_error, map_instantiate_error, map_table_error,
     throw_wasm_error, unavailable_message,
@@ -388,6 +389,12 @@ fn install_memory_native<'js>(
     native: &Object<'js>,
     state: &Rc<RefCell<WasmState>>,
 ) -> rquickjs::Result<()> {
+    set_native(ctx, native, "tryCreateHostMemory", {
+        let state = Rc::clone(state);
+        move |call_ctx: Ctx<'js>, initial: u32, maximum: Option<u32>| -> rquickjs::Result<u32> {
+            try_create_host_memory_impl(&call_ctx, &state, initial, maximum)
+        }
+    })?;
     set_native(ctx, native, "memoryBuffer", {
         let state = Rc::clone(state);
         move |call_ctx: Ctx<'js>, memory_id: u32| -> rquickjs::Result<Value<'js>> {
@@ -509,7 +516,7 @@ fn compile_impl<'js>(
     Ok(id)
 }
 
-fn lookup_record<T>(
+pub(super) fn lookup_record<T>(
     ctx: &Ctx<'_>,
     state: &Rc<RefCell<WasmState>>,
     table: impl FnOnce(&WasmState) -> &FxHashMap<u32, Rc<T>>,
@@ -586,13 +593,26 @@ fn instantiate_impl<'js>(
 ) -> rquickjs::Result<Value<'js>> {
     let record = lookup_record(ctx, state, |s| &s.modules, module_id, "module")?;
     let store = ensure_store(ctx, state)?;
-    let imports = resolve_imports(ctx, state, &store, &record, normalized_imports)?;
-    let instance = match store.instantiate(&record.module, imports) {
+    let (imports, imported_memory_ids) =
+        resolve_imports(ctx, state, &store, &record, normalized_imports)?;
+    let result = {
+        let _active = ActiveContextGuard::enter(ctx);
+        store.instantiate(&record.module, imports)
+    };
+    refresh_memory_buffers(ctx, state);
+    let instance = match result {
         Ok(instance) => instance,
         Err(error) => return Err(map_instantiate_error(ctx, state, error)),
     };
     let func_indices = export_function_indices(&record.bytes);
-    let pending = collect_exports(ctx, &instance, &func_indices)?;
+    let memory_indices = export_memory_indices(&record.bytes);
+    let pending = collect_exports(
+        ctx,
+        &instance,
+        &func_indices,
+        &memory_indices,
+        &imported_memory_ids,
+    )?;
     let descriptors = register_exports(state, Rc::new(instance), pending);
     export_descriptors_to_js(ctx, &descriptors)
 }
@@ -716,6 +736,56 @@ fn create_external_array_buffer<'js>(
     Ok(unsafe { Value::from_raw(ctx.clone(), raw) })
 }
 
+fn try_create_host_memory_impl(
+    ctx: &Ctx<'_>,
+    state: &Rc<RefCell<WasmState>>,
+    initial: u32,
+    maximum: Option<u32>,
+) -> rquickjs::Result<u32> {
+    let Ok(store) = state.borrow_mut().ensure_store() else {
+        // WAMR runtime unavailable; let `WebAssembly.Memory` fall back to
+        // pure-JS standalone ArrayBuffer storage.
+        return Ok(0);
+    };
+    let memory = match store.host_memory(Limits {
+        min: initial,
+        max: maximum,
+    }) {
+        Ok(memory) => memory,
+        Err(WasmError::HostMemoryUnsupported) => return Ok(0),
+        Err(WasmError::AllocationFailed) => {
+            return Err(Exception::throw_range(
+                ctx,
+                "WebAssembly.Memory(): could not allocate memory",
+            ));
+        }
+        Err(error) => return Err(Exception::throw_range(ctx, &error.to_string())),
+    };
+    let mut state = state.borrow_mut();
+    let id = state.alloc_id();
+    state.memories.insert(
+        id,
+        Rc::new(MemoryRecord {
+            memory,
+            cache: RefCell::new(None),
+        }),
+    );
+    Ok(id)
+}
+
+fn detach_cached_buffer(ctx: &Ctx<'_>, record: &MemoryRecord) {
+    let old = record.cache.borrow_mut().take();
+    if let Some(old) = old
+        && let Ok(old_value) = old.buffer.restore(ctx)
+    {
+        // SAFETY: `old_value` is a live ArrayBuffer in this runtime; detaching
+        // clears its backing pointer and updates attached TypedArray views.
+        unsafe {
+            qjs::JS_DetachArrayBuffer(ctx.as_raw().as_ptr(), old_value.as_raw());
+        }
+    }
+}
+
 fn memory_grow_impl(
     ctx: &Ctx<'_>,
     state: &Rc<RefCell<WasmState>>,
@@ -723,17 +793,19 @@ fn memory_grow_impl(
     delta: u32,
 ) -> rquickjs::Result<u32> {
     let record = lookup_record(ctx, state, |s| &s.memories, memory_id, "memory")?;
-    if delta == 0 {
-        return Ok(record.memory.size());
-    }
     match record.memory.grow(delta) {
         Ok(previous) => {
+            // Detach the receiver's cached ArrayBuffer unconditionally (per
+            // WebAssembly JS API spec, even `grow(0)` refreshes/detaches the
+            // buffer), then refresh all live memory caches for any aliasing
+            // handles that observe the new pointer or length.
+            detach_cached_buffer(ctx, &record);
             refresh_memory_buffers(ctx, state);
             Ok(previous)
         }
-        Err(WasmError::MemoryGrowFailed) => Err(Exception::throw_message(
+        Err(WasmError::MemoryGrowFailed) => Err(Exception::throw_range(
             ctx,
-            "WebAssembly.Memory.grow is not supported by this WebAssembly runtime",
+            "WebAssembly.Memory.grow(): Unable to grow instance memory",
         )),
         Err(error) => Err(throw_wasm_error(ctx, "RuntimeError", &error.to_string())),
     }
@@ -950,6 +1022,404 @@ mod tests {
         assert_eq!(
             format_trap_stack("unreachable", Some("RuntimeError: unreachable"), &frames),
             "RuntimeError: unreachable\n    at wasm-function[1]:0x2a\n    at wasm-function[0]:0x1f"
+        );
+    }
+
+    fn push_u32_leb(out: &mut Vec<u8>, mut value: u32) {
+        loop {
+            let mut byte = u8::try_from(value & 0x7f).expect("7-bit value");
+            value >>= 7;
+            if value != 0 {
+                byte |= 0x80;
+            }
+            out.push(byte);
+            if value == 0 {
+                break;
+            }
+        }
+    }
+
+    fn push_i32_sleb(out: &mut Vec<u8>, mut value: i32) {
+        loop {
+            let mut byte = u8::try_from(value & 0x7f).expect("7-bit value");
+            value >>= 7;
+            let done = (value == 0 && (byte & 0x40) == 0) || (value == -1 && (byte & 0x40) != 0);
+            if !done {
+                byte |= 0x80;
+            }
+            out.push(byte);
+            if done {
+                break;
+            }
+        }
+    }
+
+    fn push_section(module: &mut Vec<u8>, id: u8, payload: &[u8]) {
+        module.push(id);
+        push_u32_leb(module, u32::try_from(payload.len()).expect("section len"));
+        module.extend_from_slice(payload);
+    }
+
+    fn push_name(out: &mut Vec<u8>, name: &str) {
+        push_u32_leb(out, u32::try_from(name.len()).expect("name len"));
+        out.extend_from_slice(name.as_bytes());
+    }
+
+    fn push_limits(out: &mut Vec<u8>, min: u32, max: Option<u32>) {
+        if let Some(max) = max {
+            out.push(0x01);
+            push_u32_leb(out, min);
+            push_u32_leb(out, max);
+        } else {
+            out.push(0x00);
+            push_u32_leb(out, min);
+        }
+    }
+
+    fn js_bytes_literal(bytes: &[u8]) -> String {
+        let mut out = String::from("new Uint8Array([");
+        for (i, byte) in bytes.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push_str(&byte.to_string());
+        }
+        out.push_str("])");
+        out
+    }
+
+    fn build_js_imported_memory_module(
+        min: u32,
+        max: Option<u32>,
+        with_host_hook: bool,
+        active_data: Option<(u32, &[u8])>,
+    ) -> Vec<u8> {
+        let mut wasm = vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
+        // Types: 0: (i32)->(i32), 1: (i32,i32)->(), 2: ()->(i32), 3: ()->()
+        push_section(
+            &mut wasm,
+            1,
+            &[
+                4, 0x60, 1, 0x7f, 1, 0x7f, 0x60, 2, 0x7f, 0x7f, 0, 0x60, 0, 1, 0x7f, 0x60, 0, 0,
+            ],
+        );
+        // Imports: env.mem (+ optional env.grow_cb ()->())
+        let mut import_sec = vec![if with_host_hook { 2 } else { 1 }];
+        push_name(&mut import_sec, "env");
+        push_name(&mut import_sec, "mem");
+        import_sec.push(0x02);
+        push_limits(&mut import_sec, min, max);
+        if with_host_hook {
+            push_name(&mut import_sec, "env");
+            push_name(&mut import_sec, "grow_cb");
+            import_sec.extend_from_slice(&[0x00, 3]);
+        }
+        push_section(&mut wasm, 2, &import_sec);
+
+        let base_fn_idx: u8 = u8::from(with_host_hook);
+        if with_host_hook {
+            push_section(&mut wasm, 3, &[5, 0, 1, 2, 0, 0]);
+        } else {
+            push_section(&mut wasm, 3, &[4, 0, 1, 2, 0]);
+        }
+
+        let mut export_sec = vec![if with_host_hook { 6 } else { 5 }];
+        push_name(&mut export_sec, "memory");
+        export_sec.extend_from_slice(&[0x02, 0]);
+        push_name(&mut export_sec, "load8");
+        export_sec.extend_from_slice(&[0x00, base_fn_idx]);
+        push_name(&mut export_sec, "store8");
+        export_sec.extend_from_slice(&[0x00, base_fn_idx + 1]);
+        push_name(&mut export_sec, "size");
+        export_sec.extend_from_slice(&[0x00, base_fn_idx + 2]);
+        push_name(&mut export_sec, "grow");
+        export_sec.extend_from_slice(&[0x00, base_fn_idx + 3]);
+        if with_host_hook {
+            push_name(&mut export_sec, "grow_and_read");
+            export_sec.extend_from_slice(&[0x00, base_fn_idx + 4]);
+        }
+        push_section(&mut wasm, 7, &export_sec);
+
+        let mut code_sec = vec![if with_host_hook { 5 } else { 4 }];
+        code_sec.extend_from_slice(&[7, 0, 0x20, 0, 0x2d, 0, 0, 0x0b]);
+        code_sec.extend_from_slice(&[9, 0, 0x20, 0, 0x20, 1, 0x3a, 0, 0, 0x0b]);
+        code_sec.extend_from_slice(&[4, 0, 0x3f, 0, 0x0b]);
+        code_sec.extend_from_slice(&[6, 0, 0x20, 0, 0x40, 0, 0x0b]);
+        if with_host_hook {
+            // call 0 (env.grow_cb); local.get 0; i32.load8_u 0 0; end
+            code_sec.extend_from_slice(&[9, 0, 0x10, 0, 0x20, 0, 0x2d, 0, 0, 0x0b]);
+        }
+        push_section(&mut wasm, 10, &code_sec);
+
+        if let Some((offset, bytes)) = active_data {
+            let mut data_sec = vec![1, 0x00, 0x41];
+            push_i32_sleb(&mut data_sec, i32::try_from(offset).expect("i32 offset"));
+            data_sec.push(0x0b);
+            push_u32_leb(&mut data_sec, u32::try_from(bytes.len()).expect("data len"));
+            data_sec.extend_from_slice(bytes);
+            push_section(&mut wasm, 11, &data_sec);
+        }
+        wasm
+    }
+
+    fn build_js_defined_no_grow_module(min: u32, max: Option<u32>) -> Vec<u8> {
+        let mut wasm = vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
+        push_section(&mut wasm, 1, &[2, 0x60, 1, 0x7f, 1, 0x7f, 0x60, 0, 1, 0x7f]);
+        push_section(&mut wasm, 3, &[2, 0, 1]);
+        let mut mem_sec = vec![1];
+        push_limits(&mut mem_sec, min, max);
+        push_section(&mut wasm, 5, &mem_sec);
+        let mut export_sec = vec![3];
+        push_name(&mut export_sec, "memory");
+        export_sec.extend_from_slice(&[0x02, 0]);
+        push_name(&mut export_sec, "load8");
+        export_sec.extend_from_slice(&[0x00, 0]);
+        push_name(&mut export_sec, "size");
+        export_sec.extend_from_slice(&[0x00, 1]);
+        push_section(&mut wasm, 7, &export_sec);
+        push_section(
+            &mut wasm,
+            10,
+            &[2, 7, 0, 0x20, 0, 0x2d, 0, 0, 0x0b, 4, 0, 0x3f, 0, 0x0b],
+        );
+        wasm
+    }
+
+    fn wasm_library_ready() -> bool {
+        let explicit = std::env::var_os("THINPACK_WAMR_LIB").is_some_and(|v| !v.is_empty());
+        match thinpack_wasm::WasmEngine::new() {
+            Ok(_) => true,
+            Err(thinpack_wasm::Error::RuntimeUnavailable(_)) if !explicit => false,
+            Err(error) => panic!("failed to initialize WAMR: {error}"),
+        }
+    }
+
+    fn new_wasm_runtime() -> crate::RuntimeCore {
+        let mut core = crate::RuntimeCore::new().expect("create wasm runtime");
+        core.register_extension(super::wasm_extension())
+            .expect("register wasm extension");
+        core
+    }
+
+    fn eval_text(core: &mut crate::RuntimeCore, source: &str) -> String {
+        match core.evaluate(source).expect("evaluate string") {
+            crate::OpValue::Text(text) => text,
+            other => panic!("expected text result, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn js_host_memory_grow_and_buffer_detachment() {
+        if !wasm_library_ready() {
+            return;
+        }
+        let mut runtime = new_wasm_runtime();
+        let def_bytes = build_js_defined_no_grow_module(2, Some(3));
+        let reader_bytes = build_js_imported_memory_module(1, None, false, None);
+        let script = format!(
+            r#"
+            const defInst = new WebAssembly.Instance(new WebAssembly.Module({def}));
+            const defMem = defInst.exports.memory;
+            const defBuf0 = defMem.buffer;
+            new Uint8Array(defBuf0)[10] = 55;
+            const defGrow0Prev = defMem.grow(0);
+            const defBufAfter0 = defMem.buffer;
+            const defGrow1Prev = defMem.grow(1);
+            const defBufAfter1 = defMem.buffer;
+            new Uint8Array(defBufAfter1)[2 * 65536 + 7] = 88;
+            let defOverflow = "";
+            try {{ defMem.grow(1); }} catch (e) {{
+              defOverflow = `${{e instanceof RangeError}}:${{e.name}}`;
+            }}
+            const instFromExport = new WebAssembly.Instance(new WebAssembly.Module({reader}), {{
+              env: {{ mem: defMem }},
+            }});
+            globalThis.__wasmHostGrowResult = [
+              defBuf0.byteLength,
+              defGrow0Prev,
+              defBufAfter0.byteLength,
+              defGrow1Prev,
+              defBufAfter1.byteLength,
+              defInst.exports.size(),
+              defInst.exports.load8(10),
+              defInst.exports.load8(2 * 65536 + 7),
+              defOverflow,
+              instFromExport.exports.memory === defMem,
+              instFromExport.exports.load8(2 * 65536 + 7),
+            ].join("|");
+            "#,
+            def = js_bytes_literal(&def_bytes),
+            reader = js_bytes_literal(&reader_bytes),
+        );
+        runtime
+            .evaluate(&script)
+            .expect("evaluate host memory grow script");
+        assert_eq!(
+            eval_text(&mut runtime, "globalThis.__wasmHostGrowResult"),
+            "0|2|0|2|196608|3|55|88|true:RangeError|true|88"
+        );
+    }
+
+    #[test]
+    fn js_imported_and_shared_memory_end_to_end() {
+        if !wasm_library_ready() {
+            return;
+        }
+        let mut runtime = new_wasm_runtime();
+        let writer_bytes = build_js_imported_memory_module(1, Some(4), true, Some((32, b"OK")));
+        let reader_bytes = build_js_imported_memory_module(1, None, false, None);
+        let need_2_4_bytes = build_js_imported_memory_module(2, Some(4), false, None);
+        let oob_data_bytes =
+            build_js_imported_memory_module(1, Some(4), false, Some((65_536, b"x")));
+        let script = format!(
+            r#"
+            const sharedMem = new WebAssembly.Memory({{ initial: 1, maximum: 4 }});
+            const preBuf = sharedMem.buffer;
+            const preView = new Uint8Array(preBuf);
+            preView[0] = 42;
+            preView[1] = 99;
+
+            // Failed instantiations (LinkError on limits, LinkError on missing
+            // sibling import, and RuntimeError on OOB active data segment) must
+            // leave `preBuf` intact and un-detached.
+            let minErr = "";
+            try {{
+              new WebAssembly.Instance(new WebAssembly.Module({need_2_4}), {{ env: {{ mem: sharedMem }} }});
+            }} catch (e) {{ minErr = `${{e instanceof WebAssembly.LinkError}}:${{sharedMem.buffer === preBuf}}:${{preBuf.byteLength}}`; }}
+
+            let oobErr = "";
+            try {{
+              new WebAssembly.Instance(new WebAssembly.Module({oob_data}), {{ env: {{ mem: sharedMem }} }});
+            }} catch (e) {{ oobErr = `${{e instanceof WebAssembly.RuntimeError}}:${{sharedMem.buffer === preBuf}}:${{preBuf.byteLength}}`; }}
+
+            const unboundedMem = new WebAssembly.Memory({{ initial: 2 }});
+            const unboundedBuf = unboundedMem.buffer;
+            let maxErr = "";
+            try {{
+              new WebAssembly.Instance(new WebAssembly.Module({need_2_4}), {{ env: {{ mem: unboundedMem }} }});
+            }} catch (e) {{ maxErr = `${{e instanceof WebAssembly.LinkError}}:${{unboundedMem.buffer === unboundedBuf}}:${{unboundedBuf.byteLength}}`; }}
+
+            let callbackGrowPrev = -1;
+            const instA = new WebAssembly.Instance(new WebAssembly.Module({writer}), {{
+              env: {{
+                mem: sharedMem,
+                grow_cb() {{
+                  callbackGrowPrev = sharedMem.grow(1);
+                  new Uint8Array(sharedMem.buffer)[3 * 65536 + 5] = 0x6b;
+                }},
+              }},
+            }});
+            // Instantiation MUST NOT detach `preBuf`, and `preView` immediately
+            // observes active data segments written during instantiation.
+            const liveBuf1 = sharedMem.buffer;
+            const preBufKept = `${{liveBuf1 === preBuf}}:${{preBuf.byteLength}}:${{preView.length}}`;
+            const dataSeenPreView = String.fromCharCode(preView[32], preView[33]);
+
+            const instB = new WebAssembly.Instance(new WebAssembly.Module({reader}), {{
+              env: {{ mem: sharedMem }},
+            }});
+
+            const hostGrowPrev = sharedMem.grow(1);
+            const liveBuf2 = sharedMem.buffer;
+            new Uint8Array(liveBuf2)[65536 + 12] = 77;
+            const seenAfterHostGrow = `${{instA.exports.size()}}:${{instB.exports.size()}}:${{instB.exports.load8(65536 + 12)}}`;
+
+            const wasmGrowPrev = instA.exports.grow(1);
+            const liveBuf3 = sharedMem.buffer;
+            instB.exports.store8(2 * 65536 + 3, 123);
+            const seenAfterWasmGrow = `${{liveBuf2.byteLength}}:${{liveBuf3.byteLength}}:${{new Uint8Array(liveBuf3)[2 * 65536 + 3]}}`;
+
+            const midCallByte = instA.exports.grow_and_read(3 * 65536 + 5);
+            const liveBuf4 = sharedMem.buffer;
+            let sharedOverflow = "";
+            try {{ sharedMem.grow(1); }} catch (e) {{
+              sharedOverflow = `${{e instanceof RangeError}}:${{liveBuf4.byteLength}}`;
+            }}
+
+            globalThis.__wasmSharedResult = [
+              minErr, oobErr, maxErr, preBufKept,
+              instA.exports.memory === sharedMem, instB.exports.memory === sharedMem,
+              instA.exports.load8(0), instB.exports.load8(1), dataSeenPreView,
+              hostGrowPrev, preBuf.byteLength, seenAfterHostGrow,
+              wasmGrowPrev, seenAfterWasmGrow,
+              callbackGrowPrev, midCallByte, liveBuf3.byteLength, liveBuf4.byteLength,
+              sharedOverflow,
+            ].join("|");
+            "#,
+            writer = js_bytes_literal(&writer_bytes),
+            reader = js_bytes_literal(&reader_bytes),
+            need_2_4 = js_bytes_literal(&need_2_4_bytes),
+            oob_data = js_bytes_literal(&oob_data_bytes),
+        );
+        runtime
+            .evaluate(&script)
+            .expect("evaluate shared memory script");
+        assert_eq!(
+            eval_text(&mut runtime, "globalThis.__wasmSharedResult"),
+            concat!(
+                "true:true:65536|true:true:65536|true:true:131072|",
+                "true:65536:65536|true|true|42|99|OK|",
+                "1|0|2:2:77|2|0:196608:123|3|107|0|262144|true:262144"
+            )
+        );
+    }
+
+    #[test]
+    fn js_zero_page_and_pre_grown_imported_memory() {
+        if !wasm_library_ready() {
+            return;
+        }
+        let mut runtime = new_wasm_runtime();
+        let need_0_2_bytes = build_js_imported_memory_module(0, Some(2), false, None);
+        let need_2_4_bytes = build_js_imported_memory_module(2, Some(4), false, None);
+        let script = format!(
+            r#"
+            // 0-page host memory imported, then grown by host and wasm.
+            const zeroMem = new WebAssembly.Memory({{ initial: 0, maximum: 2 }});
+            const zPreBuf = zeroMem.buffer;
+            const zeroInst = new WebAssembly.Instance(new WebAssembly.Module({need_0_2}), {{
+              env: {{ mem: zeroMem }},
+            }});
+            const zBuf0 = zeroMem.buffer;
+            const zSize0 = zeroInst.exports.size();
+            const zGrow0 = zeroMem.grow(1);
+            const zBuf1 = zeroMem.buffer;
+            new Uint8Array(zBuf1)[4] = 33;
+            const zRead1 = zeroInst.exports.load8(4);
+            const zGrow1 = zeroInst.exports.grow(1);
+            const zBuf2 = zeroMem.buffer;
+
+            // Memory grown 1 -> 2 BEFORE instantiation keeps its ArrayBuffer
+            // live across instantiation and satisfies (memory 2 4).
+            const preGrown = new WebAssembly.Memory({{ initial: 1, maximum: 4 }});
+            new Uint8Array(preGrown.buffer)[0] = 12;
+            preGrown.grow(1);
+            const preGrownBuf = preGrown.buffer;
+            new Uint8Array(preGrownBuf)[65536 + 9] = 67;
+            const preInst = new WebAssembly.Instance(new WebAssembly.Module({need_2_4}), {{
+              env: {{ mem: preGrown }},
+            }});
+
+            globalThis.__wasmZeroPreGrown = [
+              zPreBuf === zBuf0, zBuf0.byteLength, zSize0, zGrow0, zBuf1.byteLength, zRead1,
+              zGrow1, zBuf2.byteLength, zeroInst.exports.size(),
+              preInst.exports.memory.buffer === preGrownBuf,
+              preGrownBuf.byteLength,
+              preInst.exports.size(),
+              preInst.exports.load8(0),
+              preInst.exports.load8(65536 + 9),
+              preInst.exports.memory === preGrown,
+            ].join("|");
+            "#,
+            need_0_2 = js_bytes_literal(&need_0_2_bytes),
+            need_2_4 = js_bytes_literal(&need_2_4_bytes),
+        );
+        runtime
+            .evaluate(&script)
+            .expect("evaluate zero/pre-grown memory script");
+        assert_eq!(
+            eval_text(&mut runtime, "globalThis.__wasmZeroPreGrown"),
+            "true|0|0|0|0|33|1|131072|2|true|131072|2|12|67|true"
         );
     }
 }
