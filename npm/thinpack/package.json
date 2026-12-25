@@ -1,6 +1,6 @@
 {
   "name": "thinpack",
-  "version": "0.8.10",
+  "version": "0.8.11",
   "description": "Pack Node.js and TypeScript CLIs into tiny single-file executables (2.6–5.2 MiB) using QuickJS-NG and link-time stdlib tree-shaking.",
   "license": "MIT",
   "homepage": "https://thinpack.dev",

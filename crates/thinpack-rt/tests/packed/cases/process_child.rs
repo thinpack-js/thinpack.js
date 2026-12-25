@@ -1608,7 +1608,7 @@ console.log('process constants binding ok');
 const assert = require('node:assert/strict');
 const expected = {
   node: '26.13.1',
-  thinpack: '0.8.10',
+  thinpack: '0.8.11',
   acorn: '8.19.0',
   ada: '4.0.0',
   amaro: '1.1.11',
