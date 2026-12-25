@@ -3837,6 +3837,7 @@ dependencies = [
  "thinpack-core",
  "thinpack-engine",
  "thinpack-js",
+ "thinpack-loader",
  "thinpack-ops",
  "thinpack-vfs",
  "tokio",

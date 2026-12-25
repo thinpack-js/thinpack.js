@@ -42,11 +42,20 @@ pub enum Main {
     WorkerEval(String),
 }
 
+/// Internal environment variable carrying `--conditions` into unpacked host runs.
+pub const HOST_CONDITIONS_ENV: &str = "THINPACK_INTERNAL_CONDITIONS";
+
 static HOST_CONDITIONS: OnceLock<Vec<String>> = OnceLock::new();
 
 /// Installs custom package `exports`/`imports` conditions for unpacked host runs.
 pub fn install_host_conditions(conditions: Vec<String>) {
     let _ = HOST_CONDITIONS.set(conditions);
+}
+
+/// Custom package `exports`/`imports` conditions installed for unpacked host runs.
+#[must_use]
+pub fn host_conditions() -> &'static [String] {
+    HOST_CONDITIONS.get().map_or(&[], Vec::as_slice)
 }
 
 /// Where the module system finds the files it loads.
@@ -85,7 +94,7 @@ impl FileSystem for ModuleFs {
 
     fn custom_conditions(&self) -> &[String] {
         match self {
-            Self::Host => HOST_CONDITIONS.get().map_or(&[], Vec::as_slice),
+            Self::Host => host_conditions(),
             Self::Packed(vfs) => vfs.custom_conditions(),
         }
     }
@@ -260,8 +269,14 @@ mod tests {
     mod require_esm;
     mod ts_strip;
 
-    use super::commonjs_script;
+    use super::{ModuleFs, commonjs_script, host_conditions};
     use std::path::Path;
+    use thinpack_resolve::FileSystem as _;
+
+    #[test]
+    fn host_module_fs_reads_installed_host_conditions() {
+        assert_eq!(ModuleFs::Host.custom_conditions(), host_conditions());
+    }
 
     #[test]
     fn commonjs_script_strips_the_hashbang_and_wraps_once() {

@@ -54,7 +54,6 @@ enum Command {
 }
 
 const WAMR_LIBRARY_ENV: &str = "THINPACK_INTERNAL_WAMR_LIB";
-const CONDITIONS_ENV: &str = "THINPACK_INTERNAL_CONDITIONS";
 
 fn main() -> ExitCode {
     if let Some(path) = env::var_os(WAMR_LIBRARY_ENV).map(PathBuf::from) {
@@ -64,10 +63,10 @@ fn main() -> ExitCode {
         }
         thinpack_core::install_wasm_library_path(path);
     }
-    if let Some(raw) = env::var_os(CONDITIONS_ENV) {
+    if let Some(raw) = env::var_os(thinpack_loader::HOST_CONDITIONS_ENV) {
         // SAFETY: startup is single-threaded and no user code has run yet.
         unsafe {
-            env::remove_var(CONDITIONS_ENV);
+            env::remove_var(thinpack_loader::HOST_CONDITIONS_ENV);
         }
         let conditions = raw
             .to_string_lossy()

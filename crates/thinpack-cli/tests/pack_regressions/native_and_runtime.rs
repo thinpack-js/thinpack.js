@@ -667,3 +667,177 @@ fn run_passes_custom_conditions_to_host_runtime() {
     );
     assert_eq!(String::from_utf8_lossy(&custom_esm.stdout), "custom\n");
 }
+
+#[cfg(target_os = "linux")]
+fn write_conditions_compat_project(project: &Path) -> (PathBuf, PathBuf) {
+    fs::create_dir_all(project.join("node_modules/pkg")).expect("create package directory");
+    fs::write(
+        project.join("package.json"),
+        r##"{"name":"app","imports":{"#imp":{"b":"./imp-b.cjs","a":"./imp-a.cjs","custom":"./imp-custom.cjs","default":"./imp-default.cjs"}}}"##,
+    )
+    .expect("write project manifest");
+    fs::write(
+        project.join("node_modules/pkg/package.json"),
+        r#"{"name":"pkg","exports":{".":{"b":"./b.cjs","a":"./a.cjs","custom":"./custom.cjs","default":"./default.cjs"}}}"#,
+    )
+    .expect("write package exports");
+    for name in ["a", "b", "custom", "default"] {
+        fs::write(
+            project.join(format!("imp-{name}.cjs")),
+            format!("module.exports = 'imp-{name}';\n"),
+        )
+        .expect("write subpath import target");
+        fs::write(
+            project.join(format!("node_modules/pkg/{name}.cjs")),
+            format!("module.exports = '{name}';\n"),
+        )
+        .expect("write package export target");
+    }
+
+    let check_entry = project.join("check.cjs");
+    fs::write(
+        &check_entry,
+        "console.log([require('pkg'), require('#imp'), 'THINPACK_INTERNAL_CONDITIONS' in process.env].join('|'));\n",
+    )
+    .expect("write check entry");
+    fs::write(
+        project.join("child.cjs"),
+        "process.send({ pkg: require('pkg'), imp: require('#imp'), leaked: 'THINPACK_INTERNAL_CONDITIONS' in process.env, customEnv: process.env.CUSTOM_ENV ?? null });\n",
+    )
+    .expect("write fork child");
+    fs::write(
+        project.join("worker.cjs"),
+        "const { parentPort } = require('node:worker_threads');\n\
+         parentPort.postMessage({ pkg: require('pkg'), imp: require('#imp'), leaked: 'THINPACK_INTERNAL_CONDITIONS' in process.env });\n",
+    )
+    .expect("write CJS worker");
+    fs::write(
+        project.join("worker.mjs"),
+        "import { parentPort } from 'node:worker_threads';\n\
+         import pkg from 'pkg';\n\
+         import imp from '#imp';\n\
+         parentPort.postMessage({ pkg, imp, leaked: 'THINPACK_INTERNAL_CONDITIONS' in process.env });\n",
+    )
+    .expect("write ESM worker");
+
+    let parent_entry = project.join("parent.cjs");
+    fs::write(
+        &parent_entry,
+        "const { fork, spawnSync } = require('node:child_process');\n\
+         const { Worker } = require('node:worker_threads');\n\
+         const path = require('node:path');\n\
+         const onceMessage = (emitter) => new Promise((resolve, reject) => {\n\
+           emitter.once('message', resolve);\n\
+           emitter.once('error', reject);\n\
+         });\n\
+         (async () => {\n\
+           const forkDefault = await onceMessage(fork(path.join(__dirname, 'child.cjs')));\n\
+           const forkCustomEnv = await onceMessage(fork(path.join(__dirname, 'child.cjs'), [], { env: { CUSTOM_ENV: 'ok' } }));\n\
+           const cjsWorker = await onceMessage(new Worker(path.join(__dirname, 'worker.cjs')));\n\
+           const esmWorker = await onceMessage(new Worker(path.join(__dirname, 'worker.mjs')));\n\
+           const selfSpawn = spawnSync(process.execPath, [path.join(__dirname, 'check.cjs')], { encoding: 'utf8' });\n\
+           const external = spawnSync('/bin/sh', ['-c', 'printf %s \"${THINPACK_INTERNAL_CONDITIONS-unset}\"'], { encoding: 'utf8' });\n\
+           console.log(JSON.stringify({\n\
+             parent: { pkg: require('pkg'), imp: require('#imp'), leaked: 'THINPACK_INTERNAL_CONDITIONS' in process.env },\n\
+             forkDefault, forkCustomEnv, cjsWorker, esmWorker,\n\
+             selfSpawn: selfSpawn.stdout.trim(), external: external.stdout,\n\
+           }));\n\
+         })().catch((error) => { console.error(error); process.exitCode = 1; });\n",
+    )
+    .expect("write parent entry");
+    (check_entry, parent_entry)
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn run_conditions_align_with_node_short_flag_imports_fork_and_workers() {
+    let directory = TempDir::new("run-conditions-node-compat");
+    let root = directory.path();
+    let (check_entry, parent_entry) = write_conditions_compat_project(&root.join("project"));
+
+    let cli = copy_cli(&directory);
+    install_quickjs_link_kit(root);
+
+    let run = |entry: &Path, extra_args: &[&str], ambient_conditions: Option<&str>| {
+        let mut command = Command::new(&cli);
+        command
+            .current_dir(root)
+            .env("THINPACK_CACHE", root.join("cache"))
+            .arg("run")
+            .arg(entry);
+        for module in all_capability_names() {
+            command.args(["--with", module]);
+        }
+        command.args(extra_args);
+        if let Some(value) = ambient_conditions {
+            command.env("THINPACK_INTERNAL_CONDITIONS", value);
+        }
+        run_with_timeout(&mut command)
+    };
+
+    // Short flag `-C` matches Node.js `--conditions` for both `exports` and `#imports`.
+    let short_flag = run(&check_entry, &["-C", "custom"], None);
+    assert!(
+        short_flag.status.success(),
+        "thinpack run -C custom failed:\n{}",
+        String::from_utf8_lossy(&short_flag.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&short_flag.stdout),
+        "custom|imp-custom|false\n"
+    );
+
+    // Repeatable `-C` / `--conditions` follows package.json declaration order (`b` before `a`).
+    for flags in [
+        &["-C", "a", "-C", "b"][..],
+        &["--conditions=a", "--conditions=b"][..],
+        &["--conditions", "b", "--conditions", "a"][..],
+    ] {
+        let output = run(&check_entry, flags, None);
+        assert!(
+            output.status.success(),
+            "thinpack run {flags:?} failed:\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            "b|imp-b|false\n",
+            "flags {flags:?} must follow package.json key order"
+        );
+    }
+
+    // Ambient `THINPACK_INTERNAL_CONDITIONS` must not leak when `--conditions` is omitted.
+    let no_flag = run(&check_entry, &[], Some("custom"));
+    assert!(
+        no_flag.status.success(),
+        "thinpack run without --conditions failed:\n{}",
+        String::from_utf8_lossy(&no_flag.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&no_flag.stdout),
+        "default|imp-default|false\n"
+    );
+
+    // `child_process.fork()`, self-exec, and `worker_threads` inherit `-C custom`
+    // without exposing `THINPACK_INTERNAL_CONDITIONS` to JS or external processes.
+    let inheritance = run(&parent_entry, &["-C", "custom"], None);
+    assert!(
+        inheritance.status.success(),
+        "thinpack run -C custom parent.cjs failed:\n{}",
+        String::from_utf8_lossy(&inheritance.stderr)
+    );
+    let summary: serde_json::Value =
+        serde_json::from_slice(&inheritance.stdout).expect("parse inheritance JSON");
+    assert_eq!(
+        summary,
+        serde_json::json!({
+            "parent": { "pkg": "custom", "imp": "imp-custom", "leaked": false },
+            "forkDefault": { "pkg": "custom", "imp": "imp-custom", "leaked": false, "customEnv": null },
+            "forkCustomEnv": { "pkg": "custom", "imp": "imp-custom", "leaked": false, "customEnv": "ok" },
+            "cjsWorker": { "pkg": "custom", "imp": "imp-custom", "leaked": false },
+            "esmWorker": { "pkg": "custom", "imp": "imp-custom", "leaked": false },
+            "selfSpawn": "custom|imp-custom|false",
+            "external": "unset",
+        })
+    );
+}

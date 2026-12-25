@@ -55,7 +55,12 @@ pub(crate) struct CommonArgs {
     pub without: Vec<ModuleList>,
 
     /// Custom package exports and imports conditions (comma-delimited, repeatable).
-    #[arg(long, value_name = "name[,name...]", value_parser = parse_module_list)]
+    #[arg(
+        short = 'C',
+        long,
+        value_name = "name[,name...]",
+        value_parser = parse_module_list
+    )]
     pub conditions: Vec<ModuleList>,
 
     /// JavaScript runtime backend.
@@ -318,6 +323,35 @@ mod tests {
         assert_eq!(options.compression, CompressionLevel::Max);
         assert_eq!(options.backend, Some(Backend::QuickJs));
         assert!(options.strict);
+    }
+
+    #[test]
+    fn conditions_accepts_short_c_and_repeatable_forms() {
+        let cli = parse(&[
+            "run",
+            "-C",
+            "custom",
+            "-C=extra",
+            "--conditions",
+            "alpha",
+            "--conditions=beta",
+            "app.js",
+        ])
+        .expect("parse run conditions");
+        let Command::Run(args) = cli.command else {
+            panic!("expected run subcommand");
+        };
+        let (options, rest) = args.into_parts();
+        assert_eq!(options.entry, PathBuf::from("app.js"));
+        assert_eq!(options.conditions, vec!["alpha", "beta", "custom", "extra"]);
+        assert_eq!(rest, Vec::<String>::new());
+
+        let cli =
+            parse(&["pack", "app.js", "-C", "custom", "-C", "custom"]).expect("parse pack -C");
+        let Command::Pack(args) = cli.command else {
+            panic!("expected pack subcommand");
+        };
+        assert_eq!(args.into_options().conditions, vec!["custom"]);
     }
 
     #[test]

@@ -1,5 +1,6 @@
 use std::fmt;
 use std::io::Write as _;
+use std::path::Path;
 use std::process::Stdio as ProcessStdio;
 
 #[cfg(unix)]
@@ -282,6 +283,7 @@ impl Spawn {
         &self,
         stdio: &Stdio,
         inherit: Option<InheritedFd>,
+        host_conditions: &[String],
     ) -> std::io::Result<Prepared> {
         let mut command = std::process::Command::new(&self.program);
         #[cfg(unix)]
@@ -308,6 +310,17 @@ impl Spawn {
             command.env_clear();
         }
         command.envs(self.env.iter().map(|(key, value)| (key, value)));
+        // Unpacked host runs strip `THINPACK_INTERNAL_CONDITIONS` from the OS
+        // environment at startup so user code never sees it. Re-inject it when
+        // spawning this runtime executable again (`child_process.fork`,
+        // `cluster.fork`, or self-exec) so child processes inherit `--conditions`
+        // just like Node.js and packed executables.
+        if !host_conditions.is_empty() && is_self_exec(&self.program) {
+            command.env(
+                thinpack_loader::HOST_CONDITIONS_ENV,
+                host_conditions.join(","),
+            );
+        }
         if let Some(cwd) = &self.cwd {
             command.current_dir(cwd);
         }
@@ -560,6 +573,21 @@ fn duplicate_standard_stream(fd: i32) -> std::io::Result<ProcessStdio> {
     Ok(ProcessStdio::from(handle))
 }
 
+fn host_conditions(state: &thinpack_engine::OpState) -> &'static [String] {
+    if state.get::<thinpack_core::VirtualFilesRef>().is_some() {
+        return &[];
+    }
+    thinpack_loader::host_conditions()
+}
+
+fn is_self_exec(program: &str) -> bool {
+    let program = Path::new(program);
+    std::env::args_os()
+        .next()
+        .is_some_and(|argv0| Path::new(&argv0) == program)
+        || std::env::current_exe().is_ok_and(|current| program == current)
+}
+
 /// Spawns the child and registers it in the table.
 ///
 /// # Errors
@@ -578,7 +606,7 @@ pub fn spawn(
         child_fds,
         extra_pipes,
     } = request
-        .prepare_command(stdio, inherit)
+        .prepare_command(stdio, inherit, host_conditions(state))
         .map_err(ChildError::spawn)?;
     #[cfg(unix)]
     let extra_pipes = extra_pipes
@@ -646,7 +674,7 @@ pub fn run_to_completion(
         child_fds,
         extra_pipes,
     } = request
-        .prepare_command(stdio, None)
+        .prepare_command(stdio, None, host_conditions(state))
         .map_err(ChildError::spawn)?;
     let mut child = command.spawn().map_err(ChildError::spawn)?;
     #[cfg(unix)]
@@ -862,5 +890,51 @@ mod tests {
     fn parse_rejects_unknown_extra_stdio_words() {
         let error = Stdio::parse("pipe\0pipe\0pipe\0wat").expect_err("unknown slot");
         assert_eq!(error_code(error), "ERR_INVALID_ARG_VALUE");
+    }
+
+    #[test]
+    fn prepare_command_propagates_host_conditions_only_to_self_exec() {
+        use std::ffi::OsStr;
+
+        let current = std::env::current_exe()
+            .expect("current exe")
+            .to_string_lossy()
+            .into_owned();
+        let conditions = vec!["alpha".to_owned(), "custom".to_owned()];
+
+        let self_explicit =
+            Spawn::parse(vec![current.clone()], Some(vec!["ONLY=1".to_owned()]), "")
+                .expect("self exec with explicit env");
+        let prepared = self_explicit
+            .prepare_command(&Stdio::PIPED, None, &conditions)
+            .expect("prepare self exec");
+        let envs: Vec<_> = prepared.command.get_envs().collect();
+        assert!(envs.contains(&(OsStr::new("ONLY"), Some(OsStr::new("1")))));
+        assert!(envs.contains(&(
+            OsStr::new(thinpack_loader::HOST_CONDITIONS_ENV),
+            Some(OsStr::new("alpha,custom")),
+        )));
+
+        let self_empty = Spawn::parse(vec![current], None, "").expect("self exec");
+        let prepared = self_empty
+            .prepare_command(&Stdio::PIPED, None, &[])
+            .expect("prepare self exec without conditions");
+        assert!(
+            !prepared
+                .command
+                .get_envs()
+                .any(|(key, _)| key == OsStr::new(thinpack_loader::HOST_CONDITIONS_ENV))
+        );
+
+        let external = Spawn::parse(vec!["echo".to_owned()], None, "").expect("external");
+        let prepared = external
+            .prepare_command(&Stdio::PIPED, None, &conditions)
+            .expect("prepare external");
+        assert!(
+            !prepared
+                .command
+                .get_envs()
+                .any(|(key, _)| key == OsStr::new(thinpack_loader::HOST_CONDITIONS_ENV))
+        );
     }
 }
