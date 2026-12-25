@@ -20,8 +20,12 @@ use crate::wtf8_to_string;
 use super::convert::value_into_raw;
 use super::modules::{RegisteredModules, rewrite_link_error_value, with_nul_terminated_source};
 
+use self::bytecode_cache::read_cached_bytecode;
 pub use self::bytecode_cache::set_bytecode_cache_dir;
-use self::bytecode_cache::{bytecode_cache_path, read_cached_bytecode, write_cached_bytecode};
+pub(super) use self::bytecode_cache::{
+    BytecodeKind, bytecode_cache_path, deserialize_bytecode_raw, open_cached_bytecode,
+    write_cached_bytecode,
+};
 use self::promise_hooks::set_promise_hooks_function;
 pub(crate) use self::promise_hooks::{
     PromiseHookController, PromiseHooksState, WeakPromiseHookController,
@@ -322,7 +326,7 @@ pub(crate) fn compile_script(
     specifier: &str,
     source: &str,
 ) -> rquickjs::Result<qjs::JSValue> {
-    let cache_path = bytecode_cache_path(specifier, source);
+    let cache_path = bytecode_cache_path(ctx, BytecodeKind::Script, specifier, source);
     if let Some(cached) = cache_path
         .as_ref()
         .and_then(|path| read_cached_bytecode(ctx, path))
@@ -344,7 +348,7 @@ fn compile_script_owned(
     specifier: &str,
     source: String,
 ) -> rquickjs::Result<qjs::JSValue> {
-    let cache_path = bytecode_cache_path(specifier, &source);
+    let cache_path = bytecode_cache_path(ctx, BytecodeKind::Script, specifier, &source);
     if let Some(cached) = cache_path
         .as_ref()
         .and_then(|path| read_cached_bytecode(ctx, path))

@@ -1,8 +1,9 @@
-//! On-disk and VM bytecode cache helpers for compiled `QuickJS` scripts.
+//! On-disk and VM bytecode cache helpers for compiled `QuickJS` scripts and ES modules.
 
-use std::ffi::{OsStr, c_int};
+use std::ffi::{CStr, OsStr, c_int};
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -16,8 +17,63 @@ const DEFAULT_MAX_CACHE_BYTES: u64 = 64 * 1024 * 1024;
 const BYTES_PER_MIB: u64 = 1024 * 1024;
 const PRUNE_WRITE_INTERVAL: u64 = 32;
 const MTIME_REFRESH_INTERVAL: Duration = Duration::from_secs(3600);
+const CACHE_KEY_DOMAIN: &[u8] = b"thinpack-qbc-v2";
+const SIPHASH_KEY0: u64 = 0x5448_494e_5041_434b;
+const SIPHASH_KEY1: u64 = 0x5142_435f_4341_4348;
 
 static CACHE_WRITE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Distinguishes classic script bytecode (`JS_TAG_FUNCTION_BYTECODE`) from ES
+/// module bytecode (`JS_TAG_MODULE`) in cache keys and tag validation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in super::super) enum BytecodeKind {
+    Script,
+    Module,
+}
+
+impl BytecodeKind {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Script => "script",
+            Self::Module => "module",
+        }
+    }
+
+    const fn expected_tag(self) -> c_int {
+        match self {
+            Self::Script => qjs::JS_TAG_FUNCTION_BYTECODE,
+            Self::Module => qjs::JS_TAG_MODULE,
+        }
+    }
+}
+
+/// Verified on-disk `.qbc` file contents paired with its open handle so mtime
+/// can be refreshed only after `QuickJS` accepts the deserialized bytecode.
+pub(in super::super) struct CachedBytecodeFile {
+    file: std::fs::File,
+    metadata: std::fs::Metadata,
+    bytes: Vec<u8>,
+}
+
+impl CachedBytecodeFile {
+    pub(in super::super) fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    pub(in super::super) fn refresh_mtime(&self, path: &Path) {
+        // Refresh mtime lazily (at most once per hour) so hot entries stay warm under LRU eviction.
+        let now = SystemTime::now();
+        if self
+            .metadata
+            .modified()
+            .ok()
+            .and_then(|m| now.duration_since(m).ok())
+            .is_some_and(|age| age >= MTIME_REFRESH_INTERVAL)
+        {
+            refresh_cached_mtime(&self.file, path, now);
+        }
+    }
+}
 
 pub(super) fn random_suffix() -> Result<String, getrandom::Error> {
     const HEX: &[u8; 16] = b"0123456789abcdef";
@@ -93,21 +149,170 @@ fn bytecode_cache_max_bytes() -> u64 {
     })
 }
 
-fn fnv1a_update(mut hash: u64, bytes: &[u8]) -> u64 {
-    const PRIME: u64 = 0x0100_0000_01b3;
-    for &byte in bytes {
-        hash ^= u64::from(byte);
-        hash = hash.wrapping_mul(PRIME);
+/// Minimal zero-dependency SipHash-2-4-128 hasher for collision-resistant `.qbc`
+/// cache keys without pulling cryptographic crates into `thinpack-engine`.
+struct SipHash128 {
+    v0: u64,
+    v1: u64,
+    v2: u64,
+    v3: u64,
+    tail: u64,
+    tail_len: usize,
+    total_len: u8,
+}
+
+impl SipHash128 {
+    const fn new(k0: u64, k1: u64) -> Self {
+        Self {
+            v0: 0x736f_6d65_7073_6575 ^ k0,
+            v1: 0x646f_7261_6e64_6f6d ^ k1 ^ 0xee,
+            v2: 0x6c79_6765_6e65_7261 ^ k0,
+            v3: 0x7465_6462_7974_6573 ^ k1,
+            tail: 0,
+            tail_len: 0,
+            total_len: 0,
+        }
     }
-    hash
+
+    #[inline]
+    const fn sipround(&mut self) {
+        self.v0 = self.v0.wrapping_add(self.v1);
+        self.v1 = self.v1.rotate_left(13);
+        self.v1 ^= self.v0;
+        self.v0 = self.v0.rotate_left(32);
+        self.v2 = self.v2.wrapping_add(self.v3);
+        self.v3 = self.v3.rotate_left(16);
+        self.v3 ^= self.v2;
+        self.v0 = self.v0.wrapping_add(self.v3);
+        self.v3 = self.v3.rotate_left(21);
+        self.v3 ^= self.v0;
+        self.v2 = self.v2.wrapping_add(self.v1);
+        self.v1 = self.v1.rotate_left(17);
+        self.v1 ^= self.v2;
+        self.v2 = self.v2.rotate_left(32);
+    }
+
+    #[inline]
+    const fn compress(&mut self, block: u64) {
+        self.v3 ^= block;
+        self.sipround();
+        self.sipround();
+        self.v0 ^= block;
+    }
+
+    fn write(&mut self, mut bytes: &[u8]) {
+        self.total_len = self.total_len.wrapping_add(bytes.len().to_le_bytes()[0]);
+        if self.tail_len > 0 {
+            let need = 8 - self.tail_len;
+            if bytes.len() < need {
+                for &byte in bytes {
+                    self.tail |= u64::from(byte) << (self.tail_len * 8);
+                    self.tail_len += 1;
+                }
+                return;
+            }
+            for &byte in &bytes[..need] {
+                self.tail |= u64::from(byte) << (self.tail_len * 8);
+                self.tail_len += 1;
+            }
+            let block = self.tail;
+            self.tail = 0;
+            self.tail_len = 0;
+            self.compress(block);
+            bytes = &bytes[need..];
+        }
+        let (chunks, remainder) = bytes.as_chunks::<8>();
+        for chunk in chunks {
+            self.compress(u64::from_le_bytes(*chunk));
+        }
+        for &byte in remainder {
+            self.tail |= u64::from(byte) << (self.tail_len * 8);
+            self.tail_len += 1;
+        }
+    }
+
+    fn write_field(&mut self, bytes: &[u8]) {
+        let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+        self.write(&len.to_le_bytes());
+        self.write(bytes);
+    }
+
+    fn finish(mut self) -> (u64, u64) {
+        let final_block = (u64::from(self.total_len) << 56) | self.tail;
+        self.compress(final_block);
+        self.v2 ^= 0xee;
+        self.sipround();
+        self.sipround();
+        self.sipround();
+        self.sipround();
+        let lo = self.v0 ^ self.v1 ^ self.v2 ^ self.v3;
+        self.v1 ^= 0xdd;
+        self.sipround();
+        self.sipround();
+        self.sipround();
+        self.sipround();
+        let hi = self.v0 ^ self.v1 ^ self.v2 ^ self.v3;
+        (lo, hi)
+    }
+}
+
+struct CacheKeyNamespace<'a> {
+    pkg_version: &'a [u8],
+    qjs_version: &'a [u8],
+    bc_version: u8,
+    os: &'a [u8],
+    arch: &'a [u8],
+}
+
+fn quickjs_version_bytes() -> &'static [u8] {
+    // SAFETY: `JS_GetVersion` returns a static NUL-terminated C string literal
+    // compiled into QuickJS-NG with process lifetime.
+    unsafe { CStr::from_ptr(qjs::JS_GetVersion()) }.to_bytes()
+}
+
+fn quickjs_bc_version(ctx: &Ctx<'_>) -> u8 {
+    static BC_VERSION: OnceLock<u8> = OnceLock::new();
+    *BC_VERSION.get_or_init(|| {
+        serialize_bytecode_function(ctx.as_raw().as_ptr(), qjs::JS_UNDEFINED)
+            .and_then(|bytes| bytes.first().copied())
+            .unwrap_or(0)
+    })
+}
+
+fn bytecode_cache_digest_with_namespace(
+    ns: &CacheKeyNamespace<'_>,
+    kind: BytecodeKind,
+    specifier: &str,
+    source: &str,
+) -> (u64, u64) {
+    let mut hasher = SipHash128::new(SIPHASH_KEY0, SIPHASH_KEY1);
+    hasher.write_field(CACHE_KEY_DOMAIN);
+    hasher.write_field(ns.pkg_version);
+    hasher.write_field(ns.qjs_version);
+    hasher.write_field(&[ns.bc_version]);
+    hasher.write_field(ns.os);
+    hasher.write_field(ns.arch);
+    hasher.write_field(&usize::BITS.to_le_bytes());
+    hasher.write_field(if cfg!(target_endian = "little") {
+        b"le"
+    } else {
+        b"be"
+    });
+    hasher.write_field(kind.as_str().as_bytes());
+    hasher.write_field(specifier.as_bytes());
+    hasher.write_field(source.as_bytes());
+    hasher.finish()
 }
 
 pub(super) fn bytecode_cache_hash(specifier: &str, source: &str) -> u64 {
-    const OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
-    let hash = fnv1a_update(OFFSET_BASIS, &[1]);
-    let hash = fnv1a_update(hash, specifier.as_bytes());
-    let hash = fnv1a_update(hash, &[0]);
-    fnv1a_update(hash, source.as_bytes())
+    let ns = CacheKeyNamespace {
+        pkg_version: env!("CARGO_PKG_VERSION").as_bytes(),
+        qjs_version: quickjs_version_bytes(),
+        bc_version: 0,
+        os: std::env::consts::OS.as_bytes(),
+        arch: std::env::consts::ARCH.as_bytes(),
+    };
+    bytecode_cache_digest_with_namespace(&ns, BytecodeKind::Script, specifier, source).0
 }
 
 // V8's `ScriptCompiler::CachedData` validates source identity itself. QuickJS
@@ -134,11 +339,22 @@ pub(super) fn decode_vm_cached_data(data: &[u8], hash: u64) -> Option<&[u8]> {
     (stored_hash == hash).then_some(&data[VM_CACHE_HASH_LEN..])
 }
 
-fn join_bytecode_cache_path(directory: &Path, specifier: &str, source: &str) -> PathBuf {
-    directory.join(format!(
-        "{:016x}.qbc",
-        bytecode_cache_hash(specifier, source)
-    ))
+fn join_bytecode_cache_path(
+    directory: &Path,
+    bc_version: u8,
+    kind: BytecodeKind,
+    specifier: &str,
+    source: &str,
+) -> PathBuf {
+    let ns = CacheKeyNamespace {
+        pkg_version: env!("CARGO_PKG_VERSION").as_bytes(),
+        qjs_version: quickjs_version_bytes(),
+        bc_version,
+        os: std::env::consts::OS.as_bytes(),
+        arch: std::env::consts::ARCH.as_bytes(),
+    };
+    let (lo, hi) = bytecode_cache_digest_with_namespace(&ns, kind, specifier, source);
+    directory.join(format!("{lo:016x}{hi:016x}.qbc"))
 }
 
 fn is_env_flag_enabled(value: Option<&OsStr>) -> bool {
@@ -168,8 +384,10 @@ pub(super) fn is_cacheable_script_specifier(specifier: &str) -> bool {
 }
 
 fn resolve_env_path(
+    ctx: &Ctx<'_>,
     env: &EnvBytecodeCache,
     override_dir: Option<&Path>,
+    kind: BytecodeKind,
     specifier: &str,
     source: &str,
 ) -> Option<PathBuf> {
@@ -178,17 +396,29 @@ fn resolve_env_path(
         EnvBytecodeCache::Dir(dir) => override_dir.or(Some(dir.as_path())),
         EnvBytecodeCache::Unset => override_dir,
     };
-    dir.map(|d| join_bytecode_cache_path(d, specifier, source))
+    dir.map(|d| join_bytecode_cache_path(d, quickjs_bc_version(ctx), kind, specifier, source))
 }
 
-pub(super) fn bytecode_cache_path(specifier: &str, source: &str) -> Option<PathBuf> {
+pub(in super::super) fn bytecode_cache_path(
+    ctx: &Ctx<'_>,
+    kind: BytecodeKind,
+    specifier: &str,
+    source: &str,
+) -> Option<PathBuf> {
     if !is_cacheable_script_specifier(specifier) {
         return None;
     }
     {
         let guard = read_state();
         if let Some(env) = guard.resolved_env.as_ref() {
-            return resolve_env_path(env, guard.override_dir.as_deref(), specifier, source);
+            return resolve_env_path(
+                ctx,
+                env,
+                guard.override_dir.as_deref(),
+                kind,
+                specifier,
+                source,
+            );
         }
     }
     let mut guard = write_state();
@@ -208,42 +438,64 @@ pub(super) fn bytecode_cache_path(specifier: &str, source: &str) -> Option<PathB
         );
     }
     resolve_env_path(
+        ctx,
         guard.resolved_env.as_ref()?,
         guard.override_dir.as_deref(),
+        kind,
         specifier,
         source,
     )
 }
 
-pub(super) fn deserialize_bytecode_function(ctx: &Ctx<'_>, bytes: &[u8]) -> Option<qjs::JSValue> {
-    if bytes.is_empty() {
-        return None;
+/// Rejects truncated buffers and `QuickJS-NG`'s `UINT32_MAX` checksum-bypass
+/// escape hatch (bytes `1..5 == [0xff; 4]`) before calling `JS_ReadObject`.
+fn has_valid_quickjs_bytecode_header(bytes: &[u8]) -> bool {
+    bytes.len() >= 6 && bytes[1..5] != [0xff, 0xff, 0xff, 0xff]
+}
+
+/// Deserializes compiled `QuickJS` bytecode of `kind`.
+///
+/// Returns `Ok(Some(value))` on success, `Ok(None)` if the buffer header or
+/// decoded value tag does not match `kind` (leaving no pending exception), and
+/// `Err(())` when `JS_ReadObject` threw an exception (which remains pending on
+/// `ctx` for the caller to inspect or discard).
+pub(in super::super) fn deserialize_bytecode_raw(
+    ctx: &Ctx<'_>,
+    bytes: &[u8],
+    kind: BytecodeKind,
+) -> Result<Option<qjs::JSValue>, ()> {
+    if !has_valid_quickjs_bytecode_header(bytes) {
+        return Ok(None);
     }
-    let flags = c_int::try_from(qjs::JS_READ_OBJ_BYTECODE).ok()?;
+    let Ok(flags) = c_int::try_from(qjs::JS_READ_OBJ_BYTECODE) else {
+        return Ok(None);
+    };
+    let Ok(byte_len) = u64::try_from(bytes.len()) else {
+        return Ok(None);
+    };
     let ctx_ptr = ctx.as_raw().as_ptr();
     // SAFETY: `ctx_ptr` is the live context and `bytes` stays alive for the call;
     // `JS_ReadObject` copies and decodes the serialized bytecode before returning.
-    let value = unsafe {
-        qjs::JS_ReadObject(
-            ctx_ptr,
-            bytes.as_ptr(),
-            u64::try_from(bytes.len()).ok()?,
-            flags,
-        )
-    };
+    let value = unsafe { qjs::JS_ReadObject(ctx_ptr, bytes.as_ptr(), byte_len, flags) };
     // SAFETY: `JS_VALUE_GET_NORM_TAG` only reads the tag of the returned value.
     let tag = unsafe { qjs::JS_VALUE_GET_NORM_TAG(value) };
     if tag == qjs::JS_TAG_EXCEPTION {
-        let _ = ctx.catch();
-        return None;
+        return Err(());
     }
-    if tag != qjs::JS_TAG_FUNCTION_BYTECODE {
+    if tag != kind.expected_tag() {
         // SAFETY: the value is owned and not an exception; release it before falling
         // back to compiling the source.
         unsafe { qjs::JS_FreeValue(ctx_ptr, value) };
-        return None;
+        return Ok(None);
     }
-    Some(value)
+    Ok(Some(value))
+}
+
+pub(super) fn deserialize_bytecode_function(ctx: &Ctx<'_>, bytes: &[u8]) -> Option<qjs::JSValue> {
+    deserialize_bytecode_raw(ctx, bytes, BytecodeKind::Script).unwrap_or_else(|()| {
+        let _ = ctx.catch();
+        None
+    })
 }
 
 pub(super) fn serialize_bytecode_function(
@@ -252,10 +504,19 @@ pub(super) fn serialize_bytecode_function(
 ) -> Option<Vec<u8>> {
     let flags = c_int::try_from(qjs::JS_WRITE_OBJ_BYTECODE).ok()?;
     let mut size = 0_u64;
-    // SAFETY: `ctx_ptr` is the live context and `compiled` is a valid compiled function;
-    // `JS_WriteObject` returns a `js_malloc`-owned buffer that is copied and freed below.
+    // SAFETY: `ctx_ptr` is the live context and `compiled` is a valid compiled function
+    // or module; `JS_WriteObject` returns a `js_malloc`-owned buffer that is copied and
+    // freed below.
     let data = unsafe { qjs::JS_WriteObject(ctx_ptr, &raw mut size, compiled, flags) };
     if data.is_null() {
+        // SAFETY: `ctx_ptr` is live; clear any exception set by a failed `JS_WriteObject`
+        // so caching failures never poison the caller's execution state.
+        unsafe {
+            if qjs::JS_HasException(ctx_ptr) {
+                let exc = qjs::JS_GetException(ctx_ptr);
+                qjs::JS_FreeValue(ctx_ptr, exc);
+            }
+        }
         return None;
     }
     let size = usize::try_from(size).ok();
@@ -267,7 +528,7 @@ pub(super) fn serialize_bytecode_function(
     bytes
 }
 
-pub(super) fn read_cached_bytecode(ctx: &Ctx<'_>, path: &Path) -> Option<qjs::JSValue> {
+pub(in super::super) fn open_cached_bytecode(path: &Path) -> Option<CachedBytecodeFile> {
     const MAX_CACHED_BYTECODE_BYTES: u64 = 64 * 1024 * 1024;
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
@@ -300,20 +561,22 @@ pub(super) fn read_cached_bytecode(ctx: &Ctx<'_>, path: &Path) -> Option<qjs::JS
         .take(MAX_CACHED_BYTECODE_BYTES + 1)
         .read_to_end(&mut bytes)
         .ok()?;
-    if bytes.is_empty() || u64::try_from(bytes.len()).ok()? > MAX_CACHED_BYTECODE_BYTES {
+    if !has_valid_quickjs_bytecode_header(&bytes)
+        || u64::try_from(bytes.len()).ok()? > MAX_CACHED_BYTECODE_BYTES
+    {
         return None;
     }
-    let value = deserialize_bytecode_function(ctx, &bytes)?;
-    // Refresh mtime lazily (at most once per hour) so hot entries stay warm under LRU eviction.
-    let now = SystemTime::now();
-    if metadata
-        .modified()
-        .ok()
-        .and_then(|m| now.duration_since(m).ok())
-        .is_some_and(|age| age >= MTIME_REFRESH_INTERVAL)
-    {
-        refresh_cached_mtime(&file, path, now);
-    }
+    Some(CachedBytecodeFile {
+        file,
+        metadata,
+        bytes,
+    })
+}
+
+pub(super) fn read_cached_bytecode(ctx: &Ctx<'_>, path: &Path) -> Option<qjs::JSValue> {
+    let cached = open_cached_bytecode(path)?;
+    let value = deserialize_bytecode_function(ctx, cached.bytes())?;
+    cached.refresh_mtime(path);
     Some(value)
 }
 
@@ -341,7 +604,7 @@ fn refresh_cached_mtime(_file: &std::fs::File, path: &Path, now: SystemTime) {
     }
 }
 
-pub(super) fn write_cached_bytecode(
+pub(in super::super) fn write_cached_bytecode(
     ctx_ptr: *mut qjs::JSContext,
     path: &Path,
     compiled: qjs::JSValue,
@@ -353,6 +616,9 @@ pub(super) fn write_cached_bytecode(
     let Some(bytes) = serialize_bytecode_function(ctx_ptr, compiled) else {
         return;
     };
+    if !has_valid_quickjs_bytecode_header(&bytes) {
+        return;
+    }
     let Ok(byte_len) = u64::try_from(bytes.len()) else {
         return;
     };
@@ -545,8 +811,10 @@ mod tests {
     use thinpack_secure_fs::prepare_private_directory;
 
     use super::{
-        BYTES_PER_MIB, DEFAULT_MAX_CACHE_BYTES, is_env_flag_enabled, parse_max_cache_bytes,
-        prune_bytecode_cache, random_suffix, sort_cache_entries,
+        BYTES_PER_MIB, BytecodeKind, CacheKeyNamespace, DEFAULT_MAX_CACHE_BYTES, SipHash128,
+        bytecode_cache_digest_with_namespace, deserialize_bytecode_raw, is_env_flag_enabled,
+        join_bytecode_cache_path, parse_max_cache_bytes, prune_bytecode_cache, quickjs_bc_version,
+        random_suffix, serialize_bytecode_function, sort_cache_entries,
     };
 
     struct TempDir(PathBuf);
@@ -678,5 +946,152 @@ mod tests {
             names,
             ["d.qbc", "a.qbc", "b.qbc", "e.qbc", "0.qbc", "c.qbc"]
         );
+    }
+
+    #[test]
+    fn siphash128_matches_reference_vector() {
+        // Official Aumasson & Bernstein SipHash-2-4-128 test vector for
+        // k = [0x00..=0x0f] and empty message.
+        let k0 = u64::from_le_bytes([0, 1, 2, 3, 4, 5, 6, 7]);
+        let k1 = u64::from_le_bytes([8, 9, 10, 11, 12, 13, 14, 15]);
+        let (lo, hi) = SipHash128::new(k0, k1).finish();
+        let mut out = [0_u8; 16];
+        out[..8].copy_from_slice(&lo.to_le_bytes());
+        out[8..].copy_from_slice(&hi.to_le_bytes());
+        assert_eq!(
+            out,
+            [
+                0xa3, 0x81, 0x7f, 0x04, 0xba, 0x25, 0xa8, 0xe6, 0x6d, 0xf6, 0x72, 0x14, 0xc7, 0x55,
+                0x02, 0x93,
+            ]
+        );
+    }
+
+    #[test]
+    fn cache_key_separates_version_engine_target_kind_and_fields() {
+        let base = CacheKeyNamespace {
+            pkg_version: b"0.8.12",
+            qjs_version: b"0.12.1",
+            bc_version: 29,
+            os: b"linux",
+            arch: b"x86_64",
+        };
+        let d_base =
+            bytecode_cache_digest_with_namespace(&base, BytecodeKind::Script, "file:///a.js", "1");
+
+        // Package version, QuickJS version, BC_VERSION, OS, ARCH, and kind all partition keys.
+        let d_pkg = bytecode_cache_digest_with_namespace(
+            &CacheKeyNamespace {
+                pkg_version: b"0.8.13",
+                ..base
+            },
+            BytecodeKind::Script,
+            "file:///a.js",
+            "1",
+        );
+        let d_qjs = bytecode_cache_digest_with_namespace(
+            &CacheKeyNamespace {
+                qjs_version: b"0.13.0",
+                ..base
+            },
+            BytecodeKind::Script,
+            "file:///a.js",
+            "1",
+        );
+        let d_bc = bytecode_cache_digest_with_namespace(
+            &CacheKeyNamespace {
+                bc_version: 30,
+                ..base
+            },
+            BytecodeKind::Script,
+            "file:///a.js",
+            "1",
+        );
+        let d_os = bytecode_cache_digest_with_namespace(
+            &CacheKeyNamespace {
+                os: b"macos",
+                ..base
+            },
+            BytecodeKind::Script,
+            "file:///a.js",
+            "1",
+        );
+        let d_arch = bytecode_cache_digest_with_namespace(
+            &CacheKeyNamespace {
+                arch: b"aarch64",
+                ..base
+            },
+            BytecodeKind::Script,
+            "file:///a.js",
+            "1",
+        );
+        let d_mod =
+            bytecode_cache_digest_with_namespace(&base, BytecodeKind::Module, "file:///a.js", "1");
+        let d_shift_a =
+            bytecode_cache_digest_with_namespace(&base, BytecodeKind::Script, "a", "bc");
+        let d_shift_b =
+            bytecode_cache_digest_with_namespace(&base, BytecodeKind::Script, "ab", "c");
+        let d_nul_a =
+            bytecode_cache_digest_with_namespace(&base, BytecodeKind::Script, "a\0b", "c");
+        let d_nul_b =
+            bytecode_cache_digest_with_namespace(&base, BytecodeKind::Script, "a", "b\0c");
+
+        let all = [
+            d_base, d_pkg, d_qjs, d_bc, d_os, d_arch, d_mod, d_shift_a, d_shift_b, d_nul_a, d_nul_b,
+        ];
+        for i in 0..all.len() {
+            for j in (i + 1)..all.len() {
+                assert_ne!(all[i], all[j], "collision between variants {i} and {j}");
+            }
+        }
+
+        let path = join_bytecode_cache_path(
+            std::path::Path::new("/cache"),
+            29,
+            BytecodeKind::Module,
+            "file:///a.mjs",
+            "export default 1;",
+        );
+        let file_name = path.file_name().and_then(OsStr::to_str).expect("filename");
+        assert_eq!(file_name.len(), 32 + 4);
+        assert_eq!(path.extension(), Some(OsStr::new("qbc")));
+    }
+
+    #[test]
+    fn quickjs_bc_version_and_checksum_bypass_and_tag_checks_work() {
+        let runtime = rquickjs::Runtime::new().expect("runtime");
+        let context = rquickjs::Context::full(&runtime).expect("context");
+        context.with(|ctx| {
+            let bc_ver = quickjs_bc_version(&ctx);
+            assert_ne!(bc_ver, 0);
+
+            let script_name = std::ffi::CString::new("file:///unit.js").expect("cstr");
+            let script_val =
+                super::super::compile_global_source_owned(&ctx, "40 + 2".to_owned(), &script_name)
+                    .expect("compile script");
+            let mut script_bytes =
+                serialize_bytecode_function(ctx.as_raw().as_ptr(), script_val).expect("serialize");
+            // SAFETY: `script_val` is an owned compiled function value in `ctx`.
+            unsafe { rquickjs::qjs::JS_FreeValue(ctx.as_raw().as_ptr(), script_val) };
+            assert_eq!(script_bytes[0], bc_ver);
+
+            // Script bytecode must be rejected when deserialized as a module.
+            assert!(
+                deserialize_bytecode_raw(&ctx, &script_bytes, BytecodeKind::Module)
+                    .expect("wrong tag returns Ok(None)")
+                    .is_none()
+            );
+
+            // QuickJS's `UINT32_MAX` checksum escape hatch must be rejected up front.
+            script_bytes[1..5].copy_from_slice(&[0xff, 0xff, 0xff, 0xff]);
+            if let Some(last) = script_bytes.last_mut() {
+                *last ^= 0x55;
+            }
+            assert!(
+                deserialize_bytecode_raw(&ctx, &script_bytes, BytecodeKind::Script)
+                    .expect("bypass header rejected before JS_ReadObject")
+                    .is_none()
+            );
+        });
     }
 }
