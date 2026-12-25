@@ -85,44 +85,48 @@ printf '%s\n' 'console.log("Hello from Thinpack!")' > hello.js
 
 </details>
 
-**Pack an npm CLI directly:**
+**Pack a project or npm CLI directly:**
 
 ```sh
+# Pack the current package (reads thinpack.json, package.json#thinpack, bin, or main):
+thinpack pack .
+
+# Or pack an installed npm CLI directly:
 thinpack pack node_modules/js-yaml/bin/js-yaml.mjs -o js-yaml
 ```
 
 **Cross-pack for 7 targets from one machine** (`linux-{x64,arm64}` GNU & static musl, `darwin-{arm64,x64}`, `windows-x64`):
 
 ```sh
-thinpack pack app.js --target aarch64-apple-darwin --link-kit /path/to/link-kit -o app-macos
+thinpack pack app.js --target darwin-arm64 -o app-macos
 ```
 
-Extract the target platform's [release archive](https://github.com/thinpack-js/thinpack.js/releases/latest) and pass its `link-kit` directory to `--link-kit` (see [docs/link-kit.md](docs/link-kit.md)).
+Missing standalone link kits download and SHA-256 verify into your local cache automatically; manage them with `thinpack target {list,add,remove}`, or pass `--link-kit <dir> --offline` for air-gapped builds (see [docs/link-kit.md](docs/link-kit.md)).
 
-**Release all platforms on every tag with GitHub Actions:**
+**Release all platforms on every tag with GitHub Actions** (native runners or single-runner cross-packing via `target:`):
 
 ```yaml
-- uses: thinpack-js/thinpack.js@8db01383212d21b031ff94bf33462b4e3adb4c83 # v0.8.10
+- uses: thinpack-js/thinpack.js@01e4917d152ad14f067b854f49860c4b4e8ca626 # v0.8.11
   id: pack
   with:
-    version: v0.8.10
+    version: v0.8.11
     entry: src/cli.js
     name: my-cli
 ```
 
-See the full release workflow in [docs/github-actions.md](docs/github-actions.md).
+See the full native and cross-pack release workflows in [docs/github-actions.md](docs/github-actions.md).
 
-> **Note:** Keep `host/` and `link-kit/` beside `thinpack` (distribute only the output executable). A cache miss for a new `(target, capability set)` can spend around a minute linking; repeat packs hit the local cache and skip relinking. On older Linux systems below the GNU glibc minimum, the installer selects the static musl build automatically.
+> **Note:** Keep `host/` and `link-kit/` beside `thinpack` (distribute only the output executable). A cache miss for a new `(target, capability set)` can spend around a minute linking; repeat packs hit the local cache and skip relinking on **Linux, macOS, and Windows** (macOS caches linked Mach-O templates and injects payloads + SHA-256 ad-hoc signs in pure Rust). `thinpack run` reuses a shared dev runtime so edit-run loops skip relinking; use `thinpack cache {info,prune,clean}` to manage cached templates, kits, and `.qbc` bytecode. On Linux, the shell installer, npm launcher, and Homebrew formula prefer GNU (`glibc >= 2.36`) and fall back to static musl on older/non-glibc hosts (static musl builds do not support `--target` cross-packing, WebAssembly, or `.node` native addons).
 
 ## Why Thinpack
 
 - **Link-time Node.js stdlib tree-shaking:** `oxc` traces your module graph and computes the exact capability set. Using the bundled [link kit](docs/link-kit.md) and `lld`, `thinpack pack` links only the built-in modules you use (`fs`, `crypto`, `http`, `tls`, `zlib`, `sqlite`, `worker_threads`, …).
-- **Zero-cost heavy engines (`WebAssembly`, SWC, `fetch`):**
+- **Zero-cost heavy engines (`WebAssembly`, OXC `ts_strip`, `fetch`, `encoding`):**
   - **WebAssembly (WAMR 2.4.6):** Never linked into the base runtime; embedded and dynamically loaded only when your app uses `WebAssembly` (or `--with wasm`), adding 0 bytes otherwise *(unsupported on static musl)*.
-  - **TypeScript stripping (SWC):** `.ts`/`.mts`/`.cts` types are stripped at pack time; runtime SWC stays out unless you call `module.stripTypeScriptTypes`.
-  - **`fetch` / `WebSocket` (undici):** Included only when referenced.
-- **Real Node.js module semantics:** Preserves per-file ESM/CJS boundaries and `import.meta` inside a read-only `/app` virtual filesystem, runs strip-only TypeScript out of the box, and bridges Node-API (`.node`) addons (Linux runtime verified).
-- **Inspect and customize:** Use `--list-capabilities <entry>` to see selected modules, `--with` / `--without` to override them, and `--include <path>` for runtime-computed assets.
+  - **TypeScript stripping (OXC):** `.ts`/`.mts`/`.cts` types are stripped in place at pack time using Node.js strip-only semantics; the runtime OXC stripper stays out unless you call `module.stripTypeScriptTypes` (or pass `--with ts_strip`).
+  - **`fetch` / `WebSocket` (undici) & legacy `encoding` (`encoding_rs`):** Included only when referenced.
+- **Real Node.js module semantics:** Preserves per-file ESM/CJS boundaries and `import.meta` inside a read-only `/__thinpack__` virtual filesystem, runs strip-only TypeScript out of the box (erasable types + explicit `.ts` extensions), and bridges Node-API (`.node`) addons (Linux runtime verified).
+- **Inspect, configure, and customize:** Configure defaults in `thinpack.json` or `package.json#thinpack`, use `--list-capabilities` to inspect module provenance, `--with` / `--without` to override capabilities, and `--include <path|glob>` for runtime-computed assets.
 
 ## Trade-offs & when to choose another tool
 
@@ -137,11 +141,13 @@ Thinpack is built for shipping **pure-JS/TS CLIs, linters, formatters, and devel
 | `tsc` wall time | 3.27 s | **0.43 s** | 0.45 s | not measured |
 | Node.js compatibility | Broad subset; [gaps documented](docs/gaps.md) | High; some APIs differ | Full Node.js runtime | Full Node.js |
 | Native addons | Node-API bridge (Linux verified); no V8/NAN | Partial N-API | Full Node.js support | Supported |
-| Cross-compiling | Yes (7 targets via link kit) | Yes (`--target`) | Per-target build | Yes (`--targets`) |
+| Cross-compiling | Yes (7 targets via auto-fetched link kits) | Yes (`--target`) | Per-target build | Yes (`--targets`) |
 
-- Because QuickJS-NG has **no JIT**, compute-heavy JavaScript (like running `tsc` over a large project) is slower than V8/JSC (3.27 s vs 0.45 s / 0.43 s on the `tsc` benchmark), while the 13-workload in-process work geomean is `0.80×` Node.js.
+- **Strip-only TypeScript scope:** Direct `.ts`/`.mts`/`.cts` input follows Node.js strip-only mode — erasable types only with explicit `.ts`/`.mts`/`.cts` extensions (no `enum`, `namespace`, parameter properties, `.tsx`/`.jsx`, or `NodeNext` `.js` -> `.ts` remapping). For full TypeScript projects, pre-compile with `tsc`, `esbuild`, or `tsdown` and pack the emitted JavaScript entry.
+- **Pre-bundle large multi-file CLIs:** Headline cold-start numbers (`6.9 ms` cold / `3.4 ms` warm `.qbc`) reflect compact bundles. Unbundled CLIs with 100+ files pay per-file parsing overhead on cold start — pre-bundling with `esbuild`, `rolldown`, or `tsdown` before `thinpack pack` keeps startup fast and payloads small.
+- **Interpreter & regex performance profile:** Because QuickJS-NG has **no JIT** and uses a backtracking regex engine, compute-heavy JS (`tsc`: `3.27 s` vs `0.45 s` / `0.43 s`) and regex/parser-heavy workloads (such as Markdown/AST parsers like `marked.parse()`) can run substantially slower than V8/JSC (10–75× in tight regex/compute loops), even though the 13-workload in-process work geomean is `0.80×` Node.js and binary size and peak RSS are much smaller.
 - npm CLIs that delegate to external platform binaries (such as `typescript@7.x`) cannot be packed as self-contained JS executables.
-- Pick **Bun `--compile`** or **Node.js SEA** for compute-heavy JS or the fastest raw JIT throughput, and **`@yao-pkg/pkg`** (or Node.js SEA) for legacy V8/NAN addons or verified native addons outside Linux.
+- Pick **Bun `--compile`** or **Node.js SEA** for compute- or regex-heavy JS requiring JIT throughput, and **`@yao-pkg/pkg`** (or Node.js SEA) for legacy V8/NAN addons or verified native addons outside Linux.
 
 ## Documentation
 

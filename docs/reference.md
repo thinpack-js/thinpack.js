@@ -12,8 +12,12 @@ Releases use QuickJS-NG through rquickjs. For releases that contain matching arc
 
 Each distribution includes a [link kit](link-kit.md) for its target and engine.
 `thinpack pack hello.js -o hello` analyzes the app, links the runtime with the required
-built-ins and embeds the app's sources and assets. On Linux, the installer selects static
-QuickJS when the GNU archive requires a newer glibc.
+built-ins and embeds the app's sources and assets. On Linux, the shell installer, npm
+launcher (`npx thinpack`), and Homebrew formula (`brew install thinpack-js/tap/thinpack`)
+prefer the GNU distribution when the host glibc is `>= 2.36` and fall back to static
+musl on older glibc or non-glibc hosts. Static musl builds cannot `dlopen` shared
+libraries and ship only GNU `ld`, so they do not support cross-platform packing
+(`--target`), WebAssembly (`WAMR`), or Node-API (`.node`) native addons.
 
 ## Build from source
 
@@ -32,28 +36,86 @@ your platform, then run the CLI in the staging directory under `dist/`.
 
 | Command / option | Effect |
 | --- | --- |
-| `pack <entry> [-o <out>]` | analyze the module graph and write a single-file artifact |
-| `run <entry> [-- <args>...]` | run the entry with a linked runtime |
-| `--root <path>` | set the project root explicitly; it must be a directory containing the entry |
-| `--target <triple>` | pack for another supported target using that target's link kit |
-| `--link-kit <path>` | use an explicit target link kit directory for `pack` |
+| `pack [entry] [-o <out>]` | analyze the module graph and write a single-file artifact; `<entry>` may be a file, a package directory (such as `.`), or omitted when configured in `thinpack.json` / `package.json#thinpack`; `-o` creates missing parent directories automatically |
+| `run [options] <entry> [args...]` | run `<entry>` using a cached shared dev runtime (all kit-supported capabilities) so edit-run loops skip relinking; place Thinpack flags before `<entry>` and pass script arguments directly after `<entry>` (an explicit `--` right after `<entry>` is stripped) |
+| `--exact-capabilities` | (`run`) link and run with only the entry's exact derived capability closure instead of the shared dev runtime (also implied when `--without` is passed) |
+| `cache <dir\|info\|prune\|clean>` | print the cache root (`dir`), show per-bucket disk usage (`info` / `status`), prune stale templates, older fetched kits, and LRU-trim `.qbc` bytecode (`prune`), or delete cache buckets (`clean [--templates] [--bytecode] [--wasm] [--all]`) |
+| `target <list\|add\|remove>` | list supported targets and installation status (`list`), download and verify a standalone link kit into the cache (`add <target> [--offline]`), or remove a cached target kit (`remove <target>`) |
 | `warm-cache <packed-executable>` | pre-compile the artifact's modules into the bytecode cache without running app code |
 | `templates` | list cached linked runtimes |
 | `capabilities` | list the module names accepted by this CLI |
+| `--root <path>` | set the project root explicitly; it must be a directory containing the entry |
+| `--config <path>` `--no-config` | load an explicit `thinpack.json` or `package.json` configuration, or ignore project configuration files |
+| `--target <triple\|alias>` | (`pack`) pack for another supported target using a canonical triple or short alias (`linux-x64`, `darwin-arm64`, `windows-x64`, …); automatically downloads a missing standalone kit unless `--offline` or `--link-kit` is passed |
+| `--link-kit <path>` | (`pack`) use an explicit target link kit directory |
+| `--offline` | (`pack`, `target add`) refuse automatic network downloads of missing link kits (also `THINPACK_OFFLINE=1`) |
 | `--backend <quickjs>` | require the installed kit to use the QuickJS engine for `pack` or `run` |
-| `--asset <key>=<path>` | embed a `node:sea` asset and opt into `isSea()` |
-| `--include <path>` | pack extra files or directories (`.d.ts`, templates, computed imports); paths are relative to the project root, and JavaScript and TypeScript are analyzed too |
-| `--with <module>` `--without <module>` | override the derived capability set. Both accept comma-separated lists or repeated flags. |
-| `--allow-missing <package>` | pack despite a missing package (it becomes a warning); use only for dependencies an inactive feature branch loads |
-| `--conditions <name>` | add custom `exports`/`imports` conditions, like Node's `--conditions`; the payload records them for runtime resolution |
-| `--compression <fast\|balanced\|max>` | compress the app payload. `balanced` is the default. `fast` favors packing speed and `max` compresses the whole payload for size. |
+| `--asset <key>=<path>` | (`pack`) embed a `node:sea` asset and opt into `isSea()` |
+| `--include <path\|glob>` | (`pack`) pack extra files, directories, or glob patterns (for example `assets/**/*.json`) relative to the project root; matched JavaScript and TypeScript files are analyzed too |
+| `--with <module>` `--without <module>` | override the derived capability set (comma-separated or repeated). `--without` enforces dependency invariants: ambient modules cannot be removed, and removing a dependency of another included module fails naming all transitive dependents. |
+| `--allow-missing <package>` | (`pack`, `run`) allow a missing package (turns it into a warning); use only for dependencies an inactive feature branch loads |
+| `--conditions <name>` `-C <name>` | add custom `exports`/`imports` conditions, like Node's `--conditions`; the payload records them for runtime resolution |
+| `--compression <fast\|balanced\|max>` | (`pack`) compress the app payload. `balanced` is the default. `fast` favors packing speed and `max` compresses the whole payload with solid Brotli for size. |
+| `--no-bytecode-cache` | (`pack`) disable the end-user on-disk `.qbc` bytecode cache for the packed executable (sets `bytecode_cache: false` in the payload manifest) |
 | `--strict` | a `require`/`import` that cannot be statically evaluated is an error; missing optional dependencies only warn |
-| `--list-capabilities` | print the derived capability set and exit |
+| `--list-capabilities` | (`pack`) print the derived capability provenance table (`module`, `builtins`, `required by`) and exit |
+
+### Project configuration (`thinpack.json` and `package.json#thinpack`)
+
+`pack` and `run` automatically discover project configuration unless `--no-config` is passed.
+When `--config <path>` is given, that file is loaded directly (`package.json` reads its `"thinpack"`
+object). Otherwise Thinpack checks candidate directories (explicit `--root`, entry ancestors up to
+the working directory, nearest non-`node_modules` `package.json`, and project root), preferring
+`thinpack.json` over `package.json`'s `"thinpack"` field in each directory.
+
+```json
+{
+  "entry": "dist/cli.js",
+  "output": "build/my-cli",
+  "root": ".",
+  "compression": "balanced",
+  "strict": true,
+  "conditions": ["production"],
+  "with": ["fs"],
+  "without": ["http2"],
+  "allowMissing": ["optional-peer"],
+  "include": ["assets/**/*.json"],
+  "assets": { "template": "data/template.html" },
+  "bytecodeCache": true
+}
+```
+
+Unknown fields are rejected. Relative paths in config are resolved against the directory containing
+the config file. CLI flags always take precedence:
+
+- Scalar CLI flags (`<entry>`, `-o`, `--root`, `--compression`, `--strict`, `--no-bytecode-cache`)
+  override config values.
+- List and map fields (`conditions`, `allowMissing`, `include`, `assets`) merge with CLI flags;
+  duplicate `--asset` keys on the CLI replace the config entry.
+- CLI `--without` cancels matching entries from config `with`, and CLI `--with` cancels matching
+  entries from config `without`.
+
+Passing a directory as `<entry>` (such as `thinpack pack .`) resolves the entry file in order:
+
+1. `<dir>/thinpack.json` `"entry"` (unless `--no-config`)
+2. `<dir>/package.json` `"thinpack".entry` (unless `--no-config`)
+3. `<dir>/package.json` `"bin"` (string or single-key object; a multi-key object fails listing all
+   available bins)
+4. `<dir>/package.json` `"main"`
+
+### Fast development loop (`thinpack run`)
+
+By default, `thinpack run` links and caches one shared dev runtime containing all capabilities
+supported by the host kit (or reuses a sibling `thinpack-rt` binary in local Cargo dev builds), so
+adding or removing imports while iterating does not trigger a relink. Pass `--exact-capabilities`
+(or `--without`) to link and test against the entry's exact derived capability closure instead.
+Place Thinpack options before `<entry>`; every argument after `<entry>` — including flags like
+`--help`, `--strict`, or `--config` — forwards verbatim to your script.
 
 An ordinary packed app is not a Node single-executable application: `node:sea.isSea()`
 returns `false`, and `getAsset`/`getRawAsset`/`getAssetAsBlob`/`getAssetKeys` throw
 `ERR_NOT_IN_SINGLE_EXECUTABLE_APPLICATION` like Node outside SEA. Passing at least one
-`--asset` embeds an asset blob and makes `isSea()` return `true` for those APIs.
+`--asset` (or config `"assets"`) embeds an asset blob and makes `isSea()` return `true` for those APIs.
 
 By default the project root is the entry package's workspace root when a workspace
 declaration includes the package: `workspaces` in a root `package.json` (npm, Yarn,
@@ -65,40 +127,80 @@ the entry's nearest `package.json` outside `node_modules` is the root (falling b
 to the package's own manifest under `node_modules`). Pass `--root <path>` to choose
 the root explicitly, for example in a nonstandard layout or to pack a subdirectory
 of a workspace. The path must be a directory containing the entry; the payload,
-`--include` paths, and discovered directory scans stay confined to it.
+`--include` paths/globs, and discovered directory scans stay confined to it.
 
 The installed target kit (`link-kit/`) and host linker tool (`host/`) sit beside the CLI
 executable and determine the engine. Thinpack follows installer symlinks to find them. The
 CLI checks the kit's version, target and runtime API, and reuses a runtime linked for the
-same kit ID and capability set. The packed runtime verifies the payload's version, backend
-and capability-set hash at startup.
+same kit ID and capability set across all platforms (Linux, macOS, and Windows). The packed
+runtime verifies the payload's version, backend and capability-set hash at startup.
 
-`$THINPACK_CACHE` and `$XDG_CACHE_HOME/thinpack` override the default cache directory.
-The default is `~/.cache/thinpack` on Unix and `%LOCALAPPDATA%\thinpack\cache` on
-Windows. Linked runtimes are under `link-kits/<kit-id>/<caps-hash>` and their metadata
-records the target triple.
+### Cache layout and management
+
+Cache root precedence is `THINPACK_CACHE`, then `$XDG_CACHE_HOME/thinpack`, then
+`%LOCALAPPDATA%\thinpack\cache` (Windows) or `~/.cache/thinpack` (Unix). Five buckets live under
+that root:
+
+- `link-kits/<kit-id>/<caps-hash>/`: cached linked runtime templates and `meta.json`
+- `bytecode/`: QuickJS `.qbc` compiled bytecode files (LRU-capped at `THINPACK_BC_CACHE_MAX_MB`, default `64` MiB)
+- `wasm/`: materialized WAMR shared libraries for packed WebAssembly executables
+- `kits/<version>/<triple>/`: downloaded standalone cross-compilation link kits
+- `launcher/`: release distributions cached by the `npm`/`npx` launcher
+
+Use `thinpack cache dir`, `thinpack cache info`, `thinpack cache prune` (removes templates from
+older versions/inactive kits, removes fetched kits from older Thinpack versions, and LRU-trims
+`.qbc` files to `THINPACK_BC_CACHE_MAX_MB`), and `thinpack cache clean` (`--templates`,
+`--bytecode`, `--wasm`, or `--all`) to inspect and reclaim disk space.
 
 ## Cross-compiling
 
-`thinpack pack --target <triple>` builds an executable for another supported target. The
+`thinpack pack --target <triple|alias>` builds an executable for another supported target. The
 host CLI uses its bundled `host/bin/lld` (or `host/bin/lld.exe` on Windows) to link the
-relocatable runtime inputs from a target kit; it never executes target binaries. Pass the
-target kit with `--link-kit <dir>`, or place it at `<exe-dir>/link-kits/<triple>/`. Without
-`--target`, `--link-kit` infers the target from `kit.json`. The adjacent `link-kit/` remains
-the default for the host target.
+relocatable runtime inputs from a target kit; it never executes target binaries.
+
+| Canonical target triple | Accepted aliases |
+| --- | --- |
+| `x86_64-unknown-linux-gnu` | `linux-x64` |
+| `aarch64-unknown-linux-gnu` | `linux-arm64` |
+| `x86_64-unknown-linux-musl` | `linux-x64-musl` |
+| `aarch64-unknown-linux-musl` | `linux-arm64-musl` |
+| `x86_64-apple-darwin` | `darwin-x64`, `macos-x64` |
+| `aarch64-apple-darwin` | `darwin-arm64`, `macos-arm64` |
+| `x86_64-pc-windows-gnullvm` | `windows-x64`, `x86_64-pc-windows-msvc` |
 
 ```sh
-thinpack pack app.js --target aarch64-apple-darwin \
-  --link-kit /path/to/thinpack-aarch64-apple-darwin/link-kit \
-  -o app-macos
+# Auto-downloads and SHA-256 verifies the standalone Darwin arm64 link kit on first use:
+thinpack pack app.js --target darwin-arm64 -o app-macos
+
+# Or manage cached target kits explicitly:
+thinpack target list
+thinpack target add windows-x64
+thinpack target remove windows-x64
+
+# Or supply a local kit directory offline:
+thinpack pack app.js --target darwin-arm64 --link-kit /path/to/link-kit --offline -o app-macos
 ```
+
+Link-kit lookup order for a cross-pack target is:
+
+1. Explicit `--link-kit <dir>` (when `--target` is omitted, `--link-kit` infers the target from `kit.json`).
+2. Bundled `<exe-dir>/link-kits/<triple>/` (or adjacent `<exe-dir>/link-kit/` if its `kit.json` matches).
+3. Cached standalone kit at `<cache>/kits/<version>/<triple>/`.
+4. Automatic download of `thinpack-link-kit-<version>-<triple>.tar.gz` verified against
+   `SHA256SUMS` from GitHub Releases (or `THINPACK_BASE_URL`, which supports `https://`, `http://`,
+   and `file://` mirrors), unless `--offline` or `THINPACK_OFFLINE=1` is set.
+
+Linked target runtimes are cached by `(kit ID, capability set)` on **every target including macOS**:
+on repeat macOS packs (native or cross-packed), Thinpack skips `lld`, injects the payload into a
+`__THINPACK,__thinpack` Mach-O segment, and writes a SHA-256 ad-hoc `LC_CODE_SIGNATURE` in pure
+Rust.
 
 The bundled host LLD supports the GNU, Darwin, and COFF link formats, so a Linux GNU host
 distribution that ships `host/bin/lld` can cross-pack every target kit. Static musl
 distributions ship only the static `host/bin/ld` linker: they link musl apps natively and
 cannot cross-pack. On hosts with `host/bin/lld`, musl kits use their GNU-compatible link
 arguments with that host LLD (GNU flavor); on a native musl host they use `host/bin/ld`.
-Only `pack` accepts `--target` and `--link-kit`; `run` and `warm-cache` resolve host
+Only `pack` accepts `--target`, `--link-kit`, and `--offline`; `run` and `warm-cache` resolve host
 runtimes. Cross-packing uses the same payload analysis as native
 packing, and the target runtime provides its own `process.platform`, architecture and
 built-in modules. Platform-specific native addons and optional dependencies must be
@@ -232,13 +334,15 @@ module-directory function parameter, such as `@apiscope/collector`'s search for 
 warns non-strictly. `createRequire` aliases through a `module` namespace follow literal
 module loads, including statically concatenated sources such as `'u' + 'rl'`.
 
-Use the narrowest include paths that cover the files the app loads. An included file appears
-under `/app` at its path relative to the project root. A directory include also packs its other
-files and analyzes their imports. To check that a packed CLI is standalone, copy it and its
-runtime inputs to a directory outside the build project with no `node_modules`.
+Use the narrowest include paths or glob patterns (for example `--include "assets/**/*.json"`)
+that cover the files the app loads. An included file appears under `/__thinpack__` at its path
+relative to the project root. A directory include also packs its other files and analyzes their
+imports. Symlinks escaping the project root are rejected, and glob expansion skips `.git` and
+(unless explicitly referenced) `node_modules`. To check that a packed CLI is standalone, copy it
+and its runtime inputs to a directory outside the build project with no `node_modules`.
 
-If a packed app reports `ENOENT` for a shipped resource at a computed path under `/app`,
-remove the `/app/` prefix and pass the remaining path to `--include`.
+If a packed app reports `ENOENT` for a shipped resource at a computed path under `/__thinpack__`,
+remove the `/__thinpack__/` prefix and pass the remaining path to `--include`.
 
 ### App recipes
 
@@ -255,7 +359,7 @@ thinpack pack node_modules/@earendil-works/pi-coding-agent/dist/cli.js -o pi-pac
 
 When there is no enclosing project `package.json` or workspace declaration, the nearest
 package manifest under `node_modules` is the project root, so package-relative imports
-are packed under `/app`.
+are packed under `/__thinpack__`.
 
 If an older or modified bundle computes the directory in a way the analyzer cannot prove,
 the six files can still be supplied with `--include "$export_dir/template.html"`,
@@ -309,11 +413,11 @@ export default { presets: [typescript] };
 ```sh
 thinpack pack node_modules/@babel/cli/bin/babel.js \
   --include babel.config.mjs -o babel
-./babel --no-babelrc --config-file /app/babel.config.mjs input.ts
+./babel --no-babelrc --config-file /__thinpack__/babel.config.mjs input.ts
 ```
 
 For a JSON config outside the project root, include both the config and the selected preset
-directory and pass the packed config path with `--no-babelrc` so Babel reads it from `/app`.
+directory and pass the packed config path with `--no-babelrc` so Babel reads it from `/__thinpack__`.
 
 For Marp CLI 4.5.1 HTML output, the default pack follows the same-file loader that reads
 `lib/bespoke.js` and `lib/watch.js`, so no `--include` is needed. Marp references `emitter` in a
@@ -373,7 +477,7 @@ worker script). A relative literal or rooted path passed to `new threads.Worker(
 module's directory as `threads` does at run time. A worker script selected by runtime state,
 or built from a path the analyzer cannot evaluate, can leave no static edge to follow;
 packing then emits no warning about it. Add it with `--include`; the file lands at the
-`/app` path the worker opens.
+`/__thinpack__` path the worker opens.
 
 A dependency's `package.json` loaded through `require` is metadata: a missing file is a
 warning, because version checks and feature detection own the failure. The app's own relative
@@ -396,48 +500,57 @@ is still required, so its missing dependencies fail the pack.
 
 ### Bytecode cache
 
-QuickJS caches compiled module bytecode under `<cache-root>/bytecode`. Set
-`THINPACK_BC_CACHE_DIR` to use a different directory or `THINPACK_NO_BC_CACHE=1`
-to disable the cache.
+QuickJS caches compiled module bytecode (`.qbc`) under `<cache-root>/bytecode` with an automatic
+LRU size cap (`THINPACK_BC_CACHE_MAX_MB`, default `64` MiB, pruned periodically on writes and via
+`thinpack cache prune`).
+
+- Pass `--no-bytecode-cache` to `thinpack pack` (or `"bytecodeCache": false` in `thinpack.json` /
+  `package.json#thinpack`) to disable on-disk bytecode caching for a packed executable by default
+  (recorded in the format-v8 manifest).
+- Set `THINPACK_NO_BC_CACHE=1` at run time to disable bytecode caching (any value other than empty,
+  `0`, `false`, `no`, or `off` disables it).
+- Set `THINPACK_BC_CACHE_DIR` to store `.qbc` files in a custom directory, or `THINPACK_CACHE` to
+  override the unified Thinpack cache root.
+
 `thinpack warm-cache <packed-executable>` pre-compiles the payload's modules at deploy time
 without running app code. It looks for a linked runtime that matches the artifact's
 Thinpack version, backend and exact capability-set hash. On a cache miss it links one
 with the installed kit, which must match the artifact's backend and the current target.
 
-On macOS with QuickJS, a cold pack links only the app. A later `warm-cache`
-links the standalone runtime when needed.
-
 ### Module format
 
 Entry and dependency formats follow Node.js: `.mjs` is an ES module, `.cjs` is CommonJS, and a
 `.js` file is CommonJS unless the nearest `package.json` declares `"type": "module"`. A `.js`
-file in a package without a `type` that contains ESM syntax is detected as an ES module at pack
-time, with a warning that names the file and suggests `"type": "module"`; the detected format is
-recorded in the payload so the loader agrees. If the package explicitly declares
-`"type": "commonjs"`, the file still fails at pack time: the error names the file and both
-remedies — rename it to `.mjs` or add `"type": "module"` — and the mirror case points at `.cjs`
-and at removing the declaration. `.cjs` and `.mjs` fix their format by extension and keep the
-parser's own diagnostic. The runtime keeps the same check for modules that reach it another way.
+file in a package without a `type` that contains ESM syntax is detected silently as an ES module
+at pack time, and the detected format is recorded in the payload so the loader agrees. If the
+package explicitly declares `"type": "commonjs"`, the file still fails at pack time: the error
+names the file and both remedies — rename it to `.mjs` or add `"type": "module"` — and the mirror
+case points at `.cjs` and at removing the declaration. `.cjs` and `.mjs` fix their format by
+extension and keep the parser's own diagnostic. The runtime keeps the same check for modules that
+reach it another way.
 
 TypeScript follows the same format rules: `.mts` and `.cts` fix the format, and `.ts` reads the
-package scope like `.js`. Packing strips the types with Node's strip-only pass (the SWC engine
-behind `amaro`), so the executable carries JavaScript and links no TypeScript parser unless the
-`ts_strip` capability is selected for `module.stripTypeScriptTypes` (a static reference selects it;
-dynamic access can request it with `--with ts_strip`). Only
-erasable syntax is accepted: `enum`, `namespace`, parameter properties, `import x = require()`,
-`export =` and `.tsx` fail at pack time, as they do in Node without
-`--experimental-transform-types`. TypeScript under `node_modules` is not stripped either: Node
-refuses it with `ERR_UNSUPPORTED_NODE_MODULES_TYPE_STRIPPING`, so packing rejects it instead of
-building an artifact that behaves differently. TypeScript outside the payload is not stripped at
-run time unless a `require.extensions` handler compiles it (for example `ts-node`) or the code
-calls `module.stripTypeScriptTypes` explicitly. A declaration
-file that a packed module names and that sits beside it joins the payload
-as data, so the TypeScript compiler finds its standard library without `--include`.
+package scope like `.js`. Packing strips types in place with Thinpack's OXC-powered strip-only
+pass (`crates/thinpack-ts-strip/`, matching Node.js / `amaro` strip-only semantics), so the
+executable carries JavaScript and links no runtime TypeScript stripper unless the `ts_strip`
+capability is selected for `module.stripTypeScriptTypes` (a static reference selects it; dynamic
+access or runtime host `.ts` loading can request it with `--with ts_strip`). Only erasable syntax
+is accepted: `enum`, `namespace`, parameter properties, `import x = require()`, `export =`,
+angle-bracket type assertions, `.tsx`, and `.jsx` fail at pack time with a pre-build hint,
+matching Node without `--experimental-transform-types`. Relative imports from `.ts`/`.mts`/`.cts`
+files must use the explicit on-disk `.ts`/`.mts`/`.cts` extension (`NodeNext` `.js` -> `.ts` and
+extensionless specifiers fail with a targeted hint naming the matching on-disk file). TypeScript
+under `node_modules` is not stripped either: Node refuses it with
+`ERR_UNSUPPORTED_NODE_MODULES_TYPE_STRIPPING`, so packing rejects it instead of building an
+artifact that behaves differently. TypeScript outside the payload is not stripped at run time
+unless `ts_strip` is linked, a `require.extensions` handler compiles it (for example `ts-node`),
+or code calls `module.stripTypeScriptTypes` explicitly. A declaration file that a packed module
+names and that sits beside it joins the payload as data, so the TypeScript compiler finds its
+standard library without `--include`.
 
-If your project uses syntax that needs transformation, such as enums, parameter
-properties, or JSX in `.tsx` files, run your usual TypeScript build first. Pass
-the emitted JavaScript entry point to Thinpack, not
-the TypeScript source. For example, if your build emits `dist/cli.js`:
+If your project uses syntax that needs transformation (such as enums, parameter properties, or
+JSX/TSX), `NodeNext` `.js` import remapping, or `tsconfig.json` path aliases, pre-compile with
+`tsc`, `esbuild`, or `tsdown` first and pass the emitted JavaScript entry point to Thinpack:
 
 ```sh
 npm run build
@@ -447,7 +560,7 @@ thinpack pack dist/cli.js -o my-cli
 ### Native addons
 
 A Node-API `.node` file resolved by `require` or `import` is packed as data without parsing.
-The runtime loads the host file when it exists outside `/app`, or the payload bytes
+The runtime loads the host file when it exists outside `/__thinpack__`, or the payload bytes
 (staged in a private temporary file for `dlopen`), and bridges Node-API calls onto
 QuickJS. No extra flag is needed for a project or dependency `.node` file:
 
@@ -487,18 +600,35 @@ Subpaths (`fs/promises`, `stream/web`, `path/posix`, `util/types`, …) ship wit
 `_http_common` is a compatibility subset of Node.js' private builtin that ships with `http` and
 exposes `_checkIsHttpToken` and `_checkInvalidHeaderChar`.
 
-On-demand runtime capabilities (selected by global references or `--with`):
+On-demand runtime capabilities (selected by global references, static analysis, or `--with`):
 
+- `encoding`: legacy WHATWG encodings (CJK, ISO-2022-JP, single-byte tables) backed by
+  `encoding_rs`, selected by the analyzer when non-UTF/non-latin1 `TextDecoder` labels are
+  referenced (UTF-8, UTF-16LE, UTF-16BE, and `windows-1252`/`latin1` stay built in).
 - `fetch`: Node's vendored undici (`fetch`, `Headers`, `Request`, `Response`, `FormData`,
-  `WebSocket`).
+  `WebSocket`, and `--experimental-eventsource` `EventSource`).
 - `wasm`: `WebAssembly`, backed by a WAMR 2.4.6 shared library embedded in the payload and loaded
   dynamically only when selected (0 bytes added to apps that do not use WebAssembly; unsupported on
   static musl).
-- `ts_strip`: runtime SWC type-stripping for `module.stripTypeScriptTypes` (pack-time `.ts`/`.mts`/`.cts`
-  stripping requires no runtime SWC).
+- `ts_strip`: runtime OXC strip-only TypeScript pass (matching `amaro` semantics) for
+  `module.stripTypeScriptTypes` and host `.ts`/`.mts`/`.cts` loading (pack-time `.ts`/`.mts`/`.cts`
+  stripping requires no runtime stripper).
 
 `http2` and `sqlite` are optional: a package probing for them does not fail the pack. A module
 that was not compiled in throws `ERR_UNKNOWN_BUILTIN_MODULE` on `require`, matching Node.
+
+### `process.versions`
+
+`process.versions` is lazily populated and strictly capability-gated (unlinked entries are absent
+from `Object.keys`, `in`, `Object.hasOwn`, object spread, and `process.report.getReport()`):
+
+- **Always present (5 markers):** `node` (`26.13.1`), `thinpack` (current Thinpack release
+  version), `modules` (`147`), `napi` (`10`), `uv` (`1.52.1`).
+- **Capability-gated (13 fields — present only when linked):** `amaro` (`ts_strip`), `ares`
+  (`dns`), `brotli` / `zlib` / `zstd` (`zlib`), `libffi` (`ffi`), `llhttp` (`http`), `ncrypto` /
+  `openssl` (`crypto`), `nghttp2` (`http2`), `sqlite` (`sqlite`), `undici` (`fetch`), `v8` (`v8`).
+- **Omitted absent subsystems (14):** `icu`, `cldr`, `tz`, `unicode`, `uvwasi`, `nghttp3`,
+  `ngtcp2`, `acorn`, `ada`, `lief`, `merve`, `nbytes`, `simdjson`, `simdutf`.
 
 ## Architecture
 
@@ -512,11 +642,11 @@ crates/
   thinpack-resolve/  Node resolution algorithm (over FileSystem, shared by compile and run time)
   thinpack-loader/   CJS and ESM module system
   thinpack-cjs-lexer/  CommonJS static export lexer
-  thinpack-ts-strip/ strip-only TypeScript pass (SWC)
+  thinpack-ts-strip/ strip-only TypeScript pass (OXC, matching amaro semantics)
   thinpack-analyze/  oxc static analysis: module graph and capability closure
-  thinpack-pack/     payload format, compression, and executable trailer
-  thinpack-link/     kit manifest, native linker invocation, and registry selection objects
-  thinpack-vfs/      virtual file system of an artifact (virtual root /app)
+  thinpack-pack/     payload format (v8), compression, trailer, and Mach-O injection/ad-hoc signing
+  thinpack-link/     kit manifest, native linker invocation, standalone kit fetcher, and registry objects
+  thinpack-vfs/      virtual file system of an artifact (virtual root /__thinpack__)
   thinpack-glob/     glob matching shared by fs and path
   thinpack-child/    spawned-process table, stdio pipes and IPC channel shared by child_process and cluster
   thinpack-napi/     Node-API (`.node`) bridge onto QuickJS
@@ -544,8 +674,8 @@ initializer; the packed FS mount and the FFI engine use that path.
 ```sh
 cargo test
 cargo test -p thinpack-rt --test node   # Node.js compatibility suite
-cargo xtask gen --check                 # are generated files stale?
-cargo xtask lint                        # fmt + clippy, the commit gate
+cargo xtask gen --check                 # are generated files and release versions in sync?
+cargo xtask lint                        # fmt + version-sync + clippy, the commit gate
 cargo xtask size <executable>           # measure raw and gzip bytes
 cargo xtask apps                        # pack tests/apps, check the size baseline
 cargo xtask dist                        # build, verify and archive a release
@@ -557,169 +687,42 @@ for adding a module.
 
 ## Known limits
 
-Thinpack is a QuickJS-based runtime for CLI and developer tools, not a drop-in
-Node.js replacement. The [compatibility gaps catalogue](gaps.md) records
-implementation-specific differences and their source locations. The main
-limits are:
+Thinpack is a QuickJS-NG runtime for shipping CLI and developer tools, not a drop-in Node.js
+replacement. **[Compatibility gaps](gaps.md)** is the single authoritative catalogue of per-API
+differences, implementation limits, and source locations. At a high level:
 
-### Runtime and APIs
-
-- QuickJS-NG 0.18 is an interpreter: there is no JIT and no native
-  backtrace/source text. Its 16-bit lexical scope id is handled by rewriting
-  safe `if`/`else` blocks in over-limit functions as arrow IIFEs; unsafe blocks
-  left in a function still hit the limit. `Atomics.waitAsync` is a polling
-  compatibility layer, so a wake without a shared-memory value change is not
-  observed. `process.versions` exposes Node 26.13.1-compatible metadata, with
-  capability-gated fields omitted when the matching builtin is absent.
-- There is no full ICU data and no `Temporal`, no inspector protocol, and no
-  `EventSource` implementation (`EventSource` is hidden by default and throws
-  `ERR_NOT_IMPLEMENTED` when the experimental Node flag is requested).
-  `Intl.DateTimeFormat` uses Jiff/IANA time-zone rules for IANA and fixed-offset
-  zones, DST, host default time zone and `TZ`, and CLDR 48 English data for
-  requested components, `formatToParts`, `resolvedOptions`, hour cycles,
-  fractional seconds, date/time styles and `timeZoneName` short/long/offset/generic
-  styles. Non-English locales format with English patterns/names while preserving
-  the requested locale tag; `calendar`/`numberingSystem` remain `gregory`/`latn`;
-  `formatRange`/`formatRangeToParts`, the `dayPeriod` component option and
-  historical metazone changes are not implemented. `Intl.DisplayNames` uses
-  embedded CLDR 48 English display names and matches Node 26 for `of()`,
-  `resolvedOptions()` and its options. Other `Intl` constructors are
-  deterministic English approximations with Node's call/`new` rules.
-- `fetch`, `WebSocket` and their types are Node's vendored undici; `node:http`
-  and undici share the pure-JavaScript HTTP/1.1 parser in
-  `node:thinpack/internal/llhttp`. `fetch`/`WebSocket` references select the
-  `fetch` capability. `MessageEvent`, `CloseEvent`, `ErrorEvent` and
-  `reportError` use the shared event implementation; `Blob`/`File` are present
-  with a JS reader. HTTP server timeouts use direct per-request timers instead
-  of Node's sampled `connectionsCheckingInterval`.
-- `crypto` covers RSA/RSA-PSS, EC (P-256/P-384/P-521/secp256k1, named or
-  explicit parameters), Ed25519 and X25519 plus secret keys for HMAC, ciphers
-  and HKDF. DSA, DH, Ed448 and X448 keys are rejected; RSA-PSS hash/MGF1/salt
-  selection during key generation is unsupported and imported PSS restrictions
-  are not enforced during signing; encrypted PKCS#8, PKCS#1 and SEC1 PEM use
-  AES-CBC (`aes-128-cbc`, `aes-192-cbc`, `aes-256-cbc`). Streaming
-  `Cipheriv`/`Decipheriv` and zlib/Brotli/zstd transforms are implemented, with
-  `finishFlush` variations not differentiated.
-- `WebAssembly` dynamically loads a WAMR 2.4.6 shared library (upstream sources
-  plus a minimal host-side `wasm_table_grow` patch) through the `wasm`
-  capability; no WAMR C code is linked into runtime templates. Packed runtimes
-  materialize it in a private cache file; static musl binaries cannot load it
-  and packing WebAssembly apps for musl reports that limitation. Upstream
-  wasm-c-api gaps (host memory grow, imported memories/tables, snapshotted
-  imported globals, `v128`/`funcref` call marshalling, generic compile errors,
-  no trap stack frames) are documented in `crates/thinpack-wasm/README.md` and
-  [Compatibility gaps](gaps.md).
-- TLS works over byte-mode `Duplex` transports and Unix sockets on Unix.
-  Windows named-pipe/non-socket descriptors are unsupported; rustls sessions
-  are represented with Deno's synthetic buffer scheme rather than exposing real
-  resumption state; `default`/`system`/`bundled` CA queries share the native
-  root store instead of shipping a separate Mozilla bundle.
-- Node-API (`.node`) addons load from a host path or the packed payload through
-  the QuickJS bridge; both `napi_register_module_v1` and
-  `napi_module_register` registration are supported. Linux runtime loading is
-  verified with real addons (including `better-sqlite3`, `@swc/core`,
-  `unrs-resolver` and prebuilt `usb` addons); macOS and Windows link kits export
-  the same canonical symbol list but addon execution there has not been
-  verified locally. Legacy V8/NAN addons, automatic native-library discovery,
-  `napi_get_uv_event_loop`, experimental N-API entry points and static-musl
-  `dlopen` are unsupported; Node-API async contexts/callback scopes are not
-  wired to `async_hooks`, and `napi_fatal_exception` surfaces as a pending
-  exception on the next callback. A packed Jest run uses the loader's
-  pure-JavaScript `unrs-resolver` fallback because the native binding resolves
-  paths on the host file system rather than the virtual `/app` tree.
-- Unix `process` signals are delivered as Node's `(signal, number)` events;
-  Windows has no console control handler, so signal listeners are not invoked
-  by OS signals. `process.memoryUsage()` and `v8.getHeapStatistics()` expose
-  QuickJS heap data and tracked ArrayBuffer/SharedArrayBuffer storage, with
-  `heap_size_limit` derived from the configured memory limit or machine memory.
-  `domain` propagates timer/promise contexts but not EventEmitter domain
-  interception or `uncaughtExceptionCaptureCallback`. `async_hooks` destroy
-  drain can keep the process alive one extra turn. `dgram` cluster UDP handles
-  are not shared and Windows `bind({ fd })` reports `ENOTSUP`.
-
-### Packaging, modules, and processes
-
-- The analyzer does not execute ESM loader hooks; it determines formats from
-  extensions, package scope and syntax on disk, so hook-added modules must be
-  included with `pack --include`. At runtime `module.register` hooks run in
-  their own loader isolate, `module.registerHooks` stays synchronous on the app
-  isolate, and `require()` does not use asynchronous hooks.
-- Runtime `require` hooks and custom module-path monkey-patching are not
-  supported: Thinpack resolves modules with Node's standard algorithm over the
-  project tree and payload and does not replay `Module._resolveFilename`,
-  `Module.wrap`, or `module.paths` mutations. Packages injecting extra lookup
-  paths (such as `requizzle` in JSDoc 4.0.5) fail to pack or run.
-- `/app/**` comes from the payload: `fs` reads it, writes return `EROFS`, and
-  modules under it are the bundled ones; anything outside `/app` goes to the
-  host file system, including modules computed at run time.
-- The payload is rooted at the detected project root: the entry's workspace root
-  when its `workspaces`/`pnpm-workspace.yaml` patterns include the entry's
-  package, otherwise the nearest non-`node_modules` `package.json` (or an
-  installed package's own manifest), unless `--root <path>` overrides it. A
-  required dependency resolved above that root fails the pack with a
-  diagnostic suggesting `--root`; an optional one is omitted with a warning.
-  `--root` must be a directory containing the entry, and automatic workspace
-  detection never climbs past the nearest workspace declaration that does not
-  include the package.
-- Resolution is lexical (Node's `--preserve-symlinks` semantics): the payload
-  records the path a symlink names, so linked package lookups and
-  `require.resolve` see the link location. Run Node with `--preserve-symlinks`
-  when comparing a pnpm/workspace layout. Legacy `pkg.assets` /
-  `@yao-pkg/pkg` asset globs are honored relative to the declaring package root;
-  other legacy pkg fields (such as `pkg.scripts`) are not interpreted. Assets
-  that are not statically traceable (including `||`/`??` fallbacks rooted at
-  `__dirname`) or declared by `pkg.assets` can still be added with
-  `--include`/`--asset`.
-- Cross-target packing (`--target`) requires a compatible target link kit; `run` and
-  `warm-cache` are host-only, and target-specific native addons or optional dependencies
-  must already be present in the host project tree.
-- The artifact's `process.argv` is `[execPath, entryPath, ...args]`, matching
-  Node's `[execPath, scriptPath, ...args]` shape. Arguments go to the app except
-  when the first one (or the one after a leading `--`) names an existing
-  JavaScript file: a payload `/app/...` script is executed as the main module,
-  extensionless paths resolve through `.js`/`.json`/`.node` like Node, and a
-  self-spawn through `process.execPath` also accepts a host script path (so
-  commander external subcommands and wrapper launchers dispatch to their
-  script). Node CLI options (`--require`, `--import`, `--loader`) are still not
-  runtime flags, and a nested self-execution through `process.execPath` carrying
-  them fails fast ([Compatibility gaps](gaps.md#child-processes)).
-- `child_process` and worker gaps are documented in
-  [Compatibility gaps](gaps.md#child-processes): Windows extra stdio slots and
-  loopback IPC do not interoperate with native Node peers, advanced IPC uses
-  the QuickJS serializer and interoperates only between Thinpack processes,
-  handle passing is unsupported, packed executables do not interpret Node CLI
-  flags, packed workers resolve relative filenames against the host cwd, and
-  eval workers parse module syntax without `type` as CommonJS. Payload
-  executables referenced directly by absolute `/app/...` path are staged to a
-  private temporary tree before spawning, existing payload file arguments and
-  ancestor `package.json` manifests are staged alongside them at matching
-  relative paths, and payload files report executable mode bits so launchers
-  skip `chmod` on the read-only mount; shell command lines are not rewritten.
-- `require.extensions` handlers are invoked for required files (a custom handler
-  replaces the default compile/parse path); `require.main`, `process.mainModule`
-  and `require.cache` are available. `require.cache` contains only file modules,
-  as in Node.
-
-### Tooling
-
-- `node:test` supports registration, hooks, subtests, mock trackers including
-  timers, test-context assertions/snapshots, `run()`/`TestsStream` and the
-  `tap`/`spec`/`dot` reporters, but not the `--test` CLI, per-file child
-  isolation, name/tag filters, watch mode, coverage thresholds, global
-  setup/teardown, rerun failures or `junit`/`lcov`/`v8-serializer` reporters.
-  `run()` executes files in-process and caches ESM imports, and `t.assert.ok`
-  omits the source-expression line because QuickJS error stacks lack source
-  text.
-- `repl.start()` provides an interactive readline loop and core dot-commands,
-  custom commands, multiline input, prompts and `replMode`, but not tab
-  completion, top-level `await`, history persistence, `.save`/`.load`, editor
-  mode, stack filtering or syntax highlighting.
-- `vm.createContext` copies sandbox descriptors and synchronizes at
-  `runInContext`/`compileFunction` boundaries rather than proxying live
-  property access; `vm.Module` is absent so `importModuleDynamically` callbacks
-  receive namespace-like objects, are keyed by compilation filename, and
-  `vm.Script` cached data remains stubbed (while `vm.compileFunction` supports
-  QuickJS bytecode cached data).
-- The compatibility suite ports Node.js tests unchanged and records known skips
-  in `tests/node/config.toml`; see [Compatibility gaps](gaps.md) for per-module
-  details and source locations.
+- **Interpreter & performance ([Engine](gaps.md#engine)):** Unmodified QuickJS-NG 0.18 has no JIT,
+  no native backtrace/source-text capture, and a backtracking regex engine. Compute-heavy JS and
+  regex/parser-heavy workloads run slower than V8/JSC, and large unbundled multi-file CLIs pay
+  per-file parse overhead unless pre-bundled (`esbuild` / `rolldown` / `tsdown`).
+- **Internationalization & Web APIs ([Internationalization](gaps.md#internationalization),
+  [Globals](gaps.md#globals)):** No full ICU dataset and no `Temporal`. `Intl.DateTimeFormat`
+  (Jiff/IANA + CLDR 48.0 English), `Intl.DisplayNames` (CLDR 48.0 English), and ECMA-402
+  `NumberFormat`, `PluralRules`, `RelativeTimeFormat`, `Segmenter`, and `ListFormat` cover major
+  locales while unbundled locales fall back to English patterns; `Collator`, `Locale`, and
+  `DurationFormat` remain English approximations. `EventSource` is implemented over `fetch` behind
+  `--experimental-eventsource`.
+- **WebAssembly ([Engine](gaps.md#engine)):** Dynamically loads a WAMR 2.4.6 shared library
+  (pinned upstream sources + `scripts/link-kit/wamr/table-grow.patch`) only when `wasm` is
+  selected; unsupported on static musl. Host `Table.grow` and trap stack frames are supported,
+  while host `Memory.grow`, imported memories/tables, and `v128`/`funcref` call marshalling remain
+  limited by WAMR's wasm-c-api.
+- **TypeScript & modules ([TypeScript](gaps.md#typescript),
+  [Modules and module resolution](gaps.md#modules-and-module-resolution)):** Direct TS input uses
+  Node.js strip-only mode (erasable syntax only, explicit `.ts`/`.mts`/`.cts` extensions, no
+  `.tsx`/`.jsx` or `node_modules` stripping). Resolution is lexical (`--preserve-symlinks`),
+  runtime `require` monkey-patching (`Module._resolveFilename` / `module.paths`) is unsupported,
+  and packed files live under the read-only `/__thinpack__` virtual mount.
+- **Native addons & platform ([Native addons](gaps.md#native-addons),
+  [Process and platform](gaps.md#process-and-platform),
+  [Child processes](gaps.md#child-processes), [Worker threads](gaps.md#worker-threads)):**
+  Node-API (`.node`) addons are bridged onto QuickJS (Linux runtime verified; static musl cannot
+  `dlopen`; legacy V8/NAN addons are unsupported). Static musl distributions also cannot
+  cross-pack.
+- **Networking, crypto, & tooling ([TLS](gaps.md#tls),
+  [Streams and codecs](gaps.md#streams-and-codecs), [Crypto](gaps.md#crypto),
+  [Networking](gaps.md#networking), [Inspector](gaps.md#inspector), [REPL](gaps.md#repl),
+  [Test runner](gaps.md#test-runner), [vm](gaps.md#vm)):** See each section in
+  [Compatibility gaps](gaps.md) for exact crypto algorithm/PEM support, TLS/rustls details,
+  streaming codecs, `inspector` stubs, and `repl` / `node:test` / `vm` coverage. The compatibility
+  suite ports Node.js tests unchanged and records skips in `tests/node/config.toml`.

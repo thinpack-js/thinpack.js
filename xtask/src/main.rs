@@ -6,6 +6,7 @@ mod kit;
 mod lint;
 mod measure;
 mod size;
+mod version_sync;
 
 use std::fs;
 use std::path::{Path, PathBuf};

@@ -85,44 +85,48 @@ printf '%s\n' 'console.log("Hello from Thinpack!")' > hello.js
 
 </details>
 
-**直接打包已安装的 npm CLI：**
+**直接打包项目或已安装的 npm CLI：**
 
 ```sh
+# 直接打包当前包目录（自动读取 thinpack.json、package.json#thinpack、bin 或 main）：
+thinpack pack .
+
+# 或直接打包已安装的 npm CLI：
 thinpack pack node_modules/js-yaml/bin/js-yaml.mjs -o js-yaml
 ```
 
 **一台主机交叉打包 7 个目标平台**（Linux `x64`/`arm64` GNU 与静态 musl、macOS `arm64`/`x64`、Windows `x64`）：
 
 ```sh
-thinpack pack app.js --target aarch64-apple-darwin --link-kit /path/to/link-kit -o app-macos
+thinpack pack app.js --target darwin-arm64 -o app-macos
 ```
 
-下载并解压目标平台的[发布压缩包](https://github.com/thinpack-js/thinpack.js/releases/latest)，将其中的 `link-kit` 目录传给 `--link-kit`（详见 [docs/link-kit.md](docs/link-kit.md)）。
+缺失的目标独立链接套件会自动下载并做 SHA-256 校验后写入本地缓存；也可使用 `thinpack target {list,add,remove}` 显式管理，或在离线环境传入 `--link-kit <dir> --offline`（详见 [docs/link-kit.md](docs/link-kit.md)）。
 
-**用 GitHub Actions 在打 tag 时自动发布全平台二进制：**
+**用 GitHub Actions 在打 tag 时自动发布全平台二进制**（支持原生矩阵，也支持单 Linux Runner 传 `target:` 交叉打包）：
 
 ```yaml
-- uses: thinpack-js/thinpack.js@8db01383212d21b031ff94bf33462b4e3adb4c83 # v0.8.10
+- uses: thinpack-js/thinpack.js@01e4917d152ad14f067b854f49860c4b4e8ca626 # v0.8.11
   id: pack
   with:
-    version: v0.8.10
+    version: v0.8.11
     entry: src/cli.js
     name: my-cli
 ```
 
-完整工作流示例见 [docs/github-actions.md](docs/github-actions.md)。
+完整原生与交叉打包工作流示例见 [docs/github-actions.md](docs/github-actions.md)。
 
-> **提示：** 请保持 `host/` 与 `link-kit/` 位于 `thinpack` 同级目录（对外分发只需单个输出可执行文件）。首次为某个 `(目标平台, 能力集合)` 组合链接可能耗时约一分钟；命中本地缓存后可跳过链接。在 glibc 低于 GNU 发布包要求的旧版 Linux 上，安装脚本会自动选用静态 musl 构建。
+> **提示：** 请保持 `host/` 与 `link-kit/` 位于 `thinpack` 同级目录（对外分发只需单个输出可执行文件）。首次为某个 `(目标平台, 能力集合)` 组合链接可能耗时约一分钟；命中本地缓存后，**Linux、macOS 与 Windows 均可跳过链接**（macOS 缓存已链接的 Mach-O 模板，复打包时以纯 Rust 注入 payload 并做 SHA-256 ad-hoc 签名）。`thinpack run` 会复用共享开发运行时以跳过编辑-运行循环中的重复链接；可用 `thinpack cache {info,prune,clean}` 查看与清理缓存。在 Linux 上，Shell 安装脚本、npm 启动器与 Homebrew 公式均优先安装 GNU 构建（`glibc >= 2.36`），旧版或非 glibc 主机自动回退到静态 musl 构建（静态 musl 不支持 `--target` 交叉打包、WebAssembly 及 `.node` 原生扩展）。
 
 ## 核心特性
 
 - **链接期按需裁剪标准库：** `oxc` 静态分析模块依赖图，精确推导能力集合；使用随包附带的[链接套件（Link Kit）](docs/link-kit.md)与 `lld` 仅链接实际用到的内置模块（`fs`、`crypto`、`http`、`tls`、`zlib`、`sqlite`、`worker_threads` 等）。
-- **重型引擎不用即零开销（`WebAssembly` / SWC / `fetch`）：**
+- **重型引擎不用即零开销（`WebAssembly` / OXC `ts_strip` / `fetch` / `encoding`）：**
   - **WebAssembly（WAMR 2.4.6）：** 不链接进基础运行时，仅在引用 `WebAssembly`（或传入 `--with wasm`）时随包嵌入并按需加载，不用增加 0 字节*（静态 musl 不支持 `dlopen`）*。
-  - **TypeScript 类型擦除（SWC）：** `.ts`/`.mts`/`.cts` 在打包期完成擦除，除非显式调用 `module.stripTypeScriptTypes`，否则运行时不携带 SWC。
-  - **`fetch` / `WebSocket`（undici）：** 仅在被引用时打入。
-- **保留真实 Node.js 模块语义：** 在只读 `/app` 虚拟文件系统内保留逐文件 ESM/CJS 边界与 `import.meta`，开箱支持 strip-only TypeScript，并提供 Node-API（`.node`）原生扩展桥接（Linux 运行时已验证）。
-- **可查看与定制：** 用 `--list-capabilities <entry>` 查看能力集合，用 `--with` / `--without` 手动增减，用 `--include <path>` 打入运行时动态拼接的资源文件。
+  - **TypeScript 类型擦除（OXC）：** `.ts`/`.mts`/`.cts` 在打包期按 Node.js strip-only 语义原地擦除，除非显式调用 `module.stripTypeScriptTypes`（或 `--with ts_strip`），否则运行时不携带类型擦除器。
+  - **`fetch` / `WebSocket`（undici）与传统字符集 `encoding`（`encoding_rs`）：** 仅在被引用时打入。
+- **保留真实 Node.js 模块语义：** 在只读 `/__thinpack__` 虚拟文件系统内保留逐文件 ESM/CJS 边界与 `import.meta`，开箱支持 strip-only TypeScript（仅可擦除类型且需显式 `.ts` 扩展名），并提供 Node-API（`.node`）原生扩展桥接（Linux 运行时已验证）。
+- **可配置、可查看与可定制：** 支持 `thinpack.json` 与 `package.json#thinpack` 配置，用 `--list-capabilities` 查看能力来源，用 `--with` / `--without` 手动增减，用 `--include <path|glob>` 打入运行时动态拼接的资源文件。
 
 ## 取舍与适用边界
 
@@ -137,11 +141,13 @@ Thinpack 面向分发**纯 JS/TS 命令行工具、linter、格式化器与代�
 | `tsc` 耗时 | 3.27 s | **0.43 s** | 0.45 s | 未测量 |
 | Node.js 兼容性 | 覆盖广泛；[差异清单](docs/gaps.md) | 较高；部分 API 有差异 | 完整 Node.js 运行时 | 完整 Node.js |
 | 原生扩展 | Node-API 桥接（Linux 已验证）；不支持 V8/NAN | 部分 N-API | 完整 Node.js 支持 | 支持 |
-| 交叉编译 | 支持（7 平台链接套件） | 支持（`--target`） | 按目标平台构建 | 支持（`--targets`） |
+| 交叉编译 | 支持（7 平台自动拉取链接套件） | 支持（`--target`） | 按目标平台构建 | 支持（`--targets`） |
 
-- QuickJS-NG **没有 JIT**，重计算 JS（例如用 `tsc` 编译大项目）慢于 V8/JSC（`tsc` 基准为 3.27 s vs 0.45 s / 0.43 s）；13 项进程内耗时几何均值为 Node.js 26 的 `0.80×`。
+- **Strip-only TypeScript 适用范围：** 直接输入 `.ts`/`.mts`/`.cts` 遵循 Node.js strip-only 模式——仅支持可擦除类型语法且相对导入必须写明磁盘上的 `.ts`/`.mts`/`.cts` 扩展名（不支持 `enum`、`namespace`、参数属性、`.tsx`/`.jsx` 或 `NodeNext` `.js` → `.ts` 映射）。完整 TypeScript 项目请先用 `tsc`、`esbuild` 或 `tsdown` 预编译，再打包产出的 JS 入口。
+- **大型多文件 CLI 建议先预打包：** 首页冷启动数据（冷启 `6.9 ms` / 热 `.qbc` `3.4 ms`）基于紧凑入口；包含 100+ 未合并文件的多文件 CLI 在冷启动时会承担逐文件解析开销。推荐在执行 `thinpack pack` 前先用 `esbuild`、`rolldown` 或 `tsdown` 预打包，以兼顾快速启动与更小体积。
+- **解释器与正则性能画像：** QuickJS-NG **没有 JIT** 且采用回溯式正则引擎，重计算 JS（如 `tsc` 基准 `3.27 s` vs `0.45 s` / `0.43 s`）及正则/解析器密集型任务（如 `marked.parse()`）在热点循环中可能明显慢于 V8/JSC（10–75 倍）；尽管 13 项进程内工作负载的几何均值为 Node.js 26 的 `0.80×`，且单文件体积与峰值内存优势显著。
 - 依赖外部平台二进制的 npm CLI（如 `typescript@7.x`）无法打包为自包含 JS 可执行文件。
-- 重度计算或极致 JIT 吞吐请选 **Bun `--compile`** / **Node.js SEA**；依赖旧版 V8/NAN 或非 Linux 原生扩展请选 **`@yao-pkg/pkg`**（或 Node.js SEA）。
+- 重计算或重正则吞吐请选 **Bun `--compile`** / **Node.js SEA**；依赖旧版 V8/NAN 或非 Linux 原生扩展请选 **`@yao-pkg/pkg`**（或 Node.js SEA）。
 
 ## 文档导航
 

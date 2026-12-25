@@ -15,8 +15,8 @@ use thinpack_resolve::{FileSystem, Format, Resolver};
 use crate::collector::{CollectContext, collect_specifiers_isolated};
 use crate::path_util::PathValue;
 use crate::{
-    Error, FileOutcome, TargetPlatform, WalkOutput, Warning, constants, manifest, path_calls,
-    require, typescript,
+    Error, FileOutcome, TargetPlatform, WalkOutput, constants, manifest, path_calls, require,
+    typescript,
 };
 
 #[derive(Clone)]
@@ -173,15 +173,6 @@ impl ModuleCache {
             module.dialect(path, resolver)?,
         )?;
         let mut output = WalkOutput::default();
-        if syntax.1 == Some(Format::Esm) {
-            output.warnings.push(Warning::new(
-                format!(
-                    "{}: contains ES module syntax in a package without \"type\"; packed as an ES module. Add \"type\": \"module\" to the nearest package.json to make the format explicit",
-                    path.display()
-                ),
-                false,
-            ));
-        }
         let (parsed, require_exports) = collect_specifiers_isolated(
             syntax,
             path,
@@ -323,11 +314,13 @@ impl CachedModule {
                     path: path.to_path_buf(),
                     message: "module is not valid UTF-8".to_owned(),
                 })?;
-                Ok(Arc::new(if thinpack_resolve::is_typescript(path) {
-                    ModuleSource::Stripped(typescript::strip(path, source)?)
-                } else {
-                    ModuleSource::JavaScript(source)
-                }))
+                Ok(Arc::new(
+                    if thinpack_resolve::is_typescript(path) || typescript::is_jsx(path) {
+                        ModuleSource::Stripped(typescript::strip(path, source)?)
+                    } else {
+                        ModuleSource::JavaScript(source)
+                    },
+                ))
             })
             .clone()
     }

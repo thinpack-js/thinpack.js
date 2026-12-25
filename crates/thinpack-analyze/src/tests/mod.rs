@@ -313,32 +313,106 @@ fn typescript_type_only_imports_are_erased_before_analysis() {
 
 #[test]
 fn typescript_transform_only_syntax_is_rejected() {
-    let fs = MemoryFs::new(&[("/app/main.ts", "enum Mode { A }\nconsole.log(Mode.A);\n")]);
-    match analyze(Path::new("/app/main.ts"), &fs) {
-        Err(Error::Unsupported { path, message }) => {
-            assert_eq!(path, PathBuf::from("/app/main.ts"));
-            assert!(
-                message.contains("TypeScript enum is not supported in strip-only mode"),
-                "{message}"
-            );
-            assert!(message.starts_with("1:"), "{message}");
+    for (source, expected) in [
+        (
+            "enum Mode { A }\nconsole.log(Mode.A);\n",
+            "TypeScript enum is not supported in strip-only mode",
+        ),
+        (
+            "namespace Foo { export const x = 1; }\nconsole.log(Foo.x);\n",
+            "TypeScript namespace declaration is not supported in strip-only mode",
+        ),
+        (
+            "class C { constructor(public x: number) {} }\nconsole.log(new C(1));\n",
+            "TypeScript parameter property is not supported in strip-only mode",
+        ),
+        (
+            "import helper = require('./helper');\nconsole.log(helper);\n",
+            "TypeScript import equals declaration is not supported in strip-only mode",
+        ),
+        (
+            "export = 42;\n",
+            "TypeScript export assignment is not supported in strip-only mode",
+        ),
+        (
+            "const value: unknown = 1;\nconst n = <number>value;\nconsole.log(n);\n",
+            "angle-bracket syntax",
+        ),
+    ] {
+        let fs = MemoryFs::new(&[("/app/main.ts", source)]);
+        match analyze(Path::new("/app/main.ts"), &fs) {
+            Err(Error::Unsupported { path, message }) => {
+                assert_eq!(path, PathBuf::from("/app/main.ts"));
+                assert!(
+                    message.starts_with("1:") || message.starts_with("2:"),
+                    "{source}: {message}"
+                );
+                assert!(!message.contains(".."), "{source}: {message}");
+                for part in [
+                    expected,
+                    "Node.js strip-only TypeScript",
+                    "`tsc`, `esbuild`, or `tsdown`",
+                    "emitted JavaScript entry",
+                ] {
+                    assert!(
+                        message.contains(part),
+                        "{source}: missing {part:?} in {message}"
+                    );
+                }
+            }
+            other => panic!("{source}: expected unsupported error, got {other:?}"),
         }
-        other => panic!("expected an unsupported TypeScript error, got {other:?}"),
     }
 }
 
 #[test]
-fn tsx_is_rejected() {
-    let fs = MemoryFs::new(&[("/app/main.tsx", "console.log(<div />);\n")]);
-    match analyze(Path::new("/app/main.tsx"), &fs) {
-        Err(Error::Unsupported { path, message }) => {
-            assert_eq!(path, PathBuf::from("/app/main.tsx"));
-            assert!(
-                message.contains("TypeScript JSX (.tsx) is not supported"),
-                "{message}"
-            );
+fn tsx_and_jsx_are_rejected_with_prebuild_hints() {
+    for (entry, expected_path, files, expected) in [
+        (
+            "/app/main.tsx",
+            "/app/main.tsx",
+            &[("/app/main.tsx", "console.log(<div />);\n")][..],
+            "TypeScript JSX (.tsx) is not supported",
+        ),
+        (
+            "/app/main.jsx",
+            "/app/main.jsx",
+            &[("/app/main.jsx", "console.log(<div />);\n")][..],
+            "JSX (.jsx) is not supported directly",
+        ),
+        (
+            "/app/main.js",
+            "/app/App.jsx",
+            &[
+                ("/app/package.json", r#"{"type": "module"}"#),
+                ("/app/main.js", "import './App.jsx';\n"),
+                ("/app/App.jsx", "export const App = () => <div />;\n"),
+            ][..],
+            "JSX (.jsx) is not supported directly",
+        ),
+    ] {
+        let fs = MemoryFs::new(files);
+        match analyze(Path::new(entry), &fs) {
+            Err(Error::Unsupported { path, message }) => {
+                assert_eq!(path, PathBuf::from(expected_path));
+                for part in [
+                    expected,
+                    "`tsc`, `esbuild`, or `tsdown`",
+                    "emitted JavaScript entry",
+                ] {
+                    assert!(
+                        message.contains(part),
+                        "{entry}: missing {part:?} in {message}"
+                    );
+                }
+            }
+            other => panic!("{entry}: expected unsupported JSX error, got {other:?}"),
         }
-        other => panic!("expected an unsupported TypeScript error, got {other:?}"),
+    }
+
+    match analyze(Path::new("/app/missing.jsx"), &MemoryFs::new(&[])) {
+        Err(Error::Read { path, .. }) => assert_eq!(path, PathBuf::from("/app/missing.jsx")),
+        other => panic!("expected read error for missing .jsx, got {other:?}"),
     }
 }
 
@@ -436,19 +510,163 @@ fn a_cjs_file_keeps_the_parser_message_for_module_syntax() {
 }
 
 #[test]
-fn detects_esm_syntax_in_a_typeless_js_file() {
-    let fs = MemoryFs::new(&[("/app/main.js", "export const answer = 42;\n")]);
-    let analysis = analyze(Path::new("/app/main.js"), &fs).unwrap();
+fn detects_esm_syntax_in_typeless_js_and_ts_without_warnings() {
+    let js = analyze(
+        Path::new("/app/main.js"),
+        &MemoryFs::new(&[("/app/main.js", "export const answer = 42;\n")]),
+    )
+    .unwrap();
     assert_eq!(
-        analysis.formats.get(Path::new("/app/main.js")),
+        js.formats.get(Path::new("/app/main.js")),
         Some(&Format::Esm)
     );
-    assert!(
-        analysis
-            .warnings
+    assert_eq!(js.warnings, Vec::new());
+
+    for manifest in [None, Some(r#"{"name": "ts-cli"}"#)] {
+        let mut files = vec![
+            (
+                "/app/main.ts",
+                "import { add } from './helper.ts';\nconsole.log(add(1, 2));\n",
+            ),
+            (
+                "/app/helper.ts",
+                "export function add(a: number, b: number): number { return a + b; }\n",
+            ),
+        ];
+        if let Some(m) = manifest {
+            files.push(("/app/package.json", m));
+        }
+        let analysis = analyze(Path::new("/app/main.ts"), &MemoryFs::new(&files)).unwrap();
+        assert_eq!(analysis.warnings, Vec::new(), "manifest={manifest:?}");
+        for path in ["/app/main.ts", "/app/helper.ts"] {
+            assert_eq!(analysis.formats.get(Path::new(path)), Some(&Format::Esm));
+        }
+        assert!(analysis.stripped.contains_key(Path::new("/app/main.ts")));
+        assert!(!analysis.stripped[Path::new("/app/helper.ts")].contains(": number"));
+    }
+}
+
+fn has_ext(path: &str, ext: &str) -> bool {
+    Path::new(path)
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case(ext))
+}
+
+#[test]
+fn typescript_relative_import_hints() {
+    let cases = [
+        // NodeNext .js/.mjs/.cjs -> .ts/.mts/.cts
+        ("main.ts", "a.ts", "./a.js", "./a.ts"),
+        ("main.mts", "a.mts", "./a.mjs", "./a.mts"),
+        ("main.cts", "a.cts", "./a.cjs", "./a.cts"),
+        ("s/main.ts", "lib/a.ts", "../lib/a.js", "../lib/a.ts"),
+        // Extensionless files (including dotted stem)
+        ("main.ts", "a.ts", "./a", "./a.ts"),
+        ("main.ts", "a.mts", "./a", "./a.mts"),
+        ("main.cts", "a.cts", "./a", "./a.cts"),
+        ("main.ts", "cfg.v1.ts", "./cfg.v1", "./cfg.v1.ts"),
+        // Extensionless directories
+        ("main.ts", "dir/index.ts", "./dir", "./dir/index.ts"),
+        ("main.ts", "dir/index.ts", "./dir/", "./dir/index.ts"),
+        ("main.ts", "index.ts", ".", "./index.ts"),
+        ("s/main.ts", "index.ts", "..", "../index.ts"),
+        ("s/main.ts", "index.ts", "../", "../index.ts"),
+        // ESM ?query / #hash preservation
+        ("main.ts", "a.ts", "./a.js?v=1", "./a.ts?v=1"),
+        ("main.ts", "a.ts", "./a.js#f", "./a.ts#f"),
+        ("main.ts", "a.ts", "./a?v=1", "./a.ts?v=1"),
+        ("main.ts", "d/index.ts", "./d/#h", "./d/index.ts#h"),
+        // Backslash normalization (verified directly against the raw message below)
+        ("main.cts", "s/a.cts", r".\s\a.cjs", "./s/a.cts"),
+        ("main.cts", "d/index.ts", r".\d", "./d/index.ts"),
+    ];
+
+    for (entry_rel, target_rel, spec, expected_spec) in cases {
+        let entry = format!("/app/{entry_rel}");
+        let target = format!("/app/{target_rel}");
+        let (source, snippet) = if has_ext(entry_rel, "cts") {
+            (
+                format!("require({spec:?});\n"),
+                format!("require('{expected_spec}')"),
+            )
+        } else {
+            (
+                format!("import {spec:?};\n"),
+                format!("import '{expected_spec}'"),
+            )
+        };
+        let mut files = vec![
+            (entry.as_str(), source.as_str()),
+            (target.as_str(), "export const x: number = 1;\n"),
+        ];
+        if entry_rel == "s/main.ts" {
+            files.push(("/app/package.json", r#"{"type": "module"}"#));
+        }
+        let ext = Path::new(target_rel).extension().unwrap().to_str().unwrap();
+        let spec_path = spec.split(['?', '#']).next().unwrap();
+        let mode_part = if [".js", ".mjs", ".cjs"]
             .iter()
-            .any(|warning| warning.message.contains("without \"type\"")),
-        "{:?}",
-        analysis.warnings
-    );
+            .any(|e| spec_path.ends_with(e))
+        {
+            format!("requires the on-disk `.{ext}` extension")
+        } else {
+            format!("does not resolve extensionless imports — use the explicit `.{ext}` extension")
+        };
+        match analyze(Path::new(&entry), &MemoryFs::new(&files)) {
+            Err(Error::Resolve {
+                specifier,
+                from,
+                message,
+            }) => {
+                assert_eq!(specifier, spec);
+                assert_eq!(from, PathBuf::from(&entry));
+                assert!(
+                    message.replace('\\', "/").contains(&target),
+                    "{entry} ({spec}): missing {target:?} in {message}"
+                );
+                for part in [
+                    mode_part.as_str(),
+                    snippet.as_str(),
+                    "`tsc`, `esbuild`, or `tsdown`",
+                ] {
+                    assert!(
+                        message.contains(part),
+                        "{entry} ({spec}): missing {part:?} in {message}"
+                    );
+                }
+            }
+            other => panic!("{entry} ({spec}): expected resolve error, got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn typescript_relative_import_hints_skip_non_matching_cases() {
+    for (entry, target, spec) in [
+        ("/app/main.ts", None, "./missing.js"),
+        ("/app/main.ts", None, "./missing"),
+        ("/app/main.js", Some("/app/helper.ts"), "./helper.js"),
+        ("/app/main.ts", Some("/app/types.d.ts"), "./types.d.js"),
+        ("/app/main.ts", Some("/app/types.d.ts"), "./types.d"),
+        ("/app/main.cts", Some("/app/helper.ts"), "./helper?v=1"),
+    ] {
+        let source = if has_ext(entry, "cts") {
+            format!("require({spec:?});\n")
+        } else {
+            format!("import {spec:?};\n")
+        };
+        let mut files = vec![(entry, source.as_str())];
+        if has_ext(entry, "js") {
+            files.push(("/app/package.json", r#"{"type": "module"}"#));
+        }
+        if let Some(target) = target {
+            files.push((target, "export type T = number;\n"));
+        }
+        match analyze(Path::new(entry), &MemoryFs::new(&files)) {
+            Err(Error::Resolve { message, .. }) => {
+                assert_eq!(message, "module not found", "{entry} ({spec}): {message}");
+            }
+            other => panic!("{entry} ({spec}): expected plain resolve error, got {other:?}"),
+        }
+    }
 }

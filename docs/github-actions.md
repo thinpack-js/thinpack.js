@@ -5,14 +5,19 @@
 Use `thinpack-js/thinpack.js` as an action in your repository. Pin it to a reviewed
 commit SHA for reproducible CI. The action downloads the pinned Thinpack release, checks
 the archive against `SHA256SUMS`, and runs `thinpack pack` from the extracted QuickJS
-distribution. Kit-based releases use the native link kit for the runner's target. It returns the executable path as `binary` and the platform triple as `target`.
+distribution. By default it uses the native link kit for the runner's target; pass the
+optional `target` input (a canonical triple or short alias such as `linux-x64`,
+`darwin-arm64`, or `windows-x64`) to cross-pack for another platform from one runner
+(Thinpack automatically downloads and verifies the matching standalone link kit). It
+returns the executable path as `binary` and the platform triple as `target`.
 
-Run one job per target: the action does not cross-compile. Linux x64/arm64, macOS
-Intel/arm64, and Windows x64 use their respective published archives. Build or install
-your app's dependencies before packing. Users don't need Node.js to run the result.
-On Windows x64, `target` keeps the published asset label `x86_64-pc-windows-msvc`.
-For GNU PE releases, `thinpack-release.toml` records the build target
-`x86_64-pc-windows-gnullvm`.
+You can either run one native runner per target (recommended when you also want to
+smoke-test every executable on its own OS) or cross-pack multiple targets from a single
+Linux runner using `target`. Build or install your app's dependencies before packing.
+Users don't need Node.js to run the result. When `target` is omitted on a Windows x64
+runner, `target` keeps the published asset label `x86_64-pc-windows-msvc` (when `target`
+is set explicitly, Windows resolves to `x86_64-pc-windows-gnullvm`). For GNU PE releases,
+`thinpack-release.toml` records the build target `x86_64-pc-windows-gnullvm`.
 
 The action selects the GNU archive on Linux. Kit-bearing Linux GNU archives
 require glibc 2.36 or later. Consult the pinned release's metadata for its exact
@@ -22,7 +27,7 @@ static QuickJS release.
 ## Publish on a version tag
 
 Save as `.github/workflows/release.yml` in your app repo. This example pins both the
-action source and the CLI to the v0.8.10 release. Change `src/cli.js` and `my-cli`
+action source and the CLI to the v0.8.11 release. Change `src/cli.js` and `my-cli`
 to match your app. If it doesn't need an install step, remove `npm ci`.
 
 ```yaml
@@ -45,10 +50,10 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - run: npm ci
-      - uses: thinpack-js/thinpack.js@8db01383212d21b031ff94bf33462b4e3adb4c83 # v0.8.10
+      - uses: thinpack-js/thinpack.js@01e4917d152ad14f067b854f49860c4b4e8ca626 # v0.8.11
         id: pack
         with:
-          version: v0.8.10
+          version: v0.8.11
           entry: src/cli.js
           name: my-cli
       - name: Smoke-test the executable
@@ -109,5 +114,34 @@ args: |
   assets with spaces
 ```
 
-The action uses the pinned QuickJS distribution and its bundled link kit for the
-runner's target.
+## Cross-pack from a single Linux runner
+
+Pass the optional `target` input to build binaries for any of the 7 supported targets
+from one `ubuntu-24.04` runner (no macOS or Windows CI minutes required for pure-JS CLIs):
+
+```yaml
+  cross-pack:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [linux-x64, linux-arm64, linux-x64-musl, darwin-arm64, darwin-x64, windows-x64]
+    steps:
+      - uses: actions/checkout@v7
+      - run: npm ci
+      - uses: thinpack-js/thinpack.js@01e4917d152ad14f067b854f49860c4b4e8ca626 # v0.8.11
+        id: pack
+        with:
+          version: v0.8.11
+          entry: src/cli.js
+          name: my-cli
+          target: ${{ matrix.target }}
+```
+
+Cross-packed executables cannot be smoke-tested directly on a non-matching runner, and
+platform-specific optional dependencies or `.node` native addons must already be installed
+for the requested target in `node_modules`.
+
+The action uses the pinned QuickJS distribution, its bundled link kit for the runner's
+target, and automatically fetched standalone link kits when `target` selects another
+platform.

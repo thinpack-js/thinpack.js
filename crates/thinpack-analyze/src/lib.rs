@@ -499,8 +499,9 @@ pub struct Analysis {
     /// Capability modules selected by a global reference, including modules
     /// that provide no Node builtin (`WebAssembly` selects `wasm`).
     pub global_modules: BTreeSet<String>,
-    /// Files whose module format packing detected (a typeless `.js` written as an ES
-    /// module); the payload records them so the loader reads the same format.
+    /// Files whose module format packing detected (a typeless `.js` or `.ts`
+    /// written as an ES module); the payload records them so the loader reads
+    /// the same format.
     pub formats: BTreeMap<PathBuf, Format>,
     /// Files the payload carries as data instead of parsing: paths read through
     /// `fs.readFileSync`/`readFile`/`createReadStream`, declaration files a module
@@ -535,10 +536,10 @@ pub enum Error {
     /// only once the artifact runs.
     #[error("{}: {message}", path.display())]
     Format { path: PathBuf, message: String },
-    /// The file cannot be packed: TypeScript that packing cannot turn into
-    /// JavaScript (TypeScript under `node_modules`, `.tsx`, or syntax Node's
-    /// strip-only mode rejects), or a legacy V8/NAN native addon whose symbols
-    /// the runtime's Node-API bridge does not export.
+    /// The file cannot be packed: TypeScript or JSX that packing cannot turn
+    /// into JavaScript (TypeScript under `node_modules`, `.tsx`/`.jsx`, or
+    /// syntax Node's strip-only mode rejects), or a legacy V8/NAN native addon
+    /// whose symbols the runtime's Node-API bridge does not export.
     #[error("{}: {message}", path.display())]
     Unsupported { path: PathBuf, message: String },
     #[error("cannot resolve `{specifier}` from {}: {message}", from.display())]

@@ -660,7 +660,10 @@ fn a_typeless_js_file_with_esm_syntax_is_packed_as_esm() {
         String::from_utf8_lossy(&result.stderr)
     );
     let error = String::from_utf8_lossy(&result.stderr);
-    assert!(error.contains("without \"type\""), "{error}");
+    assert!(
+        !error.contains("without \"type\""),
+        "unexpected typeless ESM warning: {error}"
+    );
 
     let pack = thinpack_pack::read_from_executable(&output)
         .expect("read packed executable")

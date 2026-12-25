@@ -11,11 +11,13 @@ Constraints:
 
 - Only `rquickjs` (unmodified QuickJS-NG 0.18) is the production JavaScript backend.
   No `deno_core`, `v8x`, `deno_v8`, `deno_error`, V8 or JSC production dependency remains.
-- QuickJS and WAMR are used **unmodified**; missing behavior is solved in Rust/JS or
-  documented as a limitation rather than carried as C patches.
-- WebAssembly uses a dynamically loaded unmodified upstream WAMR shared library; no WAMR
-  code is linked into Thinpack templates. Link kits stage the library, and packed apps
-  embed it only when the `wasm` capability is selected.
+- QuickJS-NG 0.18 is used **unmodified** (zero QuickJS C patches); missing JS
+  engine behavior is solved in Rust/JS or documented as a limitation.
+- WebAssembly uses a dynamically loaded WAMR 2.4.6 shared library built from
+  pinned upstream sources with a single host-side `wasm_table_grow` patch
+  (`scripts/link-kit/wamr/table-grow.patch`); no WAMR code is linked into
+  Thinpack templates. Link kits stage the library, and packed apps embed it only
+  when the `wasm` capability is selected.
 - AOT (`tsn`/`scriptc`) is deferred and is not part of `RuntimeCore`; any future AOT
   pipeline is a separate compile-time tool.
 - Keep strict workspace lints: no undocumented unsafe, no reasonless allowances, no new
@@ -88,7 +90,8 @@ thinpack-rt / capability crates / thinpack-loader / thinpack-core
   backend tests (hidden namespace, ops/state/resources, values/errors, promises/timers,
   modules/TLA, core facade and module host loader).
 - **`thinpack-wasm` + rquickjs WebAssembly binding**: safe wrapper over an external,
-  dynamically loaded unmodified upstream WAMR 2.4.6 shared library (interpreter-only, no
+  dynamically loaded WAMR 2.4.6 shared library built from pinned upstream sources
+  plus `scripts/link-kit/wamr/table-grow.patch` (interpreter-only, no
   AOT/JIT/WASI/multi-module), with no vendored C tree or static linkage. The rquickjs
   backend lazily materializes `globalThis.WebAssembly` and loads the library on first
   WebAssembly operation.
@@ -128,8 +131,9 @@ thinpack-rt / capability crates / thinpack-loader / thinpack-core
 - `core.loadExtScript` cannot resolve lazy `ext:` extension sources because
   `thinpack-engine` does not expose lazy extension-source metadata to backends.
 - Performance/size: `OpValue` copies buffer arguments/results across the seam; QuickJS
-  and WAMR sources must stay unmodified, and unmodified QuickJS parses large lexical
-  scopes quadratically (the packed 50k-declaration startup fixture documents this).
+  sources stay unmodified (WAMR carries only the single host-side `table-grow.patch`),
+  and unmodified QuickJS parses large lexical scopes quadratically (the packed
+  50k-declaration startup fixture documents this).
 - Error/property capture: `JsError` carries `name`/`message`/`stack`/`code`/
   `properties`; rejections without a JS object still use best-effort string conversion.
 
