@@ -110,12 +110,49 @@ const GLOBAL_INDEX: [(&str, u8); count_globals()] = {
 pub enum Error {
     /// A requested module name is not in the capability catalog.
     UnknownModule(String),
+    /// An excluded module is ambient or a hard dependency of an ambient module.
+    CannotExcludeAmbient {
+        module: &'static str,
+        via: Option<&'static str>,
+    },
+    /// An excluded module is still required as a hard dependency by one or more retained modules.
+    RequiredByIncluded {
+        excluded: &'static str,
+        required_by: Vec<&'static str>,
+    },
 }
 
 impl fmt::Display for Error {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::UnknownModule(name) => write!(formatter, "unknown module `{name}`"),
+            Self::CannotExcludeAmbient { module, via: None } => write!(
+                formatter,
+                "cannot exclude ambient module `{module}` (always required by the runtime)"
+            ),
+            Self::CannotExcludeAmbient {
+                module,
+                via: Some(ambient),
+            } => write!(
+                formatter,
+                "cannot exclude `{module}` because it is required by ambient module `{ambient}`"
+            ),
+            Self::RequiredByIncluded {
+                excluded,
+                required_by,
+            } => {
+                write!(
+                    formatter,
+                    "cannot exclude `{excluded}` because it is required by "
+                )?;
+                for (index, dependent) in required_by.iter().enumerate() {
+                    if index > 0 {
+                        formatter.write_str(", ")?;
+                    }
+                    write!(formatter, "`{dependent}`")?;
+                }
+                Ok(())
+            }
         }
     }
 }
@@ -234,34 +271,147 @@ pub fn closure(roots: &[String]) -> Result<Vec<&'static Module>, Error> {
     closure_excluding(roots, &[])
 }
 
+/// Computes the bitmask of all ambient modules and their transitive hard
+/// dependencies, recording which ambient module pulls in each non-ambient
+/// dependency.
+fn ambient_closure() -> (u64, [Option<&'static str>; 64]) {
+    const { assert!(MODULES.len() <= 64) };
+    let mut mask: u64 = 0;
+    let mut via: [Option<&'static str>; 64] = [None; 64];
+
+    for (ambient_index, module) in MODULES.iter().enumerate() {
+        if !module.ambient {
+            continue;
+        }
+        let ambient_bit = 1u64 << ambient_index;
+        mask |= ambient_bit;
+        via[ambient_index] = None;
+
+        let mut visited = ambient_bit;
+        let mut pending: u64 = 0;
+        for &dep in module.deps {
+            if let Some(dep_index) = module_index(dep) {
+                let dep_bit = 1u64 << dep_index;
+                if visited & dep_bit == 0 {
+                    pending |= dep_bit;
+                }
+            }
+        }
+        while pending != 0 {
+            let index = pending.trailing_zeros() as usize;
+            let bit = 1u64 << index;
+            pending &= !bit;
+            if visited & bit != 0 {
+                continue;
+            }
+            visited |= bit;
+            mask |= bit;
+            if !MODULES[index].ambient && via[index].is_none() {
+                via[index] = Some(module.name);
+            }
+            for &dep in MODULES[index].deps {
+                if let Some(dep_index) = module_index(dep) {
+                    let dep_bit = 1u64 << dep_index;
+                    if visited & dep_bit == 0 {
+                        pending |= dep_bit;
+                    }
+                }
+            }
+        }
+    }
+
+    (mask, via)
+}
+
+fn check_excluded_ambient(excluded_mask: u64) -> Result<(), Error> {
+    let (ambient_mask, ambient_via) = ambient_closure();
+    let excluded_ambient = excluded_mask & ambient_mask;
+    if excluded_ambient == 0 {
+        return Ok(());
+    }
+    let mut remaining = excluded_ambient;
+    let mut first_transitive = None;
+    while remaining != 0 {
+        let index = remaining.trailing_zeros() as usize;
+        remaining &= remaining - 1;
+        if MODULES[index].ambient {
+            return Err(Error::CannotExcludeAmbient {
+                module: MODULES[index].name,
+                via: None,
+            });
+        }
+        first_transitive.get_or_insert(index);
+    }
+    if let Some(index) = first_transitive {
+        return Err(Error::CannotExcludeAmbient {
+            module: MODULES[index].name,
+            via: ambient_via[index],
+        });
+    }
+    Ok(())
+}
+
+fn check_hard_dependencies(included: u64, excluded_mask: u64) -> Result<(), Error> {
+    let mut excluded_remaining = excluded_mask;
+    while excluded_remaining != 0 {
+        let excluded_index = excluded_remaining.trailing_zeros() as usize;
+        excluded_remaining &= excluded_remaining - 1;
+        let excluded_name = MODULES[excluded_index].name;
+
+        let mut required_by = Vec::new();
+        let mut included_remaining = included;
+        while included_remaining != 0 {
+            let index = included_remaining.trailing_zeros() as usize;
+            included_remaining &= included_remaining - 1;
+            if MODULES[index].deps.contains(&excluded_name) {
+                required_by.push(MODULES[index].name);
+            }
+        }
+        if !required_by.is_empty() {
+            return Err(Error::RequiredByIncluded {
+                excluded: excluded_name,
+                required_by,
+            });
+        }
+    }
+    Ok(())
+}
+
 /// Computes the transitive capability closure while excluding `excluded` modules and any
 /// dependencies only reachable through them.
 ///
 /// # Errors
 ///
-/// Returns [`Error::UnknownModule`] when a module has no entry in the capability table.
+/// - Returns [`Error::UnknownModule`] when a module in `roots`, `excluded`, or a transitive
+///   dependency has no entry in the capability table.
+/// - Returns [`Error::CannotExcludeAmbient`] when an excluded module is ambient or a hard
+///   dependency of an ambient module.
+/// - Returns [`Error::RequiredByIncluded`] when an excluded module is still required as a
+///   hard dependency by a retained module.
 pub fn closure_excluding(
     roots: &[String],
     excluded: &[String],
 ) -> Result<Vec<&'static Module>, Error> {
     const { assert!(MODULES.len() <= 64) };
 
+    let mut root_mask: u64 = 0;
+    for name in roots {
+        let index = module_index(name).ok_or_else(|| Error::UnknownModule(name.clone()))?;
+        root_mask |= 1u64 << index;
+    }
+
     let mut excluded_mask: u64 = 0;
     for name in excluded {
-        if let Some(index) = module_index(name) {
-            excluded_mask |= 1u64 << index;
-        }
+        let index = module_index(name).ok_or_else(|| Error::UnknownModule(name.clone()))?;
+        excluded_mask |= 1u64 << index;
+    }
+
+    if excluded_mask != 0 {
+        check_excluded_ambient(excluded_mask)?;
     }
 
     let mut included: u64 = 0;
-    let mut pending: u64 = 0;
-    for name in roots {
-        let index = module_index(name).ok_or_else(|| Error::UnknownModule(name.clone()))?;
-        let bit = 1u64 << index;
-        if excluded_mask & bit == 0 {
-            pending |= bit;
-        }
-    }
+    let mut pending = root_mask & !excluded_mask;
 
     while pending != 0 {
         let index = pending.trailing_zeros() as usize;
@@ -279,6 +429,10 @@ pub fn closure_excluding(
                 pending |= dep_bit;
             }
         }
+    }
+
+    if excluded_mask != 0 {
+        check_hard_dependencies(included, excluded_mask)?;
     }
 
     let mut result = Vec::with_capacity(included.count_ones() as usize);
@@ -388,21 +542,140 @@ mod tests {
 
     #[test]
     fn closure_excluding_prunes_excluded_branches() {
-        let with_http =
-            closure_excluding(&["https".to_owned()], &[]).expect("https closure succeeds");
-        assert!(with_http.iter().any(|m| m.name == "http"));
-        assert!(with_http.iter().any(|m| m.name == "tls"));
+        let with_https = closure_excluding(&["https".to_owned(), "dns".to_owned()], &[])
+            .expect("https closure succeeds");
+        assert!(with_https.iter().any(|m| m.name == "http"));
+        assert!(with_https.iter().any(|m| m.name == "tls"));
+        assert!(with_https.iter().any(|m| m.name == "dns"));
 
-        let without_tls = closure_excluding(&["https".to_owned()], &["tls".to_owned()])
-            .expect("https closure without tls succeeds");
-        assert!(without_tls.iter().any(|m| m.name == "https"));
-        assert!(without_tls.iter().any(|m| m.name == "http"));
-        assert!(!without_tls.iter().any(|m| m.name == "tls"));
+        let without_https = closure_excluding(
+            &["https".to_owned(), "dns".to_owned()],
+            &["https".to_owned()],
+        )
+        .expect("excluding root https prunes its exclusive deps");
+        assert!(!without_https.iter().any(|m| m.name == "https"));
+        assert!(!without_https.iter().any(|m| m.name == "http"));
+        assert!(!without_https.iter().any(|m| m.name == "tls"));
+        assert!(without_https.iter().any(|m| m.name == "dns"));
 
         let error =
-            closure_excluding(&["nonexistent".to_owned()], &[]).expect_err("unknown module fails");
+            closure_excluding(&["nonexistent".to_owned()], &[]).expect_err("unknown root fails");
         assert_eq!(error, Error::UnknownModule("nonexistent".to_owned()));
         assert_eq!(error.to_string(), "unknown module `nonexistent`");
+
+        let error = closure_excluding(&[], &["nonexistent".to_owned()])
+            .expect_err("unknown excluded module fails");
+        assert_eq!(error, Error::UnknownModule("nonexistent".to_owned()));
+    }
+
+    #[test]
+    fn closure_excluding_rejects_ambient_modules_and_their_hard_deps() {
+        let baseline_roots: Vec<String> = super::baseline().map(|m| m.name.to_owned()).collect();
+
+        for ambient in ["buffer", "console", "process", "timers", "url"] {
+            let error = closure_excluding(&baseline_roots, &[ambient.to_owned()])
+                .expect_err(&format!("ambient module `{ambient}` must not be excluded"));
+            assert_eq!(
+                error,
+                Error::CannotExcludeAmbient {
+                    module: ambient,
+                    via: None,
+                }
+            );
+            assert!(
+                error.to_string().contains(ambient) && error.to_string().contains("ambient"),
+                "{error}"
+            );
+        }
+
+        for (dep, expected_ambient) in [("querystring", "url"), ("util", "console")] {
+            let error = closure_excluding(&baseline_roots, &[dep.to_owned()])
+                .expect_err(&format!("ambient dependency `{dep}` must not be excluded"));
+            assert_eq!(
+                error,
+                Error::CannotExcludeAmbient {
+                    module: dep,
+                    via: Some(expected_ambient),
+                }
+            );
+            let rendered = error.to_string();
+            assert!(
+                rendered.contains(dep) && rendered.contains(expected_ambient),
+                "{rendered}"
+            );
+        }
+
+        // Direct ambient violation takes precedence over transitive ambient dep.
+        let both = closure_excluding(
+            &baseline_roots,
+            &["querystring".to_owned(), "url".to_owned()],
+        )
+        .expect_err("excluding url and querystring must fail");
+        assert_eq!(
+            both,
+            Error::CannotExcludeAmbient {
+                module: "url",
+                via: None,
+            }
+        );
+    }
+
+    #[test]
+    fn closure_excluding_enforces_hard_dependencies_and_allows_optional_deps() {
+        let mut fetch_roots: Vec<String> = super::baseline().map(|m| m.name.to_owned()).collect();
+        fetch_roots.push("fetch".to_owned());
+
+        // Excluding `tls` while `fetch` is active must fail naming both.
+        let conflict = closure_excluding(&fetch_roots, &["tls".to_owned()])
+            .expect_err("excluding hard dependency tls of fetch must fail");
+        assert_eq!(
+            conflict,
+            Error::RequiredByIncluded {
+                excluded: "tls",
+                required_by: vec!["fetch"],
+            }
+        );
+        assert_eq!(
+            conflict.to_string(),
+            "cannot exclude `tls` because it is required by `fetch`"
+        );
+
+        // Multiple retained dependents are reported in canonical order.
+        let mut fetch_and_https = fetch_roots.clone();
+        fetch_and_https.push("https".to_owned());
+        let multi = closure_excluding(&fetch_and_https, &["tls".to_owned()])
+            .expect_err("excluding tls with fetch and https must fail");
+        assert_eq!(
+            multi,
+            Error::RequiredByIncluded {
+                excluded: "tls",
+                required_by: vec!["fetch", "https"],
+            }
+        );
+        assert_eq!(
+            multi.to_string(),
+            "cannot exclude `tls` because it is required by `fetch`, `https`"
+        );
+
+        // Excluding both `tls` and `fetch` succeeds cleanly.
+        let without_both = closure_excluding(&fetch_roots, &["tls".to_owned(), "fetch".to_owned()])
+            .expect("excluding both tls and fetch succeeds");
+        assert!(!without_both.iter().any(|m| m.name == "fetch"));
+        assert!(!without_both.iter().any(|m| m.name == "tls"));
+        assert!(without_both.iter().any(|m| m.name == "url"));
+
+        // `http2` is an optional_dep of `fetch`, so `--without http2` succeeds even if also in roots.
+        let without_http2 = closure_excluding(&fetch_roots, &["http2".to_owned()])
+            .expect("excluding optional_dep http2 succeeds");
+        assert!(without_http2.iter().any(|m| m.name == "fetch"));
+        assert!(!without_http2.iter().any(|m| m.name == "http2"));
+
+        let mut fetch_with_http2 = fetch_roots;
+        fetch_with_http2.push("http2".to_owned());
+        let pruned_http2 = closure_excluding(&fetch_with_http2, &["http2".to_owned()])
+            .expect("excluding optional_dep http2 from roots succeeds");
+        assert!(pruned_http2.iter().any(|m| m.name == "fetch"));
+        assert!(!pruned_http2.iter().any(|m| m.name == "http2"));
     }
 
     #[test]

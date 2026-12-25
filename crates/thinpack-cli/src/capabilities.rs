@@ -137,16 +137,21 @@ pub(crate) fn format_warning(warning: &Warning) -> Cow<'_, str> {
             "{}; add it with `--include <path>` (relative to the project root)",
             warning.message
         )),
+        Some(WarningHint::IncludeSpecificPath(path)) => Cow::Owned(format!(
+            "{}; add {} with `--include <path>` (relative to the project root)",
+            warning.message,
+            path.display()
+        )),
         Some(WarningHint::IncludeDynamicFiles) => Cow::Owned(format!(
             "{}; add computed local files with `--include <path>` (relative to the project root)",
             warning.message
         )),
         Some(WarningHint::IncludeOrAsset) => Cow::Owned(format!(
-            "{}; add it with `--include <path>` or `--asset <path>`",
+            "{}; add it with `--include <path>` or `--asset <key>=<path>`",
             warning.message
         )),
         Some(WarningHint::IncludeOrAssetPath(path)) => Cow::Owned(format!(
-            "{}; add {} with `--include <path>` or `--asset <path>`",
+            "{}; add {} with `--include <path>` or `--asset <key>=<path>`",
             warning.message,
             path.display()
         )),
@@ -262,7 +267,7 @@ fn expand_includes(root: &Path, includes: &[PathBuf]) -> Result<Vec<PathBuf>> {
         if !path.starts_with(&root) {
             bail!(
                 "--include {} resolves to {}, outside the project root {}; \
-                 copy the file into the project or pack it with --asset",
+                 copy the file into the project or pack it as a `node:sea` asset with `--asset <key>=<path>`",
                 include.display(),
                 path.display(),
                 root.display()
@@ -352,7 +357,21 @@ fn apply_overrides(analysis: &Analysis, options: &CommonOptions) -> Result<Vec<&
             return Err(unknown_module(name));
         }
     }
-    thinpack_caps::closure_excluding(&roots, &options.without).map_err(anyhow::Error::msg)
+    thinpack_caps::closure_excluding(&roots, &options.without).map_err(|error| match error {
+        thinpack_caps::Error::UnknownModule(name) => unknown_module(&name),
+        thinpack_caps::Error::CannotExcludeAmbient { .. } => anyhow!(
+            "{error}\nAmbient modules and their dependencies cannot be removed with `--without`."
+        ),
+        thinpack_caps::Error::RequiredByIncluded {
+            excluded,
+            ref required_by,
+        } => {
+            let dependents = required_by.join(",");
+            anyhow!(
+                "{error}\nTo exclude `{excluded}`, also exclude its dependents (for example `--without {excluded},{dependents}`)."
+            )
+        }
+    })
 }
 
 fn unknown_module(name: &str) -> anyhow::Error {
@@ -503,19 +522,46 @@ mod tests {
         };
 
         assert_eq!(render(None), "fact");
-        assert!(render(Some(WarningHint::IncludePath)).contains("--include <path>"));
-        assert!(render(Some(WarningHint::IncludeDynamicFiles)).contains("--include <path>"));
 
-        let asset = render(Some(WarningHint::IncludeOrAsset));
-        assert!(asset.contains("--include <path>") && asset.contains("--asset <path>"));
+        let include_only = render(Some(WarningHint::IncludePath));
+        assert!(
+            include_only.contains("--include <path>") && !include_only.contains("--asset"),
+            "{include_only}"
+        );
 
-        let specific = render(Some(WarningHint::IncludeOrAssetPath(PathBuf::from(
+        let specific_include = render(Some(WarningHint::IncludeSpecificPath(PathBuf::from(
             "/pkg/prebuilds/linux-x64",
         ))));
         assert!(
-            specific.contains("/pkg/prebuilds/linux-x64")
-                && specific.contains("--include <path>")
-                && specific.contains("--asset <path>")
+            specific_include.contains("/pkg/prebuilds/linux-x64")
+                && specific_include.contains("--include <path>")
+                && !specific_include.contains("--asset"),
+            "{specific_include}"
+        );
+
+        let dynamic = render(Some(WarningHint::IncludeDynamicFiles));
+        assert!(
+            dynamic.contains("--include <path>") && !dynamic.contains("--asset"),
+            "{dynamic}"
+        );
+
+        let asset = render(Some(WarningHint::IncludeOrAsset));
+        assert!(
+            asset.contains("--include <path>")
+                && asset.contains("--asset <key>=<path>")
+                && !asset.contains("--asset <path>"),
+            "{asset}"
+        );
+
+        let specific_asset = render(Some(WarningHint::IncludeOrAssetPath(PathBuf::from(
+            "/pkg/sea-data.bin",
+        ))));
+        assert!(
+            specific_asset.contains("/pkg/sea-data.bin")
+                && specific_asset.contains("--include <path>")
+                && specific_asset.contains("--asset <key>=<path>")
+                && !specific_asset.contains("--asset <path>"),
+            "{specific_asset}"
         );
 
         let builtin = render(Some(WarningHint::WithBuiltinAndInclude));
@@ -526,5 +572,19 @@ mod tests {
 
         let excluded = render(Some(WarningHint::ExcludedMissing));
         assert!(excluded.contains("excluded by --allow-missing"));
+    }
+
+    #[test]
+    fn expand_includes_outside_root_suggests_valid_asset_syntax() {
+        let directory = tempfile::tempdir().unwrap();
+        let project = directory.path().join("project");
+        fs::create_dir(&project).unwrap();
+        fs::write(directory.path().join("outside.txt"), "data").unwrap();
+
+        let error = expand_includes(&project, &[PathBuf::from("../outside.txt")])
+            .expect_err("include outside project root must fail");
+        let rendered = error.to_string();
+        assert!(rendered.contains("outside the project root"), "{rendered}");
+        assert!(rendered.contains("--asset <key>=<path>"), "{rendered}");
     }
 }

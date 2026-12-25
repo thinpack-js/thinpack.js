@@ -162,11 +162,13 @@ fn matches_platform_constraint(actual: Option<&str>, rules: &[String]) -> bool {
 pub enum WarningHint {
     /// Include a missing file or directory explicitly.
     IncludePath,
+    /// Include a specific missing file or directory explicitly.
+    IncludeSpecificPath(PathBuf),
     /// Include computed local files loaded dynamically.
     IncludeDynamicFiles,
-    /// Include a missing file or native addon as an explicit include or asset.
+    /// Include a file explicitly or pack it as a `node:sea` asset.
     IncludeOrAsset,
-    /// Include the specific expected path as an explicit include or asset.
+    /// Include a specific expected path explicitly or pack it as a `node:sea` asset.
     IncludeOrAssetPath(PathBuf),
     /// Enable required built-ins explicitly and include computed local files.
     WithBuiltinAndInclude,

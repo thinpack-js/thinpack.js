@@ -2555,7 +2555,6 @@ loadGyp(path.join(__dirname, 'native'));
         WarningHint::WithBuiltinAndInclude,
         WarningHint::IncludeDynamicFiles,
         WarningHint::IncludePath,
-        WarningHint::IncludeOrAsset,
         WarningHint::InstallOrInclude,
     ] {
         assert!(hints.contains(&&expected), "{:?}", analysis.warnings);
@@ -2563,8 +2562,16 @@ loadGyp(path.join(__dirname, 'native'));
     assert!(
         hints
             .iter()
-            .any(|hint| matches!(hint, WarningHint::IncludeOrAssetPath(_))),
+            .any(|hint| matches!(hint, WarningHint::IncludeSpecificPath(_))),
         "{:?}",
+        analysis.warnings
+    );
+    assert!(
+        !hints.iter().any(|hint| matches!(
+            hint,
+            WarningHint::IncludeOrAsset | WarningHint::IncludeOrAssetPath(_)
+        )),
+        "fs/native-addon warnings must not suggest --asset: {:?}",
         analysis.warnings
     );
 }

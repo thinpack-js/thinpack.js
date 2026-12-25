@@ -294,7 +294,7 @@ impl<'a> SpecifierCollector<'a, '_> {
                     root.display(),
                 ),
                 false,
-                crate::WarningHint::IncludeOrAssetPath(expected),
+                crate::WarningHint::IncludeSpecificPath(expected),
             ));
         }
     }
@@ -347,7 +347,7 @@ impl<'a> SpecifierCollector<'a, '_> {
                     root.display(),
                 ),
                 false,
-                crate::WarningHint::IncludeOrAsset,
+                crate::WarningHint::IncludePath,
             ));
         }
     }
@@ -384,7 +384,7 @@ impl<'a> SpecifierCollector<'a, '_> {
                     root.display(),
                 ),
                 false,
-                crate::WarningHint::IncludeOrAsset,
+                crate::WarningHint::IncludePath,
             ));
         }
     }
@@ -445,7 +445,7 @@ impl<'a> SpecifierCollector<'a, '_> {
                     root.display(),
                 ),
                 false,
-                crate::WarningHint::IncludeOrAssetPath(expected),
+                crate::WarningHint::IncludeSpecificPath(expected),
             ));
         }
     }

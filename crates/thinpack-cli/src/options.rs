@@ -120,6 +120,10 @@ pub(crate) struct PackArgs {
     /// Print the derived capability set and exit.
     #[arg(long)]
     pub list_capabilities: bool,
+
+    /// Disable the end-user on-disk bytecode cache for the packed executable.
+    #[arg(long)]
+    pub no_bytecode_cache: bool,
 }
 
 #[derive(Debug, Args)]
@@ -161,6 +165,7 @@ pub(crate) struct PackOptions {
     pub target: Option<Target>,
     pub link_kit: Option<PathBuf>,
     pub list_capabilities: bool,
+    pub no_bytecode_cache: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, ValueEnum)]
@@ -209,6 +214,7 @@ impl PackArgs {
             target: self.target,
             link_kit: self.link_kit,
             list_capabilities: self.list_capabilities,
+            no_bytecode_cache: self.no_bytecode_cache,
         }
     }
 }
@@ -321,6 +327,28 @@ mod tests {
         assert_eq!(options.compression, CompressionLevel::Max);
         assert_eq!(options.common.backend, Some(Backend::QuickJs));
         assert!(options.common.strict);
+        assert!(!options.no_bytecode_cache);
+    }
+
+    #[test]
+    fn pack_parses_no_bytecode_cache_flag() {
+        let cli = parse(&["pack", "app.js", "--no-bytecode-cache"])
+            .expect("parse pack --no-bytecode-cache");
+        let Command::Pack(args) = cli.command else {
+            panic!("expected pack subcommand");
+        };
+        assert!(args.into_options().no_bytecode_cache);
+
+        for args in [
+            ["run", "app.js", "--no-bytecode-cache"],
+            ["warm-cache", "app", "--no-bytecode-cache"],
+        ] {
+            let err = parse(&args).expect_err(&format!("accepted {args:?}"));
+            assert_eq!(err.kind(), ErrorKind::UnknownArgument);
+        }
+
+        let help = parse(&["pack", "--help"]).expect_err("pack help");
+        assert!(help.to_string().contains("--no-bytecode-cache"), "{help}");
     }
 
     #[test]
