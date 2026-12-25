@@ -998,7 +998,7 @@ pub(super) fn validate_module_links(
                         "The requested module '{from}' does not provide an export named '{export_name}'"
                     );
                     let line = modules.borrow().specifier_line(specifier, from);
-                    let stack = format!("    at {specifier}:{line}:1\n");
+                    let stack = format!("SyntaxError: {message}\n    at {specifier}:{line}:1");
                     let _ = Exception::throw_syntax(ctx, &message);
                     let exception = ctx.catch();
                     if let Some(object) = exception.as_object() {

@@ -5,15 +5,11 @@ use thinpack_resolve::FileSystem;
 
 /// Prepends a Node.js-style source line and caret (`^`) to a rendered uncaught
 /// JavaScript exception when the failing stack frame's source is readable.
-pub(crate) fn format_uncaught_error(
-    error: &dyn std::error::Error,
+pub(crate) fn format_rendered_error(
+    rendered: &str,
     fs: &ModuleFs,
     eval_source: Option<&str>,
 ) -> String {
-    format_rendered_error(&error.to_string(), fs, eval_source)
-}
-
-fn format_rendered_error(rendered: &str, fs: &ModuleFs, eval_source: Option<&str>) -> String {
     let Some(snippet) = source_snippet_for_error(rendered, fs, eval_source) else {
         return rendered.to_owned();
     };
@@ -33,17 +29,16 @@ fn source_snippet_for_error(
     eval_source: Option<&str>,
 ) -> Option<String> {
     for line in rendered.lines() {
-        let Some(frame) = parse_stack_frame(line) else {
-            continue;
-        };
-        if is_internal_frame(frame.filename) {
-            continue;
-        }
-        let Some(source) = read_frame_source(frame.filename, fs, eval_source) else {
-            continue;
-        };
-        if let Some(snippet) = render_source_snippet(&frame, &source) {
+        let is_property_block_start = line.starts_with("    at ") && line.ends_with(" {");
+        if let Some(frame) = parse_stack_frame(line)
+            && !is_internal_frame(frame.filename)
+            && let Some(source) = read_frame_source(frame.filename, fs, eval_source)
+            && let Some(snippet) = render_source_snippet(&frame, &source)
+        {
             return Some(snippet);
+        }
+        if is_property_block_start {
+            break;
         }
     }
     None
@@ -51,6 +46,7 @@ fn source_snippet_for_error(
 
 fn parse_stack_frame(line: &str) -> Option<StackFrame<'_>> {
     let rest = line.strip_prefix("    at ")?;
+    let rest = rest.strip_suffix(" {").unwrap_or(rest);
     let location = if let Some(inner) = rest.strip_suffix(')') {
         let (_, loc) = inner.split_once(" (")?;
         loc
@@ -163,6 +159,23 @@ mod tests {
                 column: 8,
             })
         );
+        assert_eq!(
+            parse_stack_frame("    at Object.<anonymous> (/app/boom.js:1:11) {"),
+            Some(StackFrame {
+                filename: "/app/boom.js",
+                line: 1,
+                column: 11,
+            })
+        );
+        assert_eq!(
+            parse_stack_frame("    at [eval]:1:15 {"),
+            Some(StackFrame {
+                filename: "[eval]",
+                line: 1,
+                column: 15,
+            })
+        );
+        assert_eq!(parse_stack_frame("      at [eval]:1:39"), None);
         assert_eq!(parse_stack_frame("    at call (native)"), None);
         assert_eq!(parse_stack_frame("    at proxy (missing)"), None);
         assert_eq!(parse_stack_frame("Error: boom"), None);
@@ -217,6 +230,27 @@ Error: boom
         assert_eq!(
             format_rendered_error(missing, &ModuleFs::Host, None),
             missing
+        );
+
+        let with_props = "Error: fail\n    at [eval]:1:15 {\n  code: 'E_CUSTOM'\n}";
+        assert_eq!(
+            format_rendered_error(
+                with_props,
+                &ModuleFs::Host,
+                Some("const e = new Error(\"fail\"); throw e")
+            ),
+            format!(
+                "[eval]:1\nconst e = new Error(\"fail\"); throw e\n              ^\n\n{with_props}"
+            )
+        );
+
+        assert_eq!(
+            format_rendered_error("oops", &ModuleFs::Host, Some("throw 'oops'")),
+            "oops"
+        );
+        assert_eq!(
+            format_rendered_error("{ a: 1 }", &ModuleFs::Host, Some("throw { a: 1 }")),
+            "{ a: 1 }"
         );
 
         let _ = std::fs::remove_dir_all(&dir);

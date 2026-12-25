@@ -26,7 +26,9 @@ use self::source_scan::{
 };
 use super::convert::{engine_helpers, error_property_arguments};
 use super::core::WeakPromiseHookController;
-use super::error::{RQuickJsError, exception_details, map_engine_error};
+use super::error::{
+    RQuickJsError, exception_details, map_engine_error, map_engine_error_recording,
+};
 use crate::error::JsError;
 use crate::loader::{ModuleFormat, ModuleHost, ModuleLoader, ModuleSource};
 use crate::module::ModuleStatus;
@@ -308,7 +310,7 @@ impl ModuleStore {
         let message = format!(
             "The requested module '{specifier}' does not provide an export named '{export}'"
         );
-        let stack = format!("    at {referrer}:{line}:1\n");
+        let stack = format!("SyntaxError: {message}\n    at {referrer}:{line}:1");
         Some((message, stack))
     }
 
@@ -1102,6 +1104,7 @@ pub(crate) fn precompile_module_in_ctx(
     ctx: &Ctx<'_>,
     registered: &RegisteredModules,
     specifier: &str,
+    formatted_slot: &RefCell<Option<String>>,
 ) -> Result<(), RQuickJsError> {
     let source_present = registered.modules.borrow().sources.contains_key(specifier);
     if !source_present && registered.loader.borrow().is_none() {
@@ -1110,7 +1113,9 @@ pub(crate) fn precompile_module_in_ctx(
     match ensure_entry_declared(ctx, registered, specifier) {
         Ok(_) => Ok(()),
         Err(EnsureJsError::Module(error)) => Err(RQuickJsError::JsException(error)),
-        Err(EnsureJsError::Js(error)) => Err(map_engine_error(ctx, error)),
+        Err(EnsureJsError::Js(error)) => {
+            Err(map_engine_error_recording(ctx, error, formatted_slot))
+        }
     }
 }
 

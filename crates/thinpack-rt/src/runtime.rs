@@ -356,12 +356,17 @@ fn run_with_eval_source(
     let error_fs = fs.clone();
     event_loop(registry::needs_io())?
         .block_on(async move {
-            let mut runtime = isolate_runtime(input, &fs, assets, true, true, invocation, None)?;
-            execute(&mut runtime, entry).await
+            let mut runtime = isolate_runtime(input, &fs, assets, true, true, invocation, None)
+                .map_err(|error| error.to_string())?;
+            execute(&mut runtime, entry).await.map_err(|error| {
+                let rendered = runtime
+                    .core()
+                    .take_formatted_exception()
+                    .unwrap_or_else(|| error.to_string());
+                crate::error_format::format_rendered_error(&rendered, &error_fs, eval_source)
+            })
         })
-        .map_err(|error| {
-            crate::error_format::format_uncaught_error(&error, &error_fs, eval_source).into()
-        })
+        .map_err(Into::into)
 }
 
 pub(crate) fn run_eval_module(
@@ -384,15 +389,24 @@ pub(crate) fn run_eval_module(
                 true,
                 invocation,
                 None,
-            )?;
+            )
+            .map_err(|error| error.to_string())?;
             let specifier = eval_module_specifier();
-            runtime.run_esm_source(&specifier, &source).await?;
-            runtime.execute_script("<finish>", "__thinpack_finish()")?;
-            Ok::<(), Error>(())
+            let outcome = async {
+                runtime.run_esm_source(&specifier, &source).await?;
+                runtime.execute_script("<finish>", "__thinpack_finish()")?;
+                Ok::<(), Error>(())
+            }
+            .await;
+            outcome.map_err(|error| {
+                let rendered = runtime
+                    .core()
+                    .take_formatted_exception()
+                    .unwrap_or_else(|| error.to_string());
+                crate::error_format::format_rendered_error(&rendered, &error_fs, Some(&eval_source))
+            })
         })
-        .map_err(|error| {
-            crate::error_format::format_uncaught_error(&error, &error_fs, Some(&eval_source)).into()
-        })
+        .map_err(Into::into)
 }
 
 fn event_loop(enable_io: bool) -> Result<tokio::runtime::Runtime, std::io::Error> {

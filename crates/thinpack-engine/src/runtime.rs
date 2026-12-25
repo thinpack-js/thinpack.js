@@ -489,6 +489,13 @@ impl RuntimeCore {
         Ok(ran)
     }
 
+    /// Takes the Node-formatted string rendered from the most recent uncaught
+    /// JavaScript exception or unhandled rejection, if one was captured.
+    #[must_use]
+    pub fn take_formatted_exception(&self) -> Option<String> {
+        self.runtime.take_formatted_exception()
+    }
+
     fn flush_settlements(&self) -> Result<(), CoreError> {
         self.runtime
             .flush_settlements(&self.state)

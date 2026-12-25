@@ -245,8 +245,9 @@ use self::convert::{
     remove_view_getters,
 };
 use self::error::{
-    PendingRejections, RejectionState, flush_pending_rejections,
-    flush_pending_rejections_when_idle, map_engine_error, promise_key,
+    PendingRejections, RejectionState, exception_details_unformatted,
+    exception_details_with_formatted, flush_pending_rejections, flush_pending_rejections_when_idle,
+    map_engine_error, map_engine_error_recording, promise_key,
 };
 use self::modules::{
     ModuleStore, RegisteredModules, evaluate_module_in_ctx, install_module_hooks,
@@ -441,6 +442,7 @@ pub(crate) struct RQuickJsRuntime {
     wasm: Rc<RefCell<wasm::WasmState>>,
     napi: Rc<RefCell<thinpack_napi::NativeAddonState>>,
     pub(crate) bridge: Rc<RefCell<BridgeHelpers>>,
+    pub(crate) last_formatted_exception: RefCell<Option<String>>,
     #[cfg(test)]
     fail_install_after: Cell<Option<usize>>,
 }
@@ -576,6 +578,7 @@ impl RQuickJsRuntime {
             wasm: wasm_state,
             napi: napi_state,
             bridge,
+            last_formatted_exception: RefCell::new(None),
             _dynamic_import_state: dynamic_import_state,
             #[cfg(test)]
             fail_install_after: Cell::new(None),
@@ -623,11 +626,16 @@ impl RQuickJsRuntime {
         })
     }
 
+    pub(crate) fn take_formatted_exception(&self) -> Option<String> {
+        self.last_formatted_exception.borrow_mut().take()
+    }
+
     pub(crate) fn eval_script(&self, source: &str) -> Result<OpValue, RQuickJsError> {
+        *self.last_formatted_exception.borrow_mut() = None;
         let value = self.context.with(|ctx| {
-            let value = ctx
-                .eval::<Value<'_>, _>(source)
-                .map_err(|error| map_engine_error(&ctx, error))?;
+            let value = ctx.eval::<Value<'_>, _>(source).map_err(|error| {
+                map_engine_error_recording(&ctx, error, &self.last_formatted_exception)
+            })?;
             js_value_to_op_value_raw(value).map_err(|error| map_conversion_error(&ctx, error))
         })?;
         flush_pending_rejections_when_idle(self)?;
@@ -639,9 +647,11 @@ impl RQuickJsRuntime {
         name: &str,
         source: &str,
     ) -> Result<OpValue, RQuickJsError> {
+        *self.last_formatted_exception.borrow_mut() = None;
         let value = self.context.with(|ctx| {
-            let value = core::eval_script_with_name(&ctx, name, source)
-                .map_err(|error| map_engine_error(&ctx, error))?;
+            let value = core::eval_script_with_name(&ctx, name, source).map_err(|error| {
+                map_engine_error_recording(&ctx, error, &self.last_formatted_exception)
+            })?;
             js_value_to_op_value_raw(value).map_err(|error| map_conversion_error(&ctx, error))
         })?;
         flush_pending_rejections_when_idle(self)?;
@@ -653,18 +663,23 @@ impl RQuickJsRuntime {
         name: &str,
         source: &str,
     ) -> Result<(), RQuickJsError> {
+        *self.last_formatted_exception.borrow_mut() = None;
         self.context.with(|ctx| {
             core::eval_script_with_name(&ctx, name, source)
                 .map(|_| ())
-                .map_err(|error| map_engine_error(&ctx, error))
+                .map_err(|error| {
+                    map_engine_error_recording(&ctx, error, &self.last_formatted_exception)
+                })
         })?;
         flush_pending_rejections_when_idle(self)
     }
 
     pub(crate) fn precompile_module(&self, specifier: &str) -> Result<(), RQuickJsError> {
+        *self.last_formatted_exception.borrow_mut() = None;
         let registered = self.registered.clone();
-        self.context
-            .with(|ctx| precompile_module_in_ctx(&ctx, &registered, specifier))
+        self.context.with(|ctx| {
+            precompile_module_in_ctx(&ctx, &registered, specifier, &self.last_formatted_exception)
+        })
     }
 
     pub(crate) fn register_module(&self, specifier: &str, source: &str) {
@@ -725,14 +740,17 @@ impl RQuickJsRuntime {
     }
 
     pub(crate) fn drain_jobs(&self) -> Result<usize, RQuickJsError> {
+        *self.last_formatted_exception.borrow_mut() = None;
         let had_jobs = self.runtime.is_job_pending();
         self.context.with(|ctx| match ctx.drain_jobs() {
             Ok(()) => Ok(usize::from(had_jobs)),
             Err(job_error) => {
-                let value = job_error
-                    .into_value(&ctx)
-                    .map_err(|error| map_engine_error(&ctx, error))?;
-                Err(RQuickJsError::JsException(exception_details(&value)))
+                let value = job_error.into_value(&ctx).map_err(|error| {
+                    map_engine_error_recording(&ctx, error, &self.last_formatted_exception)
+                })?;
+                let (exception, formatted) = exception_details_with_formatted(&value);
+                *self.last_formatted_exception.borrow_mut() = formatted;
+                Err(RQuickJsError::JsException(exception))
             }
         })?;
         flush_pending_rejections(self)?;
@@ -762,7 +780,14 @@ impl RQuickJsRuntime {
     }
 
     pub(crate) fn unhandled_rejections(&self) -> Vec<JsError> {
-        self.unhandled_rejections.borrow().snapshot()
+        let (exceptions, first_formatted) = self
+            .unhandled_rejections
+            .borrow()
+            .snapshot_with_first_formatted();
+        if !exceptions.is_empty() {
+            *self.last_formatted_exception.borrow_mut() = first_formatted;
+        }
+        exceptions
     }
 }
 
@@ -787,8 +812,8 @@ fn install_rejection_tracker(
                     }
                 }
             } else {
-                let exception = exception_details(&reason);
-                tracked.borrow_mut().record_unhandled(key, exception);
+                let exception = exception_details_unformatted(&reason);
+                tracked.borrow_mut().record_unhandled(key, exception, None);
                 let mut entries = pending.borrow_mut();
                 if !entries.contains_key(key) {
                     entries.insert(

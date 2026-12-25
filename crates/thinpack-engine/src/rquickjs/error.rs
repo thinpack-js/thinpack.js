@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::ffi::c_char;
 
@@ -44,17 +45,23 @@ impl RQuickJsError {
 #[derive(Default)]
 pub(crate) struct RejectionState {
     next_seq: u64,
-    entries: FxHashMap<u64, (u64, JsError)>,
+    entries: FxHashMap<u64, (u64, JsError, Option<String>)>,
 }
 
 impl RejectionState {
-    pub(crate) fn record_unhandled(&mut self, key: u64, exception: JsError) {
-        if let Some((_, existing)) = self.entries.get_mut(&key) {
+    pub(crate) fn record_unhandled(
+        &mut self,
+        key: u64,
+        exception: JsError,
+        formatted: Option<String>,
+    ) {
+        if let Some((_, existing, existing_formatted)) = self.entries.get_mut(&key) {
             *existing = exception;
+            *existing_formatted = formatted;
         } else {
             let seq = self.next_seq;
             self.next_seq += 1;
-            self.entries.insert(key, (seq, exception));
+            self.entries.insert(key, (seq, exception, formatted));
         }
     }
 
@@ -62,13 +69,17 @@ impl RejectionState {
         self.entries.remove(&key).is_some()
     }
 
-    pub(crate) fn snapshot(&self) -> Vec<JsError> {
+    pub(crate) fn snapshot_with_first_formatted(&self) -> (Vec<JsError>, Option<String>) {
         let mut entries: Vec<_> = self.entries.values().collect();
-        entries.sort_unstable_by_key(|(seq, _)| *seq);
-        entries
+        entries.sort_unstable_by_key(|(seq, _, _)| *seq);
+        let first_formatted = entries
+            .first()
+            .and_then(|(_, _, formatted)| formatted.clone());
+        let exceptions = entries
             .into_iter()
-            .map(|(_, exception)| exception.clone())
-            .collect()
+            .map(|(_, exception, _)| exception.clone())
+            .collect();
+        (exceptions, first_formatted)
     }
 }
 
@@ -149,8 +160,14 @@ pub(crate) fn flush_pending_rejections(runtime: &RQuickJsRuntime) -> Result<(), 
         let result: rquickjs::Result<()> = runtime.context.with(|ctx| {
             let promise = entry.promise.restore(&ctx)?;
             let reason = entry.reason.restore(&ctx)?;
-            if notify_unhandled_rejection(&ctx, &runtime.bridge, promise, reason) {
+            if notify_unhandled_rejection(&ctx, &runtime.bridge, promise, reason.clone()) {
                 runtime.unhandled_rejections.borrow_mut().mark_handled(key);
+            } else {
+                let (exception, formatted) = exception_details_with_formatted(&reason);
+                runtime
+                    .unhandled_rejections
+                    .borrow_mut()
+                    .record_unhandled(key, exception, formatted);
             }
             Ok(())
         });
@@ -175,11 +192,48 @@ pub(crate) fn map_engine_error(ctx: &Ctx<'_>, error: rquickjs::Error) -> RQuickJ
     }
 }
 
+pub(crate) fn map_engine_error_recording(
+    ctx: &Ctx<'_>,
+    error: rquickjs::Error,
+    formatted_slot: &RefCell<Option<String>>,
+) -> RQuickJsError {
+    if matches!(error, rquickjs::Error::Exception) {
+        let (exception, formatted) = exception_details_with_formatted(&ctx.catch());
+        *formatted_slot.borrow_mut() = formatted;
+        RQuickJsError::JsException(exception)
+    } else {
+        *formatted_slot.borrow_mut() = None;
+        RQuickJsError::Engine(error)
+    }
+}
+
 /// Extracts structured [`JsError`] details from a caught JavaScript exception value.
 #[must_use]
 pub fn exception_details(value: &Value<'_>) -> JsError {
+    extract_exception_details(value, true).0
+}
+
+/// Extracts structured [`JsError`] details alongside a Node-formatted rendering of the
+/// live JavaScript value for uncaught exception reporting.
+#[must_use]
+pub(crate) fn exception_details_with_formatted(value: &Value<'_>) -> (JsError, Option<String>) {
+    extract_exception_details(value, true)
+}
+
+/// Extracts structured [`JsError`] details without invoking JavaScript formatters
+/// or user-visible getters (used while recording pending promise rejections that
+/// may still be handled by an `unhandledRejection` listener).
+#[must_use]
+pub(crate) fn exception_details_unformatted(value: &Value<'_>) -> JsError {
+    extract_exception_details(value, false).0
+}
+
+fn extract_exception_details(value: &Value<'_>, format_in_js: bool) -> (JsError, Option<String>) {
     let Some(exception) = value.as_exception() else {
-        return JsError::new("Error", thrown_value_message(value));
+        if format_in_js && let Some(rendered) = format_thrown_in_js(value) {
+            return (JsError::new("", rendered.clone()), Some(rendered));
+        }
+        return (JsError::new("", thrown_value_message(value)), None);
     };
     let name = exception
         .get::<_, Option<String>>("name")
@@ -191,7 +245,21 @@ pub fn exception_details(value: &Value<'_>) -> JsError {
     if let Some(stack) = exception.stack() {
         error = error.with_stack(stack);
     }
-    error.with_properties(properties)
+    error = error.with_properties(properties);
+    let formatted = format_in_js.then(|| format_thrown_in_js(value)).flatten();
+    (error, formatted)
+}
+
+fn format_thrown_in_js(value: &Value<'_>) -> Option<String> {
+    let ctx = value.ctx();
+    let globals = ctx.globals();
+    let core: Object<'_> = globals.get("__engineCore").ok()?;
+    let format_fn: rquickjs::Function<'_> = core.get("formatThrown").ok()?;
+    let Ok(result) = format_fn.call::<_, Value<'_>>((value.clone(),)) else {
+        let _ = ctx.catch();
+        return None;
+    };
+    result.as_string().and_then(|text| text.to_string().ok())
 }
 
 fn exception_properties<'js>(exception: &Exception<'js>) -> Vec<(String, String)> {

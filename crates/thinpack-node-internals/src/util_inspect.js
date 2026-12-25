@@ -3,6 +3,10 @@
 
   const fallback = {
     inspect: (value, options) => {
+      const engineInspect = globalThis.__engineCore?.inspectFallback;
+      if (typeof engineInspect === "function") {
+        return engineInspect(value, options);
+      }
       if (typeof value === "string") return "'" + value + "'";
       if (value instanceof Error) {
         return value.stack || value.name + ": " + value.message;

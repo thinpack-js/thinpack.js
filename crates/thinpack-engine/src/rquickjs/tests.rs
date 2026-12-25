@@ -2991,3 +2991,55 @@ fn cjs_wrapper_unshifts_line_one_columns_and_deduplicates_exception_display() {
         "expected unshifted line 1 syntax error column: {result}"
     );
 }
+
+#[test]
+fn formats_non_error_throws_and_rich_errors_like_node() {
+    let mut core = test_core(Extension::new("error-formatting"));
+
+    for (source, expected) in [
+        ("throw 'oops'", "oops"),
+        ("throw 42", "42"),
+        ("throw { a: 1, b: 'hi' }", "{ a: 1, b: 'hi' }"),
+        ("throw null", "null"),
+        ("throw undefined", "undefined"),
+        ("throw 123n", "123"),
+        ("throw Symbol('s')", "Symbol(s)"),
+    ] {
+        let error = core.evaluate(source).unwrap_err();
+        let exception = error.exception().expect("thrown exception");
+        assert_eq!(exception.name, "", "source={source}");
+        assert_eq!(exception.to_string(), expected, "source={source}");
+    }
+
+    let _ = core
+        .evaluate("const e = new Error('fail'); e.code = 'E_CUSTOM'; e.extra = { x: 1 }; throw e")
+        .unwrap_err();
+    let custom_text = core
+        .take_formatted_exception()
+        .expect("formatted custom err");
+    assert!(custom_text.starts_with("Error: fail\n"), "{custom_text}");
+    assert!(
+        !custom_text.starts_with("Error [E_CUSTOM]:"),
+        "plain user code must render in properties block, not header: {custom_text}"
+    );
+    assert!(custom_text.contains("code: 'E_CUSTOM'"), "{custom_text}");
+    assert!(custom_text.contains("extra: { x: 1 }"), "{custom_text}");
+
+    let _ = core
+        .evaluate("throw new Error('outer', { cause: new Error('inner') })")
+        .unwrap_err();
+    let cause_text = core
+        .take_formatted_exception()
+        .expect("formatted cause err");
+    assert!(cause_text.contains("Error: outer"), "{cause_text}");
+    assert!(cause_text.contains("[cause]: Error: inner"), "{cause_text}");
+
+    let _ = core
+        .evaluate("throw new AggregateError([new Error('a'), new TypeError('b')], 'many')")
+        .unwrap_err();
+    let agg_text = core.take_formatted_exception().expect("formatted agg err");
+    assert!(agg_text.contains("AggregateError: many"), "{agg_text}");
+    assert!(agg_text.contains("[errors]: ["), "{agg_text}");
+    assert!(agg_text.contains("Error: a"), "{agg_text}");
+    assert!(agg_text.contains("TypeError: b"), "{agg_text}");
+}

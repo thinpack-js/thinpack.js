@@ -323,8 +323,9 @@ fn evaluates_scripts_exceptions_and_unhandled_rejections() {
 
     let plain = core.evaluate("throw 'plain'").unwrap_err();
     let plain_ex = plain.exception().expect("plain throw");
-    assert_eq!(plain_ex.name, "Error");
+    assert_eq!(plain_ex.name, "");
     assert_eq!(plain_ex.message, "plain");
+    assert_eq!(plain_ex.to_string(), "plain");
     assert_eq!(plain_ex.stack, None);
     assert!(matches!(
         core.evaluate("(() => {})").unwrap_err(),
@@ -352,8 +353,9 @@ fn evaluates_scripts_exceptions_and_unhandled_rejections() {
         .expect("plain reject");
     let plain_rejections = core.unhandled_rejections().expect("plain snap");
     assert_eq!(plain_rejections.len(), 1);
-    assert_eq!(plain_rejections[0].name, "Error");
+    assert_eq!(plain_rejections[0].name, "");
     assert_eq!(plain_rejections[0].message, "plain reason");
+    assert_eq!(plain_rejections[0].to_string(), "plain reason");
     assert_eq!(plain_rejections[0].stack, None);
 }
 

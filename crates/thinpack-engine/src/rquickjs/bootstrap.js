@@ -33,6 +33,35 @@
     "(function (exports, require, module, __filename, __dirname) {";
   const CJS_WRAPPER_OFFSET = CJS_WRAPPER_PREFIX.length;
   const cjsWrappedFiles = new Set();
+  const extractFrameFile = (line) => {
+    if (!line.startsWith("    at ")) return null;
+    if (line.endsWith(")")) {
+      const open = line.indexOf(" (", 7);
+      if (open === -1) return null;
+      const inner = line.slice(open + 2, -1);
+      if (inner === "native") return "native";
+      const lastColon = inner.lastIndexOf(":");
+      if (lastColon <= 0) return null;
+      const prevColon = inner.lastIndexOf(":", lastColon - 1);
+      return prevColon > 0 ? inner.slice(0, prevColon) : null;
+    }
+    const loc = line.slice(7);
+    const lastColon = loc.lastIndexOf(":");
+    if (lastColon <= 0) return null;
+    const prevColon = loc.lastIndexOf(":", lastColon - 1);
+    return prevColon > 0 ? loc.slice(0, prevColon) : null;
+  };
+  const isLoaderFrame = (file) =>
+    file === "thinpack:loader" || (file !== null && file.startsWith("thinpack:loader-"));
+  const isInternalStackFile = (file) =>
+    file !== null && (
+      file === "thinpack:loader" ||
+      file.startsWith("thinpack:loader-") ||
+      file.startsWith("thinpack:engine/") ||
+      file === "<thinpack:main>" ||
+      file === "<thinpack:esm-main>" ||
+      file === "<finish>"
+    );
   const adjustCjsFrameLine = (line) => {
     if (!line.startsWith("    at ") || !line.includes(":1:")) return line;
     let prefixEnd = 7;
@@ -54,23 +83,43 @@
     if (!cjsWrappedFiles.has(file)) return line;
     const colText = line.slice(lastColon + 1, end);
     const col = NumberCtor(colText);
-    if (!numberIsFinite(col) || col <= CJS_WRAPPER_OFFSET || StringCtor(col) !== colText) {
+    if (!numberIsFinite(col) || col < CJS_WRAPPER_OFFSET || StringCtor(col) !== colText) {
       return line;
     }
-    return line.slice(0, lastColon + 1) + (col - CJS_WRAPPER_OFFSET) + suffix;
+    const adjusted = col > CJS_WRAPPER_OFFSET ? col - CJS_WRAPPER_OFFSET : 1;
+    return line.slice(0, lastColon + 1) + adjusted + suffix;
   };
-  const adjustCjsLine1Columns = (frames) => {
-    if (cjsWrappedFiles.size === 0 || !frames.includes(":1:")) return frames;
+  const formatStackFrames = (frames) => {
     const lines = frames.split("\n");
-    let changed = false;
+    const kept = [];
     for (let index = 0; index < lines.length; index++) {
-      const adjusted = adjustCjsFrameLine(lines[index]);
-      if (adjusted !== lines[index]) {
-        lines[index] = adjusted;
-        changed = true;
+      const line = lines[index];
+      if ((line === "    at call (native)" || line === "    at apply (native)") &&
+          index + 1 < lines.length &&
+          isInternalStackFile(extractFrameFile(lines[index + 1]))) {
+        continue;
       }
+      const file = extractFrameFile(line);
+      if (isInternalStackFile(file)) {
+        continue;
+      }
+      let formatted = adjustCjsFrameLine(line);
+      if (file !== null &&
+          cjsWrappedFiles.has(file) &&
+          formatted.startsWith("    at <anonymous> (") &&
+          formatted.endsWith(")") &&
+          index + 2 < lines.length &&
+          lines[index + 1] === "    at call (native)" &&
+          isLoaderFrame(extractFrameFile(lines[index + 2]))) {
+        if (file === "[eval]" || file === "[worker eval]") {
+          formatted = "    at " + formatted.slice(20, -1);
+        } else {
+          formatted = "    at Object.<anonymous> (" + formatted.slice(20);
+        }
+      }
+      kept.push(formatted);
     }
-    return changed ? lines.join("\n") : frames;
+    return kept.join("\n");
   };
   const errorStackHeader = (error) => {
     const rawName = error.name;
@@ -89,7 +138,7 @@
     if (typeof stack !== "string") return stack;
     if (stack !== "" && !stack.startsWith("    at ")) return stack;
     const rawFrames = stack.endsWith("\n") ? stack.slice(0, -1) : stack;
-    const frames = rawFrames === "" ? "" : adjustCjsLine1Columns(rawFrames);
+    const frames = rawFrames === "" ? "" : formatStackFrames(rawFrames);
     const header = errorStackHeader(error);
     return frames === "" ? header : header + "\n" + frames;
   };
@@ -242,6 +291,315 @@
   hidden(core, "promiseIdOf", promiseIdOf);
   hidden(core, "timerIdSymbol", timerIdSymbol);
   hidden(core, "timerKindSymbol", timerKindSymbol);
+  const objectHasOwn = Object.prototype.hasOwnProperty;
+  const objectKeys = Object.keys;
+  const objectGetPrototypeOf = Object.getPrototypeOf;
+  const arrayIsArray = Array.isArray;
+  const symbolToString = Symbol.prototype.toString;
+  const regExpToString = RegExp.prototype.toString;
+  const dateGetTime = Date.prototype.getTime;
+  const dateToISOString = Date.prototype.toISOString;
+  const numberIsNaN = Number.isNaN;
+  const objectIs = Object.is;
+  const standardErrorCtors = new Set([
+    Error, EvalError, RangeError, ReferenceError, SyntaxError, TypeError, URIError,
+    ...(typeof AggregateError === "function" ? [AggregateError] : []),
+  ]);
+  const IDENTIFIER_KEY = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
+  const escapeSingleQuoted = (text) => {
+    let out = "'";
+    for (let i = 0; i < text.length; i++) {
+      const ch = text[i];
+      if (ch === "\\") out += "\\\\";
+      else if (ch === "'") out += "\\'";
+      else if (ch === "\n") out += "\\n";
+      else if (ch === "\r") out += "\\r";
+      else if (ch === "\t") out += "\\t";
+      else out += ch;
+    }
+    return out + "'";
+  };
+  const formatPropertyKey = (key) =>
+    IDENTIFIER_KEY.test(key) ? key : escapeSingleQuoted(key);
+  const indentBlock = (text) => text.replaceAll("\n", "\n  ");
+  const formatErrorFallback = (err, depth, seen) => {
+    let stack;
+    try {
+      stack = err.stack;
+    } catch {
+      stack = undefined;
+    }
+    let base;
+    if (typeof stack === "string" && stack.length > 0) {
+      base = stack.startsWith("    at ")
+        ? normalizeErrorStack(err, stack)
+        : (stack.endsWith("\n") ? stack.slice(0, -1) : stack);
+      if (!base.includes("\n    at ")) {
+        base = "[" + base + "]";
+      }
+    } else {
+      let header;
+      try {
+        header = errorStackHeader(err);
+      } catch {
+        header = "Error";
+      }
+      base = "[" + header + "]";
+    }
+    const entries = [];
+    const seenKeys = new Set();
+    let message;
+    let name;
+    try { message = err.message; } catch { message = undefined; }
+    try { name = err.name; } catch { name = undefined; }
+    for (const key of objectKeys(err)) {
+      if (key === "stack") continue;
+      if (key === "message" && (typeof message !== "string" || base.includes(message))) continue;
+      if (key === "name" && (typeof name !== "string" || base.includes(name))) continue;
+      seenKeys.add(key);
+      let propVal;
+      try {
+        propVal = err[key];
+      } catch {
+        propVal = "[Getter: <Inspection threw>]";
+      }
+      entries.push([formatPropertyKey(key), propVal]);
+    }
+    if (objectHasOwn.call(err, "cause") && !seenKeys.has("cause")) {
+      try { entries.push(["[cause]", err.cause]); } catch {}
+    }
+    if (objectHasOwn.call(err, "errors") && !seenKeys.has("errors")) {
+      try {
+        if (arrayIsArray(err.errors)) entries.push(["[errors]", err.errors]);
+      } catch {}
+    }
+    if (objectHasOwn.call(err, "error") && !seenKeys.has("error")) {
+      try { entries.push(["[error]", err.error]); } catch {}
+    }
+    if (objectHasOwn.call(err, "suppressed") && !seenKeys.has("suppressed")) {
+      try { entries.push(["[suppressed]", err.suppressed]); } catch {}
+    }
+    if (entries.length === 0) return base;
+    seen.add(err);
+    try {
+      const renderedEntries = [];
+      for (let i = 0; i < entries.length; i++) {
+        const [label, val] = entries[i];
+        const formattedVal = formatInspectValue(val, depth - 1, seen);
+        renderedEntries.push("  " + label + ": " + indentBlock(formattedVal));
+      }
+      return base + " {\n" + renderedEntries.join(",\n") + "\n}";
+    } finally {
+      seen.delete(err);
+    }
+  };
+  const formatInspectValue = (value, depth, seen) => {
+    if (value === null) return "null";
+    if (value === undefined) return "undefined";
+    const type = typeof value;
+    if (type === "string") return escapeSingleQuoted(value);
+    if (type === "number") return objectIs(value, -0) ? "-0" : StringCtor(value);
+    if (type === "boolean") return StringCtor(value);
+    if (type === "bigint") return StringCtor(value) + "n";
+    if (type === "symbol") return symbolToString.call(value);
+    if (type === "function") {
+      return value.name ? "[Function: " + value.name + "]" : "[Function (anonymous)]";
+    }
+    if (seen.has(value)) return "[Circular]";
+    if (value instanceof Error) return formatErrorFallback(value, depth, seen);
+    if (value instanceof Date) {
+      return numberIsNaN(dateGetTime.call(value)) ? "Invalid Date" : dateToISOString.call(value);
+    }
+    if (value instanceof RegExp) return regExpToString.call(value);
+    if (arrayIsArray(value)) {
+      if (value.length === 0) return "[]";
+      if (depth < 0) return "[Array]";
+      seen.add(value);
+      try {
+        const parts = [];
+        let multiline = false;
+        let totalLen = 0;
+        for (let i = 0; i < value.length; i++) {
+          const item = i in value
+            ? formatInspectValue(value[i], depth - 1, seen)
+            : "<1 empty item>";
+          if (item.includes("\n")) multiline = true;
+          totalLen += item.length + 2;
+          parts.push(item);
+        }
+        if (!multiline && totalLen <= 60) {
+          return "[ " + parts.join(", ") + " ]";
+        }
+        return "[\n" + parts.map((part) => "  " + indentBlock(part)).join(",\n") + "\n]";
+      } finally {
+        seen.delete(value);
+      }
+    }
+    if (value instanceof Map) {
+      if (value.size === 0) return "Map(0) {}";
+      if (depth < 0) return "[Map]";
+      seen.add(value);
+      try {
+        const parts = [];
+        for (const [k, v] of value) {
+          parts.push(
+            formatInspectValue(k, depth - 1, seen) + " => " +
+            formatInspectValue(v, depth - 1, seen),
+          );
+        }
+        return "Map(" + value.size + ") { " + parts.join(", ") + " }";
+      } finally {
+        seen.delete(value);
+      }
+    }
+    if (value instanceof Set) {
+      if (value.size === 0) return "Set(0) {}";
+      if (depth < 0) return "[Set]";
+      seen.add(value);
+      try {
+        const parts = [];
+        for (const entry of value) parts.push(formatInspectValue(entry, depth - 1, seen));
+        return "Set(" + value.size + ") { " + parts.join(", ") + " }";
+      } finally {
+        seen.delete(value);
+      }
+    }
+    const proto = objectGetPrototypeOf(value);
+    const ctorName = proto !== null && value.constructor && typeof value.constructor.name === "string"
+      ? value.constructor.name
+      : "";
+    const prefix = proto === null
+      ? "[Object: null prototype] "
+      : ctorName !== "" && ctorName !== "Object" ? ctorName + " " : "";
+    const keys = objectKeys(value);
+    if (keys.length === 0) return prefix + "{}";
+    if (depth < 0) return "[" + (ctorName || "Object") + "]";
+    seen.add(value);
+    try {
+      const parts = [];
+      let multiline = false;
+      let totalLen = prefix.length;
+      for (let i = 0; i < keys.length; i++) {
+        const key = keys[i];
+        let valText;
+        try {
+          valText = formatInspectValue(value[key], depth - 1, seen);
+        } catch {
+          valText = "[Getter: <Inspection threw>]";
+        }
+        if (valText.includes("\n")) multiline = true;
+        const entry = formatPropertyKey(key) + ": " + valText;
+        totalLen += entry.length + 2;
+        parts.push(entry);
+      }
+      if (!multiline && totalLen <= 60) {
+        return prefix + "{ " + parts.join(", ") + " }";
+      }
+      return prefix + "{\n" + parts.map((part) => "  " + indentBlock(part)).join(",\n") + "\n}";
+    } finally {
+      seen.delete(value);
+    }
+  };
+  const inspectFallback = (value, options) => {
+    const depth = options !== undefined && options !== null && typeof options.depth === "number"
+      ? options.depth
+      : 2;
+    if (depth === -1 && value !== null && typeof value === "object") {
+      const ctorName = value.constructor && value.constructor.name;
+      return "[" + (ctorName || "Object") + "]";
+    }
+    return formatInspectValue(value, depth, new Set());
+  };
+  const normalizeNodeErrorHeader = (error, rendered) => {
+    let code;
+    try {
+      code = error.code;
+    } catch {
+      return rendered;
+    }
+    if (typeof code !== "string" || !code.startsWith("ERR_")) {
+      return rendered;
+    }
+    const ctor = error.constructor;
+    const ctorName = typeof ctor === "function" ? ctor.name : "";
+    const isInternalErr =
+      ctorName === code ||
+      (typeof ctor === "function" && !standardErrorCtors.has(ctor) && ctorName === "") ||
+      objectHasOwn.call(error, errorAdditionalPropertyKeysSymbol);
+    if (!isInternalErr) return rendered;
+    let name;
+    try {
+      name = typeof error.name === "string" && error.name.length > 0 ? error.name : "Error";
+    } catch {
+      name = "Error";
+    }
+    const inverted = code + " [" + name + "]";
+    const expected = name + " [" + code + "]";
+    if (rendered.startsWith(inverted)) {
+      return expected + rendered.slice(inverted.length);
+    }
+    if (rendered.startsWith("[" + inverted)) {
+      return "[" + expected + rendered.slice(inverted.length + 1);
+    }
+    if (rendered.startsWith(expected) || rendered.startsWith("[" + expected)) {
+      return rendered;
+    }
+    const offset = rendered.startsWith("[" + name) ? 1 : 0;
+    if (rendered.startsWith(name, offset)) {
+      const after = rendered[offset + name.length];
+      if (after === ":" || after === "\n" || after === "]" || after === undefined) {
+        return rendered.slice(0, offset + name.length) +
+          " [" + code + "]" +
+          rendered.slice(offset + name.length);
+      }
+    }
+    return rendered;
+  };
+  let cachedUtilInspect;
+  const getUtilInspect = () => {
+    if (cachedUtilInspect !== undefined) return cachedUtilInspect;
+    const req = globalThis.__thinpack_require__;
+    if (typeof req !== "function") return null;
+    try {
+      const mod = req("node:thinpack/internal/util/inspect");
+      if (mod !== null && mod !== undefined && typeof mod.inspect === "function") {
+        cachedUtilInspect = mod.inspect;
+        return cachedUtilInspect;
+      }
+    } catch {
+      // Builtin registry may not be initialized yet.
+    }
+    return null;
+  };
+  const formatThrown = (value) => {
+    if (value === null || (typeof value !== "object" && typeof value !== "function")) {
+      if (typeof value === "string") return value;
+      if (typeof value === "symbol") return symbolToString.call(value);
+      return StringCtor(value);
+    }
+    let rendered;
+    const utilInspect = getUtilInspect();
+    if (utilInspect !== null) {
+      try {
+        rendered = utilInspect(value, { colors: false });
+      } catch {
+        rendered = undefined;
+      }
+    }
+    if (typeof rendered !== "string") {
+      try {
+        rendered = inspectFallback(value);
+      } catch {
+        return objectToString.call(value);
+      }
+    }
+    if (value instanceof Error) {
+      return normalizeNodeErrorHeader(value, rendered);
+    }
+    return rendered;
+  };
+  hidden(core, "inspectFallback", inspectFallback);
+  hidden(core, "formatThrown", formatThrown);
   hidden(core, "recordEvalSource", (source, specifier) => {
     if (typeof specifier === "string" &&
         typeof source === "string" &&
@@ -544,10 +902,10 @@
         value: function getColumnNumber() {
           const column = nativeGetColumnNumber.call(this);
           if (typeof column === "number" &&
-              column > CJS_WRAPPER_OFFSET &&
+              column >= CJS_WRAPPER_OFFSET &&
               this.getLineNumber() === 1 &&
               cjsWrappedFiles.has(this.getFileName())) {
-            return column - CJS_WRAPPER_OFFSET;
+            return column > CJS_WRAPPER_OFFSET ? column - CJS_WRAPPER_OFFSET : 1;
           }
           return column;
         },

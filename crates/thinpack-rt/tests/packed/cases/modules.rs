@@ -1736,7 +1736,7 @@ assert.notEqual(cjs.status, 0);
 assert.equal(cjs.stderr.split('Error: boom').length - 1, 1, cjs.stderr);
 assert.match(
   cjs.stderr,
-  /^\/app\/boom\.js:1\nthrow new Error\("boom"\)\n {10}\^\n\nError: boom\n    at <anonymous> \(\/app\/boom\.js:1:11\)/,
+  /^\/app\/boom\.js:1\nthrow new Error\("boom"\)\n {10}\^\n\nError: boom\n    at Object\.<anonymous> \(\/app\/boom\.js:1:11\)\n$/,
   cjs.stderr,
 );
 
@@ -1745,7 +1745,7 @@ assert.notEqual(indented.status, 0);
 assert.equal(indented.stderr.split('Error: indented').length - 1, 1, indented.stderr);
 assert.match(
   indented.stderr,
-  /^\/app\/indented\.js:2\n\t  throw new Error\("indented"\)\n\t {12}\^\n\nError: indented\n    at <anonymous> \(\/app\/indented\.js:2:14\)/,
+  /^\/app\/indented\.js:2\n\t  throw new Error\("indented"\)\n\t {12}\^\n\nError: indented\n    at Object\.<anonymous> \(\/app\/indented\.js:2:14\)\n$/,
   indented.stderr,
 );
 
@@ -1754,7 +1754,7 @@ assert.notEqual(esm.status, 0);
 assert.equal(esm.stderr.split('Error: esm boom').length - 1, 1, esm.stderr);
 assert.match(
   esm.stderr,
-  /^file:\/\/\/app\/boom\.mjs:1\nthrow new Error\("esm boom"\)\n {10}\^\n\nError: esm boom\n    at <anonymous> \(file:\/\/\/app\/boom\.mjs:1:11\)/,
+  /^file:\/\/\/app\/boom\.mjs:1\nthrow new Error\("esm boom"\)\n {10}\^\n\nError: esm boom\n    at <anonymous> \(file:\/\/\/app\/boom\.mjs:1:11\)\n$/,
   esm.stderr,
 );
 
@@ -1765,9 +1765,90 @@ assert.notEqual(evalRun.status, 0);
 assert.equal(evalRun.stderr.split('Error: eval boom').length - 1, 1, evalRun.stderr);
 assert.match(
   evalRun.stderr,
-  /^\[eval\]:1\nthrow new Error\("eval boom"\)\n {10}\^\n\nError: eval boom\n    at <anonymous> \(\[eval\]:1:11\)/,
+  /^\[eval\]:1\nthrow new Error\("eval boom"\)\n {10}\^\n\nError: eval boom\n    at \[eval\]:1:11\n$/,
   evalRun.stderr,
 );
+
+// Non-Error thrown values must not fabricate `Error: `.
+for (const [expr, expected] of [
+  ['throw "oops"', 'oops\n'],
+  ['throw 42', '42\n'],
+  ['throw { a: 1 }', '{ a: 1 }\n'],
+  ['throw null', 'null\n'],
+  ['throw undefined', 'undefined\n'],
+]) {
+  const res = spawnSync(process.execPath, ['-e', expr], { encoding: 'utf8' });
+  assert.notEqual(res.status, 0);
+  assert.equal(res.stderr, expected, expr + ' -> ' + JSON.stringify(res.stderr));
+}
+
+// Error with custom enumerable properties renders them in `{ ... }` (not `Error [E_CUSTOM]:`).
+const customProps = spawnSync(
+  process.execPath,
+  ['-e', 'const e = new Error("fail"); e.code = "E_CUSTOM"; e.extra = { x: 1 }; throw e'],
+  { encoding: 'utf8' },
+);
+assert.notEqual(customProps.status, 0);
+assert.match(
+  customProps.stderr,
+  /^\[eval\]:1\nconst e = new Error\("fail"\); e\.code = "E_CUSTOM"; e\.extra = \{ x: 1 \}; throw e\n {14}\^\n\nError: fail\n    at \[eval\]:1:15 \{\n  code: 'E_CUSTOM',\n  extra: \{ x: 1 \}\n\}\n$/,
+  customProps.stderr,
+);
+
+// Error with `cause` renders `[cause]:`.
+const withCause = spawnSync(
+  process.execPath,
+  ['-e', 'const inner = new Error("inner");\nthrow new Error("outer", { cause: inner });'],
+  { encoding: 'utf8' },
+);
+assert.notEqual(withCause.status, 0);
+assert.match(
+  withCause.stderr,
+  /^\[eval\]:2\nthrow new Error\("outer", \{ cause: inner \}\);\n +\^\n\nError: outer\n    at \[eval\]:2:\d+ \{\n  \[cause\]: Error: inner\n      at \[eval\]:1:19\n\}\n$/,
+  withCause.stderr,
+);
+
+// Node internal `ERR_*` preserves `Name [ERR_...]: message` header and `{ code }` property.
+const internalErr = spawnSync(
+  process.execPath,
+  ['-e', 'require("node:buffer").Buffer.from(123)'],
+  { encoding: 'utf8' },
+);
+assert.notEqual(internalErr.status, 0);
+assert.ok(internalErr.stderr.includes('TypeError [ERR_INVALID_ARG_TYPE]: '), internalErr.stderr);
+assert.ok(internalErr.stderr.includes("  code: 'ERR_INVALID_ARG_TYPE'\n"), internalErr.stderr);
+assert.equal(internalErr.stderr.includes('thinpack:loader'), false, internalErr.stderr);
+
+// AggregateError renders `[errors]: [...]`.
+const agg = spawnSync(
+  process.execPath,
+  ['-e', 'throw new AggregateError([new Error("a"), new TypeError("b")], "many")'],
+  { encoding: 'utf8' },
+);
+assert.notEqual(agg.status, 0);
+assert.ok(agg.stderr.includes('AggregateError: many\n'), agg.stderr);
+assert.ok(agg.stderr.includes('[errors]: [\n'), agg.stderr);
+assert.ok(agg.stderr.includes('Error: a\n'), agg.stderr);
+assert.ok(agg.stderr.includes('TypeError: b\n'), agg.stderr);
+assert.equal(agg.stderr.includes('thinpack:loader'), false, agg.stderr);
+
+// Unhandled promise rejection with Error renders snippet + clean stack.
+const rej = spawnSync(process.execPath, ['-e', 'Promise.reject(new Error("rej"))'], {
+  encoding: 'utf8',
+});
+assert.notEqual(rej.status, 0);
+assert.match(
+  rej.stderr,
+  /^\[eval\]:1\nPromise\.reject\(new Error\("rej"\)\)\n {19}\^\n\nError: rej\n    at \[eval\]:1:20\n$/,
+  rej.stderr,
+);
+
+// SyntaxError renders source line + caret with no internal loader/engine frames.
+const syn = spawnSync(process.execPath, ['/app/syn.js'], { encoding: 'utf8' });
+assert.notEqual(syn.status, 0);
+assert.match(syn.stderr, /^\/app\/syn\.js:2\nconst x = ;\n {10}\^\n\nSyntaxError:/, syn.stderr);
+assert.equal(syn.stderr.includes('thinpack:loader'), false, syn.stderr);
+assert.equal(syn.stderr.includes('thinpack:engine/'), false, syn.stderr);
 
 console.log('uncaught exception formatting ok');
 "#,
@@ -1778,8 +1859,9 @@ console.log('uncaught exception formatting ok');
                 "const ok = true;\n\t  throw new Error(\"indented\")\n",
             ),
             ("/app/boom.mjs", "throw new Error(\"esm boom\")\n"),
+            ("/app/syn.js", "const a = 1;\nconst x = ;\n"),
         ],
-        capabilities: &["assert", "child_process"],
+        capabilities: &["assert", "buffer", "child_process"],
         error: None,
     },
 ];

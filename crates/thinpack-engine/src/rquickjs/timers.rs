@@ -8,7 +8,7 @@ use rquickjs::{Ctx, Exception, Function, qjs};
 use rustc_hash::FxHashMap;
 
 use super::convert::engine_helpers;
-use super::error::{RQuickJsError, map_engine_error};
+use super::error::{RQuickJsError, map_engine_error_recording};
 use super::{BridgeHelpers, RQuickJsRuntime};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -236,6 +236,7 @@ pub(crate) fn js_u32_from_f64(value: f64) -> Option<u32> {
 fn invoke_timer_in_ctx(
     ctx: &Ctx<'_>,
     bridge: &RefCell<BridgeHelpers>,
+    formatted_slot: &RefCell<Option<String>>,
     id: u32,
     repeating: bool,
 ) -> Result<bool, RQuickJsError> {
@@ -255,14 +256,22 @@ fn invoke_timer_in_ctx(
     let res = unsafe { qjs::JS_Call(ctx_ptr, func, qjs::JS_UNDEFINED, 2, args.as_mut_ptr()) };
     // SAFETY: `JS_IsException` only inspects the value tag.
     if unsafe { qjs::JS_IsException(res) } {
-        return Err(map_engine_error(ctx, rquickjs::Error::Exception));
+        return Err(map_engine_error_recording(
+            ctx,
+            rquickjs::Error::Exception,
+            formatted_slot,
+        ));
     }
     // SAFETY: `ctx_ptr` is live and `res` is an owned non-exception JSValue.
     let ok = unsafe { qjs::JS_ToBool(ctx_ptr, res) };
     // SAFETY: `res` is owned by this function and released once here.
     unsafe { qjs::JS_FreeValue(ctx_ptr, res) };
     if ok < 0 {
-        return Err(map_engine_error(ctx, rquickjs::Error::Exception));
+        return Err(map_engine_error_recording(
+            ctx,
+            rquickjs::Error::Exception,
+            formatted_slot,
+        ));
     }
     Ok(ok != 0)
 }
@@ -272,10 +281,16 @@ pub(crate) fn fire_timer(
     id: u32,
     repeating: bool,
 ) -> Result<bool, RQuickJsError> {
-    match runtime
-        .context
-        .with(|ctx| invoke_timer_in_ctx(&ctx, &runtime.bridge, id, repeating))
-    {
+    *runtime.last_formatted_exception.borrow_mut() = None;
+    match runtime.context.with(|ctx| {
+        invoke_timer_in_ctx(
+            &ctx,
+            &runtime.bridge,
+            &runtime.last_formatted_exception,
+            id,
+            repeating,
+        )
+    }) {
         Ok(true) => Ok(true),
         other => {
             runtime.timers.borrow_mut().clear(id);
