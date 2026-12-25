@@ -24,13 +24,17 @@ fn cross_pack_uses_an_explicit_target_kit_and_host_linker() {
     fs::write(&entry, "module.exports = 1;\n").expect("write entry");
     write_fake_host_linker(root);
     let kit = root.join("macos-kit");
+    let target = cross_darwin_target();
+    let alias = thinpack_link::Target::parse(target)
+        .expect("supported Darwin target")
+        .short_name();
     write_fake_kit_manifest(
         &kit,
         &"c".repeat(64),
         env!("CARGO_PKG_VERSION"),
         "quickjs",
         true,
-        "aarch64-apple-darwin",
+        target,
     );
     let output = root.join("packed-macos");
     let result = run_pack(
@@ -39,7 +43,7 @@ fn cross_pack_uses_an_explicit_target_kit_and_host_linker() {
         &entry,
         &[
             "--target",
-            "aarch64-apple-darwin",
+            target,
             "--link-kit",
             kit.to_str().expect("kit path is UTF-8"),
             "--output",
@@ -83,7 +87,7 @@ fn cross_pack_uses_an_explicit_target_kit_and_host_linker() {
         &entry,
         &[
             "--target",
-            "darwin-arm64",
+            alias,
             "--link-kit",
             kit.to_str().expect("kit path is UTF-8"),
             "--output",
@@ -111,13 +115,14 @@ fn cross_pack_infers_the_target_from_an_explicit_kit() {
     fs::write(&entry, "module.exports = 1;\n").expect("write entry");
     write_fake_host_linker(root);
     let kit = root.join("macos-kit");
+    let target = cross_darwin_target();
     write_fake_kit_manifest(
         &kit,
         &"d".repeat(64),
         env!("CARGO_PKG_VERSION"),
         "quickjs",
         true,
-        "aarch64-apple-darwin",
+        target,
     );
     let result = run_pack(
         &cli,
@@ -309,13 +314,14 @@ fn cross_pack_rejects_malformed_macho_output() {
     fs::write(&entry, "module.exports = 1;\n").expect("write entry");
     write_fake_host_linker(root);
     let kit = root.join("macos-kit");
+    let target = cross_darwin_target();
     write_fake_kit_manifest(
         &kit,
         &"7".repeat(64),
         env!("CARGO_PKG_VERSION"),
         "quickjs",
         true,
-        "aarch64-apple-darwin",
+        target,
     );
     fs::write(kit.join("runtime-template"), b"not-a-macho-image")
         .expect("corrupt synthetic Mach-O runtime");
@@ -326,7 +332,7 @@ fn cross_pack_rejects_malformed_macho_output() {
         &entry,
         &[
             "--target",
-            "aarch64-apple-darwin",
+            target,
             "--link-kit",
             kit.to_str().expect("kit path is UTF-8"),
             "--output",
