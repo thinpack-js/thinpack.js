@@ -575,6 +575,64 @@
     return ttyWrapBinding;
   };
 
+  // Node reports toolchain/library versions from its build configuration and
+  // omits features that were compiled out (`NODE_VERSIONS_KEYS` in
+  // src/node_metadata.h). Build `process.versions` lazily on first access so
+  // every extension — including op-only capabilities such as `ts_strip` that
+  // register after `process` — has installed its builtins and ops before the
+  // table is materialized.
+  const loadVersions = () => {
+    let availableBuiltins = [];
+    try {
+      const modules = globalThis.__thinpack_builtin_modules;
+      if (Array.isArray(modules)) availableBuiltins = modules;
+    } catch {
+      // Custom extension orders without the loader leave optional builtins absent.
+    }
+    const versions = {
+      node: "26.13.1",
+      thinpack: "0.8.11",
+      modules: "147",
+      napi: "10",
+      uv: "1.52.1",
+    };
+    const defineGatedVersion = (name, available, value) => {
+      if (available) versions[name] = value;
+    };
+    const hasBuiltin = (builtin) => availableBuiltins.includes(builtin);
+    // Optional capability-backed versions: omitted unless the matching
+    // capability is linked into this runtime.
+    defineGatedVersion(
+      "amaro",
+      typeof ops.op_module_strip_typescript_types === "function",
+      "1.1.11",
+    );
+    defineGatedVersion("ares", hasBuiltin("node:dns"), "1.34.9");
+    defineGatedVersion("brotli", hasBuiltin("node:zlib"), "1.2.1");
+    defineGatedVersion("libffi", hasBuiltin("node:ffi"), "3.8.0");
+    defineGatedVersion("llhttp", hasBuiltin("node:http"), "9.4.4");
+    // Compat markers only present when the build includes `node:crypto`: values
+    // are the OpenSSL and ncrypto versions bundled with Node 26.13.1. This
+    // runtime's crypto is Rust crates (ring/aes), not OpenSSL, but consumers
+    // such as `util.isKeyObject` gate on the field being set.
+    defineGatedVersion("ncrypto", hasBuiltin("node:crypto"), "0.0.1");
+    defineGatedVersion("nghttp2", hasBuiltin("node:http2"), "1.70.0");
+    defineGatedVersion("openssl", hasBuiltin("node:crypto"), "3.5.9");
+    defineGatedVersion("sqlite", hasBuiltin("node:sqlite"), "3.54.1");
+    // The vendored undici bundle belongs to the fetch capability.
+    defineGatedVersion(
+      "undici",
+      hasBuiltin("node:thinpack/internal/undici"),
+      "8.12.4",
+    );
+    // Keep `process.versions.v8` aligned with `v8.getV8Version()` only when
+    // `node:v8` is linked; omit it otherwise so QuickJS is not misdetected.
+    defineGatedVersion("v8", hasBuiltin("node:v8"), "14.6.202.34-node.40");
+    defineGatedVersion("zlib", hasBuiltin("node:zlib"), "1.3.2.1-motley-456ae73");
+    defineGatedVersion("zstd", hasBuiltin("node:zlib"), "1.5.7");
+    return versions;
+  };
+
   // Node's process is an EventEmitter instance whose constructor is named
   // `process`; this prototype carries that constructor identity.
   const processPrototype = (function process() {}).prototype;
@@ -591,34 +649,11 @@
       throw new Error(`No such module: ${name}`);
     },
     version: "v26.13.1",
-    versions: {
-      node: "26.13.1",
-      thinpack: "0.8.11",
-      acorn: "8.19.0",
-      ada: "4.0.0",
-      amaro: "1.1.11",
-      ares: "1.34.9",
-      brotli: "1.2.1",
-      cldr: "48.0",
-      icu: "78.3",
-      lief: "1.0.0",
-      llhttp: "9.4.4",
-      merve: "1.2.2",
-      modules: "147",
-      napi: "10",
-      nbytes: "0.1.4",
-      nghttp2: "1.70.0",
-      nghttp3: "",
-      ngtcp2: "",
-      simdjson: "5.0.3",
-      simdutf: "7.7.0",
-      tz: "2026e",
-      unicode: "17.0",
-      uv: "1.52.1",
-      uvwasi: "0.0.23",
-      v8: "14.6.202.34-node.40",
-      zlib: "1.3.2.1-motley-456ae73",
-      zstd: "1.5.7",
+    get versions() { return process.versions = loadVersions(); },
+    set versions(value) {
+      Object.defineProperty(process, "versions", {
+        value, writable: true, configurable: true, enumerable: true,
+      });
     },
     release: { name: "node" },
     config: { variables: {}, target_defaults: {} },
@@ -1249,53 +1284,6 @@
       core.reportUnhandledException(error);
     }
   });
-  // Node reports toolchain/library versions from its build configuration and
-  // omits features that were compiled out (`NODE_VERSIONS_KEYS` in
-  // src/node_metadata.h). Mirror that for Thinpack's capability-selected
-  // builtins: the metadata stays lazy because this startup script can run
-  // before the loader's op state carries the selected builtin list.
-  const defineGatedVersion = (name, builtin, value) => {
-    let availableBuiltins;
-    try {
-      availableBuiltins = globalThis.__thinpack_builtin_modules;
-    } catch {
-      // The loader installs the builtin list after some custom extension orders.
-    }
-    if (Array.isArray(availableBuiltins) && !availableBuiltins.includes(builtin)) {
-      return;
-    }
-    Object.defineProperty(process.versions, name, {
-      enumerable: true,
-      configurable: true,
-      get() {
-        if (!(globalThis.__thinpack_builtin_modules ?? []).includes(builtin)) {
-          delete process.versions[name];
-          return undefined;
-        }
-        Object.defineProperty(process.versions, name, {
-          value,
-          enumerable: true,
-        });
-        return value;
-      },
-    });
-  };
-  // Compat markers only present when the build includes `node:crypto`: values
-  // are the OpenSSL and ncrypto versions bundled with Node 26.13.1. This
-  // runtime's crypto is Rust crates (ring/aes), not OpenSSL, but consumers such
-  // as `util.isKeyObject` gate on the field being set.
-  defineGatedVersion("openssl", "node:crypto", "3.5.9");
-  defineGatedVersion("ncrypto", "node:crypto", "0.0.1");
-  // The vendored undici bundle belongs to the fetch capability.
-  defineGatedVersion(
-    "undici",
-    "node:thinpack/internal/undici",
-    "8.12.4",
-  );
-  // Optional native-backed capabilities advertise their bundled library only
-  // when the corresponding builtin is part of this template.
-  defineGatedVersion("libffi", "node:ffi", "3.8.0");
-  defineGatedVersion("sqlite", "node:sqlite", "3.54.1");
   // `node:events` wires `EventEmitter.prototype` into `processPrototype` on
   // first load so cold startup avoids loading 1,300+ LOC of `node:events`.
   __thinpack_on_finish(restoreTerminal);

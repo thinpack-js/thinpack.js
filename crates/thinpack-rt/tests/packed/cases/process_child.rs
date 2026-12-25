@@ -1606,47 +1606,61 @@ console.log('process constants binding ok');
             "/app/main.js",
             r"
 const assert = require('node:assert/strict');
+const proc = require('node:process');
+const v8 = require('node:v8');
 const expected = {
-  node: '26.13.1',
-  thinpack: '0.8.11',
-  acorn: '8.19.0',
-  ada: '4.0.0',
   amaro: '1.1.11',
   ares: '1.34.9',
   brotli: '1.2.1',
-  cldr: '48.0',
-  icu: '78.3',
   libffi: '3.8.0',
-  lief: '1.0.0',
   llhttp: '9.4.4',
-  merve: '1.2.2',
   modules: '147',
   napi: '10',
-  nbytes: '0.1.4',
   ncrypto: '0.0.1',
   nghttp2: '1.70.0',
-  nghttp3: '',
-  ngtcp2: '',
+  node: '26.13.1',
   openssl: '3.5.9',
-  simdjson: '5.0.3',
-  simdutf: '7.7.0',
   sqlite: '3.54.1',
-  tz: '2026e',
+  thinpack: '0.8.11',
   undici: '8.12.4',
-  unicode: '17.0',
   uv: '1.52.1',
-  uvwasi: '0.0.23',
   v8: '14.6.202.34-node.40',
   zlib: '1.3.2.1-motley-456ae73',
   zstd: '1.5.7',
 };
+assert.deepEqual(Object.keys(process.versions).sort(), Object.keys(expected).sort());
 for (const [name, value] of Object.entries(expected)) {
   assert.equal(process.versions[name], value, name);
 }
-console.log('undici version present ok');
+for (const absent of [
+  'acorn',
+  'ada',
+  'cldr',
+  'icu',
+  'lief',
+  'merve',
+  'nbytes',
+  'nghttp3',
+  'ngtcp2',
+  'simdjson',
+  'simdutf',
+  'tz',
+  'unicode',
+  'uvwasi',
+]) {
+  assert.equal(process.versions[absent], undefined, absent);
+  assert.equal(Object.hasOwn(process.versions, absent), false, absent);
+  assert.equal(absent in process.versions, false, absent);
+}
+assert.equal(proc.versions, process.versions);
+assert.equal(v8.getV8Version(), process.versions.v8);
+console.log('linked capability versions present ok');
 ",
         )],
-        capabilities: &["assert", "fetch"],
+        capabilities: &[
+            "assert", "crypto", "dns", "fetch", "ffi", "http", "http2", "sqlite", "ts_strip", "v8",
+            "zlib",
+        ],
         error: None,
     },
     PackedTest {
@@ -1660,26 +1674,130 @@ const assert = require('node:assert/strict');
 const modules = globalThis.__thinpack_builtin_modules;
 for (const builtin of [
   'node:crypto',
+  'node:dns',
   'node:ffi',
+  'node:http',
+  'node:http2',
   'node:sqlite',
   'node:thinpack/internal/undici',
+  'node:v8',
+  'node:zlib',
 ]) {
   const index = modules.indexOf(builtin);
   assert.notEqual(index, -1, builtin);
   modules.splice(index, 1);
 }
-for (const name of ['openssl', 'ncrypto', 'libffi', 'sqlite', 'undici']) {
+assert.equal(typeof globalThis.__thinpack.core.ops.op_module_strip_typescript_types, 'function');
+delete globalThis.__thinpack.core.ops.op_module_strip_typescript_types;
+
+assert.deepEqual(Object.keys(process.versions).sort(), [
+  'modules',
+  'napi',
+  'node',
+  'thinpack',
+  'uv',
+]);
+for (const name of [
+  'amaro',
+  'ares',
+  'brotli',
+  'libffi',
+  'llhttp',
+  'ncrypto',
+  'nghttp2',
+  'openssl',
+  'sqlite',
+  'undici',
+  'v8',
+  'zlib',
+  'zstd',
+  'acorn',
+  'ada',
+  'cldr',
+  'icu',
+  'lief',
+  'merve',
+  'nbytes',
+  'nghttp3',
+  'ngtcp2',
+  'simdjson',
+  'simdutf',
+  'tz',
+  'unicode',
+  'uvwasi',
+]) {
   assert.equal(process.versions[name], undefined, name);
   assert.equal(Object.hasOwn(process.versions, name), false, name);
+  assert.equal(name in process.versions, false, name);
 }
-assert.equal(process.versions.modules, '147');
-assert.equal(process.versions.napi, '10');
-assert.equal(process.versions.uv, '1.52.1');
-assert.equal(process.versions.zlib, '1.3.2.1-motley-456ae73');
+assert.deepEqual({ ...process.versions }, {
+  node: '26.13.1',
+  thinpack: '0.8.11',
+  modules: '147',
+  napi: '10',
+  uv: '1.52.1',
+});
 console.log('optional library versions omitted ok');
 ",
         )],
         capabilities: &["assert", "process"],
+        error: None,
+    },
+    PackedTest {
+        name: "packed::process-versions-selective-capabilities",
+        directory: "process-versions-selective-capabilities",
+        entry: "/app/main.mjs",
+        files: &[(
+            "/app/main.mjs",
+            r"
+import assert from 'node:assert/strict';
+
+const modules = globalThis.__thinpack_builtin_modules;
+for (const builtin of [
+  'node:crypto',
+  'node:ffi',
+  'node:sqlite',
+  'node:thinpack/internal/undici',
+  'node:v8',
+]) {
+  const index = modules.indexOf(builtin);
+  assert.notEqual(index, -1, builtin);
+  modules.splice(index, 1);
+}
+
+const { versions } = await import('node:process');
+assert.equal(versions, process.versions);
+assert.deepEqual(Object.keys(versions).sort(), [
+  'amaro',
+  'ares',
+  'brotli',
+  'llhttp',
+  'modules',
+  'napi',
+  'nghttp2',
+  'node',
+  'thinpack',
+  'uv',
+  'zlib',
+  'zstd',
+]);
+assert.equal(versions.amaro, '1.1.11');
+assert.equal(versions.ares, '1.34.9');
+assert.equal(versions.brotli, '1.2.1');
+assert.equal(versions.llhttp, '9.4.4');
+assert.equal(versions.nghttp2, '1.70.0');
+assert.equal(versions.zlib, '1.3.2.1-motley-456ae73');
+assert.equal(versions.zstd, '1.5.7');
+for (const absent of ['openssl', 'ncrypto', 'libffi', 'sqlite', 'undici', 'v8', 'icu', 'uvwasi']) {
+  assert.equal(Object.hasOwn(versions, absent), false, absent);
+  assert.equal(versions[absent], undefined, absent);
+}
+console.log('selective capability versions ok');
+",
+        )],
+        capabilities: &[
+            "assert", "dns", "http", "http2", "process", "ts_strip", "zlib",
+        ],
         error: None,
     },
     PackedTest {
