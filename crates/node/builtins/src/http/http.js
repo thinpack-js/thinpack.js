@@ -269,6 +269,21 @@
     }
   }
 
+  const addTrailer = (message, source, ns, ne, vs, ve) => {
+    if (message === null) return;
+    const rawName = decodeLatin1(source, ns, ne);
+    const name = rawName.toLowerCase();
+    const value = decodeLatin1(source, vs, ve);
+    message.rawTrailers.push(rawName, value);
+    if (name === "__proto__") return;
+    const trailers = message.trailers;
+    if (Object.hasOwn(trailers, name)) {
+      trailers[name] = trailers[name] + ", " + value;
+    } else {
+      trailers[name] = value;
+    }
+  };
+
   class IncomingMessage extends Readable {
     constructor(socket, method, url, httpVersion, headers, rawHeaders) {
       super();
@@ -1090,6 +1105,7 @@
         onHeaderField: (piece) => head.onField(piece),
         onHeaderValue: (piece) => head.onValue(piece),
         onHeaderPair: (source, ns, ne, vs, ve) => head.onPair(source, ns, ne, vs, ve),
+        onTrailerPair: (source, ns, ne, vs, ve) => addTrailer(request, source, ns, ne, vs, ve),
         onHeadersComplete() {
           headersPending = false;
           headersDeadline = 0;
@@ -2508,6 +2524,7 @@
       onHeaderField: (piece) => head.onField(piece),
       onHeaderValue: (piece) => head.onValue(piece),
       onHeaderPair: (source, ns, ne, vs, ve) => head.onPair(source, ns, ne, vs, ve),
+      onTrailerPair: (source, ns, ne, vs, ve) => addTrailer(response, source, ns, ne, vs, ve),
       onBody: (piece) => response?.push(piece),
       onHeadersComplete(statusCode, _, shouldKeepAlive) {
         head.end();

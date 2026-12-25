@@ -1,4 +1,5 @@
 mod ops;
+mod parser;
 
 crate::builtin_extension! {
     name: "thinpack_node_http",
