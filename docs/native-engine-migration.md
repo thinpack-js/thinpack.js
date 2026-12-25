@@ -5,9 +5,10 @@
 The rquickjs cutover is landed in this branch: `deno_core`, `v8x`, `deno_ffi` and
 `deno_error` are gone from the workspace, production crates use `thinpack-engine`
 (with its `rquickjs` backend module), and `node:http`/fetch use a pure-JavaScript HTTP parser.
-WebAssembly now loads an unmodified WAMR 2.4.6 shared library dynamically via
+WebAssembly now loads a WAMR 2.4.6 shared library dynamically via
 `thinpack-wasm`; no WAMR code is linked into runtime templates. Link kits build the shared
-library from pinned upstream sources, and `thinpack pack` embeds it only in payloads whose
+library from pinned upstream sources with a single host-side `wasm_table_grow` patch
+(`scripts/link-kit/wamr/table-grow.patch`), and `thinpack pack` embeds it only in payloads whose
 `WebAssembly` use selects the `wasm` capability. The sections below retain the migration
 scope, design constraints and historical WASM decision; the dependency inventory is the
 initial migration snapshot rather than a current tree count.
@@ -44,10 +45,11 @@ remaining production surface is:
 
 `v8x` also carries 93 QuickJS patches (`patches/quickjs-*.patch`) used for Node
 compatibility, module introspection, error stacks, async stacks, promise/TLA behavior,
-Temporal data, and parser/scope performance. Thinpack will use unmodified upstream
-QuickJS-NG 0.18 as vendored by `rquickjs` and unmodified upstream WAMR; we do not
-maintain C patches to either engine. Missing behaviors are handled in the Rust/JS layer,
-accepted as documented compatibility gaps, or evaluated against upstream APIs.
+Temporal data, and parser/scope performance. Thinpack uses unmodified upstream
+QuickJS-NG 0.18 as vendored by `rquickjs` (zero QuickJS C patches), and builds pinned
+upstream WAMR 2.4.6 with only a single minimal host-side `wasm_table_grow` patch
+(`scripts/link-kit/wamr/table-grow.patch`). Other missing behaviors are handled in the
+Rust/JS layer, accepted as documented compatibility gaps, or evaluated against upstream APIs.
 
 ## WebAssembly decision
 
@@ -65,7 +67,8 @@ Known gaps observed when evaluating unpatched upstream WAMR 2.4.6 (to handle at 
 Rust/JS binding layer or document as limitations when the crate lands):
 
 - host `wasm_memory_grow`/`wasm_table_grow` C API stubs always return `false` (wasm
-  `memory.grow`/`table.grow` opcodes still work);
+  `memory.grow`/`table.grow` opcodes still work; host `wasm_table_grow` was later
+  enabled via `scripts/link-kit/wamr/table-grow.patch` — see Current implementation below);
 - no full 4 GiB address-space reserve: linear-memory base pointers can move on
   `memory.grow`, so the JS binding must re-query/refresh views rather than hold raw
   pointers across growth;
@@ -108,11 +111,14 @@ Current implementation chooses dynamic loading instead of static linking:
 (`THINPACK_WAMR_LIB`, an embedded payload copy, a library next to the executable, or the
 loader path) on first use, and `thinpack-engine`'s `rquickjs` backend lazily installs the matching
 `WebAssembly` binding. Link-kit builders compile the shared library from the pinned
-unmodified upstream WAMR/SIMDe sources and ship it in the kit; `thinpack pack` embeds it
-only when static analysis selects the `wasm` capability (a `WebAssembly` global reference
-or `--with wasm`). The repository stays free of the WAMR/SIMDe source tree, runtime
-templates stay WAMR-free, and apps that never use WebAssembly never carry or open it. The
-static musl distribution cannot `dlopen`, so it does not bundle the shared library.
+upstream WAMR/SIMDe sources (applying only `scripts/link-kit/wamr/table-grow.patch` so
+host-side `WebAssembly.Table.grow` works via `wasm_enlarge_table`, while host-side
+`wasm_memory_grow` remains an upstream stub returning `false`) and ship it in the kit;
+`thinpack pack` embeds it only when static analysis selects the `wasm` capability (a
+`WebAssembly` global reference or `--with wasm`). The repository stays free of the
+WAMR/SIMDe source tree, runtime templates stay WAMR-free, and apps that never use
+WebAssembly never carry or open it. The static musl distribution cannot `dlopen`, so it
+does not bundle the shared library.
 
 ## AOT is deferred
 
@@ -136,7 +142,8 @@ cleanup.
    `thinpack-rt` and builtins to rquickjs. This is the critical path because the loader
    and Node compatibility behavior are currently built on V8 APIs.
 4. **WASM (landed):** vendoring-free `thinpack-wasm` wrapper over dynamically loaded
-   unmodified WAMR, with `WebAssembly` registered in the rquickjs runtime; verify llhttp wasm and Node
+   WAMR 2.4.6 (upstream sources + `scripts/link-kit/wamr/table-grow.patch`), with
+   `WebAssembly` registered in the rquickjs runtime; verify llhttp wasm and Node
    compatibility tests.
 5. **Cutover/deletion:** switch the default runtime to rquickjs, delete `deno_core`,
    `v8x`, `deno_ffi`/`v8x` patches, JSC/V8 features and old `#[op2]` glue; update

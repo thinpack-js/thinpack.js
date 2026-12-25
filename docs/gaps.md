@@ -32,23 +32,31 @@ usage are documented in the [runtime reference](reference.md).
   promises directly even without a memory value change, while cross-thread
   wakes are observed via shared-memory value changes
   (`crates/thinpack-engine/src/rquickjs/bootstrap.js`).
-- `WebAssembly` is backed by `crates/thinpack-wasm` and a dynamically loaded,
-  unmodified upstream WAMR 2.4.6 shared library; no WAMR C code is linked into
-  runtime templates. References to the `WebAssembly` global select the `wasm`
-  capability, and `thinpack pack` embeds the kit's WAMR library only for those
-  apps. The packed runtime materializes it in a private cache file before
-  `dlopen`; `THINPACK_WAMR_LIB`, a library next to the executable, or the
+- `WebAssembly` is backed by `crates/thinpack-wasm` and a dynamically loaded
+  WAMR 2.4.6 shared library built from pinned upstream sources with a single
+  host-side `wasm_table_grow` patch (`scripts/link-kit/wamr/table-grow.patch`);
+  no WAMR C code is linked into runtime templates. References to the
+  `WebAssembly` global select the `wasm` capability, and `thinpack pack` embeds
+  the kit's WAMR library only for those apps. The packed runtime materializes
+  it in a private cache file before `dlopen`, falling back across candidate
+  cache directories (`THINPACK_CACHE`, `XDG_CACHE_HOME`/`HOME`, and a private
+  per-user temporary directory) if a mountpoint rejects execution (for example
+  `noexec`); `THINPACK_WAMR_LIB`, a library next to the executable, or the
   platform loader path can override or supply it. The static musl distribution
   cannot load a shared library, so packing a WebAssembly app for musl reports
   that limitation. Without a compatible library, WebAssembly operations fail
-  with a runtime-unavailable error while the `WebAssembly` object and standalone
-  `Memory`/`Global`/`Table` still exist.
-- Upstream WAMR wasm-c-api limits remain: host-side memory grow and table grow
-  are unsupported (both return failure stubs in upstream WAMR), imported
-  memories/tables are rejected, imported globals are snapshotted,
-  `v128`/`funcref` call/global marshalling is absent, and compile errors are
-  generic (`crates/thinpack-wasm/README.md`). Trap stack frames are captured via
-  `wasm_trap_trace` / `wasm_frame_*` and attached to `WebAssembly.RuntimeError`.
+  with a runtime-unavailable error listing all tried locations plus
+  `THINPACK_WAMR_LIB`/`THINPACK_CACHE` hints while the `WebAssembly` object and
+  standalone `Memory`/`Global`/`Table` still exist (`crates/thinpack-wasm/src/ffi.rs`).
+- WAMR wasm-c-api limits remain: host-side `Memory.grow` (`wasm_memory_grow`)
+  remains an upstream stub returning `false` (Wasm `memory.grow`/`table.grow`
+  opcodes inside modules work, and host-side `Table.grow` is supported through
+  `scripts/link-kit/wamr/table-grow.patch` with non-null initializers applied
+  via `wasm_table_set`), imported memories/tables are rejected, imported globals
+  are snapshotted, `v128`/`funcref` call/global marshalling is absent, and
+  compile errors are generic (`crates/thinpack-wasm/README.md`). Trap stack
+  frames are captured via `wasm_trap_trace` / `wasm_frame_*` and attached to
+  `WebAssembly.RuntimeError`.
 - `node:http` and undici's client use the pure-JavaScript HTTP/1.1 parser in
   `node:thinpack/internal/llhttp` instead of Node's llhttp binding. Header and
   request deadlines on `http.Server` use direct per-request timers rather than
@@ -78,9 +86,34 @@ usage are documented in the [runtime reference](reference.md).
   (`crates/thinpack-rt/src/bootstrap/intl_display_names.js`) and matches Node
   26 for `of()`/`resolvedOptions()` and its `type`, `style`, `fallback` and
   `languageDisplay` options in English; non-English locales still use English
-  names while preserving the requested locale tag. Other `Intl` constructors
-  (`Collator`, `NumberFormat`, `ListFormat`, `PluralRules`,
-  `RelativeTimeFormat`, `Locale`, `DurationFormat`, `Segmenter`) are
+  names while preserving the requested locale tag.
+- `Intl.NumberFormat`, `Intl.PluralRules`, `Intl.RelativeTimeFormat`,
+  `Intl.Segmenter`, and `Intl.ListFormat` implement ECMA-402 semantics matching
+  Node 26.13.1 / CLDR 48.0 in `crates/thinpack-rt/src/bootstrap/intl_fallback.js`
+  across bundled major locales (falling back to English patterns for unbundled
+  locales while preserving the requested locale tag):
+  - `Intl.NumberFormat`: decimal, percent, currency (ISO 4217 minor-unit digits,
+    `symbol`/`narrowSymbol`/`code`/`name`, `currencySign`), single and compound
+    units, `compact`/`scientific`/`engineering` notation, all 9 rounding modes,
+    `roundingIncrement`/`roundingPriority`/`trailingZeroDisplay`/`useGrouping`/
+    `signDisplay`, `BigInt` and decimal string inputs, and
+    `formatToParts`/`formatRange`/`formatRangeToParts` across major locales
+    (`en`, `en-GB`, `de`, `fr`, `ja`, `zh`, `zh-TW`, `es`, `pt`, `it`, `ru`,
+    `ko`, `nl`, `sv`, `pl`, `tr`).
+  - `Intl.PluralRules`: CLDR cardinal and ordinal rule families (Germanic,
+    Romance, Slavic, Arabic, Hebrew, CJK/other, etc.), `select()`/`selectRange()`,
+    compact notation, and digit options.
+  - `Intl.RelativeTimeFormat`: `numeric: 'auto'`/`'always'`, `long`/`short`/
+    `narrow` styles, and `format()`/`formatToParts()` across major locales
+    (`en`, `zh`, `ja`, `de`, `fr`, `es`, `ko`).
+  - `Intl.Segmenter`: UAX #29 grapheme (regional-indicator flag pairs, ZWJ emoji
+    sequences, skin tones, keycaps, Hangul, Indic, CRLF), word (`isWordLike`),
+    and sentence granularities, plus `Segments.prototype.containing()`.
+  - `Intl.ListFormat`: `conjunction`/`disjunction`/`unit` types, `long`/`short`/
+    `narrow` styles, and `format()`/`formatToParts()` across major locales
+    (`en`, `en-GB`, `zh`, `zh-TW`, `ja`, `de`, `fr`, `es`, `ko`, `pt`, `it`,
+    `ru`).
+- Remaining `Intl` constructors (`Collator`, `Locale`, `DurationFormat`) are
   deterministic English approximations with Node's call/`new` rules and basic
   APIs rather than data-backed ICU output.
 - `Intl.supportedValuesOf` supports all six ECMA-402 keys (`calendar`,
@@ -90,8 +123,9 @@ usage are documented in the [runtime reference](reference.md).
   ISO 4217 currencies, 78 numbering systems, 418 canonical IANA location zones,
   and 45 ECMA-402 sanctioned single units). `Intl.DateTimeFormat`,
   `Intl.NumberFormat`, and `Intl.Collator` accept and validate these option
-  values (and reflect them in `resolvedOptions()`), while actual date/number
-  formatting and collation remain Gregorian/Latin English approximations
+  values (and reflect them in `resolvedOptions()`), while calendar/numbering
+  system output stays Gregorian/Latin (`gregory`/`latn`), unbundled locales fall
+  back to English patterns, and collation stays a deterministic approximation
   without full ICU data.
 
 ## Globals
@@ -118,11 +152,17 @@ usage are documented in the [runtime reference](reference.md).
 
 ## TypeScript
 
-- Packing strips `.ts`/`.mts`/`.cts` with Node's strip-only pass, so a packed app
-  never needs a TypeScript parser. The accepted syntax is Node's: `enum`,
-  `namespace`, parameter properties, `import x = require()`, `export =` and
-  `.tsx` fail at pack time, matching Node without
-  `--experimental-transform-types`.
+- Packing strips `.ts`/`.mts`/`.cts` in place with an OXC-powered strip-only
+  pass matching Node.js / `amaro` semantics (`crates/thinpack-ts-strip/`), so a
+  packed app never needs a runtime TypeScript parser unless `ts_strip` is
+  selected. The accepted syntax is Node's erasable subset: `enum`, `namespace`,
+  parameter properties, `import x = require()`, `export =`, angle-bracket type
+  assertions, `.tsx`, and `.jsx` fail at pack time with a pre-build hint
+  (`tsc`, `esbuild`, or `tsdown`), matching Node without
+  `--experimental-transform-types`. Relative imports from `.ts`/`.mts`/`.cts`
+  must use explicit on-disk `.ts`/`.mts`/`.cts` extensions; `NodeNext` `.js` ->
+  `.ts` or extensionless specifiers fail with a targeted diagnostic naming the
+  on-disk TypeScript file (`crates/thinpack-analyze/src/typescript.rs`).
 - Type-only imports are erased before dependency analysis, so a module named
   only by `import type` does not have to resolve. Node resolves static
   specifiers before stripping and can fail there.
@@ -217,9 +257,9 @@ usage are documented in the [runtime reference](reference.md).
 - `readdir` returns entries sorted by byte order rather than the host directory
   order Node reports; this is deterministic but observable
   (`crates/node/fs/src/ops/path.rs`).
-- The VFS mount `/app` is read-only: `fs` reads it while writes return `EROFS`;
-  anything outside `/app` goes to the host file system, including modules the
-  app computes at run time.
+- The VFS mount `/__thinpack__` is read-only: `fs` reads it while writes return
+  `EROFS`; anything outside `/__thinpack__` goes to the host file system,
+  including modules the app computes at run time.
 
 ## Native addons
 
@@ -276,8 +316,9 @@ usage are documented in the [runtime reference](reference.md).
   pending exception on the next callback instead of Node's fatal-exception
   teardown. In a packed executable Jest still uses the loader's pure-JavaScript
   `unrs-resolver` fallback because the native binding resolves paths against
-  the host file system and cannot see the virtual `/app` tree; an unpacked
-  runtime loads the real `.node` binding (`crates/thinpack-loader/src/module.js`).
+  the host file system and cannot see the virtual `/__thinpack__` tree; an
+  unpacked runtime loads the real `.node` binding
+  (`crates/thinpack-loader/src/module.js`).
 
 ## Modules and module resolution
 
@@ -298,20 +339,24 @@ usage are documented in the [runtime reference](reference.md).
   runtime, `module.register` hooks run in their own loader isolate, while
   `module.registerHooks` stays synchronous on the app's isolate and `require()`
   does not use asynchronous hooks.
-- `/app/**` comes from the payload and is read-only; modules under it are the
-  bundled ones. Anything outside `/app` is read from the host file system, just
-  as under Node.
+- `/__thinpack__/**` comes from the payload and is read-only; modules under it
+  are the bundled ones. Anything outside `/__thinpack__` is read from the host
+  file system, just as under Node.
 - Legacy `pkg`/`@yao-pkg/pkg` `package.json` `pkg.assets` globs are expanded
   relative to the declaring package root; other legacy `pkg` fields
   (`pkg.scripts`, targets, etc.) are not interpreted. Assets are also packed
   when static analysis can trace their paths (including `||`/`??` fallbacks
   rooted at `__dirname`) or when passed explicitly with `--include`/`--asset`.
-- Cross-target packing (`thinpack pack --target <triple> --link-kit <dir>`) uses
-  target kit data with the host linker (`host/bin/lld`); native musl distributions
-  ship only `host/bin/ld` and cannot cross-pack. `run`/`warm-cache` are host-only,
-  and target-specific `.node` addons and optional dependencies must already be
-  installed for the target in `node_modules`; the analyzer filters optional
-  packages by target `os`/`cpu`/`libc` fields in `package.json`.
+- Cross-target packing (`thinpack pack --target <triple|alias>`) uses target kit
+  data with the host linker (`host/bin/lld`), accepting canonical triples or
+  short aliases (`linux-x64`, `darwin-arm64`, `windows-x64`, etc.) and
+  automatically downloading missing standalone link kits into the cache unless
+  `--offline`/`THINPACK_OFFLINE=1` or an explicit `--link-kit <dir>` is passed;
+  native musl distributions ship only `host/bin/ld` and cannot cross-pack.
+  `run`/`warm-cache` are host-only, and target-specific `.node` addons and
+  optional dependencies must already be installed for the target in
+  `node_modules`; the analyzer filters optional packages by target
+  `os`/`cpu`/`libc` fields in `package.json`.
 - Built-in `require('...')` calls inside browserify-style module table wrappers
   are followed only when the wrapper keeps its local `require` parameter and
   the inline dependency map marks the literal as `undefined`. Minified wrappers
@@ -340,10 +385,21 @@ usage are documented in the [runtime reference](reference.md).
 
 ## Process and platform
 
-- `process.versions` mirrors Node 26.13.1 metadata (`modules`, `napi`, `uv`,
-  `v8`, `icu`, `zlib`, `llhttp`, `cldr`, `tz` and others), while
-  capability-gated fields (`openssl`/`ncrypto`, `undici`, `libffi`, `sqlite`)
-  are omitted when the matching builtin is absent.
+- `process.versions` is lazily materialized and strictly capability-gated so
+  absent subsystems are genuinely omitted from `Object.keys`, `in`,
+  `Object.hasOwn`, spread, and `process.report.getReport().header.componentVersions`
+  (`crates/node/process/src/process.js`):
+  - Always present (5 identity / N-API compatibility markers): `node`
+    (`26.13.1`), `thinpack` (current Thinpack release version), `modules`
+    (`147`), `napi` (`10`), `uv` (`1.52.1`).
+  - Capability-gated (13 fields — present only when the matching capability is
+    linked): `amaro` (`ts_strip`), `ares` (`dns`), `brotli` / `zlib` / `zstd`
+    (`zlib`), `libffi` (`ffi`), `llhttp` (`http`), `ncrypto` / `openssl`
+    (`crypto`), `nghttp2` (`http2`), `sqlite` (`sqlite`), `undici` (`fetch`),
+    `v8` (`v8`).
+  - Omitted absent or Node-internal subsystems (14): `icu`, `cldr`, `tz`,
+    `unicode`, `uvwasi`, `nghttp3`, `ngtcp2`, `acorn`, `ada`, `lief`, `merve`,
+    `nbytes`, `simdjson`, `simdutf`.
 - `process.report` implements `getReport()`, `writeReport()` and the
   `directory`, `filename`, `compact`, `excludeNetwork`, `excludeEnv`, `signal`,
   `reportOnFatalError`, `reportOnSignal` and `reportOnUncaughtException`
@@ -423,32 +479,33 @@ usage are documented in the [runtime reference](reference.md).
   (`crates/node/child-process/src/child_process.js`,
   `crates/thinpack-rt/src/self_exec.rs`, `crates/thinpack-rt/src/dotenv.rs`).
 - A packed executable file referenced directly as the command by `spawn`,
-  `spawnSync`, `execFile` or `execFileSync` (an absolute `/app/...` path) is
-  staged once to a private temporary tree with owner execute permission and then
-  spawned from there, so binaries shipped in the payload such as `node-jq`'s
-  `jq` or platform-specific CLI binaries work. Existing payload file arguments
-  passed to that staged executable are materialized under the same temporary
-  root at their payload-relative paths (`<temp>/app/...`) too, since native
-  children cannot read the virtual `/app` tree. Along with each argument,
-  existing ancestor `package.json` manifests from its parent directory up
-  through `/app` are staged at the corresponding temporary paths so
-  package-root lookups see the same metadata; flags, host paths, and non-file
-  arguments keep their spelling. Other relative payload files not passed as
-  arguments and not ancestor manifests are not materialized, so a staged script
-  that reads them by relative path does not find them. On Windows, `\app\...`
-  and drive-rooted `X:\app\...` spellings are normalized to `/app/...`, and
-  staged files keep the payload filename and extension (such as `.exe`). Native
-  binaries keep the payload path as `argv[0]` on Unix; script interpreters see
-  the staged path. Payload mode bits are not preserved: virtual regular files
-  report `0755` so launchers that probe `stat` mode skip `chmod` on `/app`,
-  while `chmod` on payload paths still fails with `EROFS`. Shell command lines
-  (`options.shell`, `exec` and `execSync`) are not rewritten and still resolve
-  `/app` on the host (`crates/thinpack-child/src/payload.rs`).
+  `spawnSync`, `execFile` or `execFileSync` (an absolute `/__thinpack__/...`
+  path) is staged once to a private temporary tree with owner execute permission
+  and then spawned from there, so binaries shipped in the payload such as
+  `node-jq`'s `jq` or platform-specific CLI binaries work. Existing payload file
+  arguments passed to that staged executable are materialized under the same
+  temporary root at their payload-relative paths (`<temp>/__thinpack__/...`)
+  too, since native children cannot read the virtual `/__thinpack__` tree. Along
+  with each argument, existing ancestor `package.json` manifests from its parent
+  directory up through `/__thinpack__` are staged at the corresponding temporary
+  paths so package-root lookups see the same metadata; flags, host paths, and
+  non-file arguments keep their spelling. Other relative payload files not
+  passed as arguments and not ancestor manifests are not materialized, so a
+  staged script that reads them by relative path does not find them. On Windows,
+  `\__thinpack__\...` and drive-rooted `X:\__thinpack__\...` spellings are
+  normalized to `/__thinpack__/...`, and staged files keep the payload filename
+  and extension (such as `.exe`). Native binaries keep the payload path as
+  `argv[0]` on Unix; script interpreters see the staged path. Payload mode bits
+  are not preserved: virtual regular files report `0755` so launchers that probe
+  `stat` mode skip `chmod` on `/__thinpack__`, while `chmod` on payload paths
+  still fails with `EROFS`. Shell command lines (`options.shell`, `exec` and
+  `execSync`) are not rewritten and still resolve `/__thinpack__` on the host
+  (`crates/thinpack-child/src/payload.rs`).
 - A packed executable treats OS arguments as app arguments except for Node's
   file-as-script dispatch: when the first argument (or the argument after a
   leading `--` option separator) names an existing JavaScript file in the
-  payload (`/app/...`), the runtime executes that script as the main module with
-  `process.argv = [execPath, scriptPath, ...args]`. Extensionless script paths
+  payload (`/__thinpack__/...`), the runtime executes that script as the main
+  module with `process.argv = [execPath, scriptPath, ...args]`. Extensionless script paths
   resolve to `.js`, `.json`, or `.node` in Node's order while `process.argv[1]`
   keeps the path the caller wrote. A packed process that spawns
   `process.execPath` with a JavaScript file argument (including
@@ -468,10 +525,10 @@ usage are documented in the [runtime reference](reference.md).
 
 ## Worker threads
 
-- Workers in a packed executable see the `/app` virtual file system, but a
-  relative worker filename resolves against the host working directory, as it
-  does when unpacked; load payload files by absolute `/app/...` path or file
-  URL, which stay in the payload's path space on every platform
+- Workers in a packed executable see the `/__thinpack__` virtual file system,
+  but a relative worker filename resolves against the host working directory, as
+  it does when unpacked; load payload files by absolute `/__thinpack__/...` path
+  or file URL, which stay in the payload's path space on every platform
   (`crates/node/worker-threads/src/worker_threads.js`).
 - Eval workers (`new Worker(source, { eval: true })`) parse ES modules when
   `type: 'module'` is given or when ESM syntax is detected automatically (when

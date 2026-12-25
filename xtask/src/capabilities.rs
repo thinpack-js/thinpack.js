@@ -113,7 +113,11 @@ struct CargoManifest {
 }
 
 pub(crate) fn run(args: &Args) -> Result<()> {
-    generate(args.check)
+    generate(args.check)?;
+    if args.check {
+        crate::version_sync::check(&crate::repo_root())?;
+    }
+    Ok(())
 }
 
 fn load() -> Result<(Vec<Module>, String)> {
