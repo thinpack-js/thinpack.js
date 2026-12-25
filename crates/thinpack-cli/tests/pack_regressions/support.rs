@@ -521,7 +521,7 @@ fn analysis_invocation(args: &[&str]) -> Option<AnalysisInvocation> {
     while let Some(&arg) = args.next() {
         match arg {
             "--list-capabilities" => lists_capabilities = true,
-            "--no-bytecode-cache" | "--offline" => {}
+            "--no-bytecode-cache" | "--no-config" | "--offline" => {}
             "-o" | "--output" => output = Some(PathBuf::from(args.next()?)),
             "--compression" => {
                 let value = *args.next()?;
@@ -530,7 +530,7 @@ fn analysis_invocation(args: &[&str]) -> Option<AnalysisInvocation> {
                 }
             }
             "--asset" | "--with" | "--without" | "--allow-missing" | "--conditions"
-            | "--include" | "--backend" | "--root" | "--target" | "--link-kit" => {
+            | "--include" | "--backend" | "--root" | "--target" | "--link-kit" | "--config" => {
                 arguments.push(arg.to_owned());
                 arguments.push((*args.next()?).to_owned());
             }

@@ -1,6 +1,7 @@
 use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
+use serde::Deserialize;
 use thinpack_link::Target;
 use thinpack_pack::Backend;
 
@@ -34,12 +35,53 @@ pub(crate) enum Command {
     Run(Box<RunArgs>),
     /// Pre-compile a packed executable's modules without running its app code.
     WarmCache(WarmCacheArgs),
+    /// Inspect and manage the Thinpack cache.
+    Cache(CacheArgs),
+    /// Manage cross-compilation target link kits.
+    Target(TargetArgs),
     /// List cached runtime templates.
     Templates,
-    /// Manage cross-compilation target link kits (`list`, `add`, `remove`).
-    Target(TargetArgs),
     /// List the capability modules supported by this CLI.
     Capabilities,
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct CacheArgs {
+    #[command(subcommand)]
+    pub command: CacheCommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum CacheCommand {
+    /// Print the resolved cache root directory.
+    Dir,
+    /// Show disk usage breakdown across cache buckets.
+    #[command(alias = "status")]
+    Info,
+    /// Remove stale runtime templates, unused kits, and trim the bytecode cache.
+    Prune,
+    /// Clear selected or all cache buckets.
+    Clean(CacheCleanArgs),
+}
+
+#[derive(Debug, Default, Args)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "CLI clean bucket flags map directly to cache categories"
+)]
+pub(crate) struct CacheCleanArgs {
+    /// Clear cached linked runtime templates.
+    #[arg(long)]
+    pub templates: bool,
+    /// Clear cached `QuickJS` bytecode (`.qbc`) files.
+    #[arg(long)]
+    pub bytecode: bool,
+    /// Clear cached WAMR WebAssembly shared libraries.
+    #[arg(long)]
+    pub wasm: bool,
+    /// Clear all cache buckets.
+    #[arg(long)]
+    pub all: bool,
 }
 
 #[derive(Debug, Args)]
@@ -50,9 +92,9 @@ pub(crate) struct TargetArgs {
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum TargetCommand {
-    /// List supported cross-pack targets, aliases, and install status.
+    /// List supported targets and whether their link kits are installed.
     List,
-    /// Download and cache a standalone target link kit.
+    /// Download and install a target's standalone link kit into the cache.
     Add(TargetAddArgs),
     /// Remove a cached target link kit.
     Remove(TargetRemoveArgs),
@@ -60,56 +102,50 @@ pub(crate) enum TargetCommand {
 
 #[derive(Debug, Args)]
 pub(crate) struct TargetAddArgs {
-    /// Target triple or alias (e.g. `linux-x64`, `darwin-arm64`, `windows-x64`).
+    /// Target triple or alias (e.g. linux-x64, darwin-arm64, windows-x64).
     #[arg(value_name = "target", value_parser = parse_target)]
     pub target: Target,
-
-    /// Fail instead of downloading from the network.
+    /// Refuse network downloads and fail if the target kit is not already cached.
     #[arg(long)]
     pub offline: bool,
 }
 
 #[derive(Debug, Args)]
 pub(crate) struct TargetRemoveArgs {
-    /// Target triple or alias (e.g. `linux-x64`, `darwin-arm64`, `windows-x64`).
+    /// Target triple or alias (e.g. linux-x64, darwin-arm64, windows-x64).
     #[arg(value_name = "target", value_parser = parse_target)]
     pub target: Target,
 }
 
 #[derive(Debug, Args)]
 pub(crate) struct CommonArgs {
-    /// Entry JavaScript or TypeScript module.
-    #[arg(value_name = "entry.js")]
-    pub entry: PathBuf,
-
     /// Additional capability modules to include (comma-delimited, repeatable).
     #[arg(long, value_name = "module[,module...]", value_parser = parse_module_list)]
     pub with: Vec<ModuleList>,
-
     /// Capability modules to exclude (comma-delimited, repeatable).
     #[arg(long, value_name = "module[,module...]", value_parser = parse_module_list)]
     pub without: Vec<ModuleList>,
-
+    /// Packages allowed to be missing during static analysis (comma-delimited, repeatable).
+    #[arg(long, value_name = "package[,package...]", value_parser = parse_module_list)]
+    pub allow_missing: Vec<ModuleList>,
     /// Custom package exports and imports conditions (comma-delimited, repeatable).
-    #[arg(
-        short = 'C',
-        long,
-        value_name = "name[,name...]",
-        value_parser = parse_module_list
-    )]
+    #[arg(short = 'C', long, value_name = "name[,name...]", value_parser = parse_module_list)]
     pub conditions: Vec<ModuleList>,
-
     /// JavaScript runtime backend.
     #[arg(long, value_name = "quickjs", value_parser = parse_backend)]
     pub backend: Option<Backend>,
-
     /// Turn analyzer warnings about dynamic or unverified imports into errors.
     #[arg(long)]
     pub strict: bool,
-
     /// Project root directory (defaults to the entry's workspace or package root).
     #[arg(long, value_name = "path")]
     pub root: Option<PathBuf>,
+    /// Explicit path to a project configuration file (`thinpack.json` or `package.json`).
+    #[arg(long, value_name = "path", conflicts_with = "no_config")]
+    pub config: Option<PathBuf>,
+    /// Ignore `thinpack.json` and `package.json#thinpack` configuration files.
+    #[arg(long, conflicts_with = "config")]
+    pub no_config: bool,
 }
 
 #[derive(Debug, Args)]
@@ -118,49 +154,35 @@ pub(crate) struct CommonArgs {
                        directory's matching files; other computed paths need `--include`."
 )]
 pub(crate) struct PackArgs {
+    /// Entry JavaScript/TypeScript module or package directory (defaults to config `entry`).
+    #[arg(value_name = "entry.js")]
+    pub entry: Option<PathBuf>,
     #[command(flatten)]
     pub common: CommonArgs,
-
     /// Output executable path (defaults to the entry file stem).
     #[arg(short = 'o', long, value_name = "output")]
     pub output: Option<PathBuf>,
-
     /// Pack an additional asset exposed through `node:sea` (`<key>=<path>`).
     #[arg(long = "asset", value_name = "key=path", value_parser = parse_asset)]
     pub assets: Vec<AssetInput>,
-
-    /// Packages allowed to be missing during static analysis (comma-delimited, repeatable).
-    #[arg(
-        long,
-        value_name = "package[,package...]",
-        value_parser = parse_module_list
-    )]
-    pub allow_missing: Vec<ModuleList>,
-
-    /// Payload compression level (`fast` reduces pack time; `max` uses solid Brotli).
-    #[arg(long, value_enum, default_value_t = CompressionLevel::Balanced)]
-    pub compression: CompressionLevel,
-
-    /// Additional files or directories relative to the project root to pack and analyze.
+    /// Payload compression level (`fast` reduces pack time; `balanced` is default; `max` uses solid Brotli).
+    #[arg(long, value_enum)]
+    pub compression: Option<CompressionLevel>,
+    /// Additional files, directories, or glob patterns relative to the project root to pack and analyze.
     #[arg(long, value_name = "path")]
     pub include: Vec<PathBuf>,
-
-    /// Target platform triple or alias (e.g. `linux-x64`, `darwin-arm64`, `windows-x64`).
+    /// Target platform triple or alias (e.g. linux-x64, darwin-arm64, windows-x64; defaults to the host).
     #[arg(long, value_name = "target", value_parser = parse_target)]
     pub target: Option<Target>,
-
     /// Link kit directory for the target (defaults to the adjacent kit, link-kits/<triple>, or cached kit).
     #[arg(long, value_name = "path")]
     pub link_kit: Option<PathBuf>,
-
-    /// Disable automatic downloading of missing cross-target link kits.
+    /// Refuse automatic network downloads of missing cross-compilation link kits.
     #[arg(long)]
     pub offline: bool,
-
     /// Print the derived capability set and exit.
     #[arg(long)]
     pub list_capabilities: bool,
-
     /// Disable the end-user on-disk bytecode cache for the packed executable.
     #[arg(long)]
     pub no_bytecode_cache: bool,
@@ -170,10 +192,12 @@ pub(crate) struct PackArgs {
 pub(crate) struct RunArgs {
     #[command(flatten)]
     pub common: CommonArgs,
-
-    /// Arguments forwarded to the executed script after `--`.
-    #[arg(last = true, value_name = "args")]
-    pub rest: Vec<String>,
+    /// Link and run with only the entry's exact derived capability closure instead of the shared dev runtime.
+    #[arg(long)]
+    pub exact_capabilities: bool,
+    /// Entry JavaScript/TypeScript module followed by arguments forwarded to the script.
+    #[arg(trailing_var_arg = true, value_name = "entry.js [args...]")]
+    pub command: Vec<String>,
 }
 
 #[derive(Debug, Args)]
@@ -183,33 +207,54 @@ pub(crate) struct WarmCacheArgs {
     pub packed: PathBuf,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub(crate) struct CommonOptions {
-    pub entry: PathBuf,
+    pub entry: Option<PathBuf>,
     pub with: Vec<String>,
     pub without: Vec<String>,
+    pub allow_missing: Vec<String>,
     pub conditions: Vec<String>,
     pub backend: Option<Backend>,
     pub strict: bool,
     pub root: Option<PathBuf>,
+    pub config: Option<PathBuf>,
+    pub no_config: bool,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "pack options mirror distinct CLI flags directly"
+)]
 pub(crate) struct PackOptions {
     pub common: CommonOptions,
     pub output: Option<PathBuf>,
     pub assets: Vec<AssetInput>,
-    pub allow_missing: Vec<String>,
-    pub compression: CompressionLevel,
+    pub compression: Option<CompressionLevel>,
     pub include: Vec<PathBuf>,
     pub target: Option<Target>,
     pub link_kit: Option<PathBuf>,
     pub offline: bool,
     pub list_capabilities: bool,
     pub no_bytecode_cache: bool,
+    pub bytecode_cache: bool,
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, ValueEnum)]
+impl PackOptions {
+    pub(crate) fn compression(&self) -> CompressionLevel {
+        self.compression.unwrap_or_default()
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct RunOptions {
+    pub common: CommonOptions,
+    pub exact_capabilities: bool,
+    pub rest: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, ValueEnum)]
+#[serde(rename_all = "lowercase")]
 pub(crate) enum CompressionLevel {
     Fast,
     #[default]
@@ -227,18 +272,21 @@ pub(crate) struct AssetInput {
 pub(crate) struct ModuleList(Vec<String>);
 
 impl CommonArgs {
-    fn into_options(self) -> CommonOptions {
+    fn into_options(self, entry: Option<PathBuf>) -> CommonOptions {
         let mut conditions = flatten_lists(self.conditions);
         conditions.sort_unstable();
         conditions.dedup();
         CommonOptions {
-            entry: self.entry,
+            entry,
             with: flatten_lists(self.with),
             without: flatten_lists(self.without),
+            allow_missing: flatten_lists(self.allow_missing),
             conditions,
             backend: self.backend,
             strict: self.strict,
             root: self.root,
+            config: self.config,
+            no_config: self.no_config,
         }
     }
 }
@@ -246,10 +294,9 @@ impl CommonArgs {
 impl PackArgs {
     pub(crate) fn into_options(self) -> PackOptions {
         PackOptions {
-            common: self.common.into_options(),
+            common: self.common.into_options(self.entry),
             output: self.output,
             assets: self.assets,
-            allow_missing: flatten_lists(self.allow_missing),
             compression: self.compression,
             include: self.include,
             target: self.target,
@@ -257,13 +304,24 @@ impl PackArgs {
             offline: self.offline,
             list_capabilities: self.list_capabilities,
             no_bytecode_cache: self.no_bytecode_cache,
+            bytecode_cache: !self.no_bytecode_cache,
         }
     }
 }
 
 impl RunArgs {
-    pub(crate) fn into_parts(self) -> (CommonOptions, Vec<String>) {
-        (self.common.into_options(), self.rest)
+    pub(crate) fn into_options(self) -> RunOptions {
+        let mut iter = self.command.into_iter();
+        let entry = iter.next().map(PathBuf::from);
+        let mut rest: Vec<String> = iter.collect();
+        if rest.first().is_some_and(|arg| arg == "--") {
+            rest.remove(0);
+        }
+        RunOptions {
+            common: self.common.into_options(entry),
+            exact_capabilities: self.exact_capabilities,
+            rest,
+        }
     }
 }
 
@@ -271,10 +329,7 @@ fn flatten_lists(lists: Vec<ModuleList>) -> Vec<String> {
     lists.into_iter().flat_map(|list| list.0).collect()
 }
 
-fn parse_asset(value: &str) -> Result<AssetInput, String> {
-    let (key, path) = value
-        .split_once('=')
-        .ok_or_else(|| format!("`--asset` expects <key>=<path>, got `{value}`"))?;
+pub(crate) fn validate_asset_key(key: &str) -> Result<(), String> {
     if key.is_empty() {
         return Err("asset key must not be empty".to_owned());
     }
@@ -284,6 +339,14 @@ fn parse_asset(value: &str) -> Result<AssetInput, String> {
             thinpack_pack::INTERNAL_ASSET_PREFIX
         ));
     }
+    Ok(())
+}
+
+fn parse_asset(value: &str) -> Result<AssetInput, String> {
+    let (key, path) = value
+        .split_once('=')
+        .ok_or_else(|| format!("`--asset` expects <key>=<path>, got `{value}`"))?;
+    validate_asset_key(key)?;
     Ok(AssetInput {
         key: key.to_owned(),
         path: PathBuf::from(path),
@@ -302,11 +365,11 @@ fn parse_module_list(value: &str) -> Result<ModuleList, String> {
     value
         .split(',')
         .map(str::trim)
-        .map(|module| {
-            if module.is_empty() {
+        .map(|m| {
+            if m.is_empty() {
                 Err(format!("contains an empty module name in `{value}`"))
             } else {
-                Ok(module.to_owned())
+                Ok(m.to_owned())
             }
         })
         .collect::<Result<Vec<_>, _>>()
@@ -319,124 +382,102 @@ mod tests {
 
     use super::*;
 
-    fn parse(args: &[&str]) -> Result<Cli, clap::Error> {
-        Cli::try_parse_from(std::iter::once("thinpack").chain(args.iter().copied()))
+    fn parse(cmd: &str) -> Result<Cli, clap::Error> {
+        Cli::try_parse_from(std::iter::once("thinpack").chain(cmd.split_whitespace()))
+    }
+
+    fn parse_pack(cmd: &str) -> PackOptions {
+        let Command::Pack(p) = parse(cmd).expect(cmd).command else {
+            panic!("expected pack")
+        };
+        p.into_options()
+    }
+
+    fn parse_run(cmd: &str) -> RunOptions {
+        let Command::Run(r) = parse(cmd).expect(cmd).command else {
+            panic!("expected run")
+        };
+        r.into_options()
     }
 
     #[test]
     fn pack_normalizes_conditions_and_parses_equals_flags() {
-        let cli = parse(&[
-            "pack",
-            "app.js",
-            "--output=out.bin",
-            "--asset=cfg=config.json",
-            "--with=fs,path",
-            "--with",
-            "os",
-            "--conditions=workerd,browser,workerd",
-            "--compression=max",
-            "--backend=quickjs",
-            "--root=packages/app",
-            "--strict",
-        ])
-        .expect("parse pack");
-
-        let Command::Pack(args) = cli.command else {
-            panic!("expected pack subcommand");
-        };
-        let options = args.into_options();
-        assert_eq!(options.common.entry, PathBuf::from("app.js"));
-        assert_eq!(options.output, Some(PathBuf::from("out.bin")));
-        assert_eq!(options.target, None);
-        assert_eq!(options.link_kit, None);
-        assert_eq!(options.common.root, Some(PathBuf::from("packages/app")));
+        let o = parse_pack(
+            "pack app.js --output=out.bin --asset=cfg=config.json --with=fs,path --with os \
+             --conditions=workerd,browser,workerd --compression=max --backend=quickjs \
+             --root=packages/app --strict",
+        );
+        assert_eq!(o.common.entry, Some(PathBuf::from("app.js")));
+        assert_eq!(o.output, Some(PathBuf::from("out.bin")));
+        assert_eq!((o.target, o.link_kit.as_ref()), (None, None));
+        assert_eq!(o.common.root, Some(PathBuf::from("packages/app")));
         assert_eq!(
-            options.assets,
+            o.assets,
             vec![AssetInput {
-                key: "cfg".to_owned(),
-                path: PathBuf::from("config.json"),
+                key: "cfg".into(),
+                path: PathBuf::from("config.json")
             }]
         );
-        assert_eq!(options.common.with, vec!["fs", "path", "os"]);
-        assert_eq!(options.common.conditions, vec!["browser", "workerd"]);
-        assert_eq!(options.compression, CompressionLevel::Max);
-        assert_eq!(options.common.backend, Some(Backend::QuickJs));
-        assert!(options.common.strict);
-        assert!(!options.no_bytecode_cache);
+        assert_eq!(o.common.with, vec!["fs", "path", "os"]);
+        assert_eq!(o.common.conditions, vec!["browser", "workerd"]);
+        assert_eq!(o.compression(), CompressionLevel::Max);
+        assert_eq!(o.common.backend, Some(Backend::QuickJs));
+        assert!(o.common.strict && !o.no_bytecode_cache && o.bytecode_cache);
     }
 
     #[test]
     fn pack_parses_no_bytecode_cache_flag() {
-        let cli = parse(&["pack", "app.js", "--no-bytecode-cache"])
-            .expect("parse pack --no-bytecode-cache");
-        let Command::Pack(args) = cli.command else {
-            panic!("expected pack subcommand");
-        };
-        assert!(args.into_options().no_bytecode_cache);
-
-        for args in [
-            ["run", "app.js", "--no-bytecode-cache"],
-            ["warm-cache", "app", "--no-bytecode-cache"],
+        let o = parse_pack("pack app.js --no-bytecode-cache");
+        assert!(o.no_bytecode_cache && !o.bytecode_cache);
+        for cmd in [
+            "run --no-bytecode-cache app.js",
+            "warm-cache app --no-bytecode-cache",
         ] {
-            let err = parse(&args).expect_err(&format!("accepted {args:?}"));
-            assert_eq!(err.kind(), ErrorKind::UnknownArgument);
+            assert_eq!(
+                parse(cmd).expect_err(cmd).kind(),
+                ErrorKind::UnknownArgument
+            );
         }
-
-        let help = parse(&["pack", "--help"]).expect_err("pack help");
-        assert!(help.to_string().contains("--no-bytecode-cache"), "{help}");
+        assert!(
+            parse("pack --help")
+                .expect_err("help")
+                .to_string()
+                .contains("--no-bytecode-cache")
+        );
     }
 
     #[test]
     fn conditions_accepts_short_c_and_repeatable_forms() {
-        let cli = parse(&[
-            "run",
-            "-C",
-            "custom",
-            "-C=extra",
-            "--conditions",
-            "alpha",
-            "--conditions=beta",
-            "app.js",
-        ])
-        .expect("parse run conditions");
-        let Command::Run(args) = cli.command else {
-            panic!("expected run subcommand");
-        };
-        let (options, rest) = args.into_parts();
-        assert_eq!(options.entry, PathBuf::from("app.js"));
-        assert_eq!(options.conditions, vec!["alpha", "beta", "custom", "extra"]);
-        assert_eq!(rest, Vec::<String>::new());
+        let r = parse_run("run -C custom -C=extra --conditions alpha --conditions=beta app.js");
+        assert_eq!(r.common.entry, Some(PathBuf::from("app.js")));
+        assert_eq!(
+            r.common.conditions,
+            vec!["alpha", "beta", "custom", "extra"]
+        );
+        assert_eq!(r.rest, Vec::<String>::new());
 
-        let cli =
-            parse(&["pack", "app.js", "-C", "custom", "-C", "custom"]).expect("parse pack -C");
-        let Command::Pack(args) = cli.command else {
-            panic!("expected pack subcommand");
-        };
-        assert_eq!(args.into_options().common.conditions, vec!["custom"]);
+        assert_eq!(
+            parse_pack("pack app.js -C custom -C custom")
+                .common
+                .conditions,
+            vec!["custom"]
+        );
     }
 
     #[test]
     fn pack_parses_target_and_link_kit_options() {
-        let cli = parse(&[
-            "pack",
-            "app.js",
-            "--target",
-            "aarch64-apple-darwin",
-            "--link-kit",
-            "kits/macos",
-            "--offline",
-        ])
-        .expect("parse cross target");
-        let Command::Pack(args) = cli.command else {
-            panic!("expected pack subcommand");
-        };
-        let options = args.into_options();
-        assert_eq!(
-            options.target.map(|target| target.triple),
-            Some("aarch64-apple-darwin")
+        let o = parse_pack("pack app.js --target aarch64-apple-darwin --link-kit kits/macos");
+        assert_eq!(o.target.map(|t| t.triple), Some("aarch64-apple-darwin"));
+        assert_eq!(o.link_kit, Some(PathBuf::from("kits/macos")));
+
+        let msg = parse("pack app.js --target unknown-target")
+            .expect_err("bad target")
+            .to_string();
+        assert!(
+            msg.contains("unsupported target `unknown-target`")
+                && msg.contains("x86_64-unknown-linux-gnu")
+                && msg.contains("linux-x64")
         );
-        assert_eq!(options.link_kit, Some(PathBuf::from("kits/macos")));
-        assert!(options.offline);
 
         for (alias, expected) in [
             ("linux-x64", "x86_64-unknown-linux-gnu"),
@@ -447,157 +488,202 @@ mod tests {
             ("windows-x64", "x86_64-pc-windows-gnullvm"),
             ("x86_64-pc-windows-msvc", "x86_64-pc-windows-gnullvm"),
         ] {
-            let cli = parse(&["pack", "app.js", "--target", alias]).expect("parse target alias");
-            let Command::Pack(args) = cli.command else {
-                panic!("expected pack subcommand");
-            };
-            assert_eq!(
-                args.into_options().target.map(|target| target.triple),
-                Some(expected)
-            );
+            let o = parse_pack(&format!("pack app.js --target {alias} --offline"));
+            assert_eq!(o.target.map(|t| t.triple), Some(expected));
+            assert!(o.offline);
         }
 
-        let cli = parse(&["target", "list"]).expect("parse target list");
         assert!(matches!(
-            cli.command,
+            parse("target list").unwrap().command,
             Command::Target(TargetArgs {
                 command: TargetCommand::List
             })
         ));
-
-        let cli = parse(&["target", "add", "linux-x64", "--offline"]).expect("parse target add");
         let Command::Target(TargetArgs {
             command: TargetCommand::Add(add),
-        }) = cli.command
+        }) = parse("target add darwin-arm64 --offline").unwrap().command
         else {
-            panic!("expected target add subcommand");
+            panic!("expected target add");
         };
-        assert_eq!(add.target.triple, "x86_64-unknown-linux-gnu");
-        assert!(add.offline);
-
-        let cli = parse(&["target", "remove", "darwin-arm64"]).expect("parse target remove");
-        let Command::Target(TargetArgs {
-            command: TargetCommand::Remove(remove),
-        }) = cli.command
-        else {
-            panic!("expected target remove subcommand");
-        };
-        assert_eq!(remove.target.triple, "aarch64-apple-darwin");
-
-        let err =
-            parse(&["pack", "app.js", "--target", "unknown-target"]).expect_err("unknown target");
-        let rendered = err.to_string();
-        assert!(
-            rendered.contains("unsupported target `unknown-target`"),
-            "{rendered}"
+        assert_eq!(
+            (add.target.triple, add.offline),
+            ("aarch64-apple-darwin", true)
         );
-        assert!(rendered.contains("x86_64-unknown-linux-gnu"), "{rendered}");
+        let Command::Target(TargetArgs {
+            command: TargetCommand::Remove(rm),
+        }) = parse("target remove windows-x64").unwrap().command
+        else {
+            panic!("expected target remove");
+        };
+        assert_eq!(rm.target.triple, "x86_64-pc-windows-gnullvm");
     }
 
     #[test]
-    fn run_forwards_trailing_args_only_after_double_dash() {
-        let cli = parse(&["run", "app.js", "--strict", "--", "--flag", "value"]).expect("parse");
-        let Command::Run(args) = cli.command else {
-            panic!("expected run subcommand");
-        };
-        let (options, rest) = args.into_parts();
-        assert_eq!(options.entry, PathBuf::from("app.js"));
-        assert!(options.strict);
-        assert_eq!(rest, vec!["--flag", "value"]);
+    fn run_forwards_trailing_args_with_or_without_double_dash() {
+        let a = parse_run("run --strict app.js -- --flag value");
+        assert!(
+            a.common.entry == Some(PathBuf::from("app.js"))
+                && a.common.strict
+                && a.rest == ["--flag", "value"]
+        );
 
-        let err = parse(&["run", "app.js", "unexpected"]).expect_err("must require `--`");
-        assert_eq!(err.kind(), ErrorKind::UnknownArgument);
+        let b = parse_run("run app.js foo --bar --strict --baz=1");
+        assert!(!b.common.strict && b.rest == ["foo", "--bar", "--strict", "--baz=1"]);
+
+        // Every flag after `<entry>` — including flags matching thinpack options — forwards verbatim.
+        let c = parse_run("run app.js --help --config foo.yml --root /tmp --strict -C /dir");
+        assert!(
+            !c.common.strict
+                && c.common.config.is_none()
+                && c.common.root.is_none()
+                && c.common.conditions.is_empty()
+        );
+        assert_eq!(
+            c.rest,
+            [
+                "--help", "--config", "foo.yml", "--root", "/tmp", "--strict", "-C", "/dir"
+            ]
+        );
+
+        let d = parse_run(
+            "run --allow-missing optional-dep --exact-capabilities --with fs --conditions custom app.js serve --port 8080",
+        );
+        assert!(
+            d.common.entry == Some("app.js".into())
+                && d.common.allow_missing == ["optional-dep"]
+                && d.common.with == ["fs"]
+                && d.common.conditions == ["custom"]
+                && d.exact_capabilities
+                && d.rest == ["serve", "--port", "8080"]
+        );
+
+        assert_eq!(
+            parse("run --help").expect_err("help").kind(),
+            ErrorKind::DisplayHelp
+        );
+    }
+
+    #[test]
+    fn config_and_cache_subcommands_parse_cleanly() {
+        let p = parse_pack("pack --config custom.json");
+        assert_eq!(
+            (p.common.entry, p.common.config, p.common.no_config),
+            (None, Some("custom.json".into()), false)
+        );
+        assert_eq!(
+            parse("pack --config a.json --no-config")
+                .expect_err("conflict")
+                .kind(),
+            ErrorKind::ArgumentConflict
+        );
+
+        for (cmd, want) in [
+            ("cache dir", "dir"),
+            ("cache info", "info"),
+            ("cache status", "info"),
+            ("cache prune", "prune"),
+        ] {
+            let Command::Cache(CacheArgs { command }) = parse(cmd).unwrap().command else {
+                panic!("cache")
+            };
+            let got = match command {
+                CacheCommand::Dir => "dir",
+                CacheCommand::Info => "info",
+                CacheCommand::Prune => "prune",
+                CacheCommand::Clean(_) => "clean",
+            };
+            assert_eq!(got, want);
+        }
+        let Command::Cache(CacheArgs {
+            command: CacheCommand::Clean(c),
+        }) = parse("cache clean --templates --bytecode").unwrap().command
+        else {
+            panic!("cache clean");
+        };
+        assert!(c.templates && c.bytecode && !c.wasm && !c.all);
     }
 
     #[test]
     fn unit_subcommands_reject_trailing_arguments() {
-        for subcommand in ["templates", "capabilities"] {
-            let err = parse(&[subcommand, "extra"]).expect_err("must reject trailing arg");
-            assert_eq!(err.kind(), ErrorKind::UnknownArgument);
+        for cmd in ["templates extra", "capabilities extra"] {
+            assert_eq!(
+                parse(cmd).expect_err(cmd).kind(),
+                ErrorKind::UnknownArgument
+            );
         }
     }
 
     #[test]
     fn validates_empty_module_names_and_asset_syntax() {
-        let err = parse(&["pack", "app.js", "--with", "dns,,os"]).expect_err("empty module");
-        let rendered = err.to_string();
-        assert!(rendered.contains("--with"), "{rendered}");
-        assert!(rendered.contains("empty module name"), "{rendered}");
-        assert!(rendered.contains("dns,,os"), "{rendered}");
-
-        let err =
-            parse(&["pack", "app.js", "--without", ",dns"]).expect_err("leading empty module");
-        let rendered = err.to_string();
-        assert!(rendered.contains("--without"), "{rendered}");
-        assert!(rendered.contains("empty module name"), "{rendered}");
-        assert!(rendered.contains(",dns"), "{rendered}");
-
-        let err = parse(&["pack", "app.js", "--backend", "jsc"]).expect_err("unknown backend");
-        assert!(
-            err.to_string()
-                .contains("unknown backend `jsc`; expected quickjs"),
-            "{err}"
-        );
-
-        let err = parse(&["pack", "app.js", "--asset", "missing-equals"]).expect_err("bad asset");
-        assert!(err.to_string().contains("<key>=<path>"));
-
-        let err = parse(&["pack", "app.js", "--asset", "=file.txt"]).expect_err("empty key");
-        assert!(err.to_string().contains("asset key must not be empty"));
+        for (cmd, needles) in [
+            (
+                "pack app.js --with dns,,os",
+                &["--with", "empty module name", "dns,,os"][..],
+            ),
+            (
+                "pack app.js --without ,dns",
+                &["--without", "empty module name", ",dns"],
+            ),
+            (
+                "pack app.js --backend jsc",
+                &["unknown backend `jsc`; expected quickjs"],
+            ),
+            ("pack app.js --asset missing-equals", &["<key>=<path>"]),
+            (
+                "pack app.js --asset =file.txt",
+                &["asset key must not be empty"],
+            ),
+        ] {
+            let msg = parse(cmd).expect_err(cmd).to_string();
+            for n in needles {
+                assert!(msg.contains(n), "missing {n:?} in {msg}");
+            }
+        }
     }
 
     #[test]
     fn removed_pack_overrides_are_rejected() {
-        let err = parse(&["pack", "main.js", "--template", "thinpack-rt"])
-            .expect_err("accepted --template");
-        assert_eq!(err.kind(), ErrorKind::UnknownArgument);
-        let rendered = err.to_string();
-        assert!(
-            rendered.contains("unexpected argument '--template'"),
-            "{rendered}"
-        );
-
-        for args in [
-            ["run", "main.js", "--link-kit", "unused"],
-            ["warm-cache", "main.js", "--link-kit", "unused"],
-            ["run", "main.js", "--target", "unused"],
-            ["warm-cache", "main.js", "--target", "unused"],
+        for (cmd, needle) in [
+            (
+                "pack main.js --template thinpack-rt",
+                "unexpected argument '--template'",
+            ),
+            ("run --link-kit unused main.js", "unexpected argument"),
+            (
+                "warm-cache main.js --link-kit unused",
+                "unexpected argument",
+            ),
+            ("run --target unused main.js", "unexpected argument"),
+            ("warm-cache main.js --target unused", "unexpected argument"),
         ] {
-            let err = parse(&args).expect_err(&format!("accepted {args:?}"));
+            let err = parse(cmd).expect_err(cmd);
             assert_eq!(err.kind(), ErrorKind::UnknownArgument);
-            let rendered = err.to_string();
-            assert!(rendered.contains("unexpected argument"), "{rendered}");
+            assert!(err.to_string().contains(needle), "{err}");
         }
     }
 
     #[test]
     fn help_and_version_report_display_error_kinds() {
-        let help = parse(&["--help"]).expect_err("help");
+        let help = parse("--help").expect_err("help");
         assert_eq!(help.kind(), ErrorKind::DisplayHelp);
-        let rendered = help.to_string();
-        assert!(
-            rendered
-                .contains("`--with` adds built-in capability modules and `--without` removes them"),
-            "{rendered}"
-        );
-        assert!(
-            rendered.contains("`--allow-missing` packs without the named missing packages"),
-            "{rendered}"
-        );
-        assert!(
-            rendered.contains("`--root <path>` selects the project root explicitly"),
-            "{rendered}"
-        );
+        let msg = help.to_string();
+        for n in [
+            "`--with` adds built-in capability modules and `--without` removes them",
+            "`--allow-missing` packs without the named missing packages",
+            "`--root <path>` selects the project root explicitly",
+        ] {
+            assert!(msg.contains(n), "{msg}");
+        }
         assert_eq!(
-            parse(&["pack", "--help"]).expect_err("pack help").kind(),
+            parse("pack --help").expect_err("pack help").kind(),
             ErrorKind::DisplayHelp
         );
         assert_eq!(
-            parse(&["--version"]).expect_err("version").kind(),
+            parse("--version").expect_err("version").kind(),
             ErrorKind::DisplayVersion
         );
         assert_eq!(
-            parse(&[]).expect_err("no args").kind(),
+            parse("").expect_err("empty").kind(),
             ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
         );
     }

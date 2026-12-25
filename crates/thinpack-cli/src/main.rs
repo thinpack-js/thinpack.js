@@ -1,6 +1,8 @@
 mod bundle;
+mod cache;
 mod capabilities;
 mod commands;
+mod config;
 mod link_kit;
 mod options;
 mod root;
@@ -37,15 +39,13 @@ fn main() -> ExitCode {
         Command::Pack(args) => {
             commands::pack_command(args.into_options()).map(|()| ExitCode::SUCCESS)
         }
-        Command::Run(args) => {
-            let (options, rest) = args.into_parts();
-            commands::run_command(&options, &rest)
-                .map(|code| ExitCode::from(u8::try_from(code).unwrap_or(1)))
-        }
+        Command::Run(args) => commands::run_command(args.into_options())
+            .map(|code| ExitCode::from(u8::try_from(code).unwrap_or(1))),
         Command::WarmCache(args) => commands::warm_cache_command(&args.packed)
             .map(|code| ExitCode::from(u8::try_from(code).unwrap_or(1))),
-        Command::Templates => commands::templates_command().map(|()| ExitCode::SUCCESS),
+        Command::Cache(args) => cache::cache_command(args).map(|()| ExitCode::SUCCESS),
         Command::Target(args) => commands::target_command(args).map(|()| ExitCode::SUCCESS),
+        Command::Templates => commands::templates_command().map(|()| ExitCode::SUCCESS),
         Command::Capabilities => {
             for module in thinpack_caps::MODULES {
                 println!("{}", module.name);

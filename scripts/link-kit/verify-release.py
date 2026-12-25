@@ -186,7 +186,7 @@ def detached(distribution, workspace, target, backend):
     run_expected = list_capabilities(cli, loose, run_env, workspace)
     if "console" not in run_expected:
         raise ValueError("loose run did not derive the console capability")
-    if run(cli, "run", loose.name, env=run_env, cwd=workspace).strip() != "loose":
+    if run(cli, "run", "--exact-capabilities", loose.name, env=run_env, cwd=workspace).strip() != "loose":
         raise ValueError("thinpack run did not execute the source")
     run_runtime = verify_cached_runtime(run_cache, backend, version, run_expected,
                                         run_env, "run")
@@ -236,7 +236,7 @@ def detached(distribution, workspace, target, backend):
     usage_rejection([cli, "pack", loose.name, "--template", "unused", "-o", rejected],
                     "--template", workspace, run_env, rejected)
     for unsupported in ("--link-kit", "--target"):
-        usage_rejection([cli, "run", loose.name, unsupported, "unused"], unsupported,
+        usage_rejection([cli, "run", unsupported, "unused", loose.name], unsupported,
                         workspace, run_env)
         usage_rejection([cli, "warm-cache", output, unsupported, "unused"], unsupported,
                         workspace, warm_env)

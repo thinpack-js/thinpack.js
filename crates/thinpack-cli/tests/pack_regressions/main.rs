@@ -8,6 +8,8 @@ mod assets_discovery;
 #[cfg(unix)]
 mod cli_and_cache;
 #[cfg(unix)]
+mod cli_dx;
+#[cfg(unix)]
 mod cross_pack;
 #[cfg(unix)]
 mod native_and_runtime;
