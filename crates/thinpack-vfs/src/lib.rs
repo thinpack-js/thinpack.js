@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::hash::BuildHasher as _;
 use std::io;
 use std::ops::Range;
 use std::path::{Component, Path, PathBuf};
@@ -8,12 +9,69 @@ use rustc_hash::{FxBuildHasher, FxHashMap};
 use thinpack_core::{VirtualEntry, VirtualFiles, VirtualStat};
 use thinpack_resolve::{EntryKind, FileSystem, Format};
 
+/// Open-addressed hash index mapping a `&str` path to a record index inside
+/// `Pack.manifest`, avoiding duplicate `PathBuf`/`String` allocations.
+#[derive(Debug)]
+struct PathIndex {
+    /// Stored as `index + 1`; `0` marks an empty slot.
+    slots: Box<[u32]>,
+    mask: usize,
+}
+
+impl PathIndex {
+    fn build<'a>(len: usize, key_at: impl Fn(usize) -> &'a str) -> Self {
+        if len == 0 {
+            return Self {
+                slots: Box::default(),
+                mask: 0,
+            };
+        }
+        let capacity = (len.saturating_mul(2)).next_power_of_two().max(4);
+        let mask = capacity - 1;
+        let mut slots = vec![0u32; capacity].into_boxed_slice();
+        for index in 0..len {
+            let key = key_at(index);
+            let encoded = u32::try_from(index + 1).expect("manifest index fits in u32");
+            let mut pos = usize::try_from(FxBuildHasher.hash_one(key) & (mask as u64))
+                .expect("masked hash fits in usize");
+            loop {
+                let raw = slots[pos];
+                if raw == 0 || key_at((raw - 1) as usize) == key {
+                    slots[pos] = encoded;
+                    break;
+                }
+                pos = (pos + 1) & mask;
+            }
+        }
+        Self { slots, mask }
+    }
+
+    fn get<'a>(&self, key: &str, key_at: impl Fn(usize) -> &'a str) -> Option<usize> {
+        if self.slots.is_empty() {
+            return None;
+        }
+        let mut pos = usize::try_from(FxBuildHasher.hash_one(key) & (self.mask as u64))
+            .expect("masked hash fits in usize");
+        loop {
+            let raw = self.slots[pos];
+            if raw == 0 {
+                return None;
+            }
+            let index = (raw - 1) as usize;
+            if key_at(index) == key {
+                return Some(index);
+            }
+            pos = (pos + 1) & self.mask;
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct Vfs {
     payload: Arc<thinpack_pack::Pack>,
-    files: FxHashMap<PathBuf, Range<usize>>,
-    children: FxHashMap<PathBuf, Vec<VirtualEntry>>,
-    formats: FxHashMap<PathBuf, Format>,
+    files: PathIndex,
+    children: FxHashMap<Box<str>, Vec<VirtualEntry>>,
+    formats: PathIndex,
 }
 
 /// The virtual root a payload is mounted at.
@@ -97,64 +155,80 @@ impl Vfs {
     /// Returns [`thinpack_pack::Error::Invalid`] when a file in the manifest lives
     /// outside `/app` or is missing from the payload blob.
     pub fn from_shared(pack: Arc<thinpack_pack::Pack>) -> Result<Self, thinpack_pack::Error> {
-        let mut files =
-            FxHashMap::with_capacity_and_hasher(pack.manifest.files.len(), FxBuildHasher);
-        let mut children: FxHashMap<PathBuf, Vec<VirtualEntry>> = FxHashMap::default();
+        let mut children: FxHashMap<Box<str>, Vec<VirtualEntry>> =
+            FxHashMap::with_capacity_and_hasher(
+                (pack.manifest.files.len() / 4).max(8),
+                FxBuildHasher,
+            );
         let root = Path::new(ROOT);
+        let blob_len = pack.blob_len();
 
         for record in &pack.manifest.files {
-            let path = PathBuf::from(&record.path);
+            let path = Path::new(&record.path);
             if !path.starts_with(root) {
                 return Err(thinpack_pack::Error::Invalid(format!(
                     "{}: payload paths must live under {ROOT}",
                     record.path
                 )));
             }
-            let range = file_range(record, pack.blob_len()).ok_or_else(|| {
-                thinpack_pack::Error::Invalid(format!(
+            if file_range(record, blob_len).is_none() {
+                return Err(thinpack_pack::Error::Invalid(format!(
                     "{}: missing from the payload blob",
                     record.path
-                ))
-            })?;
+                )));
+            }
 
             // Walk ancestors bottom-up, registering each file and newly seen
             // directory directly in its parent until we hit an existing directory.
-            let mut child: &Path = &path;
+            let mut child = path;
             let mut is_dir = false;
             while let Some((parent, name)) = child.parent().zip(child.file_name()) {
+                let (Some(parent_key), Some(name)) = (parent.to_str(), name.to_str()) else {
+                    break;
+                };
                 let entry = VirtualEntry {
-                    name: name.to_string_lossy().into_owned(),
+                    name: name.to_owned(),
                     is_dir,
                 };
-                if let Some(entries) = children.get_mut(parent) {
+                if let Some(entries) = children.get_mut(parent_key) {
                     entries.push(entry);
                     break;
                 }
-                children.insert(parent.to_path_buf(), vec![entry]);
+                children.insert(Box::from(parent_key), vec![entry]);
                 child = parent;
                 is_dir = true;
             }
-
-            files.insert(path, range);
         }
 
         for entries in children.values_mut() {
-            entries.sort_unstable_by(|a, b| a.name.cmp(&b.name).then(b.is_dir.cmp(&a.is_dir)));
-            entries.dedup_by(|later, earlier| later.name == earlier.name);
+            let is_strictly_sorted = entries.windows(2).all(|pair| pair[0].name < pair[1].name);
+            if !is_strictly_sorted {
+                entries.sort_unstable_by(|a, b| a.name.cmp(&b.name).then(b.is_dir.cmp(&a.is_dir)));
+                entries.dedup_by(|later, earlier| later.name == earlier.name);
+            }
         }
 
-        let mut formats =
-            FxHashMap::with_capacity_and_hasher(pack.manifest.formats.len(), FxBuildHasher);
+        let files = PathIndex::build(pack.manifest.files.len(), |index| {
+            pack.manifest.files[index].path.as_str()
+        });
+
         for record in &pack.manifest.formats {
-            let path = PathBuf::from(&record.path);
-            if !path.starts_with(root) || !files.contains_key(&path) {
+            if !Path::new(&record.path).starts_with(root)
+                || files
+                    .get(&record.path, |index| {
+                        pack.manifest.files[index].path.as_str()
+                    })
+                    .is_none()
+            {
                 return Err(thinpack_pack::Error::Invalid(format!(
                     "{}: format override does not name a packed file",
                     record.path
                 )));
             }
-            formats.insert(path, resolve_format(record.format));
         }
+        let formats = PathIndex::build(pack.manifest.formats.len(), |index| {
+            pack.manifest.formats[index].path.as_str()
+        });
 
         Ok(Self {
             payload: pack,
@@ -162,6 +236,13 @@ impl Vfs {
             children,
             formats,
         })
+    }
+
+    fn file_record(&self, key: &str) -> Option<&thinpack_pack::FileRecord> {
+        let index = self
+            .files
+            .get(key, |i| self.payload.manifest.files[i].path.as_str())?;
+        Some(&self.payload.manifest.files[index])
     }
 
     /// The payload key for a path handed to `fs`.
@@ -174,36 +255,37 @@ impl Vfs {
     /// `/app/missing/../data.txt` names nothing, because the payload holds no
     /// `missing` directory to enter. A path that leaves the mount is not
     /// resolved either; only the payload is walked.
-    fn key<'a>(&self, path: &'a Path) -> Option<Cow<'a, Path>> {
+    fn key<'a>(&self, path: &'a Path) -> Option<Cow<'a, str>> {
+        let text = path.to_str()?;
         // Only `..` can change which payload path a caller means; scan raw
         // bytes first and fall through to `components()` only when `..` occurs.
-        if !path
-            .as_os_str()
-            .as_encoded_bytes()
-            .windows(2)
-            .any(|pair| pair == b"..")
+        if !text.contains("..")
             || !path
                 .components()
                 .any(|segment| segment == Component::ParentDir)
         {
-            return Some(Cow::Borrowed(path));
+            return Some(Cow::Borrowed(text));
         }
 
-        let mut resolved = PathBuf::from(ROOT);
+        let mut resolved = String::from(ROOT);
         let mut segments = path.strip_prefix(ROOT).ok()?.components().peekable();
         while let Some(segment) = segments.next() {
             match segment {
                 Component::ParentDir => {
-                    if resolved == Path::new(ROOT) {
+                    if resolved.len() == ROOT.len() {
                         return None;
                     }
-                    resolved.pop();
+                    if let Some(slash) = resolved.rfind('/') {
+                        resolved.truncate(slash);
+                    }
                 }
                 Component::Normal(name) => {
-                    resolved.push(name);
+                    let name = name.to_str()?;
+                    resolved.push('/');
+                    resolved.push_str(name);
                     // A segment with more path behind it must be a directory;
                     // nothing below a file or an unpacked directory exists.
-                    if segments.peek().is_some() && !self.children.contains_key(&resolved) {
+                    if segments.peek().is_some() && !self.children.contains_key(resolved.as_str()) {
                         return None;
                     }
                 }
@@ -216,14 +298,16 @@ impl Vfs {
     }
 
     fn contents(&self, path: &Path) -> Option<Cow<'_, [u8]>> {
-        let range = self.files.get(self.key(path)?.as_ref())?;
-        self.payload.read_range(range.clone())
+        let key = self.key(path)?;
+        let record = self.file_record(&key)?;
+        let range = file_range(record, self.payload.blob_len())?;
+        self.payload.read_range(range)
     }
 }
 
 impl VirtualFiles for Vfs {
     fn read(&self, path: &str) -> Option<Vec<u8>> {
-        self.read_cow(path).map(Cow::into_owned)
+        self.contents(Path::new(path)).map(Cow::into_owned)
     }
 
     fn read_cow(&self, path: &str) -> Option<Cow<'_, [u8]>> {
@@ -231,48 +315,52 @@ impl VirtualFiles for Vfs {
     }
 
     fn stat(&self, path: &str) -> Option<VirtualStat> {
-        let path = self.key(Path::new(path))?;
-        let path = path.as_ref();
-        if let Some(range) = self.files.get(path) {
+        let key = self.key(Path::new(path))?;
+        if let Some(record) = self.file_record(&key) {
             return Some(VirtualStat {
-                len: range.len() as u64,
+                len: u64::from(record.length),
                 is_file: true,
                 is_dir: false,
             });
         }
-        self.children.contains_key(path).then_some(VirtualStat {
-            len: 0,
-            is_file: false,
-            is_dir: true,
-        })
+        self.children
+            .contains_key(key.as_ref())
+            .then_some(VirtualStat {
+                len: 0,
+                is_file: false,
+                is_dir: true,
+            })
     }
 
     fn entries(&self, path: &str) -> Option<Vec<VirtualEntry>> {
+        self.entries_slice(path).map(<[VirtualEntry]>::to_vec)
+    }
+
+    fn entries_slice(&self, path: &str) -> Option<&[VirtualEntry]> {
         self.children
             .get(self.key(Path::new(path))?.as_ref())
-            .cloned()
+            .map(Vec::as_slice)
     }
 }
 
 impl FileSystem for Vfs {
     fn is_file(&self, path: &Path) -> bool {
         self.key(path)
-            .is_some_and(|path| self.files.contains_key(path.as_ref()))
+            .is_some_and(|key| self.file_record(&key).is_some())
     }
 
     fn is_dir(&self, path: &Path) -> bool {
         self.key(path)
-            .is_some_and(|path| self.children.contains_key(path.as_ref()))
+            .is_some_and(|key| self.children.contains_key(key.as_ref()))
     }
 
     fn entry_kind(&self, path: &Path) -> EntryKind {
-        let Some(path) = self.key(path) else {
+        let Some(key) = self.key(path) else {
             return EntryKind::Missing;
         };
-        let path = path.as_ref();
-        if self.files.contains_key(path) {
+        if self.file_record(&key).is_some() {
             EntryKind::File
-        } else if self.children.contains_key(path) {
+        } else if self.children.contains_key(key.as_ref()) {
             EntryKind::Dir
         } else {
             EntryKind::Missing
@@ -285,6 +373,11 @@ impl FileSystem for Vfs {
             .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))
     }
 
+    fn read_cow(&self, path: &Path) -> io::Result<Cow<'_, [u8]>> {
+        self.contents(path)
+            .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))
+    }
+
     fn read_dir(&self, path: &Path) -> io::Result<Vec<PathBuf>> {
         let key = self
             .key(path)
@@ -293,11 +386,16 @@ impl FileSystem for Vfs {
             .children
             .get(key.as_ref())
             .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
-        Ok(entries.iter().map(|entry| key.join(&entry.name)).collect())
+        let dir = Path::new(key.as_ref());
+        Ok(entries.iter().map(|entry| dir.join(&entry.name)).collect())
     }
 
     fn format_override(&self, path: &Path) -> Option<Format> {
-        self.formats.get(self.key(path)?.as_ref()).copied()
+        let key = self.key(path)?;
+        let index = self
+            .formats
+            .get(&key, |i| self.payload.manifest.formats[i].path.as_str())?;
+        Some(resolve_format(self.payload.manifest.formats[index].format))
     }
 
     fn custom_conditions(&self) -> &[String] {
@@ -398,6 +496,15 @@ mod tests {
         assert_eq!(
             VirtualFiles::read(&vfs, "/app/lib/../data.txt").as_deref(),
             Some(&b"hello"[..])
+        );
+        assert!(matches!(
+            FileSystem::read_cow(&vfs, Path::new("/app/data.txt")),
+            Ok(Cow::Borrowed(b"hello"))
+        ));
+        assert_eq!(
+            vfs.entries_slice("/app/src")
+                .map(|entries| entries.iter().map(|e| e.name.as_str()).collect::<Vec<_>>()),
+            Some(vec!["a.js", "z.js"])
         );
         assert!(VirtualFiles::read(&vfs, "/app/missing/../data.txt").is_none());
     }

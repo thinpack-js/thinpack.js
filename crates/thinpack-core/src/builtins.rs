@@ -1,13 +1,12 @@
 use std::borrow::Cow;
-use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxBuildHasher, FxHashMap};
 use thinpack_engine::{Extension, ExtensionFileSource, ExtensionFileSourceCode};
 
 #[derive(Clone)]
-pub struct BuiltinSources(Arc<BTreeMap<String, BuiltinEntry>>);
+pub struct BuiltinSources(Arc<FxHashMap<&'static str, BuiltinEntry>>);
 
 type SharedSource = Arc<OnceLock<Arc<str>>>;
 
@@ -65,11 +64,14 @@ impl BuiltinSources {
 
     #[must_use]
     pub fn names(&self) -> Vec<&str> {
-        self.0
+        let mut names: Vec<&str> = self
+            .0
             .keys()
+            .copied()
             .filter(|name| name.starts_with("node:"))
-            .map(String::as_str)
-            .collect()
+            .collect();
+        names.sort_unstable();
+        names
     }
 
     /// Collects every builtin module source declared by the extensions.
@@ -77,7 +79,11 @@ impl BuiltinSources {
     /// Compressed entries are decoded on first use and shared across isolates.
     #[must_use]
     pub fn collect(extensions: &mut [Extension]) -> Self {
-        let mut sources = BTreeMap::new();
+        let count: usize = extensions
+            .iter()
+            .map(|extension| extension.lazy_loaded_js_files.len())
+            .sum();
+        let mut sources = FxHashMap::with_capacity_and_hasher(count, FxBuildHasher);
 
         for extension in extensions {
             for file in extension.lazy_loaded_js_files.iter() {
@@ -90,7 +96,7 @@ impl BuiltinSources {
                         BuiltinEntry::Computed(Arc::clone(source))
                     }
                 };
-                sources.insert(file.specifier.to_owned(), entry);
+                sources.insert(file.specifier, entry);
             }
             extension.lazy_loaded_js_files = Cow::Borrowed(&[]);
         }

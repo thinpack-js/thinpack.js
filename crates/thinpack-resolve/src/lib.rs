@@ -1,11 +1,12 @@
 mod package;
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fmt;
 use std::io;
 use std::path::{Component, Path, PathBuf};
-use std::sync::RwLock;
+use std::sync::{Arc, RwLock};
 
 use package::{ExportValue, Live, ManifestCache, PackageJson, Pass, SubpathResolution};
 use rustc_hash::FxHashMap;
@@ -47,6 +48,16 @@ pub trait FileSystem: Sync {
     ///
     /// Returns the underlying [`io::Error`] when the path cannot be read.
     fn read(&self, path: &Path) -> io::Result<Vec<u8>>;
+
+    /// Reads `path`, borrowing from an in-memory backing store when supported
+    /// so runtime callers avoid copying packed files.
+    ///
+    /// # Errors
+    ///
+    /// Returns the underlying [`io::Error`] when the path cannot be read.
+    fn read_cow(&self, path: &Path) -> io::Result<Cow<'_, [u8]>> {
+        self.read(path).map(Cow::Owned)
+    }
 
     /// The direct children of `path`, as paths rooted the same way as `path`.
     /// Order is unspecified.
@@ -92,6 +103,10 @@ impl<T: FileSystem + ?Sized> FileSystem for &T {
 
     fn read(&self, path: &Path) -> io::Result<Vec<u8>> {
         (*self).read(path)
+    }
+
+    fn read_cow(&self, path: &Path) -> io::Result<Cow<'_, [u8]>> {
+        (*self).read_cow(path)
     }
 
     fn read_dir(&self, path: &Path) -> io::Result<Vec<PathBuf>> {
@@ -197,6 +212,16 @@ impl<'a> Resolver<'a> {
     /// concern.
     pub fn manifest_bytes(&self, manifest: &Path) -> Result<Option<Vec<u8>>, Error> {
         self.manifests.bytes(manifest, self)
+    }
+
+    /// Like [`Self::manifest_bytes`], sharing the cached byte slice without
+    /// copying on repeated lookups.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Self::manifest_bytes`].
+    pub fn manifest_bytes_arc(&self, manifest: &Path) -> Result<Option<Arc<[u8]>>, Error> {
+        self.manifests.bytes_arc(manifest, self)
     }
 
     fn entry_kind(&self, path: &Path) -> EntryKind {
@@ -707,6 +732,20 @@ fn load_file<P: Pass + ?Sized>(path: &Path, pass: &P) -> Option<PathBuf> {
 }
 
 fn load_file_extensions<P: Pass + ?Sized>(path: &Path, pass: &P) -> Option<PathBuf> {
+    if let Some(base) = path.to_str() {
+        let mut candidate = String::with_capacity(base.len() + 5);
+        candidate.push_str(base);
+        candidate.push('.');
+        let dot_len = candidate.len();
+        for extension in ["js", "json", "node", "cjs", "mjs"] {
+            candidate.truncate(dot_len);
+            candidate.push_str(extension);
+            if pass.is_file(Path::new(&candidate)) {
+                return Some(PathBuf::from(candidate));
+            }
+        }
+        return None;
+    }
     for extension in ["js", "json", "node", "cjs", "mjs"] {
         let candidate = append_extension(path, extension);
         if pass.is_file(&candidate) {
@@ -744,11 +783,14 @@ fn load_package_entry<P: Pass + ?Sized>(
 }
 
 fn load_index<P: Pass + ?Sized>(directory: &Path, pass: &P) -> Option<PathBuf> {
+    let mut candidate = PathBuf::with_capacity(directory.as_os_str().len() + 11);
+    candidate.push(directory);
     for name in ["index.js", "index.json", "index.node"] {
-        let path = directory.join(name);
-        if pass.is_file(&path) {
-            return Some(path);
+        candidate.push(name);
+        if pass.is_file(&candidate) {
+            return Some(candidate);
         }
+        candidate.pop();
     }
     None
 }

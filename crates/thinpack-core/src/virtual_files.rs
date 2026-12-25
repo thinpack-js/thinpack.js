@@ -23,6 +23,12 @@ pub trait VirtualFiles: Send + Sync {
 
     fn stat(&self, path: &str) -> Option<VirtualStat>;
     fn entries(&self, path: &str) -> Option<Vec<VirtualEntry>>;
+
+    /// Borrows directory entries directly when the backing store already keeps
+    /// them contiguous in memory.
+    fn entries_slice(&self, _path: &str) -> Option<&[VirtualEntry]> {
+        None
+    }
 }
 
 pub type VirtualFilesRef = Arc<dyn VirtualFiles>;

@@ -1,6 +1,7 @@
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::pin::pin;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock};
 
 use rustc_hash::FxHashMap;
@@ -15,9 +16,23 @@ pub type PortId = u32;
 /// Identifier of a spawned worker thread.
 pub type WorkerId = u32;
 
+enum InboxMessage {
+    Owned(Vec<u8>),
+    Shared(Arc<[u8]>),
+}
+
+impl InboxMessage {
+    fn into_vec(self) -> Vec<u8> {
+        match self {
+            Self::Owned(bytes) => bytes,
+            Self::Shared(bytes) => bytes.to_vec(),
+        }
+    }
+}
+
 #[derive(Default)]
 struct InboxState {
-    messages: VecDeque<Vec<u8>>,
+    messages: VecDeque<InboxMessage>,
     closed: bool,
 }
 
@@ -28,7 +43,7 @@ struct Inbox {
 }
 
 impl Inbox {
-    fn push(&self, message: Vec<u8>) {
+    fn push(&self, message: InboxMessage) {
         {
             let mut state = self.state.lock().expect("port inbox");
             if state.closed {
@@ -40,7 +55,12 @@ impl Inbox {
     }
 
     fn take(&self) -> Option<Vec<u8>> {
-        self.state.lock().expect("port inbox").messages.pop_front()
+        self.state
+            .lock()
+            .expect("port inbox")
+            .messages
+            .pop_front()
+            .map(InboxMessage::into_vec)
     }
 
     /// Closes the inbox and discards messages that were not yet delivered.
@@ -66,7 +86,7 @@ impl Inbox {
             {
                 let mut state = self.state.lock().expect("port inbox");
                 if let Some(message) = state.messages.pop_front() {
-                    return Some(message);
+                    return Some(message.into_vec());
                 }
                 if state.closed {
                     return None;
@@ -78,28 +98,31 @@ impl Inbox {
 }
 
 struct Port {
-    peer: Mutex<Option<PortId>>,
+    /// Connected peer port id, or `0` when disconnected (`IdCounter` starts at `1`).
+    peer: AtomicU32,
     inbox: Inbox,
 }
 
 impl Port {
     fn new(peer: Option<PortId>) -> Self {
         Self {
-            peer: Mutex::new(peer),
+            peer: AtomicU32::new(peer.unwrap_or(0)),
             inbox: Inbox::default(),
         }
     }
 
     fn peer(&self) -> Option<PortId> {
-        *self.peer.lock().expect("port peer")
+        let id = self.peer.load(Ordering::Acquire);
+        (id != 0).then_some(id)
     }
 
     fn take_peer(&self) -> Option<PortId> {
-        self.peer.lock().expect("port peer").take()
+        let id = self.peer.swap(0, Ordering::AcqRel);
+        (id != 0).then_some(id)
     }
 
     fn clear_peer(&self) {
-        *self.peer.lock().expect("port peer") = None;
+        self.peer.store(0, Ordering::Release);
     }
 }
 
@@ -134,7 +157,7 @@ fn lookup(id: PortId) -> Option<Arc<Port>> {
 
 pub fn send(id: PortId, message: Vec<u8>) {
     if let Some(port) = lookup(id) {
-        port.inbox.push(message);
+        port.inbox.push(InboxMessage::Owned(message));
     }
 }
 
@@ -204,13 +227,20 @@ pub fn broadcast_open(name: &str) -> PortId {
 
 /// Delivers a serialized message to every other subscriber of `name`.
 pub fn broadcast_post(source: PortId, name: &str, message: &[u8]) {
-    let targets = broadcast_channels().get(name).cloned().unwrap_or_default();
+    let targets: Vec<PortId> = {
+        let channels = broadcast_channels();
+        let Some(ids) = channels.get(name) else {
+            return;
+        };
+        ids.iter().copied().filter(|&id| id != source).collect()
+    };
+    if targets.is_empty() {
+        return;
+    }
+    let shared: Arc<[u8]> = Arc::from(message);
     for target in targets {
-        if target == source {
-            continue;
-        }
         if let Some(port) = lookup(target) {
-            port.inbox.push(message.to_vec());
+            port.inbox.push(InboxMessage::Shared(Arc::clone(&shared)));
         }
     }
 }

@@ -779,13 +779,13 @@ fn collect_reexports(
         if resolved.format != Format::CommonJs {
             continue;
         }
-        let Ok(contents) = fs.read(&resolved.path) else {
+        let Ok(contents) = fs.read_cow(&resolved.path) else {
             continue;
         };
-        let Ok(text) = String::from_utf8(contents) else {
+        let Ok(text) = std::str::from_utf8(&contents) else {
             continue;
         };
-        let analysis = thinpack_cjs_lexer::analyze(&text);
+        let analysis = thinpack_cjs_lexer::analyze(text);
         names.extend(analysis.exports);
         collect_reexports(fs, &resolved.path, &analysis.reexports, names, visited);
     }
@@ -933,21 +933,15 @@ fn read_default_source(
                 (!stripped_host_ts && format == Format::CommonJs && !fs.is_packed(path))
                     .then(|| fs_fingerprint(path))
                     .flatten();
-            let mut bytes = fs.read(path).map_err(|error| {
+            let bytes = fs.read_cow(path).map_err(|error| {
                 if error.kind() == std::io::ErrorKind::NotFound {
                     module_not_found(fs, specifier.as_str(), Some(specifier), referrer)
                 } else {
                     JsError::generic(format!("{}: {error}", fs.js_path(path)))
                 }
             })?;
-            if stripped_host_ts && bytes.starts_with(b"#!") {
-                bytes[0] = b'/';
-                bytes[1] = b'/';
-            }
             let cjs_fingerprint = fingerprint.filter(|fp| fp.len == bytes.len() as u64);
-            let mut source = String::from_utf8(bytes).map_err(|_| {
-                JsError::generic(format!("{}: module is not valid UTF-8", fs.js_path(path)))
-            })?;
+            let mut source = decode_source_bytes(fs, path, bytes, stripped_host_ts)?;
             if stripped_host_ts {
                 let host = host.expect("unstripped host TypeScript requires a module host");
                 let js_path = fs.js_path(path);
@@ -964,6 +958,34 @@ fn read_default_source(
         scheme => Err(JsError::generic(format!(
             "{specifier}: unsupported module scheme `{scheme}`"
         ))),
+    }
+}
+
+fn decode_source_bytes(
+    fs: &ModuleFs,
+    path: &Path,
+    bytes: std::borrow::Cow<'_, [u8]>,
+    strip_hashbang: bool,
+) -> Result<String, JsError> {
+    let invalid_utf8 =
+        || JsError::generic(format!("{}: module is not valid UTF-8", fs.js_path(path)));
+    match bytes {
+        std::borrow::Cow::Borrowed(slice) => {
+            let mut owned = std::str::from_utf8(slice)
+                .map_err(|_| invalid_utf8())?
+                .to_owned();
+            if strip_hashbang {
+                crate::strip_hashbang_in_place(&mut owned);
+            }
+            Ok(owned)
+        }
+        std::borrow::Cow::Owned(mut owned) => {
+            if strip_hashbang && owned.starts_with(b"#!") {
+                owned[0] = b'/';
+                owned[1] = b'/';
+            }
+            String::from_utf8(owned).map_err(|_| invalid_utf8())
+        }
     }
 }
 

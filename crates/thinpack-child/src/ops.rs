@@ -1,4 +1,4 @@
-use std::{cell::RefCell, rc::Rc, sync::Arc};
+use std::{cell::RefCell, rc::Rc};
 
 use thinpack_ops::{OpDecl, OpState, op2};
 
@@ -20,7 +20,7 @@ async fn op_child_read(
     id: u32,
     slot: u32,
 ) -> Result<Vec<u8>, ChildError> {
-    let table = Arc::clone(table::children(&state.borrow()));
+    let table = Rc::clone(table::children(&state.borrow()));
     table::read(&table, id, slot).await
 }
 
@@ -31,7 +31,7 @@ async fn op_child_write(
     slot: u32,
     #[buffer(copy)] data: Vec<u8>,
 ) -> Result<u32, ChildError> {
-    let table = Arc::clone(table::children(&state.borrow()));
+    let table = Rc::clone(table::children(&state.borrow()));
     table::write(&table, id, slot, &data).await
 }
 
@@ -41,14 +41,14 @@ async fn op_child_close_write(
     id: u32,
     slot: u32,
 ) -> Result<(), ChildError> {
-    let table = Arc::clone(table::children(&state.borrow()));
+    let table = Rc::clone(table::children(&state.borrow()));
     table::close_write(&table, id, slot).await
 }
 
 #[op2(async(lazy))]
 #[string]
 async fn op_child_wait(state: Rc<RefCell<OpState>>, id: u32) -> Result<String, ChildError> {
-    let table = Arc::clone(table::children(&state.borrow()));
+    let table = Rc::clone(table::children(&state.borrow()));
     table::wait(&table, id).await.map(|exited| exited.to_wire())
 }
 

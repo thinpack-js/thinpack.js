@@ -1,6 +1,5 @@
-use std::sync::Arc;
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
 
 use rustc_hash::FxHashMap;
 use thinpack_engine::OpState;
@@ -58,18 +57,18 @@ impl Slot {
 struct Entry {
     child: AsyncMutex<Child>,
     pid: u32,
-    slots: FxHashMap<u32, Arc<Slot>>,
+    slots: FxHashMap<u32, Rc<Slot>>,
     /// Set once `wait` reaped the process. The entry is dropped once this is set and every
     /// readable stdio pipe is drained (see `reap_if_drained`), so a program that spawns per
     /// request does not accumulate a `Child` and its pipe handles for every finished process.
-    exited: AtomicBool,
+    exited: Cell<bool>,
 }
 
 #[derive(Default)]
-pub(crate) struct ChildTable(Mutex<FxHashMap<u32, Arc<Entry>>>);
+pub(crate) struct ChildTable(RefCell<FxHashMap<u32, Rc<Entry>>>);
 
-pub(crate) fn children(state: &OpState) -> &Arc<ChildTable> {
-    state.borrow::<Arc<ChildTable>>()
+pub(crate) fn children(state: &OpState) -> &Rc<ChildTable> {
+    state.borrow::<Rc<ChildTable>>()
 }
 
 static ENTRIES: thinpack_core::IdCounter = thinpack_core::IdCounter::new();
@@ -84,20 +83,20 @@ pub(crate) fn register(
     })?;
     let mut slots = FxHashMap::default();
     if let Some(stdin) = child.stdin.take() {
-        slots.insert(0, Arc::new(Slot::new(None, Some(WritePipe::Stdin(stdin)))));
+        slots.insert(0, Rc::new(Slot::new(None, Some(WritePipe::Stdin(stdin)))));
     }
     if let Some(stdout) = child.stdout.take() {
-        slots.insert(1, Arc::new(Slot::new(Some(ReadPipe::Stdout(stdout)), None)));
+        slots.insert(1, Rc::new(Slot::new(Some(ReadPipe::Stdout(stdout)), None)));
     }
     if let Some(stderr) = child.stderr.take() {
-        slots.insert(2, Arc::new(Slot::new(Some(ReadPipe::Stderr(stderr)), None)));
+        slots.insert(2, Rc::new(Slot::new(Some(ReadPipe::Stderr(stderr)), None)));
     }
     #[cfg(unix)]
     for ExtraPipe { slot, stream } in extra {
         let (read, write) = stream.into_split();
         slots.insert(
             slot,
-            Arc::new(Slot::new(
+            Rc::new(Slot::new(
                 Some(ReadPipe::Socket(read)),
                 Some(WritePipe::Socket(write)),
             )),
@@ -109,24 +108,19 @@ pub(crate) fn register(
         child: AsyncMutex::new(child),
         pid,
         slots,
-        exited: AtomicBool::new(false),
+        exited: Cell::new(false),
     };
     let id = ENTRIES.next();
-    table
-        .0
-        .lock()
-        .expect("child table")
-        .insert(id, Arc::new(entry));
+    table.0.borrow_mut().insert(id, Rc::new(entry));
     Ok(Spawned { id, pid })
 }
 
-fn entry_of(table: &ChildTable, id: u32) -> Result<Arc<Entry>, ChildError> {
+fn entry_of(table: &ChildTable, id: u32) -> Result<Rc<Entry>, ChildError> {
     table
         .0
-        .lock()
-        .expect("child table")
+        .borrow()
         .get(&id)
-        .map(Arc::clone)
+        .map(Rc::clone)
         .ok_or_else(|| ChildError::new("ESRCH", "child process not found"))
 }
 
@@ -137,10 +131,16 @@ fn entry_of(table: &ChildTable, id: u32) -> Result<Arc<Entry>, ChildError> {
 /// Returns `ESRCH` once the entry is reaped and `EIO` when the pipe fails.
 pub(crate) async fn read(table: &ChildTable, id: u32, slot: u32) -> Result<Vec<u8>, ChildError> {
     let entry = entry_of(table, id)?;
-    let mut buffer = Vec::with_capacity(PIPE_CHUNK);
-    if let Some(pipe) = entry.slots.get(&slot).cloned() {
+    let buffer = if let Some(pipe) = entry.slots.get(&slot).cloned() {
+        let mut buffer = Vec::with_capacity(PIPE_CHUNK);
         read_pipe(&pipe.read, &mut buffer).await?;
-    }
+        if buffer.len() < buffer.capacity() / 2 {
+            buffer.shrink_to_fit();
+        }
+        buffer
+    } else {
+        Vec::new()
+    };
     reap_if_drained(table, id, &entry);
     Ok(buffer)
 }
@@ -234,7 +234,7 @@ pub(crate) async fn wait(table: &ChildTable, id: u32) -> Result<Exited, ChildErr
         .wait()
         .await
         .map_err(|error| ChildError::io("ECHILD", error))?;
-    entry.exited.store(true, Ordering::Release);
+    entry.exited.set(true);
     reap_if_drained(table, id, &entry);
     Ok(Exited::new(status))
 }
@@ -254,7 +254,7 @@ pub(crate) fn kill_in_table(table: &ChildTable, id: u32, signal: i32) -> Result<
     // A process that was reaped, or one whose `wait` has already returned, is gone: report
     // the same `ESRCH` a vanished entry does, which both surfaces turn into `kill()`
     // returning false.
-    if entry.exited.load(Ordering::Acquire) {
+    if entry.exited.get() {
         return Err(ChildError::new("ESRCH", "the process has exited"));
     }
     thinpack_core::kill_process(entry.pid.cast_signed(), signal).map_err(ChildError::signal)
@@ -264,7 +264,7 @@ pub(crate) fn kill_in_table(table: &ChildTable, id: u32, signal: i32) -> Result<
 /// drained. The JavaScript wrapper always pumps pipes to EOF, so the last event — the final
 /// pipe read or the wait — reaps the entry and releases the `Child` and its descriptors.
 fn reap_if_drained(table: &ChildTable, id: u32, entry: &Entry) {
-    if !entry.exited.load(Ordering::Acquire) {
+    if !entry.exited.get() {
         return;
     }
     for slot in entry.slots.values() {
@@ -275,5 +275,5 @@ fn reap_if_drained(table: &ChildTable, id: u32, entry: &Entry) {
             return;
         }
     }
-    table.0.lock().expect("child table").remove(&id);
+    table.0.borrow_mut().remove(&id);
 }

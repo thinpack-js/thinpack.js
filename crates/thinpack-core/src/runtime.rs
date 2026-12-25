@@ -146,7 +146,6 @@ impl Runtime {
             match self.core.turn().await? {
                 Turn::Work => {
                     self.check_unhandled_rejections()?;
-                    tokio::task::yield_now().await;
                 }
                 Turn::Idle => {
                     self.check_unhandled_rejections()?;

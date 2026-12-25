@@ -1,10 +1,109 @@
 mod table;
 
-use std::collections::{BTreeSet, HashMap};
 use std::fmt;
-use std::sync::OnceLock;
 
 pub use table::{LINK_LAYERS, MODULES, Module};
+
+const fn count_builtins() -> usize {
+    let mut total = 0;
+    let mut index = 0;
+    while index < MODULES.len() {
+        total += MODULES[index].builtins.len();
+        index += 1;
+    }
+    total
+}
+
+const fn count_globals() -> usize {
+    let mut total = 0;
+    let mut index = 0;
+    while index < MODULES.len() {
+        total += MODULES[index].globals.len();
+        index += 1;
+    }
+    total
+}
+
+const fn str_lt(left: &str, right: &str) -> bool {
+    let left = left.as_bytes();
+    let right = right.as_bytes();
+    let limit = if left.len() < right.len() {
+        left.len()
+    } else {
+        right.len()
+    };
+    let mut index = 0;
+    while index < limit {
+        if left[index] != right[index] {
+            return left[index] < right[index];
+        }
+        index += 1;
+    }
+    left.len() < right.len()
+}
+
+const fn sort_index<const N: usize>(mut table: [(&'static str, u8); N]) -> [(&'static str, u8); N] {
+    let mut i = 1;
+    while i < N {
+        let entry = table[i];
+        let mut j = i;
+        while j > 0 && str_lt(entry.0, table[j - 1].0) {
+            table[j] = table[j - 1];
+            j -= 1;
+        }
+        table[j] = entry;
+        i += 1;
+    }
+    table
+}
+
+const BUILTIN_INDEX: [(&str, u8); count_builtins()] = {
+    assert!(MODULES.len() <= 64);
+    let mut table = [("", 0u8); count_builtins()];
+    let mut pos = 0;
+    let mut module_index = 0;
+    while module_index < MODULES.len() {
+        let builtins = MODULES[module_index].builtins;
+        let mut i = 0;
+        while i < builtins.len() {
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "MODULES.len() is statically asserted to be at most 64"
+            )]
+            {
+                table[pos] = (builtins[i], module_index as u8);
+            }
+            pos += 1;
+            i += 1;
+        }
+        module_index += 1;
+    }
+    sort_index(table)
+};
+
+const GLOBAL_INDEX: [(&str, u8); count_globals()] = {
+    assert!(MODULES.len() <= 64);
+    let mut table = [("", 0u8); count_globals()];
+    let mut pos = 0;
+    let mut module_index = 0;
+    while module_index < MODULES.len() {
+        let globals = MODULES[module_index].globals;
+        let mut i = 0;
+        while i < globals.len() {
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "MODULES.len() is statically asserted to be at most 64"
+            )]
+            {
+                table[pos] = (globals[i], module_index as u8);
+            }
+            pos += 1;
+            i += 1;
+        }
+        module_index += 1;
+    }
+    sort_index(table)
+};
 
 /// Failure while resolving capability modules.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -23,12 +122,15 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
-#[must_use]
-pub fn module(name: &str) -> Option<&'static Module> {
+fn module_index(name: &str) -> Option<usize> {
     MODULES
         .binary_search_by_key(&name, |module| module.name)
         .ok()
-        .map(|index| &MODULES[index])
+}
+
+#[must_use]
+pub fn module(name: &str) -> Option<&'static Module> {
+    module_index(name).map(|index| &MODULES[index])
 }
 
 /// Builtins of a catalog module.
@@ -90,12 +192,11 @@ pub fn baseline() -> impl Iterator<Item = &'static Module> {
 /// specifier with Node's prefix rules.
 #[must_use]
 pub fn module_for_builtin(builtin: &str) -> Option<&'static Module> {
-    static OWNERS: OnceLock<HashMap<&'static str, &'static Module>> = OnceLock::new();
     let name = builtin.strip_prefix("node:").unwrap_or(builtin);
-    OWNERS
-        .get_or_init(|| index_modules(|module| module.builtins))
-        .get(name)
-        .copied()
+    BUILTIN_INDEX
+        .binary_search_by_key(&name, |&(key, _)| key)
+        .ok()
+        .map(|index| &MODULES[usize::from(BUILTIN_INDEX[index].1)])
 }
 
 /// Module that owns `specifier`, following Node's builtin resolution rules.
@@ -120,23 +221,10 @@ pub fn module_of_specifier(specifier: &str) -> Option<&'static str> {
 
 #[must_use]
 pub fn module_for_global(global: &str) -> Option<&'static Module> {
-    static OWNERS: OnceLock<HashMap<&'static str, &'static Module>> = OnceLock::new();
-    OWNERS
-        .get_or_init(|| index_modules(|module| module.globals))
-        .get(global)
-        .copied()
-}
-
-fn index_modules(
-    names: impl Fn(&Module) -> &'static [&'static str],
-) -> HashMap<&'static str, &'static Module> {
-    let mut owners = HashMap::new();
-    for module in MODULES {
-        for &name in names(module) {
-            owners.entry(name).or_insert(module);
-        }
-    }
-    owners
+    GLOBAL_INDEX
+        .binary_search_by_key(&global, |&(key, _)| key)
+        .ok()
+        .map(|index| &MODULES[usize::from(GLOBAL_INDEX[index].1)])
 }
 
 /// # Errors
@@ -156,23 +244,51 @@ pub fn closure_excluding(
     roots: &[String],
     excluded: &[String],
 ) -> Result<Vec<&'static Module>, Error> {
-    let mut included: BTreeSet<&'static str> = BTreeSet::default();
-    let mut pending: Vec<&str> = roots.iter().map(String::as_str).collect();
+    const { assert!(MODULES.len() <= 64) };
 
-    while let Some(name) = pending.pop() {
-        let module = module(name).ok_or_else(|| Error::UnknownModule(name.to_owned()))?;
-        if excluded.iter().any(|skipped| skipped == module.name) {
-            continue;
-        }
-        if included.insert(module.name) {
-            pending.extend(module.deps.iter().copied());
+    let mut excluded_mask: u64 = 0;
+    for name in excluded {
+        if let Some(index) = module_index(name) {
+            excluded_mask |= 1u64 << index;
         }
     }
 
-    Ok(MODULES
-        .iter()
-        .filter(|module| included.contains(module.name))
-        .collect())
+    let mut included: u64 = 0;
+    let mut pending: u64 = 0;
+    for name in roots {
+        let index = module_index(name).ok_or_else(|| Error::UnknownModule(name.clone()))?;
+        let bit = 1u64 << index;
+        if excluded_mask & bit == 0 {
+            pending |= bit;
+        }
+    }
+
+    while pending != 0 {
+        let index = pending.trailing_zeros() as usize;
+        let bit = 1u64 << index;
+        pending &= !bit;
+        if included & bit != 0 {
+            continue;
+        }
+        included |= bit;
+        for &dep in MODULES[index].deps {
+            let dep_index =
+                module_index(dep).ok_or_else(|| Error::UnknownModule(dep.to_owned()))?;
+            let dep_bit = 1u64 << dep_index;
+            if excluded_mask & dep_bit == 0 && included & dep_bit == 0 {
+                pending |= dep_bit;
+            }
+        }
+    }
+
+    let mut result = Vec::with_capacity(included.count_ones() as usize);
+    let mut remaining = included;
+    while remaining != 0 {
+        let index = remaining.trailing_zeros() as usize;
+        remaining &= remaining - 1;
+        result.push(&MODULES[index]);
+    }
+    Ok(result)
 }
 
 fn fnv1a_names(names: &[&str]) -> u64 {
@@ -201,19 +317,33 @@ pub fn capabilities_hash(names: &[&str]) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::{
-        Error, MODULES, capabilities_hash, closure_excluding, is_node_builtin, module,
-        module_builtins, module_for_builtin, module_for_specifier, module_of_specifier,
+        BUILTIN_INDEX, Error, GLOBAL_INDEX, MODULES, capabilities_hash, closure_excluding,
+        is_node_builtin, module, module_builtins, module_for_builtin, module_for_global,
+        module_for_specifier, module_of_specifier,
     };
 
     #[test]
     fn module_tables_are_strictly_sorted_for_binary_search() {
         assert!(MODULES.windows(2).all(|pair| pair[0].name < pair[1].name));
+        assert!(BUILTIN_INDEX.windows(2).all(|pair| pair[0].0 < pair[1].0));
+        assert!(GLOBAL_INDEX.windows(2).all(|pair| pair[0].0 < pair[1].0));
         for entry in MODULES {
             assert_eq!(module(entry.name).map(|m| m.name), Some(entry.name));
             assert_eq!(module_builtins(entry.name), Some(entry.builtins));
+            for &builtin in entry.builtins {
+                assert_eq!(
+                    module_for_builtin(builtin).map(|m| m.name),
+                    Some(entry.name)
+                );
+            }
+            for &global in entry.globals {
+                assert_eq!(module_for_global(global).map(|m| m.name), Some(entry.name));
+            }
         }
         assert!(module("nonexistent").is_none());
         assert!(module_builtins("nonexistent").is_none());
+        assert!(module_for_builtin("nonexistent").is_none());
+        assert!(module_for_global("nonexistent").is_none());
     }
 
     #[test]

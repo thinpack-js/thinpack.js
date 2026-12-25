@@ -1,5 +1,6 @@
 use std::borrow::Cow;
-use std::io::Read;
+use std::fs::File;
+use std::io::{self, Read};
 use std::ops::Range;
 use std::sync::OnceLock;
 
@@ -12,12 +13,25 @@ pub(crate) const CHUNK_SIZE: usize = 128 * 1024;
 
 const HEADER_LEN: usize = 16;
 pub(crate) const SOLID_HEADER_LEN: usize = 8;
+const MAX_CHUNK_DECODE_STEP: usize = 4 * 1024 * 1024;
+
+#[derive(Debug)]
+enum ChunkSource {
+    Memory(Box<[u8]>),
+    File {
+        #[cfg(any(unix, windows))]
+        file: File,
+        #[cfg(not(any(unix, windows)))]
+        file: std::sync::Mutex<File>,
+        data_offset: u64,
+    },
+}
 
 #[derive(Debug)]
 pub(crate) struct ChunkedBlob {
-    bytes: Box<[u8]>,
+    source: ChunkSource,
     chunks: Box<[Range<usize>]>,
-    decoded: Vec<OnceLock<Box<[u8]>>>,
+    decoded: Box<[OnceLock<Box<[u8]>>]>,
     chunk_size: usize,
     len: usize,
 }
@@ -64,6 +78,116 @@ fn parse_table(table: &[u8], data_len: usize, count: usize) -> Result<Box<[Range
     Ok(chunks.into_boxed_slice())
 }
 
+#[cfg(unix)]
+fn read_exact_at(file: &File, mut buf: &mut [u8], mut offset: u64) -> io::Result<()> {
+    use std::os::unix::fs::FileExt as _;
+
+    while !buf.is_empty() {
+        let count = file.read_at(buf, offset)?;
+        if count == 0 {
+            return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
+        }
+        buf = &mut buf[count..];
+        offset = offset
+            .checked_add(count as u64)
+            .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn read_exact_at(file: &File, mut buf: &mut [u8], mut offset: u64) -> io::Result<()> {
+    use std::os::windows::fs::FileExt as _;
+
+    while !buf.is_empty() {
+        let count = file.seek_read(buf, offset)?;
+        if count == 0 {
+            return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
+        }
+        buf = &mut buf[count..];
+        offset = offset
+            .checked_add(count as u64)
+            .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
+    }
+    Ok(())
+}
+
+#[cfg(not(any(unix, windows)))]
+fn read_exact_at(file: &std::sync::Mutex<File>, buf: &mut [u8], offset: u64) -> io::Result<()> {
+    use std::io::{Seek as _, SeekFrom};
+
+    let mut file = file
+        .lock()
+        .map_err(|_| io::Error::other("chunk reader lock poisoned"))?;
+    file.seek(SeekFrom::Start(offset))?;
+    file.read_exact(buf)
+}
+
+fn decompress_chunk(compressed: &[u8], expected: usize) -> Box<[u8]> {
+    use brotli_decompressor::{BrotliDecompressStream, BrotliResult, BrotliState, StandardAlloc};
+
+    let mut state = BrotliState::new(
+        StandardAlloc::default(),
+        StandardAlloc::default(),
+        StandardAlloc::default(),
+    );
+    let mut output = Vec::with_capacity(expected.min(MAX_CHUNK_DECODE_STEP));
+    let mut available_in = compressed.len();
+    let mut input_offset = 0;
+    let mut total_out = 0;
+
+    loop {
+        if total_out == expected {
+            // Confirm the stream terminates without emitting another byte.
+            let mut probe = [0u8; 1];
+            let mut available_out = 1;
+            let mut output_offset = 0;
+            let result = BrotliDecompressStream(
+                &mut available_in,
+                &mut input_offset,
+                compressed,
+                &mut available_out,
+                &mut output_offset,
+                &mut probe,
+                &mut total_out,
+                &mut state,
+            );
+            if matches!(result, BrotliResult::ResultSuccess) && output_offset == 0 {
+                return output.into_boxed_slice();
+            }
+            return Box::default();
+        }
+
+        let target = total_out
+            .saturating_add(MAX_CHUNK_DECODE_STEP)
+            .min(expected);
+        output.resize(target, 0);
+        let mut output_offset = total_out;
+        let mut available_out = target - output_offset;
+        let result = BrotliDecompressStream(
+            &mut available_in,
+            &mut input_offset,
+            compressed,
+            &mut available_out,
+            &mut output_offset,
+            &mut output,
+            &mut total_out,
+            &mut state,
+        );
+        match result {
+            BrotliResult::ResultSuccess => {
+                if total_out == expected {
+                    output.truncate(total_out);
+                    return output.into_boxed_slice();
+                }
+                return Box::default();
+            }
+            BrotliResult::NeedsMoreOutput => {}
+            BrotliResult::NeedsMoreInput | BrotliResult::ResultFailure => return Box::default(),
+        }
+    }
+}
+
 impl ChunkedBlob {
     pub(crate) fn read(bytes: &[u8]) -> Result<Self, Error> {
         let mut reader = Reader { bytes, index: 0 };
@@ -74,7 +198,7 @@ impl ChunkedBlob {
         let data = &bytes[reader.index..];
         let chunks = parse_table(table, data.len(), count)?;
         Ok(Self {
-            bytes: data.into(),
+            source: ChunkSource::Memory(data.into()),
             chunks,
             decoded: (0..count).map(|_| OnceLock::new()).collect(),
             chunk_size,
@@ -82,16 +206,19 @@ impl ChunkedBlob {
         })
     }
 
-    pub(crate) fn read_from(
-        reader: &mut impl Read,
+    /// Reads only the chunked header and chunk-length table, keeping compressed
+    /// chunk payloads on disk until individually accessed.
+    pub(crate) fn read_from_file(
+        mut file: File,
+        blob_offset: u64,
         blob_len: usize,
-        io_error: impl Fn(std::io::Error) -> Error,
+        io_error: impl Fn(io::Error) -> Error,
     ) -> Result<Self, Error> {
         if blob_len < HEADER_LEN {
             return Err(Error::Invalid("unexpected end of payload".to_owned()));
         }
         let mut header = [0u8; HEADER_LEN];
-        reader.read_exact(&mut header).map_err(&io_error)?;
+        file.read_exact(&mut header).map_err(&io_error)?;
         let (chunk_size, len, count) = parse_header(&header)?;
         let table_len = count.checked_mul(4).ok_or_else(invalid_table)?;
         let header_and_table = HEADER_LEN
@@ -101,13 +228,20 @@ impl ChunkedBlob {
             return Err(Error::Invalid("unexpected end of payload".to_owned()));
         }
         let mut table = vec![0u8; table_len];
-        reader.read_exact(&mut table).map_err(&io_error)?;
+        file.read_exact(&mut table).map_err(&io_error)?;
         let data_len = blob_len - header_and_table;
         let chunks = parse_table(&table, data_len, count)?;
-        let mut data = vec![0u8; data_len];
-        reader.read_exact(&mut data).map_err(&io_error)?;
+        let data_offset = blob_offset
+            .checked_add(header_and_table as u64)
+            .ok_or_else(invalid_table)?;
         Ok(Self {
-            bytes: data.into_boxed_slice(),
+            source: ChunkSource::File {
+                #[cfg(any(unix, windows))]
+                file,
+                #[cfg(not(any(unix, windows)))]
+                file: std::sync::Mutex::new(file),
+                data_offset,
+            },
             chunks,
             decoded: (0..count).map(|_| OnceLock::new()).collect(),
             chunk_size,
@@ -149,19 +283,19 @@ impl ChunkedBlob {
     fn chunk(&self, index: usize) -> Option<&[u8]> {
         let expected = (self.len - index * self.chunk_size).min(self.chunk_size);
         let bytes = self.decoded[index].get_or_init(|| {
-            let compressed = &self.bytes[self.chunks[index].clone()];
-            let mut output = Vec::with_capacity(expected.min(4 * 1024 * 1024));
-            let decoded = brotli_decompressor::Decompressor::new(
-                compressed,
-                compressed.len().clamp(4096, 65536),
-            )
-            .take(expected as u64 + 1)
-            .read_to_end(&mut output);
-            if decoded.is_ok() && output.len() == expected {
-                output.into_boxed_slice()
-            } else {
-                // A valid chunk is never empty.
-                Box::default()
+            let range = self.chunks[index].clone();
+            match &self.source {
+                ChunkSource::Memory(bytes) => decompress_chunk(&bytes[range], expected),
+                ChunkSource::File { file, data_offset } => {
+                    let Some(offset) = data_offset.checked_add(range.start as u64) else {
+                        return Box::default();
+                    };
+                    let mut compressed = vec![0u8; range.len()];
+                    if read_exact_at(file, &mut compressed, offset).is_err() {
+                        return Box::default();
+                    }
+                    decompress_chunk(&compressed, expected)
+                }
             }
         });
         (!bytes.is_empty()).then_some(bytes)
@@ -195,19 +329,18 @@ pub fn try_compress_brotli(blob: &[u8], quality: u32) -> Result<Vec<u8>, Error> 
     check_blob_len(blob.len())?;
     let length = u64::try_from(blob.len())
         .map_err(|_| Error::Invalid("blob length is too large".to_owned()))?;
-    let compressed = compress(blob, quality, 22);
-    let mut framed = Vec::with_capacity(SOLID_HEADER_LEN + compressed.len());
+    let mut framed =
+        Vec::with_capacity(SOLID_HEADER_LEN + (blob.len() / 2).clamp(256, 4 * 1024 * 1024));
     framed.extend_from_slice(&length.to_le_bytes());
-    framed.extend_from_slice(&compressed);
+    compress_into(blob, quality, 22, &mut framed);
     Ok(framed)
 }
 
 #[cfg(feature = "encode")]
-fn compress(blob: &[u8], quality: u32, lgwin: i32) -> Vec<u8> {
-    let mut output = Vec::with_capacity((blob.len() / 2).clamp(256, 4 * 1024 * 1024));
+fn compress_into(blob: &[u8], quality: u32, lgwin: i32, output: &mut Vec<u8>) {
     brotli::enc::BrotliCompress(
-        &mut std::io::Cursor::new(blob),
-        &mut output,
+        &mut io::Cursor::new(blob),
+        output,
         &brotli::enc::BrotliEncoderParams {
             quality: i32::try_from(quality.min(11)).expect("quality is at most 11"),
             lgwin,
@@ -215,6 +348,12 @@ fn compress(blob: &[u8], quality: u32, lgwin: i32) -> Vec<u8> {
         },
     )
     .expect("Brotli writes to an in-memory buffer");
+}
+
+#[cfg(feature = "encode")]
+fn compress(blob: &[u8], quality: u32, lgwin: i32) -> Vec<u8> {
+    let mut output = Vec::with_capacity((blob.len() / 2).clamp(256, 4 * 1024 * 1024));
+    compress_into(blob, quality, lgwin, &mut output);
     output
 }
 

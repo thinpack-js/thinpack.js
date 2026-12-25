@@ -88,6 +88,10 @@ impl FileSystem for ModuleFs {
         self.files(path).read(path)
     }
 
+    fn read_cow(&self, path: &Path) -> std::io::Result<Cow<'_, [u8]>> {
+        self.files(path).read_cow(path)
+    }
+
     fn format_override(&self, path: &Path) -> Option<thinpack_resolve::Format> {
         self.files(path).format_override(path)
     }

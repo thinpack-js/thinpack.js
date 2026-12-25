@@ -10,8 +10,12 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use thinpack_core::{BuiltinSources, Invocation, IsMainIsolate, file_url, path_from_url};
-use thinpack_engine::{JsError, JsModuleHost};
-use thinpack_ops::{FromQjs, IntoQjs, JsErrorBox, OpDecl, OpState, SharedOpState, op2, rquickjs};
+#[cfg(feature = "esm-hooks")]
+use thinpack_engine::OpValue;
+use thinpack_engine::{JsError, JsModuleHost, value_into_raw};
+use thinpack_ops::{
+    FromQjs, JsErrorBox, JsStrGuard, OpDecl, OpState, SharedOpState, op2, qjs_arg, rquickjs,
+};
 use thinpack_resolve::{FileSystem, Format, Resolved};
 use url::Url;
 
@@ -467,6 +471,28 @@ fn op_esm_resolve_default(
     result.map_err(js_error_to_box)
 }
 
+fn str_into_qjs(ctx: &rquickjs::Ctx<'_>, text: &str) -> Result<rquickjs::qjs::JSValue, JsError> {
+    let value = rquickjs::String::from_str(ctx.clone(), text)
+        .map_err(|error| JsError::generic(error.to_string()))?;
+    Ok(value_into_raw(ctx, value.into_value()))
+}
+
+fn load_result_into_qjs(
+    ctx: &rquickjs::Ctx<'_>,
+    format: &str,
+    source: &str,
+) -> Result<rquickjs::qjs::JSValue, JsError> {
+    let object =
+        rquickjs::Object::new(ctx.clone()).map_err(|error| JsError::generic(error.to_string()))?;
+    object
+        .set("format", format)
+        .map_err(|error| JsError::generic(error.to_string()))?;
+    object
+        .set("source", source)
+        .map_err(|error| JsError::generic(error.to_string()))?;
+    Ok(value_into_raw(ctx, object.into_value()))
+}
+
 const fn op_esm_load_default() -> OpDecl {
     OpDecl::direct_sync_with_shared_state("op_esm_load_default", op_esm_load_default_impl)
 }
@@ -476,22 +502,15 @@ fn op_esm_load_default_impl(
     state: SharedOpState,
     args: &[rquickjs::qjs::JSValue],
 ) -> Result<rquickjs::qjs::JSValue, JsError> {
-    let url = String::from_qjs(ctx, thinpack_ops::qjs_arg(args, 0))?;
-    let specifier = Url::parse(&url).map_err(|error| JsError::generic(error.to_string()))?;
-    let builtin_reply = if specifier.scheme() == "node" {
+    let url = JsStrGuard::from_qjs(ctx, qjs_arg(args, 0))?;
+    let specifier =
+        Url::parse(url.as_str()).map_err(|error| JsError::generic(error.to_string()))?;
+    if specifier.scheme() == "node" {
         let op_state = state.borrow();
         let builtins = op_state.borrow::<BuiltinSources>();
-        builtins.get(specifier.as_str()).map(|source| {
-            let mut reply = String::with_capacity("builtin\0".len() + source.len());
-            reply.push_str("builtin\0");
-            reply.push_str(source);
-            reply
-        })
-    } else {
-        None
-    };
-    if let Some(reply) = builtin_reply {
-        return reply.into_qjs(ctx);
+        if let Some(source) = builtins.get(specifier.as_str()) {
+            return load_result_into_qjs(ctx, "builtin", source);
+        }
     }
     // Clone the cheap Arc-backed handles and release OpState before calling
     // back into JS to strip host TypeScript.
@@ -507,7 +526,7 @@ fn op_esm_load_default_impl(
     let host = JsModuleHost::new(ctx);
     let (format, source) =
         crate::esm::default_source(&fs, &builtins, &specifier, None, format, None, Some(&host))?;
-    format!("{format}\0{source}").into_qjs(ctx)
+    load_result_into_qjs(ctx, format, &source)
 }
 
 #[op2]
@@ -598,7 +617,6 @@ fn op_esm_async_resolve(
 }
 
 #[op2]
-#[string]
 #[cfg(feature = "esm-hooks")]
 fn op_esm_async_load(
     state: Rc<RefCell<OpState>>,
@@ -606,10 +624,10 @@ fn op_esm_async_load(
     #[string] format: &str,
     #[string] attributes: &str,
     #[string] conditions: &str,
-) -> String {
+) -> OpValue {
     match loader(&state).and_then(|loader| loader.async_load(url, format, attributes, conditions)) {
-        Ok((format, source)) => format!("ok\0{format}\0{source}"),
-        Err(error) => error.encode(),
+        Ok((format, source)) => OpValue::Array(vec![OpValue::Text(format), OpValue::Text(source)]),
+        Err(error) => OpValue::Text(error.encode()),
     }
 }
 
@@ -702,25 +720,27 @@ fn require_target(resolved: &Resolved, fs: &ModuleFs) -> String {
 }
 
 /// Reads a cache miss using its resolved URL, which also serves as the script origin.
-#[op2]
-#[string]
-fn op_require_source(
-    state: Rc<RefCell<OpState>>,
-    #[string] url: &str,
-    json: bool,
-) -> Result<String, JsErrorBox> {
+const fn op_require_source() -> OpDecl {
+    OpDecl::direct_sync_with_shared_state("op_require_source", op_require_source_impl)
+}
+
+fn op_require_source_impl(
+    ctx: &rquickjs::Ctx<'_>,
+    state: SharedOpState,
+    args: &[rquickjs::qjs::JSValue],
+) -> Result<rquickjs::qjs::JSValue, JsError> {
+    let url = JsStrGuard::from_qjs(ctx, qjs_arg(args, 0))?;
+    let url = url.as_str();
+    let json = bool::from_qjs(ctx, qjs_arg(args, 1))?;
     let state = state.borrow();
     if url.starts_with("node:") {
-        return state
-            .borrow::<BuiltinSources>()
-            .get(url)
-            .map(str::to_owned)
-            .ok_or_else(|| {
-                JsErrorBox::from_err(LoaderError::new(
-                    "ERR_UNKNOWN_BUILTIN_MODULE",
-                    missing_builtin_message(url),
-                ))
-            });
+        let source = state.borrow::<BuiltinSources>().get(url).ok_or_else(|| {
+            JsError::from(LoaderError::new(
+                "ERR_UNKNOWN_BUILTIN_MODULE",
+                missing_builtin_message(url),
+            ))
+        })?;
+        return str_into_qjs(ctx, source);
     }
 
     if !json
@@ -729,41 +749,61 @@ fn op_require_source(
             .and_then(|loader| loader.take_cjs_source(url))
     {
         crate::strip_hashbang_in_place(&mut source);
-        return Ok(crate::source_transform::transform_source_owned(source));
+        let source = crate::source_transform::transform_source_owned(source);
+        return str_into_qjs(ctx, &source);
     }
 
     let path = Url::parse(url)
         .ok()
         .and_then(|url| path_from_url(&url))
         .ok_or_else(|| {
-            JsErrorBox::from_err(LoaderError::new(
+            JsError::from(LoaderError::new(
                 "ERR_INVALID_URL",
                 format!("{url} is not a file URL"),
             ))
         })?;
     let fs = state.borrow::<ModuleFs>();
     let read_error = |message| {
-        JsErrorBox::from_err(LoaderError::new(
+        JsError::from(LoaderError::new(
             "ERR_MODULE_READ",
             format!("{}: {message}", fs.js_path(&path)),
         ))
     };
-    let mut bytes = fs
-        .read(&path)
+    let bytes = fs
+        .read_cow(&path)
         .map_err(|error| read_error(error.to_string()))?;
-    if !json && bytes.starts_with(b"#!") {
-        bytes[0] = b'/';
-        bytes[1] = b'/';
+    let skip_transform = json || crate::unstripped_typescript(fs, &path).is_some();
+    match bytes {
+        Cow::Borrowed(slice) => {
+            let text = std::str::from_utf8(slice)
+                .map_err(|_| read_error("module is not valid UTF-8".to_owned()))?;
+            let stripped = if json {
+                Cow::Borrowed(text)
+            } else {
+                crate::strip_hashbang(text)
+            };
+            if skip_transform {
+                str_into_qjs(ctx, &stripped)
+            } else {
+                let transformed = crate::source_transform::transform_source(&stripped);
+                str_into_qjs(ctx, &transformed)
+            }
+        }
+        Cow::Owned(mut owned) => {
+            if !json && owned.starts_with(b"#!") {
+                owned[0] = b'/';
+                owned[1] = b'/';
+            }
+            let source = String::from_utf8(owned)
+                .map_err(|_| read_error("module is not valid UTF-8".to_owned()))?;
+            if skip_transform {
+                str_into_qjs(ctx, &source)
+            } else {
+                let transformed = crate::source_transform::transform_source_owned(source);
+                str_into_qjs(ctx, &transformed)
+            }
+        }
     }
-    let source =
-        String::from_utf8(bytes).map_err(|_| read_error("module is not valid UTF-8".to_owned()))?;
-    Ok(
-        if json || crate::unstripped_typescript(fs, &path).is_some() {
-            source
-        } else {
-            crate::source_transform::transform_source_owned(source)
-        },
-    )
 }
 
 /// Reads a native addon from the same file-system view as `op_require_source`.

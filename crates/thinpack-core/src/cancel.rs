@@ -1,68 +1,8 @@
 use std::cell::Cell;
-use std::fmt;
 use std::pin::pin;
-use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::task::Poll;
 
-use rustc_hash::FxHashMap;
-use tokio::sync::{Notify, oneshot};
-
-pub struct CancelTable {
-    senders: OnceLock<Mutex<FxHashMap<u32, oneshot::Sender<()>>>>,
-}
-
-impl fmt::Debug for CancelTable {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let mut debug = formatter.debug_struct("CancelTable");
-        if let Some(senders) = self.senders.get() {
-            if let Ok(senders) = senders.try_lock() {
-                return debug.field("pending", &senders.len()).finish();
-            }
-            return debug.field("pending", &"<locked>").finish();
-        }
-        debug.field("pending", &0usize).finish()
-    }
-}
-
-impl Default for CancelTable {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl CancelTable {
-    #[must_use]
-    pub const fn new() -> Self {
-        Self {
-            senders: OnceLock::new(),
-        }
-    }
-
-    fn senders(&self) -> MutexGuard<'_, FxHashMap<u32, oneshot::Sender<()>>> {
-        self.senders
-            .get_or_init(Default::default)
-            .lock()
-            .expect("cancel table")
-    }
-
-    pub fn register(&self, id: u32) -> oneshot::Receiver<()> {
-        let (sender, receiver) = oneshot::channel();
-        self.senders().insert(id, sender);
-        receiver
-    }
-
-    pub fn remove(&self, id: u32) {
-        self.senders().remove(&id);
-    }
-
-    #[must_use]
-    pub fn cancel(&self, id: u32) -> bool {
-        let Some(sender) = self.senders().remove(&id) else {
-            return false;
-        };
-        sender.send(()).is_ok()
-    }
-}
+use tokio::sync::Notify;
 
 /// Single-threaded cancellation flag paired with a `Notify` waiter.
 #[derive(Debug)]

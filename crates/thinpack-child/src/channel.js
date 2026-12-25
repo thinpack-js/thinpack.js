@@ -89,9 +89,9 @@
 
   const serializeMessage = (state, message) => {
     if (state.advanced) {
-      // The runtime's existing v8-compatible serializer supplies the payload; Rust adds
-      // Node's 4-byte big-endian length prefix when writing the channel.
-      return Buffer.from(core.serialize(message));
+      // The runtime's existing v8-compatible serializer returns a Uint8Array; pass it
+      // directly to Rust, which prepends Node's 4-byte big-endian length prefix.
+      return core.serialize(message);
     }
     const frame = JSON.stringify(message);
     if (frame === undefined) {

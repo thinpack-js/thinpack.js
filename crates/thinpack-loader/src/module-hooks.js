@@ -82,11 +82,7 @@
     return format === "" ? undefined : format;
   };
 
-  const defaultLoad = (url) => {
-    const raw = ops.op_esm_load_default(String(url));
-    const separator = raw.indexOf("\0");
-    return { format: raw.slice(0, separator), source: raw.slice(separator + 1) };
-  };
+  const defaultLoad = (url) => ops.op_esm_load_default(String(url));
 
   const hasLoadHook = () => esmHookSets.some((hooks) => hooks.load !== undefined);
   const runResolveHooks = (index, specifier, context) => {
@@ -134,14 +130,14 @@
   const runLoadHooks = (index, url, format, attributes) => {
     if (index < 0) {
       if (asyncActive()) {
-        const raw = okReply(ops.op_esm_async_load(
+        const raw = ops.op_esm_async_load(
           String(url),
           format ?? "",
           encodeAttributes(attributes),
           importConditions.join("\0"),
-        ));
-        const separator = raw.indexOf("\0");
-        return { format: raw.slice(0, separator), source: raw.slice(separator + 1) };
+        );
+        if (typeof raw === "string") throwHookError(raw);
+        return { format: raw[0], source: raw[1] };
       }
       return defaultLoad(url);
     }

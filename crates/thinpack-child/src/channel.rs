@@ -11,7 +11,6 @@
 use std::cell::RefCell;
 use std::io;
 use std::rc::Rc;
-use std::sync::{Arc, Mutex, MutexGuard};
 
 use rustc_hash::FxHashMap;
 use thinpack_ops::{OpDecl, OpState, op2};
@@ -44,37 +43,24 @@ fn io_error(error: io::Error) -> ChildError {
     ChildError::io(code, error)
 }
 
-type ChannelTable<T> = Mutex<FxHashMap<u32, Arc<T>>>;
+type ChannelTable<T> = RefCell<FxHashMap<u32, Rc<T>>>;
 
-fn lock_channels<T>(table: &ChannelTable<T>) -> MutexGuard<'_, FxHashMap<u32, Arc<T>>> {
-    table.lock().expect("channel table")
-}
-
-fn channel_of<T>(channels: &ChannelTable<T>, id: u32) -> Result<Arc<T>, ChildError> {
-    lock_channels(channels)
+fn channel_of<T>(channels: &ChannelTable<T>, id: u32) -> Result<Rc<T>, ChildError> {
+    channels
+        .borrow()
         .get(&id)
-        .map(Arc::clone)
+        .map(Rc::clone)
         .ok_or_else(|| ChildError::new("EPIPE", "IPC channel is closed"))
 }
 
-fn frame_bytes(frame: &str) -> Vec<u8> {
-    let mut bytes = Vec::with_capacity(frame.len() + 1);
-    bytes.extend_from_slice(frame.as_bytes());
-    bytes.push(b'\n');
-    bytes
-}
-
-fn advanced_frame_bytes(payload: &[u8]) -> Result<Vec<u8>, ChildError> {
-    let length = u32::try_from(payload.len())
-        .map_err(|_| ChildError::new("E2BIG", "the IPC message is larger than 4 GiB"))?;
-    let capacity = payload
-        .len()
-        .checked_add(4)
-        .ok_or_else(|| ChildError::new("E2BIG", "the IPC message is larger than 4 GiB"))?;
-    let mut bytes = Vec::with_capacity(capacity);
-    bytes.extend_from_slice(&length.to_be_bytes());
-    bytes.extend_from_slice(payload);
-    Ok(bytes)
+fn advance_parts(head: &mut &[u8], tail: &mut &[u8], written: usize) {
+    if written >= head.len() {
+        let tail_consumed = written - head.len();
+        *head = &[];
+        *tail = &tail[tail_consumed..];
+    } else {
+        *head = &head[written..];
+    }
 }
 
 /// Validates the `NODE_CHANNEL_SERIALIZATION_MODE` value exactly as Node's IPC bootstrap
@@ -169,13 +155,13 @@ mod unix {
     use std::io;
     use std::mem::size_of;
     use std::os::fd::{AsRawFd, FromRawFd};
-    use std::sync::Arc;
+    use std::rc::Rc;
 
     use thinpack_ops::{OpState, op2};
     use tokio::net::UnixStream;
 
     use super::{
-        CHANNEL_CHUNK, ChannelTable, ENTRIES, FrameBuffer, SpawnedChannel, io_error, lock_channels,
+        CHANNEL_CHUNK, ChannelTable, ENTRIES, FrameBuffer, SpawnedChannel, advance_parts, io_error,
         serialization_mode,
     };
     use crate::{ChildError, InheritedFd, Spawn, Spawned, Stdio};
@@ -191,21 +177,21 @@ mod unix {
 
     impl Drop for Channels {
         fn drop(&mut self) {
-            for entry in self.0.get_mut().expect("channel table").values() {
+            for entry in self.0.get_mut().values() {
                 close(entry);
             }
         }
     }
 
     pub(super) fn channel_table(state: &OpState) -> &ChannelTable<ChannelEntry> {
-        &state.borrow::<Arc<Channels>>().0
+        &state.borrow::<Rc<Channels>>().0
     }
 
     fn insert(state: &OpState, stream: UnixStream) -> u32 {
         let id = ENTRIES.next();
-        lock_channels(channel_table(state)).insert(
+        channel_table(state).borrow_mut().insert(
             id,
-            Arc::new(ChannelEntry {
+            Rc::new(ChannelEntry {
                 stream,
                 read: tokio::sync::Mutex::new(FrameBuffer::default()),
                 write: tokio::sync::Mutex::new(()),
@@ -332,22 +318,62 @@ mod unix {
             .unwrap_or_default())
     }
 
-    pub(super) async fn write_frame(entry: &ChannelEntry, bytes: &[u8]) -> Result<(), ChildError> {
+    pub(super) async fn write_frame_parts(
+        entry: &ChannelEntry,
+        mut head: &[u8],
+        mut tail: &[u8],
+    ) -> Result<(), ChildError> {
         let _guard = entry.write.lock().await;
-        write_all(&entry.stream, bytes).await
+        while !head.is_empty() || !tail.is_empty() {
+            entry.stream.writable().await.map_err(io_error)?;
+            let result = if head.is_empty() {
+                entry.stream.try_write(tail)
+            } else if tail.is_empty() {
+                entry.stream.try_write(head)
+            } else {
+                let slices = [io::IoSlice::new(head), io::IoSlice::new(tail)];
+                entry.stream.try_write_vectored(&slices)
+            };
+            match result {
+                Ok(0) => return Err(io_error(io::ErrorKind::BrokenPipe.into())),
+                Ok(count) => advance_parts(&mut head, &mut tail, count),
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                Err(error) => return Err(io_error(error)),
+            }
+        }
+        Ok(())
     }
 
     /// Used once at startup for cluster's `online` message, before user code can write.
-    pub(super) fn write_frame_sync(entry: &ChannelEntry, bytes: &[u8]) -> Result<(), ChildError> {
+    pub(super) fn write_frame_parts_sync(
+        entry: &ChannelEntry,
+        mut head: &[u8],
+        mut tail: &[u8],
+    ) -> Result<(), ChildError> {
         let fd = entry.stream.as_raw_fd();
-        let mut written = 0;
-        while written < bytes.len() {
-            // SAFETY: `write(2)` reads the buffer and reports a closed socket through its return
-            // value; the descriptor is owned by `entry.stream`.
-            let count =
-                unsafe { libc::write(fd, bytes[written..].as_ptr().cast(), bytes.len() - written) };
+        while !head.is_empty() || !tail.is_empty() {
+            let iov = [
+                libc::iovec {
+                    iov_base: head.as_ptr().cast_mut().cast(),
+                    iov_len: head.len(),
+                },
+                libc::iovec {
+                    iov_base: tail.as_ptr().cast_mut().cast(),
+                    iov_len: tail.len(),
+                },
+            ];
+            let (ptr, iovcnt) = if head.is_empty() {
+                (&raw const iov[1], 1)
+            } else if tail.is_empty() {
+                (&raw const iov[0], 1)
+            } else {
+                (iov.as_ptr(), 2)
+            };
+            // SAFETY: `writev(2)` only reads from the slices described by `iov`, and
+            // `fd` is owned by `entry.stream`.
+            let count = unsafe { libc::writev(fd, ptr, iovcnt) };
             if count > 0 {
-                written += count.unsigned_abs();
+                advance_parts(&mut head, &mut tail, count.unsigned_abs());
                 continue;
             }
             if count == 0 {
@@ -366,21 +392,10 @@ mod unix {
                 }
                 continue;
             }
-            return Err(io_error(error));
-        }
-        Ok(())
-    }
-
-    async fn write_all(stream: &UnixStream, bytes: &[u8]) -> Result<(), ChildError> {
-        let mut written = 0;
-        while written < bytes.len() {
-            stream.writable().await.map_err(io_error)?;
-            match stream.try_write(&bytes[written..]) {
-                Ok(0) => return Err(io_error(io::ErrorKind::BrokenPipe.into())),
-                Ok(count) => written += count,
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
-                Err(error) => return Err(io_error(error)),
+            if error.kind() == io::ErrorKind::Interrupted {
+                continue;
             }
+            return Err(io_error(error));
         }
         Ok(())
     }
@@ -414,7 +429,6 @@ mod windows {
     use std::cell::RefCell;
     use std::io::{self, Write as _};
     use std::rc::Rc;
-    use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
     use rustc_hash::FxHashMap;
@@ -423,7 +437,7 @@ mod windows {
     use tokio::sync::Mutex as AsyncMutex;
 
     use super::{
-        CHANNEL_CHUNK, ChannelTable, ENTRIES, FrameBuffer, SpawnedChannel, io_error, lock_channels,
+        CHANNEL_CHUNK, ChannelTable, ENTRIES, FrameBuffer, SpawnedChannel, advance_parts, io_error,
         serialization_mode,
     };
     use crate::{ChildError, Spawn, Stdio};
@@ -444,27 +458,27 @@ mod windows {
     #[derive(Default)]
     pub(crate) struct Channels {
         channels: ChannelTable<ChannelEntry>,
-        listeners: Mutex<FxHashMap<u32, Listener>>,
+        listeners: RefCell<FxHashMap<u32, Listener>>,
     }
 
     impl Drop for Channels {
         fn drop(&mut self) {
-            for entry in self.channels.get_mut().expect("channel table").values() {
+            for entry in self.channels.get_mut().values() {
                 close(entry);
             }
         }
     }
 
     pub(super) fn channel_table(state: &OpState) -> &ChannelTable<ChannelEntry> {
-        &state.borrow::<Arc<Channels>>().channels
+        &state.borrow::<Rc<Channels>>().channels
     }
 
-    fn channel_entry(stream: std::net::TcpStream) -> Result<Arc<ChannelEntry>, ChildError> {
+    fn channel_entry(stream: std::net::TcpStream) -> Result<Rc<ChannelEntry>, ChildError> {
         let blocking = stream.try_clone().map_err(io_error)?;
         stream.set_nonblocking(true).map_err(io_error)?;
         let stream = tokio::net::TcpStream::from_std(stream).map_err(io_error)?;
         let (read, write_stream) = stream.into_split();
-        Ok(Arc::new(ChannelEntry {
+        Ok(Rc::new(ChannelEntry {
             read: AsyncMutex::new((read, FrameBuffer::default())),
             write_stream: AsyncMutex::new(write_stream),
             blocking,
@@ -473,7 +487,9 @@ mod windows {
 
     fn insert(state: &OpState, stream: std::net::TcpStream) -> Result<u32, ChildError> {
         let id = ENTRIES.next();
-        lock_channels(channel_table(state)).insert(id, channel_entry(stream)?);
+        channel_table(state)
+            .borrow_mut()
+            .insert(id, channel_entry(stream)?);
         Ok(id)
     }
 
@@ -501,10 +517,9 @@ mod windows {
             .with_env("NODE_CHANNEL_SERIALIZATION_MODE", serialization);
         let spawned = crate::spawn(state, &request, stdio, None)?;
         state
-            .borrow::<Arc<Channels>>()
+            .borrow::<Rc<Channels>>()
             .listeners
-            .lock()
-            .expect("listener table")
+            .borrow_mut()
             .insert(
                 channel,
                 Listener {
@@ -532,11 +547,7 @@ mod windows {
         let Some(Listener {
             listener,
             child: recorded,
-        }) = channels
-            .listeners
-            .lock()
-            .expect("listener table")
-            .remove(&channel)
+        }) = channels.listeners.borrow_mut().remove(&channel)
         else {
             return Err(ChildError::new(
                 "EINVAL",
@@ -555,7 +566,7 @@ mod windows {
                 ));
             }
         };
-        lock_channels(&channels.channels).insert(
+        channels.channels.borrow_mut().insert(
             channel,
             channel_entry(stream.into_std().map_err(io_error)?)?,
         );
@@ -608,19 +619,53 @@ mod windows {
             .unwrap_or_default())
     }
 
-    pub(super) async fn write_frame(entry: &ChannelEntry, bytes: &[u8]) -> Result<(), ChildError> {
-        entry
-            .write_stream
-            .lock()
-            .await
-            .write_all(bytes)
-            .await
-            .map_err(io_error)
+    pub(super) async fn write_frame_parts(
+        entry: &ChannelEntry,
+        mut head: &[u8],
+        mut tail: &[u8],
+    ) -> Result<(), ChildError> {
+        let mut stream = entry.write_stream.lock().await;
+        while !head.is_empty() || !tail.is_empty() {
+            let written = if head.is_empty() {
+                stream.write(tail).await
+            } else if tail.is_empty() {
+                stream.write(head).await
+            } else {
+                let slices = [io::IoSlice::new(head), io::IoSlice::new(tail)];
+                stream.write_vectored(&slices).await
+            }
+            .map_err(io_error)?;
+            if written == 0 {
+                return Err(io_error(io::ErrorKind::BrokenPipe.into()));
+            }
+            advance_parts(&mut head, &mut tail, written);
+        }
+        Ok(())
     }
 
-    pub(super) fn write_frame_sync(entry: &ChannelEntry, bytes: &[u8]) -> Result<(), ChildError> {
+    pub(super) fn write_frame_parts_sync(
+        entry: &ChannelEntry,
+        mut head: &[u8],
+        mut tail: &[u8],
+    ) -> Result<(), ChildError> {
         let mut stream = &entry.blocking;
-        stream.write_all(bytes).map_err(io_error)
+        while !head.is_empty() || !tail.is_empty() {
+            let written = if head.is_empty() {
+                stream.write(tail)
+            } else if tail.is_empty() {
+                stream.write(head)
+            } else {
+                let slices = [io::IoSlice::new(head), io::IoSlice::new(tail)];
+                stream.write_vectored(&slices)
+            };
+            match written {
+                Ok(0) => return Err(io_error(io::ErrorKind::BrokenPipe.into())),
+                Ok(count) => advance_parts(&mut head, &mut tail, count),
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) => return Err(io_error(error)),
+            }
+        }
+        Ok(())
     }
 
     #[op2(async(lazy))]
@@ -632,8 +677,8 @@ mod windows {
         let (channels, children) = {
             let state = state.borrow();
             (
-                Arc::clone(state.borrow::<Arc<Channels>>()),
-                Arc::clone(crate::table::children(&state)),
+                Rc::clone(state.borrow::<Rc<Channels>>()),
+                Rc::clone(crate::table::children(&state)),
             )
         };
         accept(&channels, &children, channel).await
@@ -698,8 +743,7 @@ async fn op_child_channel_write(
     #[string] frame: String,
 ) -> Result<(), ChildError> {
     let entry = channel_of(platform::channel_table(&state.borrow()), id)?;
-    let bytes = frame_bytes(&frame);
-    platform::write_frame(&entry, &bytes).await
+    platform::write_frame_parts(&entry, frame.as_bytes(), b"\n").await
 }
 
 #[op2(async(lazy))]
@@ -709,8 +753,10 @@ async fn op_child_channel_write_bytes(
     #[buffer(copy)] payload: Vec<u8>,
 ) -> Result<(), ChildError> {
     let entry = channel_of(platform::channel_table(&state.borrow()), id)?;
-    let bytes = advanced_frame_bytes(&payload)?;
-    platform::write_frame(&entry, &bytes).await
+    let length = u32::try_from(payload.len())
+        .map_err(|_| ChildError::new("E2BIG", "the IPC message is larger than 4 GiB"))?;
+    let header = length.to_be_bytes();
+    platform::write_frame_parts(&entry, &header, &payload).await
 }
 
 #[op2]
@@ -720,13 +766,12 @@ fn op_child_channel_write_sync(
     #[string] frame: &str,
 ) -> Result<(), ChildError> {
     let entry = channel_of(platform::channel_table(state), id)?;
-    let bytes = frame_bytes(frame);
-    platform::write_frame_sync(&entry, &bytes)
+    platform::write_frame_parts_sync(&entry, frame.as_bytes(), b"\n")
 }
 
 #[op2]
 fn op_child_channel_close(state: &OpState, id: u32) {
-    let Some(entry) = lock_channels(platform::channel_table(state)).remove(&id) else {
+    let Some(entry) = platform::channel_table(state).borrow_mut().remove(&id) else {
         return;
     };
     platform::close(&entry);

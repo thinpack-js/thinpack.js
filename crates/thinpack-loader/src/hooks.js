@@ -55,11 +55,7 @@
   const defaultResolve = (specifier, parentURL) =>
     ops.op_esm_resolve_default(String(specifier), parentURL ?? "");
 
-  const defaultLoad = (url) => {
-    const raw = ops.op_esm_load_default(String(url));
-    const separator = raw.indexOf("\0");
-    return { format: raw.slice(0, separator), source: raw.slice(separator + 1) };
-  };
+  const defaultLoad = (url) => ops.op_esm_load_default(String(url));
 
   const runResolve = async (index, specifier, context) => {
     if (index < 0) return { url: defaultResolve(specifier, context.parentURL) };
@@ -185,7 +181,44 @@
     }
   };
 
+  const dispatchRegister = (url) => {
+    (async () => {
+      let reply;
+      try {
+        const namespace = await import(url);
+        reply = await add(namespace);
+      } catch (error) {
+        reply = describe(error);
+      }
+      ops.op_esm_hook_set_reply(reply);
+    })();
+  };
+
+  const dispatchResolve = (specifier, parentURL, rawAttributes, rawConditions) => {
+    (async () => {
+      let reply;
+      try {
+        reply = await resolve(specifier, parentURL, rawAttributes, rawConditions);
+      } catch (error) {
+        reply = describe(error);
+      }
+      ops.op_esm_hook_set_reply(reply);
+    })();
+  };
+
+  const dispatchLoad = (url, format, rawAttributes, rawConditions) => {
+    (async () => {
+      let reply;
+      try {
+        reply = await load(url, format, rawAttributes, rawConditions);
+      } catch (error) {
+        reply = describe(error);
+      }
+      ops.op_esm_hook_set_reply(reply);
+    })();
+  };
+
   Object.defineProperty(globalThis, "__thinpack_hook_runtime__", {
-    value: { add, resolve, load, describe },
+    value: { add, resolve, load, describe, dispatchRegister, dispatchResolve, dispatchLoad },
   });
 })();

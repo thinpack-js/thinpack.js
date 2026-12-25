@@ -55,13 +55,13 @@ impl StagedPayload {
         let Some(relative) = payload_relative_path(virtual_path) else {
             return Ok(None);
         };
-        let Some(contents) = files.read(virtual_path) else {
-            return Ok(None);
-        };
         let mut staged = self.staged.borrow_mut();
         if let Some(existing) = staged.files.get(virtual_path) {
             return Ok(Some(existing.to_string_lossy().into_owned()));
         }
+        let Some(contents) = files.read_cow(virtual_path) else {
+            return Ok(None);
+        };
         if staged.directory.is_none() {
             let directory = tempfile::Builder::new()
                 .prefix("thinpack-exec-")

@@ -14,9 +14,11 @@ use std::rc::Rc;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::{self, JoinHandle};
 
-use thinpack_core::{Assets, BuiltinSources, IsMainIsolate, Runtime, js_string_literal};
-use thinpack_engine::{CoreError, Extension, OpValue, Turn};
-use thinpack_ops::OpState;
+use thinpack_core::{Assets, BuiltinSources, IsMainIsolate, Runtime};
+use thinpack_engine::{
+    CoreError, Extension, JsError, OpDecl, OpId, OpValue, SharedOpState, Turn, exception_details,
+};
+use thinpack_ops::{FromQjs, JsStrGuard, OpState, op2, qjs_arg, rquickjs};
 
 use crate::EsmLoader;
 use crate::error::HookError;
@@ -240,9 +242,145 @@ fn ensure_runtime<'a>(
     }
 }
 
+const METHOD_REGISTER: f64 = 0.0;
+const METHOD_RESOLVE: f64 = 1.0;
+const METHOD_LOAD: f64 = 2.0;
+
+struct HookHandles {
+    register: rquickjs::Persistent<rquickjs::Function<'static>>,
+    resolve: rquickjs::Persistent<rquickjs::Function<'static>>,
+    load: rquickjs::Persistent<rquickjs::Function<'static>>,
+}
+
+struct HookReply(String);
+
+#[op2]
+fn op_esm_hook_set_reply(state: &mut OpState, #[string] reply: String) {
+    state.put(HookReply(reply));
+}
+
+const fn op_esm_hook_init() -> OpDecl {
+    OpDecl::direct_sync_with_shared_state("op_esm_hook_init", op_esm_hook_init_impl)
+}
+
+const fn op_esm_hook_call() -> OpDecl {
+    OpDecl::direct_sync_with_shared_state("op_esm_hook_call", op_esm_hook_call_impl)
+}
+
+fn require_bridge_function<'js>(
+    bridge: &rquickjs::Object<'js>,
+    name: &str,
+) -> Result<rquickjs::Function<'js>, JsError> {
+    bridge
+        .get::<_, rquickjs::Value<'js>>(name)
+        .ok()
+        .and_then(rquickjs::Value::into_function)
+        .ok_or_else(|| {
+            JsError::new(
+                "Error",
+                format!("the ESM loader hook bridge has no {name} function"),
+            )
+        })
+}
+
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "OpDecl::direct_sync_with_shared_state passes SharedOpState by value"
+)]
+fn op_esm_hook_init_impl(
+    ctx: &rquickjs::Ctx<'_>,
+    state: SharedOpState,
+    _args: &[rquickjs::qjs::JSValue],
+) -> Result<rquickjs::qjs::JSValue, JsError> {
+    let bridge = ctx
+        .globals()
+        .get::<_, rquickjs::Value<'_>>("__thinpack_hook_runtime__")
+        .ok()
+        .and_then(rquickjs::Value::into_object)
+        .ok_or_else(|| JsError::new("Error", "the ESM loader hook bridge has no add function"))?;
+    for name in ["add", "resolve", "load", "describe"] {
+        let _ = require_bridge_function(&bridge, name)?;
+    }
+    let register = require_bridge_function(&bridge, "dispatchRegister")?;
+    let resolve = require_bridge_function(&bridge, "dispatchResolve")?;
+    let load = require_bridge_function(&bridge, "dispatchLoad")?;
+    let handles = HookHandles {
+        register: rquickjs::Persistent::save(ctx, register),
+        resolve: rquickjs::Persistent::save(ctx, resolve),
+        load: rquickjs::Persistent::save(ctx, load),
+    };
+    state.borrow_mut().put(handles);
+    Ok(rquickjs::qjs::JS_UNDEFINED)
+}
+
+fn map_qjs_call_error(ctx: &rquickjs::Ctx<'_>, error: &rquickjs::Error) -> JsError {
+    if matches!(error, rquickjs::Error::Exception) {
+        let exception = ctx.catch();
+        return exception_details(&exception);
+    }
+    JsError::generic(error.to_string())
+}
+
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "OpDecl::direct_sync_with_shared_state passes SharedOpState by value"
+)]
+fn op_esm_hook_call_impl(
+    ctx: &rquickjs::Ctx<'_>,
+    state: SharedOpState,
+    args: &[rquickjs::qjs::JSValue],
+) -> Result<rquickjs::qjs::JSValue, JsError> {
+    let method = i32::from_qjs(ctx, qjs_arg(args, 0))?;
+    let handle = {
+        let state = state.borrow();
+        let handles = state.try_borrow::<HookHandles>().ok_or_else(|| {
+            JsError::new("Error", "the ESM loader hook bridge is not initialized")
+        })?;
+        match method {
+            0 => handles.register.clone(),
+            1 => handles.resolve.clone(),
+            2 => handles.load.clone(),
+            _ => {
+                return Err(JsError::new(
+                    "Error",
+                    format!("unknown ESM loader hook method {method}"),
+                ));
+            }
+        }
+    };
+    let function = handle
+        .restore(ctx)
+        .map_err(|error| map_qjs_call_error(ctx, &error))?;
+    let result = if method == 0 {
+        let url = JsStrGuard::from_qjs(ctx, qjs_arg(args, 1))?;
+        function.call::<_, ()>((url.as_str(),))
+    } else {
+        let first = JsStrGuard::from_qjs(ctx, qjs_arg(args, 1))?;
+        let second = JsStrGuard::from_qjs(ctx, qjs_arg(args, 2))?;
+        let third = JsStrGuard::from_qjs(ctx, qjs_arg(args, 3))?;
+        let fourth = JsStrGuard::from_qjs(ctx, qjs_arg(args, 4))?;
+        function.call::<_, ()>((
+            first.as_str(),
+            second.as_str(),
+            third.as_str(),
+            fourth.as_str(),
+        ))
+    };
+    result.map_err(|error| map_qjs_call_error(ctx, &error))?;
+    Ok(rquickjs::qjs::JS_UNDEFINED)
+}
+
 struct HookRuntime {
     runtime: Runtime,
     tokio: tokio::runtime::Runtime,
+    call_op: OpId,
+}
+
+impl Drop for HookRuntime {
+    fn drop(&mut self) {
+        // Drop cached `Persistent<Function>` handles before `RuntimeCore` frees QuickJS.
+        let _ = self.runtime.core_mut().op_state_mut().take::<HookHandles>();
+    }
 }
 
 impl HookRuntime {
@@ -257,11 +395,17 @@ impl HookRuntime {
                 )
             })?;
         let HookRuntimeParts {
-            extensions,
+            mut extensions,
             builtins,
             assets,
             loader,
         } = parts;
+        extensions.push(
+            Extension::new("thinpack_esm_hook_bridge")
+                .op(op_esm_hook_set_reply())
+                .op(op_esm_hook_init())
+                .op(op_esm_hook_call()),
+        );
         let mut runtime = Runtime::with_state_init(
             extensions,
             builtins,
@@ -273,45 +417,35 @@ impl HookRuntime {
             },
         )
         .map_err(|error| HookError::new("Error", error.to_string()))?;
+        let init_op = runtime
+            .core()
+            .op_id("op_esm_hook_init")
+            .ok_or_else(|| HookError::new("Error", "missing ESM hook init op"))?;
+        let call_op = runtime
+            .core()
+            .op_id("op_esm_hook_call")
+            .ok_or_else(|| HookError::new("Error", "missing ESM hook call op"))?;
         runtime
             .core_mut()
-            .execute_script(
-                "<thinpack:esm-hooks-check>",
-                r#"
-(() => {
-  const bridge = globalThis.__thinpack_hook_runtime__;
-  for (const name of ["add", "resolve", "load", "describe"]) {
-    if (bridge === undefined || typeof bridge[name] !== "function") {
-      throw new Error(`the ESM loader hook bridge has no ${name} function`);
-    }
-  }
-})();
-"#,
-            )
+            .invoke(init_op, Vec::new())
             .map_err(|error| core_hook_error(&error))?;
-        Ok(Self { runtime, tokio })
+        Ok(Self {
+            runtime,
+            tokio,
+            call_op,
+        })
     }
 
     fn register(&mut self, url: &str, data: &[u8]) -> Result<(), HookError> {
         let _ = url::Url::parse(url).map_err(|error| HookError::new("Error", error.to_string()))?;
-        let url = js_string_literal(url);
         self.runtime
             .core_mut()
             .op_state_mut()
             .put(PendingHookData(data.to_vec()));
-        let script = format!(
-            r"(async () => {{
-  let reply;
-  try {{
-    const namespace = await import({url});
-    reply = await globalThis.__thinpack_hook_runtime__.add(namespace);
-  }} catch (error) {{
-    reply = globalThis.__thinpack_hook_runtime__.describe(error);
-  }}
-  globalThis.__thinpack_hook_reply__ = reply;
-}})();"
-        );
-        let result = self.run_script("<thinpack:esm-hooks-register>", &script);
+        let result = self.invoke_bridge(vec![
+            OpValue::Number(METHOD_REGISTER),
+            OpValue::Text(url.to_owned()),
+        ]);
         self.runtime
             .core_mut()
             .op_state_mut()
@@ -331,7 +465,13 @@ impl HookRuntime {
         attributes: &str,
         conditions: &str,
     ) -> Result<String, HookError> {
-        let reply = self.request("resolve", &[specifier, parent, attributes, conditions])?;
+        let reply = self.invoke_bridge(vec![
+            OpValue::Number(METHOD_RESOLVE),
+            OpValue::Text(specifier.to_owned()),
+            OpValue::Text(parent.to_owned()),
+            OpValue::Text(attributes.to_owned()),
+            OpValue::Text(conditions.to_owned()),
+        ])?;
         decode_reply(&reply)
     }
 
@@ -342,46 +482,32 @@ impl HookRuntime {
         attributes: &str,
         conditions: &str,
     ) -> Result<(String, String), HookError> {
-        let reply = self.request("load", &[url, format, attributes, conditions])?;
+        let reply = self.invoke_bridge(vec![
+            OpValue::Number(METHOD_LOAD),
+            OpValue::Text(url.to_owned()),
+            OpValue::Text(format.to_owned()),
+            OpValue::Text(attributes.to_owned()),
+            OpValue::Text(conditions.to_owned()),
+        ])?;
         decode_load(&reply)
     }
 
-    fn request(&mut self, method: &str, args: &[&str]) -> Result<String, HookError> {
-        let method = js_string_literal(method);
-        let arguments = args
-            .iter()
-            .map(|argument| js_string_literal(argument))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let script = format!(
-            r"(async () => {{
-  let reply;
-  try {{
-    reply = await globalThis.__thinpack_hook_runtime__[{method}]({arguments});
-  }} catch (error) {{
-    reply = globalThis.__thinpack_hook_runtime__.describe(error);
-  }}
-  globalThis.__thinpack_hook_reply__ = reply;
-}})();"
-        );
-        self.run_script("<thinpack:esm-hooks-request>", &script)
-    }
-
-    fn run_script(&mut self, name: &str, script: &str) -> Result<String, HookError> {
+    fn invoke_bridge(&mut self, args: Vec<OpValue>) -> Result<String, HookError> {
+        let _ = self.runtime.core_mut().op_state_mut().take::<HookReply>();
         self.runtime
             .core_mut()
-            .execute_script(name, script)
+            .invoke(self.call_op, args)
             .map_err(|error| core_hook_error(&error))?;
         self.drive()?;
         self.read_reply()
     }
 
     fn drive(&mut self) -> Result<(), HookError> {
-        let Self { runtime, tokio } = self;
+        let Self { runtime, tokio, .. } = self;
         tokio.block_on(async {
             loop {
                 match runtime.core_mut().turn().await {
-                    Ok(Turn::Work) => tokio::task::yield_now().await,
+                    Ok(Turn::Work) => {}
                     Ok(Turn::Idle) => {
                         let rejections = runtime
                             .core_mut()
@@ -405,18 +531,12 @@ impl HookRuntime {
     }
 
     fn read_reply(&mut self) -> Result<String, HookError> {
-        let value = self
-            .runtime
+        self.runtime
             .core_mut()
-            .evaluate_named(
-                "<thinpack:esm-hooks-reply>",
-                "globalThis.__thinpack_hook_reply__",
-            )
-            .map_err(|error| core_hook_error(&error))?;
-        match value {
-            OpValue::Text(text) => Ok(text),
-            _ => Err(bridge_failure()),
-        }
+            .op_state_mut()
+            .take::<HookReply>()
+            .map(|reply| reply.0)
+            .ok_or_else(bridge_failure)
     }
 }
 

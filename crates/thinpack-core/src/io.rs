@@ -34,9 +34,11 @@ pub(crate) fn op_thinpack_io_write_bytes(
 #[buffer]
 pub(crate) async fn op_thinpack_io_read_stdin() -> Result<Vec<u8>, io::Error> {
     use tokio::io::AsyncReadExt;
-    let mut buffer = vec![0u8; 8192];
-    let read = tokio::io::stdin().read(&mut buffer).await?;
-    buffer.truncate(read);
+    let mut buffer = Vec::with_capacity(8192);
+    tokio::io::stdin().read_buf(&mut buffer).await?;
+    if buffer.len() < buffer.capacity() / 2 {
+        buffer.shrink_to_fit();
+    }
     Ok(buffer)
 }
 

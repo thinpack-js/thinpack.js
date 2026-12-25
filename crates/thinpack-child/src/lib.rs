@@ -19,7 +19,7 @@ mod payload;
 mod spawn;
 mod table;
 
-use std::{borrow::Cow, sync::Arc};
+use std::{borrow::Cow, rc::Rc};
 
 use thinpack_engine::{Extension, ExtensionFileSource};
 
@@ -52,8 +52,8 @@ pub fn init() -> Extension {
         ops: Cow::Owned(ops),
         js_files: Cow::Borrowed(STARTUP),
         op_state_fn: Some(Box::new(|state| {
-            state.put(Arc::new(table::ChildTable::default()));
-            state.put(Arc::new(channel::Channels::default()));
+            state.put(Rc::new(table::ChildTable::default()));
+            state.put(Rc::new(channel::Channels::default()));
             state.put(payload::StagedPayload::default());
         })),
         lazy_loaded_js_files: Cow::Borrowed(BUILTINS),
