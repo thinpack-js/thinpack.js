@@ -930,7 +930,7 @@
     update(data, inputEncoding) {
       if (this.#finalized) throw invalidCipherState("update");
       if (this.#stateId === null) {
-        this.#stateId = ops.op_crypto_hash_create(this.#digest);
+        this.#stateId = ops.op_crypto_sign_create(this.#digest);
         hashFinalizer.register(this, this.#stateId, this);
       }
       ops.op_crypto_hash_update(this.#stateId, decode(data, inputEncoding));
@@ -973,7 +973,7 @@
     update(data, inputEncoding) {
       if (this.#finalized) throw invalidCipherState("update");
       if (this.#stateId === null) {
-        this.#stateId = ops.op_crypto_hash_create(this.#digest);
+        this.#stateId = ops.op_crypto_sign_create(this.#digest);
         hashFinalizer.register(this, this.#stateId, this);
       }
       ops.op_crypto_hash_update(this.#stateId, decode(data, inputEncoding));

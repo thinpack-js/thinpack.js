@@ -3532,7 +3532,6 @@ dependencies = [
 name = "thinpack-node-internals"
 version = "0.8.11"
 dependencies = [
- "base64ct",
  "ipnet",
  "libc",
  "memchr",

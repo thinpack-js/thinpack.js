@@ -24,6 +24,7 @@ pub(crate) const OPS: &[OpDecl] = &[
     hash::op_crypto_hash(),
     hash::op_crypto_hash_async(),
     hash::op_crypto_hash_create(),
+    hash::op_crypto_sign_create(),
     hash::op_crypto_hmac_create(),
     hash::op_crypto_hash_update(),
     hash::op_crypto_hash_digest(),

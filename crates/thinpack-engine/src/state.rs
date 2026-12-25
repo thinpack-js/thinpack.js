@@ -58,9 +58,13 @@ impl Wake for SlotWaker {
     }
 }
 
-struct PendingSlot {
+struct ActiveOp {
     promise_id: PromiseId,
     future: DirectOpFuture,
+}
+
+struct PendingSlot {
+    active: Option<ActiveOp>,
     slot_waker: Arc<SlotWaker>,
     waker: Waker,
 }
@@ -72,7 +76,7 @@ pub(crate) struct CoreState {
     pub(crate) next_promise_id: u32,
     pub(crate) pending_promises: FxHashMap<PromiseId, PromiseState>,
     refed_promises: usize,
-    pending_slots: Vec<Option<PendingSlot>>,
+    pending_slots: Vec<PendingSlot>,
     free_slots: Vec<usize>,
     promise_to_slot: FxHashMap<PromiseId, usize>,
     ready_queue: Arc<Mutex<ReadyQueue>>,
@@ -122,27 +126,29 @@ impl CoreState {
             slot
         } else {
             let slot = self.pending_slots.len();
-            self.pending_slots.push(None);
+            let slot_waker = Arc::new(SlotWaker {
+                slot,
+                queued: AtomicBool::new(false),
+                queue: Arc::clone(&self.ready_queue),
+            });
+            let waker = Waker::from(Arc::clone(&slot_waker));
+            self.pending_slots.push(PendingSlot {
+                active: None,
+                slot_waker,
+                waker,
+            });
             slot
         };
-        let slot_waker = Arc::new(SlotWaker {
-            slot,
-            queued: AtomicBool::new(true),
-            queue: Arc::clone(&self.ready_queue),
-        });
-        let waker = Waker::from(Arc::clone(&slot_waker));
-        self.pending_slots[slot] = Some(PendingSlot {
-            promise_id,
-            future,
-            slot_waker,
-            waker,
-        });
+        let entry = &mut self.pending_slots[slot];
+        entry.active = Some(ActiveOp { promise_id, future });
         self.promise_to_slot.insert(promise_id, slot);
-        let mut guard = self
-            .ready_queue
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        guard.ready.push(slot);
+        if !entry.slot_waker.queued.swap(true, Ordering::AcqRel) {
+            let mut guard = self
+                .ready_queue
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            guard.ready.push(slot);
+        }
     }
 
     pub(crate) fn has_pending_ops(&self) -> bool {
@@ -176,16 +182,19 @@ impl CoreState {
         let ready_len = self.ready_scratch.len();
         for index in 0..ready_len {
             let slot = self.ready_scratch[index];
-            let Some(pending) = self.pending_slots.get_mut(slot).and_then(Option::as_mut) else {
+            let Some(pending) = self.pending_slots.get_mut(slot) else {
                 continue;
             };
             // Clear `queued` BEFORE polling so wakes triggered during `poll`
             // (including self-wakes like `yield_now`) re-enqueue the slot.
             pending.slot_waker.queued.store(false, Ordering::Release);
+            let Some(active) = pending.active.as_mut() else {
+                continue;
+            };
             let mut slot_cx = Context::from_waker(&pending.waker);
-            if let Poll::Ready(value) = pending.future.as_mut().poll(&mut slot_cx) {
-                let promise_id = pending.promise_id;
-                self.pending_slots[slot] = None;
+            if let Poll::Ready(value) = active.future.as_mut().poll(&mut slot_cx) {
+                let promise_id = active.promise_id;
+                pending.active = None;
                 self.free_slots.push(slot);
                 self.promise_to_slot.remove(&promise_id);
                 self.queue_settlement(promise_id, value);
@@ -230,7 +239,7 @@ impl CoreState {
             return false;
         }
         if let Some(slot) = self.promise_to_slot.remove(&promise) {
-            drop(self.pending_slots[slot].take());
+            drop(self.pending_slots[slot].active.take());
             self.free_slots.push(slot);
         }
         self.queue_settlement(

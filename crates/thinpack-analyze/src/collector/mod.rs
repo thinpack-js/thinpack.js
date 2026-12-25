@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
-use aho_corasick::{AhoCorasick, AhoCorasickBuilder, AhoCorasickKind};
+use aho_corasick::AhoCorasick;
 use oxc_ast::ast::{
     Argument, ArrowFunctionExpression, AssignmentExpression, AssignmentOperator, AssignmentTarget,
     BindingPattern, CallExpression, ComputedMemberExpression, ConditionalExpression,
@@ -108,10 +108,7 @@ static SOURCE_SCANNER: LazyLock<SourceScanner> = LazyLock::new(|| {
     register(&["threads"], FLAG_THREADS);
 
     let (patterns, flags): (Vec<&str>, Vec<u16>) = table.into_iter().unzip();
-    let matcher = AhoCorasickBuilder::new()
-        .kind(Some(AhoCorasickKind::DFA))
-        .build(patterns)
-        .expect("static source pre-scanner builds");
+    let matcher = AhoCorasick::new(patterns).expect("static source pre-scanner builds");
     SourceScanner { matcher, flags }
 });
 

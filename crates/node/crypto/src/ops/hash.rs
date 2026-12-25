@@ -96,8 +96,25 @@ pub(super) fn hmac(name: &str, key: &[u8], data: &[u8]) -> Result<Vec<u8>, JsErr
     Ok(ring_hmac::sign(&key, data).as_ref().to_vec())
 }
 
+const SIGN_BUFFER_LIMIT: usize = 128 * 1024;
+
+#[derive(Clone)]
+struct BufferedSign {
+    algorithm: &'static digest::Algorithm,
+    data: Vec<u8>,
+}
+
+pub(super) enum SignInput {
+    Buffered {
+        algorithm: &'static digest::Algorithm,
+        data: Vec<u8>,
+    },
+    Digest(Vec<u8>),
+}
+
 #[derive(Clone)]
 enum DigestState {
+    SignBuffered(Box<BufferedSign>),
     HashRing(Box<digest::Context>),
     HashMd5(Box<Md5>),
     HashSha224(Box<Sha224>),
@@ -129,6 +146,19 @@ impl DigestState {
         Ok(Self::HashRing(Box::new(digest::Context::new(algorithm))))
     }
 
+    fn new_sign(name: &str) -> Result<Self, JsErrorBox> {
+        if let Some(digest @ (ShaDigest::Sha256 | ShaDigest::Sha384 | ShaDigest::Sha512)) =
+            parse_sha(name)
+        {
+            let algorithm = digest_algorithm(digest).ok_or_else(|| invalid_digest(name))?;
+            return Ok(Self::SignBuffered(Box::new(BufferedSign {
+                algorithm,
+                data: Vec::new(),
+            })));
+        }
+        Self::new_hash(name)
+    }
+
     fn new_hmac(name: &str, key: &[u8]) -> Result<Self, JsErrorBox> {
         if name.eq_ignore_ascii_case("md5") {
             return Ok(Self::HmacMd5(Box::new(new_simple_hmac::<Md5>(key))));
@@ -154,6 +184,16 @@ impl DigestState {
 
     fn update(&mut self, data: &[u8]) {
         match self {
+            Self::SignBuffered(buffered) => {
+                if buffered.data.len().saturating_add(data.len()) <= SIGN_BUFFER_LIMIT {
+                    buffered.data.extend_from_slice(data);
+                } else {
+                    let mut context = Box::new(digest::Context::new(buffered.algorithm));
+                    context.update(&buffered.data);
+                    context.update(data);
+                    *self = Self::HashRing(context);
+                }
+            }
             Self::HashRing(context) => context.update(data),
             Self::HashMd5(context) => context.update(data),
             Self::HashSha224(context) => context.update(data),
@@ -169,6 +209,9 @@ impl DigestState {
 
     fn finalize(self) -> Vec<u8> {
         match self {
+            Self::SignBuffered(buffered) => digest::digest(buffered.algorithm, &buffered.data)
+                .as_ref()
+                .to_vec(),
             Self::HashRing(context) => (*context).finish().as_ref().to_vec(),
             Self::HashMd5(context) => (*context).finalize().to_vec(),
             Self::HashSha224(context) => (*context).finalize().to_vec(),
@@ -217,6 +260,14 @@ pub(super) fn op_crypto_hash_create(
 }
 
 #[op2]
+pub(super) fn op_crypto_sign_create(
+    state: &mut OpState,
+    #[string] name: &str,
+) -> Result<u32, JsErrorBox> {
+    Ok(state.insert_resource(DigestState::new_sign(name)?).0)
+}
+
+#[op2]
 pub(super) fn op_crypto_hmac_create(
     state: &mut OpState,
     #[string] name: &str,
@@ -243,6 +294,19 @@ pub(super) fn take_digest(state: &mut OpState, id: u32) -> Result<Vec<u8>, JsErr
         .take_resource::<DigestState>(ResourceId(id))
         .ok_or_else(hash_finalized)?;
     Ok(digest.finalize())
+}
+
+pub(super) fn take_sign_input(state: &mut OpState, id: u32) -> Result<SignInput, JsErrorBox> {
+    let digest = state
+        .take_resource::<DigestState>(ResourceId(id))
+        .ok_or_else(hash_finalized)?;
+    Ok(match digest {
+        DigestState::SignBuffered(buffered) => SignInput::Buffered {
+            algorithm: buffered.algorithm,
+            data: buffered.data,
+        },
+        other => SignInput::Digest(other.finalize()),
+    })
 }
 
 #[op2]
@@ -385,5 +449,45 @@ mod tests {
             hex(&hmac("sha224", b"key", b"abc").expect("hmac sha224")),
             "f524670b7e34f31467de0aa96593861cf65117d414fb2d86158d760e"
         );
+    }
+
+    #[test]
+    fn sign_state_buffers_up_to_limit_and_spills_to_streaming_digest() {
+        use super::{DigestState, SIGN_BUFFER_LIMIT, SignInput, take_sign_input};
+        use thinpack_ops::OpState;
+
+        let mut state = OpState::default();
+        let exact_payload = vec![0x3cu8; SIGN_BUFFER_LIMIT];
+        let buffered_id = state
+            .insert_resource(DigestState::new_sign("sha256").expect("sign sha256"))
+            .0;
+        for chunk in exact_payload.chunks(4096) {
+            state
+                .get_resource_mut::<DigestState>(thinpack_engine::ResourceId(buffered_id))
+                .expect("live sign state")
+                .update(chunk);
+        }
+        match take_sign_input(&mut state, buffered_id).expect("buffered input") {
+            SignInput::Buffered { data, .. } => assert_eq!(data, exact_payload),
+            SignInput::Digest(_) => panic!("exact limit payload should stay buffered"),
+        }
+
+        let mut oversized = exact_payload;
+        oversized.push(0x99);
+        let spilled_id = state
+            .insert_resource(DigestState::new_sign("sha256").expect("sign sha256"))
+            .0;
+        for chunk in oversized.chunks(4096) {
+            state
+                .get_resource_mut::<DigestState>(thinpack_engine::ResourceId(spilled_id))
+                .expect("live sign state")
+                .update(chunk);
+        }
+        match take_sign_input(&mut state, spilled_id).expect("spilled input") {
+            SignInput::Digest(digest) => {
+                assert_eq!(digest, hash("sha256", &oversized).expect("one-shot sha256"));
+            }
+            SignInput::Buffered { .. } => panic!("payload over limit should spill to digest"),
+        }
     }
 }

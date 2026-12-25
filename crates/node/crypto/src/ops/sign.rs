@@ -637,6 +637,46 @@ fn verify_prehash(
     }
 }
 
+fn sign_ecdsa_asn1(algorithm: &str, key: &[u8], data: &[u8]) -> Result<Vec<u8>, JsErrorBox> {
+    let normalized = super::keys::normalize_private_key_der(key)?;
+    let key = normalized.as_deref().unwrap_or(key);
+    let rng = SystemRandom::new();
+    let signing = if algorithm == "ecdsa-p384-sha384" {
+        &signature::ECDSA_P384_SHA384_ASN1_SIGNING
+    } else {
+        &signature::ECDSA_P256_SHA256_ASN1_SIGNING
+    };
+    let pair = signature::EcdsaKeyPair::from_pkcs8(signing, key, &rng)
+        .map_err(|error| JsErrorBox::coded("ERR_CRYPTO_INVALID_KEY", error))?;
+    let signature_bytes = pair
+        .sign(&rng, data)
+        .map_err(|error| JsErrorBox::coded("ERR_CRYPTO_SIGN", error))?;
+    Ok(signature_bytes.as_ref().to_vec())
+}
+
+fn verify_ecdsa_der_or_raw(algorithm: &str, key: &[u8], sig: &[u8], data: &[u8]) -> bool {
+    let (asn1, fixed): (
+        &'static dyn signature::VerificationAlgorithm,
+        &'static dyn signature::VerificationAlgorithm,
+    ) = if algorithm == "ecdsa-p384-sha384" {
+        (
+            &signature::ECDSA_P384_SHA384_ASN1,
+            &signature::ECDSA_P384_SHA384_FIXED,
+        )
+    } else {
+        (
+            &signature::ECDSA_P256_SHA256_ASN1,
+            &signature::ECDSA_P256_SHA256_FIXED,
+        )
+    };
+    signature::UnparsedPublicKey::new(asn1, key)
+        .verify(data, sig)
+        .is_ok()
+        || signature::UnparsedPublicKey::new(fixed, key)
+            .verify(data, sig)
+            .is_ok()
+}
+
 #[op2]
 #[buffer]
 pub(super) fn op_crypto_sign_digest(
@@ -647,8 +687,24 @@ pub(super) fn op_crypto_sign_digest(
     padding: Option<i32>,
     salt_length: Option<i32>,
 ) -> Result<Vec<u8>, JsErrorBox> {
-    let digest = hash::take_digest(state, hash_id)?;
-    sign_prehash(algorithm, key, &digest, padding, salt_length)
+    match hash::take_sign_input(state, hash_id)? {
+        hash::SignInput::Buffered {
+            algorithm: digest_alg,
+            data,
+        } => match algorithm {
+            "rsa-sha256" | "rsa-sha384" | "rsa-sha512" => {
+                sign(algorithm, key, &data, padding, salt_length)
+            }
+            "ecdsa-p256-sha256" | "ecdsa-p384-sha384" => sign_ecdsa_asn1(algorithm, key, &data),
+            _ => {
+                let digest = ring_digest::digest(digest_alg, &data);
+                sign_prehash(algorithm, key, digest.as_ref(), padding, salt_length)
+            }
+        },
+        hash::SignInput::Digest(digest) => {
+            sign_prehash(algorithm, key, &digest, padding, salt_length)
+        }
+    }
 }
 
 #[op2]
@@ -661,8 +717,31 @@ pub(super) fn op_crypto_verify_digest(
     padding: Option<i32>,
     salt_length: Option<i32>,
 ) -> Result<bool, JsErrorBox> {
-    let digest = hash::take_digest(state, hash_id)?;
-    verify_prehash(algorithm, key, signature, &digest, padding, salt_length)
+    match hash::take_sign_input(state, hash_id)? {
+        hash::SignInput::Buffered {
+            algorithm: digest_alg,
+            data,
+        } => match algorithm {
+            "rsa-sha256" | "rsa-sha384" | "rsa-sha512" => verify(algorithm, key, signature, &data),
+            "ecdsa-p256-sha256" | "ecdsa-p384-sha384" => {
+                Ok(verify_ecdsa_der_or_raw(algorithm, key, signature, &data))
+            }
+            _ => {
+                let digest = ring_digest::digest(digest_alg, &data);
+                verify_prehash(
+                    algorithm,
+                    key,
+                    signature,
+                    digest.as_ref(),
+                    padding,
+                    salt_length,
+                )
+            }
+        },
+        hash::SignInput::Digest(digest) => {
+            verify_prehash(algorithm, key, signature, &digest, padding, salt_length)
+        }
+    }
 }
 
 #[op2]

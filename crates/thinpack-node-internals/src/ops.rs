@@ -24,7 +24,6 @@ use std::cmp::Ordering;
 use std::fmt::Write as _;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-use base64ct::{Base64, Base64UrlUnpadded, Encoding as _};
 use ipnet::IpNet;
 use thinpack_engine::ResourceId;
 use thinpack_ops::rquickjs::qjs;
@@ -83,8 +82,30 @@ pub(crate) const OPS: &[OpDecl] = &[
 ];
 
 const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
+const BASE64_STD: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+const BASE64_URL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+const BASE64_INVALID: u8 = 0xff;
+const BASE64_DECODE: [u8; 256] = {
+    let mut table = [BASE64_INVALID; 256];
+    let mut i = 0u8;
+    while i < 26 {
+        table[(b'A' + i) as usize] = i;
+        table[(b'a' + i) as usize] = i + 26;
+        i += 1;
+    }
+    let mut digit = 0u8;
+    while digit < 10 {
+        table[(b'0' + digit) as usize] = digit + 52;
+        digit += 1;
+    }
+    table[b'+' as usize] = 62;
+    table[b'-' as usize] = 62;
+    table[b'/' as usize] = 63;
+    table[b'_' as usize] = 63;
+    table
+};
 const INLINE_COPY_BYTES_LIMIT: usize = 256;
-const STACK_ENCODE_LIMIT: usize = 4096;
+const STACK_ENCODE_LIMIT: usize = 8192;
 
 fn clamp_range(len: usize, start: usize, end: usize) -> (usize, usize) {
     let start = start.min(len);
@@ -292,55 +313,133 @@ fn string_length_utf8(bytes: &[u8]) -> usize {
     length
 }
 
-fn base64_slice(bytes: &[u8], url: bool) -> String {
+const fn base64_encoded_len(len: usize, url: bool) -> usize {
     if url {
-        Base64UrlUnpadded::encode_string(bytes)
+        (len / 3) * 4
+            + match len % 3 {
+                0 => 0,
+                1 => 2,
+                _ => 3,
+            }
     } else {
-        Base64::encode_string(bytes)
+        len.div_ceil(3) * 4
     }
 }
 
-fn base64_decode_into(value: &str, limit: usize, mut emit: impl FnMut(u8)) {
-    if limit == 0 {
-        return;
+fn base64_encode_into(bytes: &[u8], out: &mut [u8], url: bool) {
+    let table = if url { BASE64_URL } else { BASE64_STD };
+    let (chunks, rem) = bytes.as_chunks::<3>();
+    let (head, tail) = out.split_at_mut(chunks.len() * 4);
+    let (out_chunks, _) = head.as_chunks_mut::<4>();
+    for (src, dst) in chunks.iter().zip(out_chunks.iter_mut()) {
+        let bits = (usize::from(src[0]) << 16) | (usize::from(src[1]) << 8) | usize::from(src[2]);
+        dst[0] = table[(bits >> 18) & 0x3f];
+        dst[1] = table[(bits >> 12) & 0x3f];
+        dst[2] = table[(bits >> 6) & 0x3f];
+        dst[3] = table[bits & 0x3f];
+    }
+    match rem {
+        [a] => {
+            let bits = usize::from(*a);
+            tail[0] = table[bits >> 2];
+            tail[1] = table[(bits & 0x03) << 4];
+            if !url {
+                tail[2] = b'=';
+                tail[3] = b'=';
+            }
+        }
+        [a, b] => {
+            let bits = (usize::from(*a) << 8) | usize::from(*b);
+            tail[0] = table[bits >> 10];
+            tail[1] = table[(bits >> 4) & 0x3f];
+            tail[2] = table[(bits & 0x0f) << 2];
+            if !url {
+                tail[3] = b'=';
+            }
+        }
+        _ => {}
+    }
+}
+
+#[cfg(test)]
+fn base64_slice(bytes: &[u8], url: bool) -> String {
+    let mut out = vec![0u8; base64_encoded_len(bytes.len(), url)];
+    base64_encode_into(bytes, &mut out, url);
+    String::from_utf8(out).expect("base64 output is valid ASCII")
+}
+
+fn ascii_bytes_into_qjs(
+    ctx: &thinpack_ops::rquickjs::Ctx<'_>,
+    bytes: &[u8],
+) -> Result<qjs::JSValue, JsError> {
+    let len = qjs::size_t::try_from(bytes.len())
+        .map_err(|_| JsError::range_error("string length exceeds platform size_t"))?;
+    // SAFETY: `ctx` is live and `bytes` contains `len` valid ASCII/UTF-8 bytes.
+    let raw = unsafe { qjs::JS_NewStringLen(ctx.as_raw().as_ptr(), bytes.as_ptr().cast(), len) };
+    // SAFETY: `JS_IsException` only inspects the value tag.
+    if unsafe { qjs::JS_IsException(raw) } {
+        return Err(JsError::generic("failed to allocate JavaScript string"));
+    }
+    Ok(raw)
+}
+
+fn base64_decode_into_slice(input: &[u8], out: &mut [u8]) -> usize {
+    if out.is_empty() {
+        return 0;
+    }
+    let mut index = 0;
+    let mut written = 0;
+    while index + 4 <= input.len() && written + 3 <= out.len() {
+        let d0 = BASE64_DECODE[usize::from(input[index])];
+        let d1 = BASE64_DECODE[usize::from(input[index + 1])];
+        let d2 = BASE64_DECODE[usize::from(input[index + 2])];
+        let d3 = BASE64_DECODE[usize::from(input[index + 3])];
+        if (d0 | d1 | d2 | d3) & 0x80 != 0 {
+            break;
+        }
+        let bits =
+            (u32::from(d0) << 18) | (u32::from(d1) << 12) | (u32::from(d2) << 6) | u32::from(d3);
+        out[written] = (bits >> 16) as u8;
+        out[written + 1] = (bits >> 8) as u8;
+        out[written + 2] = bits as u8;
+        written += 3;
+        index += 4;
     }
     let mut accumulator: u32 = 0;
     let mut bits: u32 = 0;
-    let mut written = 0;
-    for &byte in value.as_bytes() {
+    for &byte in &input[index..] {
         if byte == b'=' {
             break;
         }
-        let Some(digit) = base64_value(byte) else {
+        let digit = BASE64_DECODE[usize::from(byte)];
+        if digit == BASE64_INVALID {
             continue;
-        };
+        }
         accumulator = ((accumulator << 6) | u32::from(digit)) & 0x00ff_ffff;
         bits += 6;
         if bits >= 8 {
             bits -= 8;
-            emit(((accumulator >> bits) & 0xff) as u8);
+            out[written] = ((accumulator >> bits) & 0xff) as u8;
             written += 1;
-            if written == limit {
+            if written == out.len() {
                 break;
             }
         }
     }
+    written
 }
 
 fn base64_decode(value: &str, max_bytes: Option<usize>) -> Vec<u8> {
     let limit = max_bytes.unwrap_or(usize::MAX);
-    let mut out = Vec::with_capacity((value.len().saturating_mul(3) / 4).min(limit));
-    base64_decode_into(value, limit, |byte| out.push(byte));
+    let capacity = (value.len().saturating_mul(3) / 4).min(limit);
+    let mut out = vec![0u8; capacity];
+    let written = base64_decode_into_slice(value.as_bytes(), &mut out);
+    out.truncate(written);
     out
 }
 
 fn base64_write(target: &mut [u8], value: &str) -> usize {
-    let mut written = 0;
-    base64_decode_into(value, target.len(), |byte| {
-        target[written] = byte;
-        written += 1;
-    });
-    written
+    base64_decode_into_slice(value.as_bytes(), target)
 }
 
 /// `Buffer#write` with `latin1` or `ascii`: Node writes the low byte of every
@@ -627,28 +726,21 @@ const fn hex_value(byte: u8) -> Option<u8> {
     }
 }
 
-/// `Buffer#toString('base64')` and `Buffer#toString('base64url')` via `base64ct`.
+/// `Buffer#toString('base64')` and `Buffer#toString('base64url')` via a 64-byte lookup table.
 pub(crate) const fn op_binding_base64_slice() -> OpDecl {
     OpDecl::direct_sync("op_binding_base64_slice", |ctx, args| {
         let bytes = qjs_uint8_array_slice(ctx, qjs_arg(args, 0))?;
         let url = bool::from_qjs(ctx, qjs_arg(args, 1))?;
         let slice = bytes.as_slice();
-        let encoded_len = if url {
-            Base64UrlUnpadded::encoded_len(slice)
-        } else {
-            Base64::encoded_len(slice)
-        };
+        let encoded_len = base64_encoded_len(slice.len(), url);
         if encoded_len <= STACK_ENCODE_LIMIT {
             let mut buf = [0u8; STACK_ENCODE_LIMIT];
-            let text = if url {
-                Base64UrlUnpadded::encode(slice, &mut buf[..encoded_len])
-            } else {
-                Base64::encode(slice, &mut buf[..encoded_len])
-            }
-            .expect("stack buffer fits encoded base64");
-            return text.into_qjs(ctx);
+            base64_encode_into(slice, &mut buf[..encoded_len], url);
+            return ascii_bytes_into_qjs(ctx, &buf[..encoded_len]);
         }
-        base64_slice(slice, url).into_qjs(ctx)
+        let mut out = vec![0u8; encoded_len];
+        base64_encode_into(slice, &mut out, url);
+        ascii_bytes_into_qjs(ctx, &out)
     })
 }
 
@@ -668,17 +760,6 @@ pub(crate) fn op_binding_base64_decode(
 #[number]
 pub(crate) fn op_binding_base64_write(#[buffer] target: &mut [u8], #[string] value: &str) -> usize {
     base64_write(target, value)
-}
-
-const fn base64_value(byte: u8) -> Option<u8> {
-    match byte {
-        b'A'..=b'Z' => Some(byte - b'A'),
-        b'a'..=b'z' => Some(byte - b'a' + 26),
-        b'0'..=b'9' => Some(byte - b'0' + 52),
-        b'+' | b'-' => Some(62),
-        b'/' | b'_' => Some(63),
-        _ => None,
-    }
 }
 
 /// The host's signal names and numbers, one `NAME=NUMBER` per line. Node derives
@@ -1352,6 +1433,16 @@ mod tests {
         assert_eq!(base64_decode("SGVsbG8=", Some(2)), b"He");
         assert_eq!(base64_decode("  \n SGVsbG8=", Some(2)), b"He");
         assert_eq!(base64_decode("SGVsbG8=", Some(0)), b"");
+        assert_eq!(base64_decode("SGVs\nbG8=", None), b"Hello");
+
+        let payload: Vec<u8> = (0u32..4097).map(|i| ((i * 31 + 17) & 0xff) as u8).collect();
+        for len in [0, 1, 2, 3, 4, 15, 16, 17, 4096, 4097] {
+            let slice = &payload[..len];
+            for url in [false, true] {
+                let encoded = base64_slice(slice, url);
+                assert_eq!(base64_decode(&encoded, None), slice);
+            }
+        }
     }
 
     #[test]
