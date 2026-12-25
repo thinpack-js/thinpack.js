@@ -34,5 +34,6 @@ Install directly from [`thinpack-js/homebrew-tap`](https://github.com/thinpack-j
 
 - `THINPACK_VERSION`: pin a release tag (defaults to this package's version)
 - `THINPACK_STATIC=1`: force the static musl build on Linux
-- `THINPACK_CACHE_DIR`: override where the extracted release is cached
+- `THINPACK_CACHE_DIR`: override the exact directory where the extracted release is cached (takes precedence over `THINPACK_CACHE`)
+- `THINPACK_CACHE`: unified Thinpack cache root (launcher stores extracted releases under `$THINPACK_CACHE/launcher`)
 - `THINPACK_BASE_URL`: mirror URL serving the release assets
