@@ -723,6 +723,85 @@ test("downloadWithCurlToFile streams to disk and parses 200 Content-Length after
         (err) => err && err.code === "ETIMEDOUT" && launcher.isRetryableError(err),
       );
       assert.equal(fs.existsSync(path.join(workDir, "hang.bin")), false);
+
+      // Local write failure (e.g. ENOENT parent dir) must abort curl immediately instead of waiting for timeoutMs.
+      const started = Date.now();
+      await assert.rejects(
+        () =>
+          launcher.downloadWithCurlToFile(
+            `${srv.baseUrl}/hang`,
+            path.join(workDir, "nonexistent-subdir", "out.bin"),
+            {
+              env: { PATH: process.env.PATH },
+              timeoutMs: 5000,
+            },
+          ),
+        (err) => err && err.code === "ENOENT" && !launcher.isRetryableError(err),
+      );
+      assert.ok(Date.now() - started < 2000, "consumer error must abort curl immediately, not stall for timeoutMs");
+    } finally {
+      await srv.close();
+    }
+  } finally {
+    fs.rmSync(workDir, { recursive: true, force: true });
+  }
+});
+
+test("rejects malformed Location headers and non-HTTP protocols even with proxy env set", async () => {
+  const curlArgs = launcher.buildCurlArgs("https://example.com/file.tar.gz", "/tmp/hdr.txt", 5000);
+  const protoIdx = curlArgs.indexOf("--proto");
+  const protoRedirIdx = curlArgs.indexOf("--proto-redir");
+  assert.ok(protoIdx >= 0 && curlArgs[protoIdx + 1] === "=http,https");
+  assert.ok(protoRedirIdx >= 0 && curlArgs[protoRedirIdx + 1] === "=http,https");
+
+  const proxyEnv = {
+    HTTP_PROXY: "http://127.0.0.1:9",
+    HTTPS_PROXY: "http://127.0.0.1:9",
+    ALL_PROXY: "http://127.0.0.1:9",
+  };
+  await assert.rejects(
+    () => launcher.fetchText("file:///etc/passwd", { env: proxyEnv, maxRetries: 0 }),
+    /unsupported URL protocol/,
+  );
+
+  const workDir = makeTempDir();
+  try {
+    const srv = await startServer((req, res) => {
+      if (req.url === "/bad-location") {
+        res.writeHead(302, { Location: "http://[::1" });
+        res.end();
+        return;
+      }
+      if (req.url === "/file-redirect") {
+        res.writeHead(302, { Location: "file:///etc/passwd" });
+        res.end();
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+
+    try {
+      await assert.rejects(
+        () => launcher.fetchText(`${srv.baseUrl}/bad-location`, { env: {}, maxRetries: 0 }),
+        (err) => err && err.code === "ERR_INVALID_URL",
+      );
+      await assert.rejects(
+        () =>
+          launcher.downloadToFile(`${srv.baseUrl}/bad-location`, path.join(workDir, "bad.bin"), {
+            env: {},
+            maxRetries: 0,
+          }),
+        (err) => err && err.code === "ERR_INVALID_URL",
+      );
+      await assert.rejects(
+        () =>
+          launcher.downloadToFile(`${srv.baseUrl}/file-redirect`, path.join(workDir, "file.bin"), {
+            env: { HTTPS_PROXY: "http://127.0.0.1:9" },
+            maxRetries: 0,
+          }),
+        /unsupported URL protocol/,
+      );
     } finally {
       await srv.close();
     }
@@ -746,16 +825,92 @@ test("placeExtractedDir and concurrent parallel installs handle rename collision
     assert.throws(() => realExistsCheck(unpacked, destDir), (err) =>
       err && (err.code === "ENOTEMPTY" || err.code === "EEXIST" || err.code === "EPERM" || err.code === "EACCES"),
     );
-    assert.doesNotThrow(() => launcher.placeExtractedDir(unpacked, destDir, "thinpack"));
+    await assert.doesNotReject(() => launcher.placeExtractedDir(unpacked, destDir, "thinpack"));
 
-    // Incomplete destination must NOT mask rename errors.
+    // Incomplete destination with ENOTEMPTY/EEXIST must fail immediately without retries.
     const brokenRoot = path.join(workDir, "broken");
     const brokenDest = path.join(brokenRoot, "dest");
     const brokenSrc = path.join(brokenRoot, "src");
     fs.mkdirSync(brokenDest, { recursive: true });
     fs.writeFileSync(path.join(brokenDest, "stale-file"), "partial");
     createFakeInstalledDir(brokenRoot, "src");
-    assert.throws(() => launcher.placeExtractedDir(brokenSrc, brokenDest, "thinpack"));
+    const brokenSleeps = [];
+    await assert.rejects(() =>
+      launcher.placeExtractedDir(brokenSrc, brokenDest, "thinpack", {
+        sleep: async (ms) => brokenSleeps.push(ms),
+      }),
+    );
+    assert.deepEqual(brokenSleeps, []);
+
+    // Transient Windows-style EBUSY retries succeed once lock clears.
+    const busyRoot = path.join(workDir, "busy");
+    const busyDest = path.join(busyRoot, "dest");
+    const busySrc = path.join(busyRoot, "src");
+    createFakeInstalledDir(busyRoot, "src");
+    let busyCalls = 0;
+    const busySleeps = [];
+    await launcher.placeExtractedDir(busySrc, busyDest, "thinpack", {
+      maxRenameRetries: 3,
+      renameRetryDelayMs: 10,
+      sleep: async (ms) => busySleeps.push(ms),
+      renameSync: (src, dst) => {
+        busyCalls += 1;
+        if (busyCalls <= 2) {
+          const err = new Error("resource busy");
+          err.code = "EBUSY";
+          throw err;
+        }
+        fs.renameSync(src, dst);
+      },
+    });
+    assert.equal(busyCalls, 3);
+    assert.deepEqual(busySleeps, [10, 20]);
+    assert.equal(launcher.isCompleteInstall(busyDest, "thinpack"), true);
+
+    // Transient EPERM succeeds when sibling completes destDir during backoff.
+    const siblingRoot = path.join(workDir, "sibling");
+    const siblingDest = path.join(siblingRoot, "dest");
+    const siblingSrc = path.join(siblingRoot, "src");
+    createFakeInstalledDir(siblingRoot, "src");
+    const siblingSleeps = [];
+    await launcher.placeExtractedDir(siblingSrc, siblingDest, "thinpack", {
+      maxRenameRetries: 3,
+      renameRetryDelayMs: 10,
+      sleep: async (ms) => {
+        siblingSleeps.push(ms);
+        createFakeInstalledDir(siblingRoot, "dest");
+      },
+      renameSync: () => {
+        const err = new Error("operation not permitted");
+        err.code = "EPERM";
+        throw err;
+      },
+    });
+    assert.deepEqual(siblingSleeps, [10]);
+    assert.equal(launcher.isCompleteInstall(siblingDest, "thinpack"), true);
+
+    // Persistent EACCES exhausts retries and rethrows.
+    const deniedSleeps = [];
+    await assert.rejects(
+      () =>
+        launcher.placeExtractedDir(
+          path.join(workDir, "missing-src"),
+          path.join(workDir, "missing-dest"),
+          "thinpack",
+          {
+            maxRenameRetries: 2,
+            renameRetryDelayMs: 5,
+            sleep: async (ms) => deniedSleeps.push(ms),
+            renameSync: () => {
+              const err = new Error("permission denied");
+              err.code = "EACCES";
+              throw err;
+            },
+          },
+        ),
+      (err) => err && err.code === "EACCES",
+    );
+    assert.deepEqual(deniedSleeps, [5, 10]);
 
     // Parallel multi-process race against empty cache root.
     const raceCache = path.join(workDir, "race-cache");
@@ -834,6 +989,7 @@ test("exitForChildResult propagates signals and falls back to 128 + signum", () 
     { status: null, signal: "SIGTERM", error: null },
     {
       pid: 12345,
+      platform: "linux",
       kill: (pid, sig) => calls.push(["kill", pid, sig]),
       exit: (code) => calls.push(["exit", code]),
     },
@@ -843,11 +999,40 @@ test("exitForChildResult propagates signals and falls back to 128 + signum", () 
     ["exit", 128 + os.constants.signals.SIGTERM],
   ]);
 
+  const winCalls = [];
+  launcher.exitForChildResult(
+    { status: null, signal: "SIGTERM", error: null },
+    {
+      pid: 12345,
+      platform: "win32",
+      kill: () => {
+        throw new Error("must not call process.kill on win32");
+      },
+      exit: (code) => winCalls.push(code),
+    },
+  );
+  launcher.exitForChildResult(
+    { status: null, signal: "SIGINT", error: null },
+    {
+      pid: 12345,
+      platform: "win32",
+      kill: () => {
+        throw new Error("must not call process.kill on win32");
+      },
+      exit: (code) => winCalls.push(code),
+    },
+  );
+  assert.deepEqual(winCalls, [
+    128 + os.constants.signals.SIGTERM,
+    128 + os.constants.signals.SIGINT,
+  ]);
+
   const fallbackCalls = [];
   launcher.exitForChildResult(
     { status: null, signal: "SIGINT", error: null },
     {
       pid: 12345,
+      platform: "linux",
       kill: () => {
         throw new Error("cannot signal");
       },
