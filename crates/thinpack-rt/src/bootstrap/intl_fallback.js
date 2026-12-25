@@ -241,12 +241,24 @@
     };
   };
 
+  const GMT_DISPLAY_ALIASES = new Set([
+    "etc/gmt+0",
+    "etc/gmt-0",
+    "etc/gmt0",
+    "etc/greenwich",
+    "greenwich",
+  ]);
+
   const resolveTimeZone = (data, requested) => {
-    const text = typeof requested === "string" ? requested : String(requested);
+    const text = typeof requested === "string" ? requested : toStringValue(requested);
     const fixed = parseFixedOffset(text);
     if (fixed !== null) return { resolved: fixed.id, zone: fixed.id };
-    const canonical = data.aliases[text.toLowerCase()];
-    if (canonical !== undefined) return { resolved: canonical, zone: canonical };
+    const lower = text.toLowerCase();
+    const canonical = data.aliases[lower];
+    if (canonical !== undefined) {
+      if (GMT_DISPLAY_ALIASES.has(lower)) return { resolved: canonical, zone: "Etc/GMT" };
+      return { resolved: canonical, zone: canonical };
+    }
     opZoneOffset(text, 0);
     return { resolved: text, zone: text };
   };
@@ -259,23 +271,52 @@
     if (raw === "") {
       if (tzEnv !== undefined && tzEnv !== "") {
         const trimmed = tzEnv.startsWith(":") ? tzEnv.slice(1) : tzEnv;
-        const canonical = data.aliases[trimmed.toLowerCase()];
-        if (canonical !== undefined) return { resolved: canonical, zone: canonical };
+        const looksCanonicalCase = /^[A-Z]/.test(trimmed) &&
+          (!trimmed.includes("/") || trimmed !== trimmed.toUpperCase());
+        if (looksCanonicalCase) {
+          const lower = trimmed.toLowerCase();
+          const canonical = data.aliases[lower];
+          if (canonical !== undefined) {
+            const zone = GMT_DISPLAY_ALIASES.has(lower) ? "Etc/GMT" : canonical;
+            try {
+              opZoneOffset(zone, 0);
+              return { resolved: canonical, zone };
+            } catch {
+              return { resolved: undefined, zone: "Etc/Unknown" };
+            }
+          }
+        }
       }
       return { resolved: undefined, zone: "Etc/Unknown" };
     }
     if (raw === "Etc/Unknown") return { resolved: "Etc/Unknown", zone: "Etc/Unknown" };
-    const canonical = data.aliases[raw.toLowerCase()] ?? raw;
+    if (raw === "GMT") return { resolved: "+00:00", zone: "+00:00" };
+    const lower = raw.toLowerCase();
+    if (lower === "etc/gmt" || GMT_DISPLAY_ALIASES.has(lower)) {
+      return { resolved: "UTC", zone: "Etc/GMT" };
+    }
+    const canonical = data.aliases[lower] ?? raw;
     return { resolved: canonical, zone: canonical };
   };
 
   const displayTimeZoneName = (data, zone, style, offsetSeconds, dst) => {
     if (style === "shortOffset") return formatGmtOffset(offsetSeconds, false);
     if (style === "longOffset") return formatGmtOffset(offsetSeconds, true);
+    if (zone === "+00:00" || zone === "Etc/GMT") {
+      if (style === "short" || style === "shortGeneric") return "GMT";
+      if (style === "long" || style === "longGeneric") return "Greenwich Mean Time";
+      return formatGmtOffset(offsetSeconds, false);
+    }
+    if (zone === "UTC" && style === "shortGeneric") {
+      return formatGmtOffset(offsetSeconds, false);
+    }
     const zoneNames = data.zoneNames[zone] ?? {};
     const metazoneId = data.zoneMetazone[zone];
     const metazoneNames = metazoneId === undefined ? undefined : data.metazoneNames[metazoneId];
-    const kind = dst ? "daylight" : "standard";
+    // Europe/Dublin uses negative DST in IANA tzdb (isdst=1 for winter GMT,
+    // isdst=0 for summer IST), whereas CLDR treats UTC+0 as standard and UTC+1 as daylight.
+    const effectiveDst = zone === "Europe/Dublin" ? offsetSeconds !== 0 : dst;
+    const kind = effectiveDst ? "daylight" : "standard";
     if (style === "short" || style === "long") {
       const name = zoneNames[style]?.[kind] ?? metazoneNames?.[style]?.[kind];
       if (typeof name === "string") return name;
@@ -766,6 +807,29 @@
       ? resolveDefaultTimeZone(data)
       : resolveTimeZone(data, requestedTimeZone);
 
+    let calendar = "gregory";
+    const rawCalendar = read("calendar");
+    if (rawCalendar !== undefined) {
+      const text = toStringValue(rawCalendar);
+      if (!UNICODE_TYPE_RE.test(text)) {
+        throw new RangeError(`Invalid calendar : ${text}`);
+      }
+      const lower = text.toLowerCase();
+      const mapped = CALENDAR_ALIASES[lower] ?? lower;
+      if (SUPPORTED_CALENDARS_SET.has(mapped)) calendar = mapped;
+    }
+
+    let numberingSystem = "latn";
+    const rawNumberingSystem = read("numberingSystem");
+    if (rawNumberingSystem !== undefined) {
+      const text = toStringValue(rawNumberingSystem);
+      if (!UNICODE_TYPE_RE.test(text)) {
+        throw new RangeError(`Invalid numberingSystem : ${text}`);
+      }
+      const lower = text.toLowerCase();
+      if (SUPPORTED_NUMBERING_SYSTEMS_SET.has(lower)) numberingSystem = lower;
+    }
+
     let fields = {};
     let formatFields = {};
     let hourCycle;
@@ -826,6 +890,8 @@
       if (timeZoneName !== undefined) formatFields.timeZoneName = timeZoneName;
     }
     this._locale = resolveLocale(locales);
+    this._calendar = calendar;
+    this._numberingSystem = numberingSystem;
     this._fields = fields;
     this._formatFields = formatFields;
     this._fractionalSecondDigits = dateStyle === undefined && timeStyle === undefined
@@ -889,8 +955,8 @@
   DateTimeFormat.prototype.resolvedOptions = function resolvedOptions() {
     const result = {
       locale: this._locale || "en-US",
-      calendar: "gregory",
-      numberingSystem: "latn",
+      calendar: this._calendar || "gregory",
+      numberingSystem: this._numberingSystem || "latn",
     };
     if (this._timeZone !== undefined) result.timeZone = this._timeZone;
     if (this._hourCycle !== undefined) {
@@ -925,15 +991,60 @@
     #format;
 
     constructor(locales, options) {
+      if (options === null) {
+        throw new TypeError("Cannot convert undefined or null to object");
+      }
+      const source = options === undefined ? {} : Object(options);
+      const rawStyle = source.style;
+      const style = rawStyle === undefined ? "decimal" : toStringValue(rawStyle);
+      if (!["decimal", "percent", "currency", "unit"].includes(style)) {
+        throw new RangeError(
+          `Value ${style} out of range for Intl.NumberFormat options property style`,
+        );
+      }
+      let numberingSystem = "latn";
+      if (source.numberingSystem !== undefined) {
+        const text = toStringValue(source.numberingSystem);
+        if (!UNICODE_TYPE_RE.test(text)) {
+          throw new RangeError(`Invalid numberingSystem : ${text}`);
+        }
+        const lower = text.toLowerCase();
+        if (SUPPORTED_NUMBERING_SYSTEMS_SET.has(lower)) numberingSystem = lower;
+      }
+      let currency;
+      if (style === "currency") {
+        if (source.currency === undefined) {
+          throw new TypeError("Currency code is required with currency style.");
+        }
+        const text = toStringValue(source.currency);
+        if (!/^[A-Za-z]{3}$/.test(text)) {
+          throw new RangeError(`Invalid currency code : ${text}`);
+        }
+        currency = text.toUpperCase();
+      }
+      let unit;
+      if (source.unit !== undefined) {
+        const text = toStringValue(source.unit);
+        if (!isWellFormedUnitIdentifier(text)) {
+          throw new RangeError(`Invalid unit argument for Intl.NumberFormat() '${text}'`);
+        }
+        if (style === "unit") unit = text;
+      } else if (style === "unit") {
+        throw new TypeError("Invalid unit argument for Intl.NumberFormat() ''");
+      }
       this._locale = locales;
-      this._options = options || {};
+      this._options = source;
+      this._style = style;
+      this._numberingSystem = numberingSystem;
+      this._currency = currency;
+      this._unit = unit;
     }
     get format() {
       if (this.#format === undefined) {
         const formatter = this;
         const bound = (value) => {
-          if (formatter._locale === "ja-JP" && formatter._options.style === "currency" &&
-              formatter._options.currency === "JPY") {
+          if (formatter._locale === "ja-JP" && formatter._style === "currency" &&
+              formatter._currency === "JPY") {
             return "\u00a5" +
               String(Math.trunc(Number(value))).replace(/\B(?=(\d{3})+(?!\d))/g, ",");
           }
@@ -945,7 +1056,16 @@
       return this.#format;
     }
     formatToParts(value) { return [{ type: "integer", value: String(value) }]; }
-    resolvedOptions() { return { locale: this._locale || "en-US" }; }
+    resolvedOptions() {
+      const result = {
+        locale: this._locale || "en-US",
+        numberingSystem: this._numberingSystem,
+        style: this._style,
+      };
+      if (this._style === "currency") result.currency = this._currency;
+      if (this._style === "unit") result.unit = this._unit;
+      return result;
+    }
   }, true);
 
   const naturalCompare = (left, right, numeric) => {
@@ -971,8 +1091,22 @@
     #compare;
 
     constructor(locales, options) {
+      if (options === null) {
+        throw new TypeError("Cannot convert undefined or null to object");
+      }
+      const source = options === undefined ? {} : Object(options);
+      let collation = "default";
+      if (source.collation !== undefined) {
+        const text = toStringValue(source.collation);
+        if (!UNICODE_TYPE_RE.test(text)) {
+          throw new RangeError(`Invalid collation : ${text}`);
+        }
+        const lower = text.toLowerCase();
+        if (lower === "emoji" || lower === "eor") collation = lower;
+      }
       this._locale = locales;
-      this._options = options || {};
+      this._options = source;
+      this._collation = collation;
     }
     get compare() {
       if (this.#compare === undefined) {
@@ -994,7 +1128,7 @@
         usage: this._options.usage || "sort",
         sensitivity: this._options.sensitivity || "variant",
         ignorePunctuation: Boolean(this._options.ignorePunctuation),
-        collation: "default",
+        collation: this._collation,
         numeric: Boolean(this._options.numeric),
         caseFirst: this._options.caseFirst || "false",
       };
@@ -1442,6 +1576,56 @@
     }
   });
 
+  // Exact sorted lists matching Node.js v26.13.1 (ICU 78.3 / CLDR 48.0).
+  const UNICODE_TYPE_RE = /^[A-Za-z0-9]{3,8}(?:-[A-Za-z0-9]{3,8})*$/;
+  const SUPPORTED_CALENDARS = [
+    "buddhist", "chinese", "coptic", "dangi", "ethioaa", "ethiopic",
+    "gregory", "hebrew", "indian", "islamic", "islamic-civil",
+    "islamic-rgsa", "islamic-tbla", "islamic-umalqura", "iso8601",
+    "japanese", "persian", "roc",
+  ];
+  const SUPPORTED_CALENDARS_SET = new Set(SUPPORTED_CALENDARS);
+  const CALENDAR_ALIASES = {
+    islamicc: "islamic-civil",
+    "ethiopic-amete-alem": "ethioaa",
+  };
+  const SUPPORTED_COLLATIONS = [
+    "compat", "dict", "emoji", "eor", "phonebk", "phonetic",
+    "pinyin", "searchjl", "stroke", "trad", "unihan", "zhuyin",
+  ];
+  const SUPPORTED_CURRENCIES = [
+    "AED", "AFN", "ALL", "AMD", "ANG", "AOA", "ARS", "AUD", "AWG", "AZN",
+    "BAM", "BBD", "BDT", "BGN", "BHD", "BIF", "BMD", "BND", "BOB", "BRL",
+    "BSD", "BTN", "BWP", "BYN", "BZD", "CAD", "CDF", "CHF", "CLP", "CNY",
+    "COP", "CRC", "CUC", "CUP", "CVE", "CZK", "DJF", "DKK", "DOP", "DZD",
+    "EGP", "ERN", "ETB", "EUR", "FJD", "FKP", "GBP", "GEL", "GHS", "GIP",
+    "GMD", "GNF", "GTQ", "GYD", "HKD", "HNL", "HRK", "HTG", "HUF", "IDR",
+    "ILS", "INR", "IQD", "IRR", "ISK", "JMD", "JOD", "JPY", "KES", "KGS",
+    "KHR", "KMF", "KPW", "KRW", "KWD", "KYD", "KZT", "LAK", "LBP", "LKR",
+    "LRD", "LSL", "LYD", "MAD", "MDL", "MGA", "MKD", "MMK", "MNT", "MOP",
+    "MRU", "MUR", "MVR", "MWK", "MXN", "MYR", "MZN", "NAD", "NGN", "NIO",
+    "NOK", "NPR", "NZD", "OMR", "PAB", "PEN", "PGK", "PHP", "PKR", "PLN",
+    "PYG", "QAR", "RON", "RSD", "RUB", "RWF", "SAR", "SBD", "SCR", "SDG",
+    "SEK", "SGD", "SHP", "SLE", "SLL", "SOS", "SRD", "SSP", "STN", "SVC",
+    "SYP", "SZL", "THB", "TJS", "TMT", "TND", "TOP", "TRY", "TTD", "TWD",
+    "TZS", "UAH", "UGX", "USD", "UYU", "UZS", "VES", "VND", "VUV", "WST",
+    "XAF", "XCD", "XCG", "XDR", "XOF", "XPF", "XSU", "YER", "ZAR", "ZMW",
+    "ZWG", "ZWL",
+  ];
+  const SUPPORTED_NUMBERING_SYSTEMS = [
+    "adlm", "ahom", "arab", "arabext", "bali", "beng", "bhks", "brah",
+    "cakm", "cham", "deva", "diak", "fullwide", "gara", "gong", "gonm",
+    "gujr", "gukh", "guru", "hanidec", "hmng", "hmnp", "java", "kali",
+    "kawi", "khmr", "knda", "krai", "lana", "lanatham", "laoo", "latn",
+    "lepc", "limb", "mathbold", "mathdbl", "mathmono", "mathsanb",
+    "mathsans", "mlym", "modi", "mong", "mroo", "mtei", "mymr",
+    "mymrepka", "mymrpao", "mymrshan", "mymrtlng", "nagm", "newa",
+    "nkoo", "olck", "onao", "orya", "osma", "outlined", "rohg", "saur",
+    "segment", "shrd", "sind", "sinh", "sora", "sund", "sunu", "takr",
+    "talu", "tamldec", "telu", "thai", "tibt", "tirh", "tnsa", "tols",
+    "vaii", "wara", "wcho",
+  ];
+  const SUPPORTED_NUMBERING_SYSTEMS_SET = new Set(SUPPORTED_NUMBERING_SYSTEMS);
   // ECMA-402 Table 2: Sanctioned single unit identifiers (sorted lexicographically).
   const SANCTIONED_UNITS = [
     "acre", "bit", "byte", "celsius", "centimeter", "day", "degree",
@@ -1452,14 +1636,13 @@
     "minute", "month", "nanosecond", "ounce", "percent", "petabyte", "pound",
     "second", "stone", "terabit", "terabyte", "week", "yard", "year",
   ];
-  let supportedCurrencies;
-  const getSupportedCurrencies = () => {
-    if (supportedCurrencies === undefined) {
-      supportedCurrencies = Object.keys(getDisplayNamesData().currencies)
-        .filter((code) => code !== "XXX")
-        .sort();
-    }
-    return supportedCurrencies;
+  const SANCTIONED_UNITS_SET = new Set(SANCTIONED_UNITS);
+  const isWellFormedUnitIdentifier = (unit) => {
+    if (SANCTIONED_UNITS_SET.has(unit)) return true;
+    const sep = unit.indexOf("-per-");
+    if (sep === -1 || unit.indexOf("-per-", sep + 5) !== -1) return false;
+    return SANCTIONED_UNITS_SET.has(unit.slice(0, sep)) &&
+      SANCTIONED_UNITS_SET.has(unit.slice(sep + 5));
   };
   let supportedTimeZones;
   const getSupportedTimeZones = () => {
@@ -1474,13 +1657,13 @@
     const name = toStringValue(key);
     switch (name) {
       case "calendar":
-        return ["gregory"];
+        return SUPPORTED_CALENDARS.slice();
       case "collation":
-        return [];
+        return SUPPORTED_COLLATIONS.slice();
       case "currency":
-        return getSupportedCurrencies().slice();
+        return SUPPORTED_CURRENCIES.slice();
       case "numberingSystem":
-        return ["latn"];
+        return SUPPORTED_NUMBERING_SYSTEMS.slice();
       case "timeZone":
         return getSupportedTimeZones().slice();
       case "unit":

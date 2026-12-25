@@ -171,6 +171,64 @@ fn zoneinfo_fallback(name: &str) -> Option<&'static str> {
         .map(|index| ZONEINFO_FALLBACKS[index].1)
 }
 
+fn zoneinfo_fallback_exact(name: &str) -> Option<&'static str> {
+    ZONEINFO_FALLBACKS
+        .binary_search_by(|(key, _)| cmp_ascii_ignore_case(key, name))
+        .ok()
+        .and_then(|index| {
+            let (key, target) = ZONEINFO_FALLBACKS[index];
+            (key == name).then_some(target)
+        })
+}
+
+/// Parses `UTC`, `GMT`, and `Etc/GMT[±N]` fixed-offset zone identifiers
+/// (with POSIX/IANA sign inversion: `Etc/GMT+5` is UTC-05:00, `Etc/GMT-5`
+/// is UTC+05:00) into seconds east of UTC.
+fn parse_etc_gmt_identifier(text: &str, ignore_case: bool) -> Option<i32> {
+    let matches = |expected: &str| {
+        if ignore_case {
+            text.eq_ignore_ascii_case(expected)
+        } else {
+            text == expected
+        }
+    };
+    if matches("UTC")
+        || matches("Etc/UTC")
+        || matches("GMT")
+        || matches("Etc/GMT")
+        || matches("Etc/GMT+0")
+        || matches("Etc/GMT-0")
+        || matches("Etc/GMT0")
+    {
+        return Some(0);
+    }
+    let prefix = text.get(..7)?;
+    let prefix_ok = if ignore_case {
+        prefix.eq_ignore_ascii_case("Etc/GMT")
+    } else {
+        prefix == "Etc/GMT"
+    };
+    if !prefix_ok {
+        return None;
+    }
+    let rest = text.as_bytes().get(7..)?;
+    let (&sign_byte, digits) = rest.split_first()?;
+    if digits.is_empty() || digits.len() > 2 || digits[0] == b'0' {
+        return None;
+    }
+    if !digits.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    let hours = digits
+        .iter()
+        .fold(0i32, |value, digit| value * 10 + i32::from(digit - b'0'));
+    match sign_byte {
+        b'+' if (1..=12).contains(&hours) => Some(-hours * 3600),
+        b'-' if (1..=14).contains(&hours) => Some(hours * 3600),
+        _ => None,
+    }
+}
+
 thread_local! {
     static LAST_TIME_ZONE: RefCell<Option<(String, TimeZone)>> = const { RefCell::new(None) };
 }
@@ -239,8 +297,14 @@ fn resolve_time_zone_in_db(db: &TimeZoneDatabase, name: &str) -> Result<TimeZone
         }
         candidate = fallback;
     }
-    if candidate.eq_ignore_ascii_case("UTC") || candidate.eq_ignore_ascii_case("Etc/UTC") {
-        return Ok(TimeZone::UTC);
+    if let Some(seconds) = parse_etc_gmt_identifier(candidate, true) {
+        if seconds == 0 {
+            return Ok(TimeZone::UTC);
+        }
+        let offset = Offset::from_seconds(seconds).map_err(|error| {
+            JsErrorBox::range_error(format!("Invalid time zone specified: {name}: {error}"))
+        })?;
+        return Ok(TimeZone::fixed(offset));
     }
     Err(JsErrorBox::range_error(format!(
         "Invalid time zone specified: {name}"
@@ -277,20 +341,28 @@ pub(crate) fn op_intl_default_time_zone(
             return UNKNOWN_TIME_ZONE.to_owned();
         }
         let value = value.strip_prefix(b":").unwrap_or(value);
-        if let Ok(text) = std::str::from_utf8(value)
-            && let Some(seconds) = parse_offset_identifier(text)
-        {
-            return format_offset_identifier(seconds);
+        if let Ok(text) = std::str::from_utf8(value) {
+            if let Some(seconds) = parse_offset_identifier(text) {
+                return format_offset_identifier(seconds);
+            }
+            if parse_etc_gmt_identifier(text, false).is_some() {
+                return text.to_owned();
+            }
         }
         match TimeZone::try_system_with_tz_env(Some(value)) {
             Ok(zone) => zone,
-            Err(_) => match std::str::from_utf8(value)
-                .ok()
-                .and_then(|text| resolve_time_zone_in_db(jiff::tz::db(), text).ok())
-            {
-                Some(zone) => zone,
-                None => return String::new(),
-            },
+            Err(_) => {
+                // Without tzdata-legacy symlinks, preserve the requested IANA
+                // zone name when it maps to an installed modern zoneinfo entry.
+                return std::str::from_utf8(value)
+                    .ok()
+                    .filter(|text| {
+                        zoneinfo_fallback_exact(text).is_some()
+                            && resolve_time_zone_in_db(jiff::tz::db(), text).is_ok()
+                    })
+                    .map(str::to_owned)
+                    .unwrap_or_default();
+            }
         }
     } else {
         match TimeZone::try_system() {
@@ -299,6 +371,16 @@ pub(crate) fn op_intl_default_time_zone(
         }
     };
     if let Some(name) = time_zone.iana_name() {
+        // Jiff's zoneinfo index matches IANA names ASCII-case-insensitively,
+        // while Node/ICU on Unix treats `TZ` names case-sensitively.
+        if let Some(requested) = env_value
+            .map(|value| value.strip_prefix(b":").unwrap_or(value))
+            .and_then(|value| std::str::from_utf8(value).ok())
+            && name.eq_ignore_ascii_case(requested)
+            && name != requested
+        {
+            return String::new();
+        }
         return name.to_owned();
     }
     // POSIX TZ strings and paths resolve to rules without an IANA name; keep
@@ -367,7 +449,8 @@ mod tests {
 
     use super::{
         ZONEINFO_FALLBACKS, cmp_ascii_ignore_case, format_offset_identifier,
-        parse_offset_identifier, resolve_time_zone_in_db, zoneinfo_fallback,
+        parse_etc_gmt_identifier, parse_offset_identifier, resolve_time_zone_in_db,
+        zoneinfo_fallback, zoneinfo_fallback_exact,
     };
 
     #[test]
@@ -380,6 +463,41 @@ mod tests {
         assert_eq!(parse_offset_identifier("+9:00"), None);
         assert_eq!(format_offset_identifier(0), "+00:00");
         assert_eq!(format_offset_identifier(-(3 * 3600 + 30 * 60)), "-03:30");
+    }
+
+    #[test]
+    fn parses_etc_gmt_identifiers() {
+        assert_eq!(parse_etc_gmt_identifier("UTC", false), Some(0));
+        assert_eq!(parse_etc_gmt_identifier("Etc/UTC", false), Some(0));
+        assert_eq!(parse_etc_gmt_identifier("GMT", false), Some(0));
+        assert_eq!(parse_etc_gmt_identifier("Etc/GMT", false), Some(0));
+        assert_eq!(parse_etc_gmt_identifier("Etc/GMT+0", false), Some(0));
+        assert_eq!(parse_etc_gmt_identifier("Etc/GMT-0", false), Some(0));
+        assert_eq!(parse_etc_gmt_identifier("Etc/GMT0", false), Some(0));
+        assert_eq!(
+            parse_etc_gmt_identifier("Etc/GMT+5", false),
+            Some(-5 * 3600)
+        );
+        assert_eq!(parse_etc_gmt_identifier("Etc/GMT-5", false), Some(5 * 3600));
+        assert_eq!(
+            parse_etc_gmt_identifier("Etc/GMT+12", false),
+            Some(-12 * 3600)
+        );
+        assert_eq!(
+            parse_etc_gmt_identifier("Etc/GMT-14", false),
+            Some(14 * 3600)
+        );
+        assert_eq!(parse_etc_gmt_identifier("etc/gmt+5", false), None);
+        assert_eq!(parse_etc_gmt_identifier("etc/gmt+5", true), Some(-5 * 3600));
+        assert_eq!(parse_etc_gmt_identifier("Etc/GMT+01", true), None);
+        assert_eq!(parse_etc_gmt_identifier("Etc/GMT+13", true), None);
+        assert_eq!(parse_etc_gmt_identifier("Etc/GMT-15", true), None);
+        assert_eq!(parse_etc_gmt_identifier("GMT+5", true), None);
+        assert_eq!(
+            zoneinfo_fallback_exact("Asia/Calcutta"),
+            Some("Asia/Kolkata")
+        );
+        assert_eq!(zoneinfo_fallback_exact("asia/calcutta"), None);
     }
 
     #[test]
@@ -464,15 +582,29 @@ mod tests {
         let truk = resolve_time_zone_in_db(&db, "Pacific/Truk").expect("Pacific/Truk");
         assert_eq!(truk.to_offset_info(winter).offset().seconds(), 36_000);
 
-        // UTC succeeds via TimeZone::UTC even when no UTC / Etc/UTC file exists on disk.
+        // UTC and Etc/GMT* succeed even when no Etc/* files exist on disk.
         let utc = resolve_time_zone_in_db(&db, "UTC").expect("UTC");
         assert_eq!(utc.to_offset_info(winter).offset().seconds(), 0);
         assert!(!utc.to_offset_info(winter).dst().is_dst());
 
-        // Case-insensitive fallback works for TZ env lookups.
+        let gmt_plus5 = resolve_time_zone_in_db(&db, "Etc/GMT+5").expect("Etc/GMT+5");
+        assert_eq!(gmt_plus5.to_offset_info(winter).offset().seconds(), -18_000);
+        assert!(!gmt_plus5.to_offset_info(winter).dst().is_dst());
+
+        let gmt_minus5 = resolve_time_zone_in_db(&db, "Etc/GMT-5").expect("Etc/GMT-5");
+        assert_eq!(gmt_minus5.to_offset_info(winter).offset().seconds(), 18_000);
+
+        let gmt_minus14 = resolve_time_zone_in_db(&db, "Etc/GMT-14").expect("Etc/GMT-14");
+        assert_eq!(
+            gmt_minus14.to_offset_info(winter).offset().seconds(),
+            50_400
+        );
+
+        // Case-insensitive fallback works for explicit timeZone lookups.
         let lower = resolve_time_zone_in_db(&db, "asia/calcutta").expect("asia/calcutta");
         assert_eq!(lower.to_offset_info(winter).offset().seconds(), 19_800);
 
+        assert!(resolve_time_zone_in_db(&db, "Etc/GMT+13").is_err());
         assert!(resolve_time_zone_in_db(&db, "Invalid/Zone").is_err());
 
         let _ = fs::remove_dir_all(&temp);

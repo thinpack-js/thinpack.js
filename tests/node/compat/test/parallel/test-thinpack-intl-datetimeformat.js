@@ -268,3 +268,112 @@ for (const [modern, legacy, expected] of [
     assert.equal(formatter.resolvedOptions().timeZone, legacy);
   }
 }
+
+// Every zone returned by Intl.supportedValuesOf('timeZone') constructs and formats.
+for (const zone of Intl.supportedValuesOf('timeZone')) {
+  const formatter = new Intl.DateTimeFormat('en-US', {
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+    timeZone: zone,
+    timeZoneName: 'short',
+  });
+  assert.equal(formatter.resolvedOptions().timeZone, zone);
+  assert.ok(formatter.format(winter).length > 0);
+  assert.ok(formatter.format(summer).length > 0);
+}
+
+// Europe/Dublin negative DST matches Node/CLDR (GMT in winter, Irish Standard Time in summer).
+{
+  const dublinShort = new Intl.DateTimeFormat('en-US', {
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+    timeZone: 'Europe/Dublin',
+    timeZoneName: 'short',
+  });
+  const dublinLong = new Intl.DateTimeFormat('en-US', {
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+    timeZone: 'Europe/Dublin',
+    timeZoneName: 'long',
+  });
+  assert.equal(dublinShort.format(winter), '12:00 GMT');
+  assert.equal(dublinShort.format(summer), '13:00 GMT+1');
+  assert.equal(dublinLong.format(winter), '12:00 Greenwich Mean Time');
+  assert.equal(dublinLong.format(summer), '13:00 Irish Standard Time');
+}
+
+// UTC, GMT, Etc/GMT*, fixed-offset zones and case variations match Node.js v26.13.1.
+for (const [input, expectedCanonical, expectedShort, expectedLong] of [
+  ['UTC', 'UTC', '12:00 UTC', '12:00 Coordinated Universal Time'],
+  ['GMT', 'UTC', '12:00 UTC', '12:00 Coordinated Universal Time'],
+  ['Etc/UTC', 'UTC', '12:00 UTC', '12:00 Coordinated Universal Time'],
+  ['Etc/GMT', 'UTC', '12:00 UTC', '12:00 Coordinated Universal Time'],
+  ['Etc/GMT+0', 'UTC', '12:00 GMT', '12:00 Greenwich Mean Time'],
+  ['Etc/GMT-0', 'UTC', '12:00 GMT', '12:00 Greenwich Mean Time'],
+  ['Etc/GMT0', 'UTC', '12:00 GMT', '12:00 Greenwich Mean Time'],
+  ['Etc/GMT+5', 'Etc/GMT+5', '07:00 GMT-5', '07:00 GMT-05:00'],
+  ['Etc/GMT-5', 'Etc/GMT-5', '17:00 GMT+5', '17:00 GMT+05:00'],
+  ['+05:30', '+05:30', '17:30 GMT+5:30', '17:30 GMT+05:30'],
+  ['-04:00', '-04:00', '08:00 GMT-4', '08:00 GMT-04:00'],
+  ['+00:00', '+00:00', '12:00 GMT', '12:00 Greenwich Mean Time'],
+  ['-00:00', '+00:00', '12:00 GMT', '12:00 Greenwich Mean Time'],
+  ['asia/kolkata', 'Asia/Calcutta', '17:30 GMT+5:30', '17:30 India Standard Time'],
+  ['ASIA/CALCUTTA', 'Asia/Calcutta', '17:30 GMT+5:30', '17:30 India Standard Time'],
+  ['etc/gmt+5', 'Etc/GMT+5', '07:00 GMT-5', '07:00 GMT-05:00'],
+  ['us/pacific', 'America/Los_Angeles', '04:00 PST', '04:00 Pacific Standard Time'],
+]) {
+  const fShort = new Intl.DateTimeFormat('en-US', {
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+    timeZone: input,
+    timeZoneName: 'short',
+  });
+  const fLong = new Intl.DateTimeFormat('en-US', {
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+    timeZone: input,
+    timeZoneName: 'long',
+  });
+  assert.equal(fShort.resolvedOptions().timeZone, expectedCanonical, `canonical for ${input}`);
+  assert.equal(fShort.format(winter), expectedShort, `short for ${input}`);
+  assert.equal(fLong.format(winter), expectedLong, `long for ${input}`);
+}
+
+// process.env.TZ edge cases match Node.js v26.13.1.
+const savedTz = process.env.TZ;
+try {
+  for (const [tzEnv, expectedCanonical, expectedFormat] of [
+    ['Asia/Kolkata', 'Asia/Calcutta', '17:30 GMT+5:30'],
+    [':Asia/Kolkata', 'Asia/Calcutta', '17:30 GMT+5:30'],
+    ['Asia/Calcutta', 'Asia/Calcutta', '17:30 GMT+5:30'],
+    ['US/Eastern', 'America/New_York', '07:00 EST'],
+    ['UTC', 'UTC', '12:00 UTC'],
+    ['GMT', '+00:00', '12:00 GMT'],
+    ['Etc/GMT', 'UTC', '12:00 GMT'],
+    ['Etc/GMT+5', 'Etc/GMT+5', '07:00 GMT-5'],
+    ['Etc/GMT-5', 'Etc/GMT-5', '17:00 GMT+5'],
+    ['EST5EDT', 'EST5EDT', '07:00 GMT-5'],
+    ['asia/kolkata', undefined, '12:00 GMT+0'],
+  ]) {
+    process.env.TZ = tzEnv;
+    const f = new Intl.DateTimeFormat('en-US', {
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false,
+      timeZoneName: 'short',
+    });
+    assert.equal(f.resolvedOptions().timeZone, expectedCanonical, `TZ=${tzEnv} canonical`);
+    assert.equal(f.format(winter), expectedFormat, `TZ=${tzEnv} format`);
+  }
+} finally {
+  if (savedTz === undefined) delete process.env.TZ;
+  else process.env.TZ = savedTz;
+}

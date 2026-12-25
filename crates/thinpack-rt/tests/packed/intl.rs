@@ -208,15 +208,24 @@ assert.equal(formatDate(new Date(0)), '1970');
 const { format: formatNumber } = new Intl.NumberFormat('en');
 assert.equal(formatNumber(42), '42');
 
-// #698: Intl.supportedValuesOf works in packed executables.
+// #698: Intl.supportedValuesOf matches Node.js v26.13.1 in packed executables.
 assert.equal(typeof Intl.supportedValuesOf, 'function');
+assert.equal(Intl.supportedValuesOf('calendar').length, 18);
+assert.equal(Intl.supportedValuesOf('collation').length, 12);
+assert.equal(Intl.supportedValuesOf('currency').length, 162);
+assert.equal(Intl.supportedValuesOf('numberingSystem').length, 78);
+assert.equal(Intl.supportedValuesOf('timeZone').length, 418);
+assert.equal(Intl.supportedValuesOf('unit').length, 45);
 assert.ok(Intl.supportedValuesOf('calendar').includes('gregory'));
-assert.ok(Array.isArray(Intl.supportedValuesOf('collation')));
+assert.ok(Intl.supportedValuesOf('collation').includes('emoji'));
 assert.ok(Intl.supportedValuesOf('currency').includes('USD'));
+assert.ok(!Intl.supportedValuesOf('currency').includes('DEM'));
 assert.ok(Intl.supportedValuesOf('numberingSystem').includes('latn'));
 assert.ok(Intl.supportedValuesOf('timeZone').includes('Asia/Calcutta'));
-assert.equal(Intl.supportedValuesOf('unit').length, 45);
-assert.throws(() => Intl.supportedValuesOf('invalid'), RangeError);
+assert.throws(() => Intl.supportedValuesOf('invalid'), {
+  name: 'RangeError',
+  message: 'Invalid key : invalid',
+});
 console.log('displaynames collator ok');
 ";
 
@@ -237,7 +246,22 @@ for (const [input, expectedCanonical, expectedFormat] of [
   ['EST5EDT', 'EST5EDT', '12/21/2026, 07:34 GMT-5'],
   ['Pacific/Chuuk', 'Pacific/Truk', '12/21/2026, 22:34 GMT+10'],
   ['Pacific/Truk', 'Pacific/Truk', '12/21/2026, 22:34 GMT+10'],
+  ['Europe/Amsterdam', 'Europe/Amsterdam', '12/21/2026, 13:34 GMT+1'],
+  ['Europe/Dublin', 'Europe/Dublin', '12/21/2026, 12:34 GMT'],
+  ['US/Eastern', 'America/New_York', '12/21/2026, 07:34 EST'],
+  ['US/Pacific', 'America/Los_Angeles', '12/21/2026, 04:34 PST'],
   ['UTC', 'UTC', '12/21/2026, 12:34 UTC'],
+  ['GMT', 'UTC', '12/21/2026, 12:34 UTC'],
+  ['Etc/UTC', 'UTC', '12/21/2026, 12:34 UTC'],
+  ['Etc/GMT', 'UTC', '12/21/2026, 12:34 UTC'],
+  ['Etc/GMT+0', 'UTC', '12/21/2026, 12:34 GMT'],
+  ['Etc/GMT+5', 'Etc/GMT+5', '12/21/2026, 07:34 GMT-5'],
+  ['Etc/GMT-5', 'Etc/GMT-5', '12/21/2026, 17:34 GMT+5'],
+  ['+05:30', '+05:30', '12/21/2026, 18:04 GMT+5:30'],
+  ['-04:00', '-04:00', '12/21/2026, 08:34 GMT-4'],
+  ['+00:00', '+00:00', '12/21/2026, 12:34 GMT'],
+  ['asia/kolkata', 'Asia/Calcutta', '12/21/2026, 18:04 GMT+5:30'],
+  ['etc/gmt+5', 'Etc/GMT+5', '12/21/2026, 07:34 GMT-5'],
 ]) {
   const formatter = new Intl.DateTimeFormat('en-US', {
     year: 'numeric', month: '2-digit', day: '2-digit',
@@ -251,8 +275,17 @@ for (const [input, expectedCanonical, expectedFormat] of [
 // Default TZ via process.env.TZ also resolves without legacy entries.
 for (const [tzEnv, expectedCanonical, expectedFormat] of [
   ['Asia/Kolkata', 'Asia/Calcutta', '12/21/2026, 18:04 GMT+5:30'],
+  [':Asia/Kolkata', 'Asia/Calcutta', '12/21/2026, 18:04 GMT+5:30'],
   ['Asia/Calcutta', 'Asia/Calcutta', '12/21/2026, 18:04 GMT+5:30'],
+  ['Europe/Amsterdam', 'Europe/Amsterdam', '12/21/2026, 13:34 GMT+1'],
+  ['EST5EDT', 'EST5EDT', '12/21/2026, 07:34 GMT-5'],
   ['US/Eastern', 'America/New_York', '12/21/2026, 07:34 EST'],
+  ['US/Pacific', 'America/Los_Angeles', '12/21/2026, 04:34 PST'],
+  ['UTC', 'UTC', '12/21/2026, 12:34 UTC'],
+  ['GMT', '+00:00', '12/21/2026, 12:34 GMT'],
+  ['Etc/GMT', 'UTC', '12/21/2026, 12:34 GMT'],
+  ['Etc/GMT+5', 'Etc/GMT+5', '12/21/2026, 07:34 GMT-5'],
+  ['Etc/GMT-5', 'Etc/GMT-5', '12/21/2026, 17:34 GMT+5'],
 ]) {
   process.env.TZ = tzEnv;
   const formatter = new Intl.DateTimeFormat('en-US', {
@@ -402,9 +435,12 @@ fn run_no_legacy_tzdata(directory: &str) -> Result<(), String> {
     for modern in [
         "Asia/Kolkata",
         "Europe/Kyiv",
+        "Europe/Brussels",
+        "Europe/Dublin",
         "Asia/Ho_Chi_Minh",
         "America/Argentina/Buenos_Aires",
         "America/New_York",
+        "America/Los_Angeles",
         "Pacific/Port_Moresby",
     ] {
         let src = host_zoneinfo.join(modern);

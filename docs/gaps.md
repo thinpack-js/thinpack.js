@@ -85,13 +85,14 @@ usage are documented in the [runtime reference](reference.md).
   APIs rather than data-backed ICU output.
 - `Intl.supportedValuesOf` supports all six ECMA-402 keys (`calendar`,
   `collation`, `currency`, `numberingSystem`, `timeZone`, `unit`) in
-  `crates/thinpack-rt/src/bootstrap/intl_fallback.js`. `timeZone` returns the
-  418 canonical IANA location zones matching Node 26, and `unit` returns the 45
-  ECMA-402 sanctioned single units. Limitations compared to full ICU:
-  `currency` is backed by the embedded CLDR 48.0 display-names currency table
-  (which includes historical ISO 4217 codes alongside active currencies), while
-  `calendar`, `numberingSystem` and `collation` report only the fallback's
-  supported values (`['gregory']`, `['latn']` and `[]`).
+  `crates/thinpack-rt/src/bootstrap/intl_fallback.js`, returning the exact
+  sorted arrays matching Node 26.13.1 (18 calendars, 12 collations, 162 active
+  ISO 4217 currencies, 78 numbering systems, 418 canonical IANA location zones,
+  and 45 ECMA-402 sanctioned single units). `Intl.DateTimeFormat`,
+  `Intl.NumberFormat`, and `Intl.Collator` accept and validate these option
+  values (and reflect them in `resolvedOptions()`), while actual date/number
+  formatting and collation remain Gregorian/Latin English approximations
+  without full ICU data.
 
 ## Globals
 
