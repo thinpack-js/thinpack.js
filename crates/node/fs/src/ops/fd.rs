@@ -867,6 +867,10 @@ fn readv_windows(fd: i32, views: &[NonNull<[u8]>], position: f64) -> Result<u32,
     let mut total = 0usize;
     for &view in views {
         let mut ptr = view;
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "file offsets fit comfortably in JS f64 safe integers"
+        )]
         let offset = if position < 0.0 {
             -1.0
         } else {
@@ -890,6 +894,10 @@ fn writev_windows(fd: i32, views: &[NonNull<[u8]>], position: f64) -> Result<u32
     for &view in views {
         // SAFETY: each `view` points to a rooted JS buffer for this synchronous op.
         let slice = unsafe { view.as_ref() };
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "file offsets fit comfortably in JS f64 safe integers"
+        )]
         let offset = if position < 0.0 {
             -1.0
         } else {

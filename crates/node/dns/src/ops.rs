@@ -256,7 +256,6 @@ fn getaddrinfo_addresses(hostname: &str, family: u8, flags: i32) -> Result<Vec<I
 
 /// `spawn_blocking` only fails when the task panics; `JoinError` has no JS
 /// representation, so surface it as an internal failure.
-#[cfg(unix)]
 fn task_panic(error: &tokio::task::JoinError) -> JsErrorBox {
     JsErrorBox::coded("ERR_DNS_INTERNAL", error)
 }

@@ -328,16 +328,17 @@ mod tests {
 
         let (resolved, _) = super::normalize_watch_root(".");
         assert!(resolved.is_absolute());
+        let expected_relative = PathBuf::from("nested").join("leaf.txt");
         assert_eq!(
             encode_event_batch(
                 "change",
-                &[resolved.join("nested").join("leaf.txt")],
+                &[resolved.join(&expected_relative)],
                 &resolved,
                 None,
                 true,
                 "root"
             ),
-            "change\0nested/leaf.txt"
+            format!("change\0{}", expected_relative.display())
         );
     }
 

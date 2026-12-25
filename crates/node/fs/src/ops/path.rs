@@ -23,7 +23,9 @@ use thinpack_ops::{JsErrorBox, OpState, op2};
 
 use crate::virtual_mount::{self, VirtualMount};
 
-use super::fd::{async_file, borrowed_checked, check_not_closing};
+#[cfg(unix)]
+use super::fd::check_not_closing;
+use super::fd::{async_file, borrowed_checked};
 use super::{errno_error, fs_error, is_virtual_path, payload_mount};
 
 const COPYFILE_EXCL: u32 = 1;
