@@ -3,8 +3,8 @@
 //! A worker starts a module of its own, so the worker file and everything it
 //! imports have to join the payload. The `Worker` constructor has to be proven
 //! to come from `worker_threads`, and `URL` has to be the immutable import from
-//! `url` or the untouched global constructor. A worker path the program computes
-//! stays a runtime value and still needs `--include`.
+//! url or the untouched global constructor. A worker path the program computes
+//! stays a runtime value and still needs an explicit include.
 
 use std::path::{Path, PathBuf};
 
@@ -23,7 +23,7 @@ use crate::{ast_util, require, semantic_util, static_path};
 /// `Worker` has to be a proven `worker_threads` constructor, `URL` the immutable
 /// named import from `url` or the untouched global constructor, and the options
 /// have to leave the first argument a filename. A worker path the program
-/// computes stays a runtime value and still needs `--include`.
+/// computes stays a runtime value and still needs an explicit include.
 pub(crate) fn entry<'a>(
     call: &'a NewExpression<'a>,
     semantic: &Semantic<'a>,

@@ -15,7 +15,8 @@ use super::{
     ModuleLoadTarget, SpecifierCollector, global_name, literal_module_argument, path_specifier,
 };
 use crate::{
-    Reach, Warning, ast_util, constants, js_string, pkg_util, require, semantic_util, static_path,
+    Reach, Warning, WarningHint, ast_util, constants, js_string, pkg_util, require, semantic_util,
+    static_path,
 };
 
 /// `require("wrapper")("../lib/cli.js", ...)` calls a factory with a relative
@@ -188,11 +189,11 @@ impl<'a> SpecifierCollector<'a, '_> {
                 self.record_bin_selection(argument);
             }
             self.warn_unanalyzed_load(
-                &format!(
+                format!(
                     "{}: a `Function`-built import with a non-literal argument cannot be analyzed",
                     self.path.display()
                 ),
-                "add computed local files with `--include <path>` (relative to the project root)",
+                WarningHint::IncludeDynamicFiles,
                 true,
                 true,
             );
@@ -218,11 +219,11 @@ impl<'a> SpecifierCollector<'a, '_> {
         });
         if !complete {
             self.warn_unanalyzed_load(
-                &format!(
+                format!(
                     "{}: `import-lazy(...)` with a non-literal argument cannot be analyzed",
                     self.path.display()
                 ),
-                "Add required built-ins with `--with <module>`, and computed local files with `--include <path>` (relative to the project root)",
+                WarningHint::WithBuiltinAndInclude,
                 true,
                 false,
             );
@@ -320,11 +321,11 @@ impl<'a> SpecifierCollector<'a, '_> {
             }
             if platform_packages.is_empty() {
                 self.warn_unanalyzed_load(
-                    &format!(
+                    format!(
                         "{}: `{target}{member}(...)` with a non-literal argument cannot be analyzed",
                         self.path.display()
                     ),
-                    "Add required built-ins with `--with <module>`, and computed local files with `--include <path>` (relative to the project root)",
+                    WarningHint::WithBuiltinAndInclude,
                     true,
                     package_local
                         && expression.is_some_and(|argument| {
@@ -332,14 +333,14 @@ impl<'a> SpecifierCollector<'a, '_> {
                         }),
                 );
             } else {
-                self.warnings.push(Warning {
-                    message: format!(
+                self.warnings.push(Warning::new(
+                    format!(
                         "{}: `{target}{member}(...)` with a non-literal argument cannot be analyzed; including matching platform optional package(s) {} automatically",
                         self.path.display(),
                         platform_packages.join(", ")
                     ),
-                    strict: false,
-                });
+                    false,
+                ));
             }
         }
     }
@@ -402,11 +403,11 @@ impl<'a> SpecifierCollector<'a, '_> {
             return true;
         }
         self.warn_unanalyzed_load(
-            &format!(
+            format!(
                 "{}: `{call}(...)` may use a changed URL because this module also uses `import.meta`",
                 self.path.display()
             ),
-            "add computed local files with `--include <path>` (relative to the project root)",
+            WarningHint::IncludeDynamicFiles,
             true,
             true,
         );
@@ -591,11 +592,11 @@ impl<'a> SpecifierCollector<'a, '_> {
         if require::late_import(callee, arguments, self.semantic).is_some() {
             if !self.late_import_factories.contains(&span) {
                 self.warn_unanalyzed_load(
-                    &format!(
+                    format!(
                         "{}: a `Function`-built import is not confined to direct calls in this module",
                         self.path.display()
                     ),
-                    "add the files it loads with `--include <path>` (relative to the project root)",
+                    WarningHint::IncludeDynamicFiles,
                     true,
                     true,
                 );
@@ -618,11 +619,11 @@ impl<'a> SpecifierCollector<'a, '_> {
             return;
         }
         self.warn_unanalyzed_load(
-            &format!(
+            format!(
                 "{}: code built with `Function` is not analyzed",
                 self.path.display()
             ),
-            "add the files it loads with `--include <path>` (relative to the project root)",
+            WarningHint::IncludeDynamicFiles,
             false,
             true,
         );

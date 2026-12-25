@@ -1,10 +1,11 @@
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::io;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result, anyhow, bail};
 use thinpack_analyze::{
-    Analysis, DirectoryExpansion, StaticDir, StaticDirPolicy, TargetPlatform,
+    Analysis, DirectoryExpansion, StaticDir, StaticDirPolicy, TargetPlatform, Warning, WarningHint,
     analyze_roots_with_directories_for_target, discover_babel_config_packages,
 };
 use thinpack_caps::Module;
@@ -69,26 +70,29 @@ pub(crate) fn analyze_entry(options: &Options, pack: bool) -> Result<Analyzed> {
         &options.conditions,
         &directories,
         platform,
-    )?;
+    )
+    .map_err(|error| anyhow!(format_analysis_error(&error)))?;
     if pack {
         // A module outside the root cannot be reached from the payload. Pack leaves
         // optional ones out; the warning belongs with the other optional warnings so
         // `--strict` and `--list-capabilities` treat it like the rest.
         for path in &analysis.files {
             if !path.starts_with(&root) && !analysis.required.contains(path) {
-                analysis.warnings.push(thinpack_analyze::Warning {
+                analysis.warnings.push(Warning {
                     message: format!(
                         "{}: optional module resolves outside the project root {}; it is left out of the payload and the app must handle its absence (pass --root <path> to include it)",
                         path.display(),
                         root.display()
                     ),
                     strict: false,
+                    hint: None,
                 });
             }
         }
     }
     for warning in &analysis.warnings {
-        report_warning(&warning.message, options.strict && warning.strict)?;
+        let message = format_warning(warning);
+        report_warning(&message, options.strict && warning.strict)?;
     }
     let capabilities = apply_overrides(&analysis, options)?;
     Ok(Analyzed {
@@ -98,6 +102,63 @@ pub(crate) fn analyze_entry(options: &Options, pack: bool) -> Result<Analyzed> {
         analysis,
         capabilities,
     })
+}
+
+pub(crate) fn format_analysis_error(error: &thinpack_analyze::Error) -> String {
+    match error {
+        thinpack_analyze::Error::OutsideRoot { .. } => format!(
+            "{error}. Copy it into the project, install the dependency inside the root, or pass --root <path> to choose a project root that contains both"
+        ),
+        _ => error.missing_package().map_or_else(
+            || error.to_string(),
+            |package| {
+                format!(
+                    "{error}\nInstall `{package}` (for example `npm install {package}`). If `{package}` is intentionally unused, retry with `--allow-missing {package}` to exclude it."
+                )
+            },
+        ),
+    }
+}
+
+pub(crate) fn with_analysis_error_hint(error: anyhow::Error) -> anyhow::Error {
+    let rendered = error
+        .downcast_ref::<thinpack_analyze::Error>()
+        .map(format_analysis_error);
+    rendered.map_or(error, |message| anyhow!(message))
+}
+
+pub(crate) fn format_warning(warning: &Warning) -> Cow<'_, str> {
+    match &warning.hint {
+        None => Cow::Borrowed(&warning.message),
+        Some(WarningHint::IncludePath) => Cow::Owned(format!(
+            "{}; add it with `--include <path>` (relative to the project root)",
+            warning.message
+        )),
+        Some(WarningHint::IncludeDynamicFiles) => Cow::Owned(format!(
+            "{}; add computed local files with `--include <path>` (relative to the project root)",
+            warning.message
+        )),
+        Some(WarningHint::IncludeOrAsset) => Cow::Owned(format!(
+            "{}; add it with `--include <path>` or `--asset <path>`",
+            warning.message
+        )),
+        Some(WarningHint::IncludeOrAssetPath(path)) => Cow::Owned(format!(
+            "{}; add {} with `--include <path>` or `--asset <path>`",
+            warning.message,
+            path.display()
+        )),
+        Some(WarningHint::WithBuiltinAndInclude) => Cow::Owned(format!(
+            "{}; add required built-ins with `--with <module>`, and computed local files with `--include <path>` (relative to the project root)",
+            warning.message
+        )),
+        Some(WarningHint::InstallOrInclude) => Cow::Owned(format!(
+            "{}; install it or add it with `--include <path>`",
+            warning.message
+        )),
+        Some(WarningHint::ExcludedMissing) => {
+            Cow::Owned(format!("{}; excluded by --allow-missing", warning.message))
+        }
+    }
 }
 
 pub(crate) fn report_warning(message: &str, strict: bool) -> Result<()> {
@@ -384,5 +445,80 @@ mod tests {
         let error =
             collect_files(root, true, None, false, &mut files).expect_err("loop must error");
         assert!(error.to_string().contains("loop"), "{error}");
+    }
+
+    #[test]
+    fn format_analysis_error_adds_cli_hints_for_missing_packages_and_outside_root() {
+        let missing = thinpack_analyze::Error::Resolve {
+            specifier: "@scope/missing/subpath".to_owned(),
+            from: PathBuf::from("/app/main.js"),
+            message: "not found".to_owned(),
+        };
+        let rendered = format_analysis_error(&missing);
+        let install = rendered
+            .find("npm install @scope/missing")
+            .unwrap_or_else(|| panic!("missing install hint: {rendered}"));
+        let allow_missing = rendered
+            .find("--allow-missing @scope/missing")
+            .unwrap_or_else(|| panic!("missing allow-missing hint: {rendered}"));
+        assert!(
+            install < allow_missing,
+            "install hint should come first: {rendered}"
+        );
+
+        let relative = thinpack_analyze::Error::Resolve {
+            specifier: "./missing.js".to_owned(),
+            from: PathBuf::from("/app/main.js"),
+            message: "not found".to_owned(),
+        };
+        let rendered = format_analysis_error(&relative);
+        assert!(!rendered.contains("npm install"), "{rendered}");
+        assert!(!rendered.contains("--allow-missing"), "{rendered}");
+
+        let outside = thinpack_analyze::Error::OutsideRoot {
+            path: PathBuf::from("/outside/dep.js"),
+            root: PathBuf::from("/app"),
+        };
+        let rendered = format_analysis_error(&outside);
+        assert!(rendered.contains("--root <path>"), "{rendered}");
+        let wrapped = with_analysis_error_hint(anyhow::Error::new(outside));
+        assert!(wrapped.to_string().contains("--root <path>"), "{wrapped}");
+    }
+
+    #[test]
+    fn format_warning_renders_cli_flag_hints() {
+        let render = |hint| {
+            format_warning(&Warning {
+                message: "fact".to_owned(),
+                strict: false,
+                hint,
+            })
+            .into_owned()
+        };
+
+        assert_eq!(render(None), "fact");
+        assert!(render(Some(WarningHint::IncludePath)).contains("--include <path>"));
+        assert!(render(Some(WarningHint::IncludeDynamicFiles)).contains("--include <path>"));
+
+        let asset = render(Some(WarningHint::IncludeOrAsset));
+        assert!(asset.contains("--include <path>") && asset.contains("--asset <path>"));
+
+        let specific = render(Some(WarningHint::IncludeOrAssetPath(PathBuf::from(
+            "/pkg/prebuilds/linux-x64",
+        ))));
+        assert!(
+            specific.contains("/pkg/prebuilds/linux-x64")
+                && specific.contains("--include <path>")
+                && specific.contains("--asset <path>")
+        );
+
+        let builtin = render(Some(WarningHint::WithBuiltinAndInclude));
+        assert!(builtin.contains("--with <module>") && builtin.contains("--include <path>"));
+
+        let install = render(Some(WarningHint::InstallOrInclude));
+        assert!(install.contains("install it") && install.contains("--include <path>"));
+
+        let excluded = render(Some(WarningHint::ExcludedMissing));
+        assert!(excluded.contains("excluded by --allow-missing"));
     }
 }

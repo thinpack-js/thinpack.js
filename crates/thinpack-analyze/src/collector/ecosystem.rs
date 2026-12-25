@@ -85,13 +85,14 @@ impl<'a> SpecifierCollector<'a, '_> {
             {
                 self.add(target, false, self.try_depth > 0, false);
             } else {
-                self.warnings.push(Warning {
-                    message: format!(
-                        "{}: pino transport target `{target}` is missing; install it or add it with --include <path>",
+                self.warnings.push(Warning::with_hint(
+                    format!(
+                        "{}: pino transport target `{target}` is missing",
                         self.path.display()
                     ),
-                    strict: false,
-                });
+                    false,
+                    crate::WarningHint::InstallOrInclude,
+                ));
             }
         }
     }
@@ -205,14 +206,14 @@ impl<'a> SpecifierCollector<'a, '_> {
     ) {
         if !self.resolver.is_dir(&directory) {
             if self.try_depth == 0 && self.conditional_depth == 0 {
-                self.warnings.push(Warning {
-                    message: format!(
+                self.warnings.push(Warning::new(
+                    format!(
                         "{}: {description} directory {} does not exist; the app must handle the error",
                         self.path.display(),
                         directory.display()
                     ),
-                    strict: false,
-                });
+                    false,
+                ));
             }
             return;
         }
@@ -261,14 +262,15 @@ impl<'a> SpecifierCollector<'a, '_> {
         };
         if !self.resolver.is_dir(&root) {
             if self.try_depth == 0 && self.conditional_depth == 0 {
-                self.warnings.push(Warning {
-                    message: format!(
-                        "{}: node-gyp-build directory {} does not exist; the app must handle the error or add it with `--include <path>`",
+                self.warnings.push(Warning::with_hint(
+                    format!(
+                        "{}: node-gyp-build directory {} does not exist; the app must handle the error",
                         self.path.display(),
                         root.display()
                     ),
-                    strict: false,
-                });
+                    false,
+                    crate::WarningHint::IncludePath,
+                ));
             }
             return;
         }
@@ -295,15 +297,15 @@ impl<'a> SpecifierCollector<'a, '_> {
         } else if self.try_depth == 0 && self.conditional_depth == 0 {
             let (platform, arch) = (self.target.os, self.target.arch);
             let expected = prebuilds.join(format!("{platform}-{arch}"));
-            self.warnings.push(Warning {
-                message: format!(
-                    "{}: node-gyp-build directory {} has no native addon for {platform}-{arch}; add {} with `--include <path>` or `--asset <path>`",
+            self.warnings.push(Warning::with_hint(
+                format!(
+                    "{}: node-gyp-build directory {} has no native addon for {platform}-{arch}",
                     self.path.display(),
                     root.display(),
-                    expected.display()
                 ),
-                strict: false,
-            });
+                false,
+                crate::WarningHint::IncludeOrAssetPath(expected),
+            ));
         }
     }
 
@@ -348,14 +350,15 @@ impl<'a> SpecifierCollector<'a, '_> {
             self.add(path_specifier(&path), false, optional, false);
         } else if self.try_depth == 0 && self.conditional_depth == 0 {
             let (platform, arch) = (self.target.os, self.target.arch);
-            self.warnings.push(Warning {
-                message: format!(
-                    "{}: node-pre-gyp package {} has no native addon for {platform}-{arch}; add it with `--include <path>` or `--asset <path>`",
+            self.warnings.push(Warning::with_hint(
+                format!(
+                    "{}: node-pre-gyp package {} has no native addon for {platform}-{arch}",
                     self.path.display(),
                     root.display(),
                 ),
-                strict: false,
-            });
+                false,
+                crate::WarningHint::IncludeOrAsset,
+            ));
         }
     }
 
@@ -382,14 +385,15 @@ impl<'a> SpecifierCollector<'a, '_> {
             self.add(path_specifier(&path), false, optional, false);
         } else if self.try_depth == 0 && self.conditional_depth == 0 {
             let (platform, arch) = (self.target.os, self.target.arch);
-            self.warnings.push(Warning {
-                message: format!(
-                    "{}: bindings package {} has no native addon `{binding}` for {platform}-{arch}; add it with `--include <path>` or `--asset <path>`",
+            self.warnings.push(Warning::with_hint(
+                format!(
+                    "{}: bindings package {} has no native addon `{binding}` for {platform}-{arch}",
                     self.path.display(),
                     root.display(),
                 ),
-                strict: false,
-            });
+                false,
+                crate::WarningHint::IncludeOrAsset,
+            ));
         }
     }
 
@@ -447,15 +451,15 @@ impl<'a> SpecifierCollector<'a, '_> {
         } else if self.try_depth == 0 && self.conditional_depth == 0 {
             let (platform, arch) = (self.target.os, self.target.arch);
             let expected = root.join("prebuilds").join(format!("{platform}-{arch}"));
-            self.warnings.push(Warning {
-                message: format!(
-                    "{}: require-addon package {} has no native addon for {platform}-{arch}; add {} with `--include <path>` or `--asset <path>`",
+            self.warnings.push(Warning::with_hint(
+                format!(
+                    "{}: require-addon package {} has no native addon for {platform}-{arch}",
                     self.path.display(),
                     root.display(),
-                    expected.display()
                 ),
-                strict: false,
-            });
+                false,
+                crate::WarningHint::IncludeOrAssetPath(expected),
+            ));
         }
     }
 }

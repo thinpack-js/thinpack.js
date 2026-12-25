@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use thinpack_resolve::Resolver;
 
 /// Whether `specifier` names a package rather than a relative, absolute,
-/// subpath-import, or builtin module, so `--allow-missing <package>` and
+/// subpath-import, or builtin module, so `allow_missing` matching and
 /// package lookups treat it consistently.
 pub(crate) fn is_package_specifier(specifier: &str) -> bool {
     !specifier.is_empty()

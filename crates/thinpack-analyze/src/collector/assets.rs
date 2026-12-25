@@ -264,7 +264,7 @@ impl<'a> SpecifierCollector<'a, '_> {
     /// Record paths created, written, or deleted by `fs` calls in this module.
     /// The packed `/app` tree is read-only at runtime, so a path the program
     /// writes or removes is a runtime host path rather than a static asset to
-    /// pack with `--include`.
+    /// pack as an explicit include.
     pub(super) fn record_mutated_fs_path(&mut self, call: &CallExpression<'a>) {
         if self.is_fs_call(call, FS_WRITE_FIRST_ARG_DIRECT, FS_WRITE_FIRST_ARG_PROMISES)
             && let Some(argument) = call.arguments.first().and_then(Argument::as_expression)
@@ -790,13 +790,14 @@ impl<'a> SpecifierCollector<'a, '_> {
             let path = unrooted
                 .snippet
                 .map_or_else(String::new, |text| format!(" `{text}`"));
-            self.warnings.push(Warning {
-                message: format!(
-                    "{}: static asset path{path} is relative to the process working directory (cwd) and cannot be analyzed; add it with --include <path> (relative to the project root)",
+            self.warnings.push(Warning::with_hint(
+                format!(
+                    "{}: static asset path{path} is relative to the process working directory (cwd) and cannot be analyzed",
                     self.path.display()
                 ),
-                strict: false,
-            });
+                false,
+                crate::WarningHint::IncludePath,
+            ));
         }
     }
 
@@ -1002,7 +1003,7 @@ impl<'a> SpecifierCollector<'a, '_> {
     /// Record a package-relative directory enumerated through `fs.readdir`,
     /// `fs.readdirSync`, or the promise API's `fs.promises.readdir`. The names
     /// they return are not known statically, but the directory is, so it can be
-    /// packed like `--include <directory>`. Only a call on the `fs` module counts:
+    /// packed like an explicit directory include. Only a call on the `fs` module counts:
     /// another object's `readdir` does not enumerate files the payload carries.
     pub(super) fn static_directory(&mut self, call: &CallExpression<'a>) {
         if !self.is_fs_call(call, &["readdir", "readdirSync"], &["readdir"]) {
@@ -1060,15 +1061,15 @@ impl<'a> SpecifierCollector<'a, '_> {
                 root.clone(),
                 StaticDir::runtime_assets(),
             );
-            self.warnings.push(Warning {
-                message: format!(
+            self.warnings.push(Warning::new(
+                format!(
                     "{}: computed asset directory {} cannot be analyzed; including the runtime files of package {} automatically",
                     self.path.display(),
                     directory.display(),
                     root.display()
                 ),
-                strict: true,
-            });
+                true,
+            ));
             return true;
         }
         let boundary = package_root.as_deref().unwrap_or(base);

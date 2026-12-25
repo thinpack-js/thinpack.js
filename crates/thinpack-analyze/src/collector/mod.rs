@@ -699,27 +699,28 @@ impl SpecifierCollector<'_, '_> {
 
     /// Warn about a computed load the analyzer cannot follow. Inside an installed
     /// dependency package, include that package's shipped runtime files so default
-    /// packing stays complete without `--include`.
+    /// packing stays complete without explicit include roots.
     fn warn_unanalyzed_load(
         &mut self,
-        summary: &str,
-        hint: &str,
+        summary: String,
+        hint: crate::WarningHint,
         strict: bool,
         package_local: bool,
     ) {
         let fallback = package_local
             .then(|| self.record_package_fallback())
             .flatten();
-        let message = fallback.map_or_else(
-            || format!("{summary}; {hint}"),
-            |root| {
+        let warning = match fallback {
+            Some(root) => Warning::new(
                 format!(
                     "{summary}; including the runtime files of package {} automatically",
                     root.display()
-                )
-            },
-        );
-        self.warnings.push(Warning { message, strict });
+                ),
+                strict,
+            ),
+            None => Warning::with_hint(summary, strict, hint),
+        };
+        self.warnings.push(warning);
     }
 
     fn add(&mut self, specifier: String, is_import: bool, optional: bool, resolve_only: bool) {
@@ -852,11 +853,11 @@ impl<'a> VisitJs<'a> for SpecifierCollector<'a, '_> {
                 !complete && self.add_parameter_specifiers(Some(source), true, optional, false);
             if !complete && !static_module_dir && !parameter {
                 self.warn_unanalyzed_load(
-                    &format!(
+                    format!(
                         "{}: `import(...)` with a non-literal argument cannot be analyzed",
                         self.path.display()
                     ),
-                    "add computed local files with `--include <path>` (relative to the project root)",
+                    crate::WarningHint::IncludeDynamicFiles,
                     true,
                     require::is_package_local_target(source, self.semantic),
                 );

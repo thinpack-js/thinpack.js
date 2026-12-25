@@ -4,7 +4,7 @@ use std::process::{Command, ExitStatus};
 use anyhow::{Context as _, Result, anyhow};
 
 use crate::bundle;
-use crate::capabilities::{analyze_entry, print_capabilities};
+use crate::capabilities::{analyze_entry, print_capabilities, with_analysis_error_hint};
 use crate::link_kit::{self, Selection};
 use crate::options::Options;
 use crate::templates;
@@ -51,7 +51,8 @@ pub(crate) fn pack_command(mut options: Options) -> Result<()> {
         &options.conditions,
         options.strict,
         options.compression,
-    )?;
+    )
+    .map_err(with_analysis_error_hint)?;
     let (payload_len, total) = bundle::write(
         &runtime,
         &bundle.manifest,

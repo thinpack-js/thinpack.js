@@ -157,10 +157,49 @@ fn matches_platform_constraint(actual: Option<&str>, rules: &[String]) -> bool {
     !has_positive || matched
 }
 
-#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+/// Actionable remediation category for a [`Warning`], independent of any
+/// CLI flag spelling.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum WarningHint {
+    /// Include a missing file or directory explicitly.
+    IncludePath,
+    /// Include computed local files loaded dynamically.
+    IncludeDynamicFiles,
+    /// Include a missing file or native addon as an explicit include or asset.
+    IncludeOrAsset,
+    /// Include the specific expected path as an explicit include or asset.
+    IncludeOrAssetPath(PathBuf),
+    /// Enable required built-ins explicitly and include computed local files.
+    WithBuiltinAndInclude,
+    /// Install a missing package or transport, or include its path explicitly.
+    InstallOrInclude,
+    /// Dependency was omitted via the caller's allow-missing list.
+    ExcludedMissing,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Warning {
     pub message: String,
     pub strict: bool,
+    pub hint: Option<WarningHint>,
+}
+
+impl Warning {
+    pub(crate) const fn new(message: String, strict: bool) -> Self {
+        Self {
+            message,
+            strict,
+            hint: None,
+        }
+    }
+
+    pub(crate) const fn with_hint(message: String, strict: bool, hint: WarningHint) -> Self {
+        Self {
+            message,
+            strict,
+            hint: Some(hint),
+        }
+    }
 }
 
 /// Which files an implicitly scanned directory contributes.
@@ -529,6 +568,21 @@ pub enum Error {
     },
 }
 
+impl Error {
+    /// The npm package name for an unresolved package specifier, when this
+    /// error represents a missing package dependency rather than a relative,
+    /// absolute, subpath-import, or builtin specifier.
+    #[must_use]
+    pub fn missing_package(&self) -> Option<&str> {
+        match self {
+            Self::Resolve { specifier, .. } if pkg_util::is_package_specifier(specifier) => {
+                Some(thinpack_resolve::package_name(specifier))
+            }
+            _ => None,
+        }
+    }
+}
+
 impl fmt::Display for Error {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -542,21 +596,11 @@ impl fmt::Display for Error {
                 specifier,
                 from,
                 message,
-            } => {
-                write!(
-                    formatter,
-                    "cannot resolve `{specifier}` from {}: {message}",
-                    from.display()
-                )?;
-                if pkg_util::is_package_specifier(specifier) {
-                    let package = thinpack_resolve::package_name(specifier);
-                    write!(
-                        formatter,
-                        "\nInstall `{package}` (for example `npm install {package}`). If `{package}` is intentionally unused, retry with `--allow-missing {package}` to exclude it."
-                    )?;
-                }
-                Ok(())
-            }
+            } => write!(
+                formatter,
+                "cannot resolve `{specifier}` from {}: {message}",
+                from.display()
+            ),
             Self::UnknownBuiltin { specifier, from } => write!(
                 formatter,
                 "unsupported Node.js builtin `{specifier}` in {}",
@@ -564,7 +608,7 @@ impl fmt::Display for Error {
             ),
             Self::OutsideRoot { path, root } => write!(
                 formatter,
-                "{} resolves outside the project root {}; the payload is rooted there, so the file would be unreachable at run time. Copy it into the project, install the dependency inside the root, or pass --root <path> to choose a project root that contains both",
+                "{} resolves outside the project root {}; the payload is rooted there, so the file would be unreachable at run time",
                 path.display(),
                 root.display(),
             ),
@@ -590,7 +634,7 @@ pub fn analyze(entry: &Path, fs: &impl FileSystem) -> Result<Analysis, Error> {
 }
 
 /// [`analyze`], with package names whose missing dependencies the caller has
-/// explicitly excluded (`--allow-missing`).
+/// explicitly excluded via `allow_missing`.
 ///
 /// # Errors
 ///
@@ -622,7 +666,7 @@ pub fn analyze_roots(
 }
 
 /// [`analyze_roots`], with package names whose missing dependencies the caller has
-/// explicitly excluded (`--allow-missing`) and custom package conditions.
+/// explicitly excluded via `allow_missing` and custom package conditions.
 ///
 /// # Errors
 ///

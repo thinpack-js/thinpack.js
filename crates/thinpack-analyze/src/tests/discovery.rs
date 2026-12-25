@@ -424,11 +424,16 @@ fn node_gyp_build_selects_warns_or_skips_dynamic_directories() {
         .find(|warning| warning.message.contains("node-gyp-build"))
         .unwrap_or_else(|| panic!("expected node-gyp-build warning: {:?}", missing.warnings));
     assert!(!warning.strict, "{warning:?}");
+    assert!(!warning.message.contains("--"), "{warning:?}");
     assert!(
-        warning
-            .message
-            .replace('\\', "/")
-            .contains("/app/node_modules/widget/prebuilds"),
+        matches!(
+            &warning.hint,
+            Some(crate::WarningHint::IncludeOrAssetPath(path))
+                if path
+                    .to_string_lossy()
+                    .replace('\\', "/")
+                    .starts_with("/app/node_modules/widget/prebuilds/")
+        ),
         "{warning:?}"
     );
 
@@ -644,11 +649,14 @@ fn require_addon_handles_matching_direct_missing_and_dynamic_calls() {
         .find(|warning| warning.message.contains("require-addon"))
         .unwrap_or_else(|| panic!("expected require-addon warning: {:?}", missing.warnings));
     assert!(!warning.strict, "{warning:?}");
+    assert!(!warning.message.contains("--"), "{warning:?}");
     assert!(
-        warning
-            .message
-            .replace('\\', "/")
-            .contains("/app/node_modules/widget/prebuilds/linux-x64"),
+        matches!(
+            &warning.hint,
+            Some(crate::WarningHint::IncludeOrAssetPath(path))
+                if path.to_string_lossy().replace('\\', "/")
+                    == "/app/node_modules/widget/prebuilds/linux-x64"
+        ),
         "{warning:?}"
     );
 

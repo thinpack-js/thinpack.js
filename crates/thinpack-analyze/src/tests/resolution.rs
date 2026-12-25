@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use crate::{Analysis, Error, analyze, analyze_roots};
+use crate::{Analysis, Error, WarningHint, analyze, analyze_roots};
 
 use super::{MemoryFs, analyze_target_with_dirs, analyze_with_dirs, capabilities};
 
@@ -24,39 +24,26 @@ fn missing_optional_dependency_only_warns() {
     assert_eq!(analysis.files.len(), 2);
 
     let required = MemoryFs::new(&[("/app/main.js", "require('required-dep');\n")]);
-    let error = analyze(Path::new("/app/main.js"), &required)
-        .unwrap_err()
-        .to_string();
-    let install = error
-        .find("npm install required-dep")
-        .unwrap_or_else(|| panic!("missing install hint: {error}"));
-    let allow_missing = error
-        .find("--allow-missing required-dep")
-        .unwrap_or_else(|| panic!("missing allow-missing hint: {error}"));
+    let error = analyze(Path::new("/app/main.js"), &required).unwrap_err();
+    assert_eq!(error.missing_package(), Some("required-dep"));
+    let text = error.to_string();
     assert!(
-        install < allow_missing,
-        "install hint should come first: {error}"
+        text.contains("cannot resolve `required-dep` from /app/main.js:"),
+        "{text}"
     );
+    assert!(!text.contains("--"), "{text}");
+
     let scoped = MemoryFs::new(&[("/app/main.js", "require('@scope/missing/subpath');\n")]);
-    let error = analyze(Path::new("/app/main.js"), &scoped)
-        .unwrap_err()
-        .to_string();
-    let install = error
-        .find("npm install @scope/missing")
-        .unwrap_or_else(|| panic!("missing install hint: {error}"));
-    let allow_missing = error
-        .find("--allow-missing @scope/missing")
-        .unwrap_or_else(|| panic!("missing allow-missing hint: {error}"));
-    assert!(
-        install < allow_missing,
-        "install hint should come first: {error}"
-    );
+    let error = analyze(Path::new("/app/main.js"), &scoped).unwrap_err();
+    assert_eq!(error.missing_package(), Some("@scope/missing"));
+    assert!(!error.to_string().contains("--"), "{error}");
+
     let relative = MemoryFs::new(&[("/app/main.js", "require('./missing.js');\n")]);
-    let error = analyze(Path::new("/app/main.js"), &relative)
-        .unwrap_err()
-        .to_string();
-    assert!(!error.contains("npm install"), "{error}");
-    assert!(!error.contains("--allow-missing"), "{error}");
+    let error = analyze(Path::new("/app/main.js"), &relative).unwrap_err();
+    assert_eq!(error.missing_package(), None);
+    let text = error.to_string();
+    assert!(!text.contains("npm install"), "{text}");
+    assert!(!text.contains("--"), "{text}");
 }
 
 #[test]
@@ -411,7 +398,11 @@ fn warns_about_dynamic_requires() {
     let analysis = analyze(Path::new("/app/main.js"), &fs).unwrap();
     assert_eq!(analysis.warnings.len(), 1);
     assert!(analysis.warnings[0].message.contains("non-literal"));
-    assert!(analysis.warnings[0].message.contains("--include"));
+    assert_eq!(
+        analysis.warnings[0].hint,
+        Some(WarningHint::WithBuiltinAndInclude)
+    );
+    assert!(!analysis.warnings[0].message.contains("--"));
     assert!(analysis.warnings[0].strict);
     assert!(analysis.static_dirs.is_empty());
 }
@@ -580,7 +571,7 @@ fn a_non_local_dependency_dynamic_load_does_not_include_package_files() {
     assert!(
         analysis.warnings.iter().any(|warning| warning.strict
             && warning.message.contains("non-literal")
-            && warning.message.contains("--include")
+            && warning.hint == Some(WarningHint::WithBuiltinAndInclude)
             && !warning
                 .message
                 .contains("including the runtime files of package")),
@@ -941,7 +932,12 @@ fn a_function_built_import_with_a_computed_target_warns() {
             warning.message.contains("`Function`-built import"),
             "{source}"
         );
-        assert!(warning.message.contains("--include"), "{source}");
+        assert_eq!(
+            warning.hint,
+            Some(WarningHint::IncludeDynamicFiles),
+            "{source}"
+        );
+        assert!(!warning.message.contains("--"), "{source}");
     }
 }
 
@@ -991,7 +987,8 @@ fn a_function_built_import_that_escapes_warns() {
             analysis
                 .warnings
                 .iter()
-                .any(|warning| warning.strict && warning.message.contains("--include")),
+                .any(|warning| warning.strict
+                    && warning.hint == Some(WarningHint::IncludeDynamicFiles)),
             "{case}: {:?}",
             analysis.warnings
         );
@@ -1033,7 +1030,11 @@ fn warns_about_function_constructed_imports() {
     )]);
     let analysis = analyze(Path::new("/app/main.js"), &fs).unwrap();
     assert_eq!(analysis.warnings.len(), 1);
-    assert!(analysis.warnings[0].message.contains("--include"));
+    assert_eq!(
+        analysis.warnings[0].hint,
+        Some(WarningHint::IncludeDynamicFiles)
+    );
+    assert!(!analysis.warnings[0].message.contains("--"));
 }
 
 #[test]
@@ -1634,9 +1635,8 @@ fn only_a_proven_chained_create_require_resolve_of_the_importer_is_followed() {
         warning
             .message
             .contains("`createRequire(import.meta.url).resolve(...)`")
-            && warning.message.contains("--include"),
-        "{}",
-        warning.message
+            && warning.hint == Some(WarningHint::WithBuiltinAndInclude),
+        "{warning:?}"
     );
 }
 
@@ -1654,7 +1654,7 @@ fn a_changed_importer_url_is_not_followed() {
             !followed(&analysis)
                 && analysis.warnings.iter().any(|warning| warning.strict
                     && warning.message.contains("changed URL")
-                    && warning.message.contains("--include")),
+                    && warning.hint == Some(WarningHint::IncludeDynamicFiles)),
             "{source}: {analysis:?}"
         );
     }
@@ -1673,9 +1673,8 @@ fn a_computed_direct_create_require_is_a_strict_warning() {
             && warning
                 .message
                 .contains("`createRequire(import.meta.url)(...)`")
-            && warning.message.contains("--include"),
-        "{}",
-        warning.message
+            && warning.hint == Some(WarningHint::WithBuiltinAndInclude),
+        "{warning:?}"
     );
 }
 
@@ -1709,7 +1708,8 @@ fn warns_about_dynamic_wrapper_requests() {
     };
     assert!(warning.strict);
     assert!(warning.message.contains("`load(...)`"));
-    assert!(warning.message.contains("`--with <module>`"));
+    assert_eq!(warning.hint, Some(WarningHint::WithBuiltinAndInclude));
+    assert!(!warning.message.contains("--"));
 }
 
 #[test]
@@ -2467,5 +2467,100 @@ try {
         )),
         "{:?}",
         analysis.data_files
+    );
+}
+
+#[test]
+fn library_diagnostics_never_name_cli_flags() {
+    let outside = Error::OutsideRoot {
+        path: PathBuf::from("/outside/dep.js"),
+        root: PathBuf::from("/app"),
+    };
+    assert_eq!(outside.missing_package(), None);
+    let outside_text = outside.to_string();
+    assert!(
+        outside_text.contains("resolves outside the project root"),
+        "{outside_text}"
+    );
+    assert!(!outside_text.contains("--"), "{outside_text}");
+
+    let fs = MemoryFs::new(&[
+        (
+            "/app/main.js",
+            r"
+const fs = require('node:fs');
+const path = require('node:path');
+const pino = require('pino');
+const { Worker } = require('threads');
+const loadGyp = require('node-gyp-build');
+require('allowed-pkg');
+require(process.argv[2]);
+import(process.argv[3]);
+fs.readFileSync('cwd-relative.txt');
+fs.readFileSync(path.join(__dirname, 'missing.txt'));
+pino({ transport: { target: 'pino-pretty-missing' } });
+new Worker('./missing-worker.js');
+loadGyp(path.join(__dirname, 'native'));
+",
+        ),
+        (
+            "/app/node_modules/pino/package.json",
+            r#"{"name":"pino","main":"index.js"}"#,
+        ),
+        (
+            "/app/node_modules/pino/index.js",
+            "module.exports = () => {};\n",
+        ),
+        (
+            "/app/node_modules/threads/package.json",
+            r#"{"name":"threads","main":"index.js"}"#,
+        ),
+        (
+            "/app/node_modules/threads/index.js",
+            "module.exports = { Worker: class {} };\n",
+        ),
+        (
+            "/app/node_modules/node-gyp-build/package.json",
+            r#"{"name":"node-gyp-build","main":"index.js"}"#,
+        ),
+        (
+            "/app/node_modules/node-gyp-build/index.js",
+            "module.exports = () => {};\n",
+        ),
+        ("/app/native/README.md", "placeholder"),
+    ]);
+    let allow_missing = BTreeSet::from(["allowed-pkg".to_owned()]);
+    let analysis = crate::analyze_with(Path::new("/app/main.js"), &fs, &allow_missing, &[])
+        .expect("analysis with warnings succeeds");
+
+    for warning in &analysis.warnings {
+        assert!(
+            !warning.message.contains("--"),
+            "CLI flag leaked into library warning: {}",
+            warning.message
+        );
+    }
+
+    let hints: Vec<_> = analysis
+        .warnings
+        .iter()
+        .filter_map(|warning| warning.hint.as_ref())
+        .collect();
+    for expected in [
+        WarningHint::ExcludedMissing,
+        WarningHint::WithBuiltinAndInclude,
+        WarningHint::IncludeDynamicFiles,
+        WarningHint::IncludePath,
+        WarningHint::IncludeOrAsset,
+        WarningHint::InstallOrInclude,
+    ] {
+        assert!(hints.contains(&&expected), "{:?}", analysis.warnings);
+    }
+    assert!(
+        hints
+            .iter()
+            .any(|hint| matches!(hint, WarningHint::IncludeOrAssetPath(_))),
+        "{:?}",
+        analysis.warnings
     );
 }

@@ -14,8 +14,8 @@ use thinpack_resolve::{Conditions, FileSystem, Format, Resolver};
 use crate::cache::{ModuleCache, ModuleSource, ParseArenas};
 use crate::{
     Analysis, DirectoryExpansion, Error, FileOutcome, ParsedModule, Reach, StaticDir,
-    StaticDirPolicy, TargetPlatform, Usage, WalkOutput, Warning, manifest, native_addon, pkg_util,
-    record_static_dir,
+    StaticDirPolicy, TargetPlatform, Usage, WalkOutput, Warning, WarningHint, manifest,
+    native_addon, pkg_util, record_static_dir,
 };
 
 pub(crate) struct NoStaticDirs;
@@ -308,13 +308,13 @@ impl<'a, P: StaticDirPolicy> AnalysisSession<'a, P> {
             if required.contains(&path) {
                 return Err(Error::Unsupported { path, message });
             }
-            warnings.push(Warning {
-                message: format!(
+            warnings.push(Warning::new(
+                format!(
                     "{}: {message}; the optional or guarded addon is omitted from the payload so require() throws a catchable error and the app can use its fallback",
                     path.display()
                 ),
-                strict: false,
-            });
+                false,
+            ));
             omitted.insert(path);
         }
         if !omitted.is_empty() {
@@ -414,13 +414,13 @@ impl<'a, P: StaticDirPolicy> AnalysisSession<'a, P> {
         let FileOutcome { parsed, output } = match outcome {
             Ok(outcome) => outcome,
             Err(error) if reach == Reach::Optional => {
-                self.output.warnings.push(Warning {
-                    message: format!(
+                self.output.warnings.push(Warning::new(
+                    format!(
                         "{}: optional module could not be analyzed ({error}); packed as data",
                         path.display()
                     ),
-                    strict: false,
-                });
+                    false,
+                ));
                 self.optional_unparsed.insert(path, error);
                 return Ok(());
             }
@@ -634,14 +634,14 @@ impl<'a, P: StaticDirPolicy> AnalysisSession<'a, P> {
             return Ok(());
         };
         if !self.resolver.is_file(&bin) {
-            self.output.warnings.push(Warning {
-                message: format!(
+            self.output.warnings.push(Warning::new(
+                format!(
                     "{}: declared bin {} is missing; the app must handle the error",
                     manifest.display(),
                     bin.display()
                 ),
-                strict: false,
-            });
+                false,
+            ));
             return Ok(());
         }
         if thinpack_resolve::is_javascript(&bin) {
@@ -764,13 +764,13 @@ impl<'a, P: StaticDirPolicy> AnalysisSession<'a, P> {
         for pattern in &config.plugins {
             let names = manifest::matching_plugin_names(pattern, dependencies);
             if names.is_empty() {
-                self.output.warnings.push(Warning {
-                    message: format!(
+                self.output.warnings.push(Warning::new(
+                    format!(
                         "{}: oclif plugin pattern `{pattern}` matches no declared dependency; the packed CLI cannot load it",
                         manifest_path.display()
                     ),
-                    strict: false,
-                });
+                    false,
+                ));
                 continue;
             }
             for name in names {
@@ -779,26 +779,27 @@ impl<'a, P: StaticDirPolicy> AnalysisSession<'a, P> {
                 {
                     self.include_package_runtime(&root, reach);
                 } else {
-                    self.output.warnings.push(Warning {
-                        message: format!(
+                    self.output.warnings.push(Warning::new(
+                        format!(
                             "{}: oclif plugin `{name}` is not installed; the packed CLI cannot load it",
                             manifest_path.display()
                         ),
-                        strict: false,
-                    });
+                        false,
+                    ));
                 }
             }
         }
     }
 
     fn warn_missing_oclif_target(&mut self, manifest_path: &Path, kind: &str, target: &str) {
-        self.output.warnings.push(Warning {
-            message: format!(
-                "{}: oclif {kind} `{target}` could not be resolved; add it with --include <path>",
+        self.output.warnings.push(Warning::with_hint(
+            format!(
+                "{}: oclif {kind} `{target}` could not be resolved",
                 manifest_path.display()
             ),
-            strict: false,
-        });
+            false,
+            WarningHint::IncludePath,
+        ));
     }
 
     fn add_oclif_target(
@@ -913,13 +914,11 @@ impl<'a, P: StaticDirPolicy> AnalysisSession<'a, P> {
                     message: error.to_string(),
                 })?;
             if let Some(reason) = expansion.skipped {
-                self.output.warnings.push(Warning {
-                    message: format!(
-                        "static directory {} {reason}; add it with --include",
-                        directory.display()
-                    ),
-                    strict: false,
-                });
+                self.output.warnings.push(Warning::with_hint(
+                    format!("static directory {} {reason}", directory.display()),
+                    false,
+                    WarningHint::IncludePath,
+                ));
                 self.skipped.insert(directory.clone());
                 continue;
             }
@@ -975,7 +974,7 @@ fn is_undeclared_dependency(specifier: &str, from: &Path, resolver: &Resolver<'_
 }
 
 /// Handles one failed dependency resolution. Returning `Ok(())` means an
-/// optional, `--allow-missing`, or resolve-only target is absent: each warns
+/// optional, `allow_missing`, or resolve-only target is absent: each warns
 /// because the app owns the failure. A resolve-only reference locates a path
 /// without loading it, so a missing target needs no bytes and fails at run time
 /// exactly as it does under Node. Any other resolution error fails the pack.
@@ -995,13 +994,13 @@ fn handle_resolve_error(
             } else {
                 "could not be resolved"
             };
-            warnings.push(Warning {
-                message: format!(
+            warnings.push(Warning::new(
+                format!(
                     "{}: optional dependency `{specifier}` {status} ({error}). The app must handle the error",
                     from.display()
                 ),
-                strict: false,
-            });
+                false,
+            ));
             Ok(())
         }
         error if usage.conditional => {
@@ -1010,23 +1009,24 @@ fn handle_resolve_error(
             } else {
                 "could not be resolved"
             };
-            warnings.push(Warning {
-                message: format!(
+            warnings.push(Warning::new(
+                format!(
                     "{}: conditional dependency `{specifier}` {status} ({error}). The app must handle the error if this branch runs",
                     from.display()
                 ),
-                strict: false,
-            });
+                false,
+            ));
             Ok(())
         }
         error if allow_missing.contains(thinpack_resolve::package_name(specifier)) => {
-            warnings.push(Warning {
-                message: format!(
-                    "{}: dependency `{specifier}` excluded by --allow-missing ({error})",
+            warnings.push(Warning::with_hint(
+                format!(
+                    "{}: dependency `{specifier}` is allowed to be missing ({error})",
                     from.display()
                 ),
-                strict: false,
-            });
+                false,
+                WarningHint::ExcludedMissing,
+            ));
             Ok(())
         }
         error
@@ -1034,33 +1034,33 @@ fn handle_resolve_error(
                 && usage.deferred
                 && is_undeclared_dependency(specifier, from, resolver) =>
         {
-            warnings.push(Warning {
-                message: format!(
+            warnings.push(Warning::new(
+                format!(
                     "{}: undeclared dependency `{specifier}` is missing ({error}); the package manifest does not declare it and the app must handle the error if that path runs",
                     from.display()
                 ),
-                strict: false,
-            });
+                false,
+            ));
             Ok(())
         }
         error if usage.resolve_only && matches!(error, thinpack_resolve::Error::NotFound) => {
-            warnings.push(Warning {
-                message: format!(
+            warnings.push(Warning::new(
+                format!(
                     "{}: resolve-only target `{specifier}` is missing ({error}); the reference is kept and fails at run time if reached",
                     from.display()
                 ),
-                strict: false,
-            });
+                false,
+            ));
             Ok(())
         }
         error if matches!(error, thinpack_resolve::Error::NotFound) && usage.deferred => {
-            warnings.push(Warning {
-                message: format!(
+            warnings.push(Warning::new(
+                format!(
                     "{}: deferred dependency `{specifier}` is missing ({error}); it is only resolved if that code path runs",
                     from.display()
                 ),
-                strict: false,
-            });
+                false,
+            ));
             Ok(())
         }
         error => Err(Error::Resolve {
@@ -1089,13 +1089,13 @@ fn record_builtin(
         // checks for a builtin that may not ship; warn like an optional dependency
         // instead of failing the pack.
         if optional {
-            warnings.push(Warning {
-                message: format!(
+            warnings.push(Warning::new(
+                format!(
                     "{}: unsupported Node.js builtin `{specifier}` may be absent; the app must handle ERR_UNKNOWN_BUILTIN_MODULE",
                     from.display()
                 ),
-                strict: false,
-            });
+                false,
+            ));
             return Ok(true);
         }
         return Err(Error::UnknownBuiltin {
@@ -1104,13 +1104,13 @@ fn record_builtin(
         });
     };
     if module.optional && optional {
-        warnings.push(Warning {
-            message: format!(
+        warnings.push(Warning::new(
+            format!(
                 "{}: optional builtin `{specifier}` may be absent; the app must handle ERR_UNKNOWN_BUILTIN_MODULE",
                 from.display()
             ),
-            strict: false,
-        });
+            false,
+        ));
         return Ok(true);
     }
     let builtin = specifier
@@ -1152,14 +1152,15 @@ impl IncludedPayload<'_> {
     ) {
         for (from, asset) in missing_assets {
             if !self.contains_virtual(&asset) {
-                warnings.push(Warning {
-                    message: format!(
-                        "{}: static asset {} is missing; add it with --include or --asset",
+                warnings.push(Warning::with_hint(
+                    format!(
+                        "{}: static asset {} is missing",
                         from.display(),
                         asset.display()
                     ),
-                    strict: false,
-                });
+                    false,
+                    WarningHint::IncludeOrAsset,
+                ));
             }
         }
     }

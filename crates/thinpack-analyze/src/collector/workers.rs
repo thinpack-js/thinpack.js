@@ -9,7 +9,7 @@ use oxc_span::GetSpan;
 use thinpack_resolve::Conditions;
 
 use super::{SpecifierCollector, path_specifier};
-use crate::{Warning, ast_util, require, semantic_util, static_path, worker};
+use crate::{Warning, WarningHint, ast_util, require, semantic_util, static_path, worker};
 
 impl<'a> SpecifierCollector<'a, '_> {
     /// Record a computed path stored in a static object property. pnpm builds
@@ -129,13 +129,14 @@ impl<'a> SpecifierCollector<'a, '_> {
             {
                 Ok(path) => Some(path),
                 Err(thinpack_resolve::Error::NotFound) => {
-                    self.warnings.push(Warning {
-                        message: format!(
-                            "{}: threads worker script `{specifier}` is missing; add it with --include <path>",
+                    self.warnings.push(Warning::with_hint(
+                        format!(
+                            "{}: threads worker script `{specifier}` is missing",
                             self.path.display()
                         ),
-                        strict: false,
-                    });
+                        false,
+                        WarningHint::IncludePath,
+                    ));
                     None
                 }
                 Err(_) => None,
@@ -170,7 +171,7 @@ impl<'a> SpecifierCollector<'a, '_> {
     /// edge, so the worker and everything it imports join the payload. The proof
     /// is the immutable `worker_threads.Worker` and `node:url` imports, the
     /// relative literal, and this module's own unchanged URL; a worker path the
-    /// program computes stays a runtime value and still needs `--include`.
+    /// program computes stays a runtime value and still needs an explicit include.
     fn worker_entry(&mut self, call: &NewExpression<'_>) {
         let Some(path) = worker::entry(call, self.semantic, self.path) else {
             return;

@@ -144,13 +144,13 @@ impl ModuleCache {
         )?;
         let mut output = WalkOutput::default();
         if syntax.1 == Some(Format::Esm) {
-            output.warnings.push(Warning {
-                message: format!(
+            output.warnings.push(Warning::new(
+                format!(
                     "{}: contains ES module syntax in a package without \"type\"; packed as an ES module. Add \"type\": \"module\" to the nearest package.json to make the format explicit",
                     path.display()
                 ),
-                strict: false,
-            });
+                false,
+            ));
         }
         if module.constants.get().is_none() {
             let values = if may_have_constants(source.text()) {
