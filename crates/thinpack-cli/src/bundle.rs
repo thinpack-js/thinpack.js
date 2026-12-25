@@ -407,7 +407,6 @@ fn build_manifest(
     level: CompressionLevel,
     bytecode_cache: bool,
 ) -> Result<(Manifest, Vec<u8>)> {
-    let _ = bytecode_cache; // wired to Manifest.bytecode_cache in Wave 1 integration
     let (records, asset_records, blob) = pack_blob(files, assets, level)?;
     let manifest = Manifest {
         entry: virtual_path(root, entry).expect("the project root contains the entry"),
@@ -438,6 +437,7 @@ fn build_manifest(
             })
             .collect(),
         assets: asset_records,
+        bytecode_cache,
     };
     Ok((manifest, blob))
 }
@@ -485,14 +485,14 @@ mod tests {
         fs::write(&entry, b"entry").unwrap();
         let analysis = thinpack_analyze::analyze(&entry, &HostFs).unwrap();
         let mut files = vec![PayloadFile {
-            path: "/app/main.cjs".to_owned(),
+            path: "/__thinpack__/main.cjs".to_owned(),
             source: PayloadSource::Bytes(b"entry"),
         }];
         for name in ["four", "three", "two", "one"] {
             let path = root.join(name);
             fs::write(&path, name).unwrap();
             files.push(PayloadFile {
-                path: format!("/app/{name}"),
+                path: format!("/__thinpack__/{name}"),
                 source: PayloadSource::Host(Cow::Owned(path)),
             });
         }
@@ -512,6 +512,7 @@ mod tests {
         .unwrap();
 
         assert_eq!(blob, b"entryfourthreetwoone");
+        assert!(manifest.bytecode_cache);
         assert_eq!(
             manifest
                 .files
@@ -519,11 +520,11 @@ mod tests {
                 .map(|file| (file.path.as_str(), file.offset, file.length))
                 .collect::<Vec<_>>(),
             [
-                ("/app/main.cjs", 0, 5),
-                ("/app/four", 5, 4),
-                ("/app/three", 9, 5),
-                ("/app/two", 14, 3),
-                ("/app/one", 17, 3)
+                ("/__thinpack__/main.cjs", 0, 5),
+                ("/__thinpack__/four", 5, 4),
+                ("/__thinpack__/three", 9, 5),
+                ("/__thinpack__/two", 14, 3),
+                ("/__thinpack__/one", 17, 3)
             ]
         );
     }
@@ -542,7 +543,7 @@ mod tests {
         let info = test_info();
 
         let files = vec![PayloadFile {
-            path: "/app/main.cjs".to_owned(),
+            path: "/__thinpack__/main.cjs".to_owned(),
             source: PayloadSource::Bytes(b"entry"),
         }];
         let assets = vec![
@@ -619,7 +620,7 @@ mod tests {
         let write = |source: &Path, output: &Path| {
             let info = test_info();
             let manifest = Manifest {
-                entry: "/app/main.cjs".to_owned(),
+                entry: "/__thinpack__/main.cjs".to_owned(),
                 capabilities: Vec::new(),
                 conditions: Vec::new(),
                 template: thinpack_pack::Template {
@@ -630,6 +631,7 @@ mod tests {
                 files: Vec::new(),
                 formats: Vec::new(),
                 assets: Vec::new(),
+                bytecode_cache: true,
             };
             let runtime = Runtime::Template(ResolvedTemplate {
                 path: source.to_path_buf(),

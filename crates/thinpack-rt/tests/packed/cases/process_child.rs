@@ -6,9 +6,9 @@ pub(super) const TESTS: &[PackedTest] = &[
     PackedTest {
         name: "packed::os-host-metrics",
         directory: "os-host-metrics",
-        entry: "/app/main.js",
+        entry: "/__thinpack__/main.js",
         files: &[(
-            "/app/main.js",
+            "/__thinpack__/main.js",
             r"
 const assert = require('node:assert/strict');
 const os = require('node:os');
@@ -39,9 +39,9 @@ for (const cpu of cpus) {
     PackedTest {
         name: "packed::signals-shared-table",
         directory: "signals-shared-table",
-        entry: "/app/main.js",
+        entry: "/__thinpack__/main.js",
         files: &[(
-            "/app/main.js",
+            "/__thinpack__/main.js",
             r"
 const os = require('node:os');
 const signals = os.constants.signals;
@@ -63,9 +63,9 @@ console.log('signals shared');
     PackedTest {
         name: "packed::child-process-ipc",
         directory: "child-process-ipc",
-        entry: "/app/main.js",
+        entry: "/__thinpack__/main.js",
         files: &[(
-            "/app/main.js",
+            "/__thinpack__/main.js",
             r"
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -154,17 +154,17 @@ if (process.argv[2] === 'child') {
     PackedTest {
         name: "packed::child-process-fork",
         directory: "child-process-fork",
-        entry: "/app/main.cjs",
+        entry: "/__thinpack__/main.cjs",
         files: &[
             (
-                "/app/main.cjs",
+                "/__thinpack__/main.cjs",
                 r"
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const { fork } = require('node:child_process');
 
 assert.throws(
-  () => fork('/app/worker.cjs', [], { stdio: ['ignore', 'pipe', 'pipe'] }),
+  () => fork('/__thinpack__/worker.cjs', [], { stdio: ['ignore', 'pipe', 'pipe'] }),
   (error) => error.code === 'ERR_CHILD_PROCESS_IPC_REQUIRED',
 );
 assert.throws(
@@ -188,14 +188,14 @@ const collect = (child) => new Promise((resolve, reject) => {
 });
 
 (async () => {
-  const child = fork('/app/worker.cjs', ['-e', 'two words'], {
+  const child = fork('/__thinpack__/worker.cjs', ['-e', 'two words'], {
     stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
     env: { ...process.env, FORK_MARK: 'yes' },
     argv0: 'custom-fork',
     execArgv: ['--title=worker'],
   });
   assert.deepEqual(child.spawnargs, [
-    'custom-fork', '--title=worker', '/app/worker.cjs', '-e', 'two words',
+    'custom-fork', '--title=worker', '/__thinpack__/worker.cjs', '-e', 'two words',
   ]);
   child.send({ ping: 'ping' });
   const result = await collect(child);
@@ -204,7 +204,7 @@ const collect = (child) => new Promise((resolve, reject) => {
   assert.match(result.stdout, /worker-stdout/);
   assert.deepEqual(result.message, {
     echo: 'ping',
-    argv: [process.execPath, '/app/worker.cjs', '-e', 'two words'],
+    argv: [process.execPath, '/__thinpack__/worker.cjs', '-e', 'two words'],
     argv0: 'custom-fork',
     execArgv: ['--title=worker'],
     execPath: process.execPath,
@@ -231,7 +231,7 @@ const collect = (child) => new Promise((resolve, reject) => {
     argv: [process.execPath, fs.realpathSync('host-worker.cjs'), 'host-arg'],
   });
 
-  const esmChild = fork('/app/worker.mjs', [], { silent: true });
+  const esmChild = fork('/__thinpack__/worker.mjs', [], { silent: true });
   esmChild.send({ ping: 'esm' });
   const esmResult = await collect(esmChild);
   assert.equal(esmResult.code, 0, esmResult.stderr);
@@ -239,7 +239,7 @@ const collect = (child) => new Promise((resolve, reject) => {
 
   // Stream objects in a stdio slot (nodemon's default fork shape) forward
   // the stream's descriptor to the child.
-  const streamChild = fork('/app/worker-quiet.cjs', [], {
+  const streamChild = fork('/__thinpack__/worker-quiet.cjs', [], {
     stdio: [process.stdin, process.stderr, process.stderr, 'ipc'],
   });
   assert.equal(streamChild.stdin, null);
@@ -252,13 +252,13 @@ const collect = (child) => new Promise((resolve, reject) => {
 
   // A forked child with no message listeners exits instead of staying alive
   // on its IPC read.
-  const exitChild = fork('/app/worker-exit.cjs', [], { silent: true });
+  const exitChild = fork('/__thinpack__/worker-exit.cjs', [], { silent: true });
   const exitResult = await collect(exitChild);
   assert.equal(exitResult.code, 0, exitResult.stderr);
   assert.match(exitResult.stdout, /worker-exit/);
 
   // A child that only sends and returns still flushes its message before exit.
-  const sendChild = fork('/app/worker-send.cjs', [], { silent: true });
+  const sendChild = fork('/__thinpack__/worker-send.cjs', [], { silent: true });
   const sendResult = await collect(sendChild);
   assert.equal(sendResult.code, 0, sendResult.stderr);
   assert.deepEqual(sendResult.message, { echo: 'send-only' });
@@ -271,7 +271,7 @@ const collect = (child) => new Promise((resolve, reject) => {
 ",
             ),
             (
-                "/app/worker.cjs",
+                "/__thinpack__/worker.cjs",
                 r"
 console.log('worker-stdout');
 process.on('message', (message) => {
@@ -291,7 +291,7 @@ process.on('message', (message) => {
 ",
             ),
             (
-                "/app/worker.mjs",
+                "/__thinpack__/worker.mjs",
                 r"
 process.on('message', (message) => {
   process.send({ echo: message.ping });
@@ -300,7 +300,7 @@ process.on('message', (message) => {
 ",
             ),
             (
-                "/app/worker-quiet.cjs",
+                "/__thinpack__/worker-quiet.cjs",
                 r"
 process.on('message', (message) => {
   process.send({ echo: message.ping });
@@ -308,9 +308,12 @@ process.on('message', (message) => {
 });
 ",
             ),
-            ("/app/worker-exit.cjs", "console.log('worker-exit');\n"),
             (
-                "/app/worker-send.cjs",
+                "/__thinpack__/worker-exit.cjs",
+                "console.log('worker-exit');\n",
+            ),
+            (
+                "/__thinpack__/worker-send.cjs",
                 "process.send({ echo: 'send-only' });\n",
             ),
         ],
@@ -320,9 +323,9 @@ process.on('message', (message) => {
     PackedTest {
         name: "packed::child-process-shell",
         directory: "child-process-shell",
-        entry: "/app/main.cjs",
+        entry: "/__thinpack__/main.cjs",
         files: &[(
-            "/app/main.cjs",
+            "/__thinpack__/main.cjs",
             r"
 const assert = require('node:assert/strict');
 const { spawn, spawnSync } = require('node:child_process');
@@ -368,10 +371,10 @@ const { spawn, spawnSync } = require('node:child_process');
     PackedTest {
         name: "packed::child-process-payload-executable",
         directory: "child-process-payload-executable",
-        entry: "/app/main.cjs",
+        entry: "/__thinpack__/main.cjs",
         files: &[
             (
-                "/app/main.cjs",
+                "/__thinpack__/main.cjs",
                 r"
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -381,7 +384,7 @@ const { execFileSync, spawn, spawnSync } = require('node:child_process');
 if (process.platform === 'win32') {
   console.log('child_process payload executable ok');
 } else {
-  const tool = '/app/bin/echo-tool';
+  const tool = '/__thinpack__/bin/echo-tool';
   // Platform package loaders such as ghusage restore a missing execute bit
   // with chmod before spawning; the virtual payload mode must skip that path.
   if ((fs.statSync(tool).mode & 0o111) === 0) {
@@ -394,10 +397,10 @@ if (process.platform === 'win32') {
   // A second spawn reuses the staged file for the same payload path.
   assert.equal(execFileSync(tool, ['gamma'], { encoding: 'utf8' }), 'tool:gamma:');
 
-  // A staged native child cannot read the virtual /app tree, so payload file
+  // A staged native child cannot read the virtual /__thinpack__ tree, so payload file
   // arguments are materialized to host paths for the child.
-  const readTool = '/app/bin/read-tool';
-  const payloadData = '/app/data/input.txt';
+  const readTool = '/__thinpack__/bin/read-tool';
+  const payloadData = '/__thinpack__/data/input.txt';
   const readPayload = spawnSync(readTool, [payloadData], { encoding: 'utf8' });
   assert.equal(readPayload.status, 0, readPayload.stderr);
   assert.equal(readPayload.stdout, 'payload file argument\n');
@@ -414,8 +417,8 @@ if (process.platform === 'win32') {
 
   // Staged payload paths preserve their hierarchy and carry existing ancestor
   // package.json manifests for package-root lookups.
-  const readVersion = '/app/bin/read-version';
-  const deepScript = '/app/node_modules/payload-pkg/lib/deep/script.js';
+  const readVersion = '/__thinpack__/bin/read-version';
+  const deepScript = '/__thinpack__/node_modules/payload-pkg/lib/deep/script.js';
   const deepVersion = spawnSync(readVersion, [deepScript], { encoding: 'utf8' });
   assert.equal(deepVersion.status, 0, deepVersion.stderr);
   assert.equal(
@@ -464,22 +467,25 @@ if (process.platform === 'win32') {
 ",
             ),
             (
-                "/app/bin/echo-tool",
+                "/__thinpack__/bin/echo-tool",
                 "#!/bin/sh\nprintf 'tool:%s:%s' \"$1\" \"$2\"\n",
             ),
-            ("/app/bin/read-tool", "#!/bin/sh\ncat \"$1\"\n"),
+            ("/__thinpack__/bin/read-tool", "#!/bin/sh\ncat \"$1\"\n"),
             (
-                "/app/bin/read-version",
+                "/__thinpack__/bin/read-version",
                 "#!/bin/sh\ndir=$(dirname \"$1\")\nwhile [ \"$dir\" != \"/\" ] && [ ! -f \"$dir/package.json\" ]; do\n  dir=$(dirname \"$dir\")\ndone\ncat \"$dir/package.json\"\n",
             ),
-            ("/app/data/input.txt", "payload file argument\n"),
-            ("/app/package.json", r#"{"name":"root","version":"0.0.1"}"#),
+            ("/__thinpack__/data/input.txt", "payload file argument\n"),
             (
-                "/app/node_modules/payload-pkg/package.json",
+                "/__thinpack__/package.json",
+                r#"{"name":"root","version":"0.0.1"}"#,
+            ),
+            (
+                "/__thinpack__/node_modules/payload-pkg/package.json",
                 r#"{"name":"payload-pkg","version":"9.8.7"}"#,
             ),
             (
-                "/app/node_modules/payload-pkg/lib/deep/script.js",
+                "/__thinpack__/node_modules/payload-pkg/lib/deep/script.js",
                 "console.log('payload pkg script');\n",
             ),
         ],
@@ -489,16 +495,16 @@ if (process.platform === 'win32') {
     PackedTest {
         name: "packed::child-process-advanced-ipc",
         directory: "child-process-advanced-ipc",
-        entry: "/app/main.cjs",
+        entry: "/__thinpack__/main.cjs",
         files: &[
             (
-                "/app/main.cjs",
+                "/__thinpack__/main.cjs",
                 r"
 const assert = require('node:assert/strict');
 const { fork } = require('node:child_process');
 
 (async () => {
-  const child = fork('/app/worker.cjs', [], {
+  const child = fork('/__thinpack__/worker.cjs', [], {
     serialization: 'advanced',
     silent: true,
   });
@@ -542,7 +548,7 @@ const { fork } = require('node:child_process');
 ",
             ),
             (
-                "/app/worker.cjs",
+                "/__thinpack__/worker.cjs",
                 r"
 process.on('message', (message) => {
   const ok = message.big === 1234567890123456789n &&
@@ -571,9 +577,9 @@ process.on('message', (message) => {
     PackedTest {
         name: "packed::child-process-advanced-spawn",
         directory: "child-process-advanced-spawn",
-        entry: "/app/main.cjs",
+        entry: "/__thinpack__/main.cjs",
         files: &[(
-            "/app/main.cjs",
+            "/__thinpack__/main.cjs",
             r"
 const assert = require('node:assert/strict');
 const { spawn } = require('node:child_process');
@@ -635,9 +641,9 @@ if (process.argv[2] === 'advanced-child') {
     PackedTest {
         name: "packed::child-process-extra-stdio",
         directory: "child-process-extra-stdio",
-        entry: "/app/main.cjs",
+        entry: "/__thinpack__/main.cjs",
         files: &[(
-            "/app/main.cjs",
+            "/__thinpack__/main.cjs",
             r"
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -726,10 +732,10 @@ if (process.platform === 'win32') {
     PackedTest {
         name: "packed::node-environment-flags",
         directory: "node-environment-flags",
-        entry: "/app/main.cjs",
+        entry: "/__thinpack__/main.cjs",
         files: &[
             (
-                "/app/main.cjs",
+                "/__thinpack__/main.cjs",
                 r"
 const assert = require('node:assert/strict');
 const { fork, spawn, spawnSync } = require('node:child_process');
@@ -748,7 +754,7 @@ const { fork, spawn, spawnSync } = require('node:child_process');
   assert.equal(v8.status, 0, v8.stderr ?? 'v8 options failed');
   assert.match(v8.stdout, /\nOptions:/);
 
-  const child = fork('/app/worker.cjs', ['--v8-options'], { silent: true });
+  const child = fork('/__thinpack__/worker.cjs', ['--v8-options'], { silent: true });
   let message;
   child.on('message', (value) => { message = value; });
   const code = await new Promise((resolve, reject) => {
@@ -765,7 +771,7 @@ const { fork, spawn, spawnSync } = require('node:child_process');
 ",
             ),
             (
-                "/app/worker.cjs",
+                "/__thinpack__/worker.cjs",
                 "process.send({ args: process.argv.slice(2) });\n",
             ),
         ],
@@ -775,14 +781,14 @@ const { fork, spawn, spawnSync } = require('node:child_process');
     PackedTest {
         name: "packed::cluster-fork",
         directory: "cluster-fork",
-        entry: "/app/main.cjs",
+        entry: "/__thinpack__/main.cjs",
         files: &[(
-            "/app/main.cjs",
+            "/__thinpack__/main.cjs",
             r"
 const assert = require('node:assert/strict');
 const cluster = require('node:cluster');
 
-assert.equal(process.argv[1], '/app/main.cjs');
+assert.equal(process.argv[1], '/__thinpack__/main.cjs');
 if (cluster.isPrimary) {
   const worker = cluster.fork();
   const messages = [];
@@ -794,7 +800,7 @@ if (cluster.isPrimary) {
   });
 } else {
   assert.equal(cluster.isWorker, true);
-  assert.equal(process.argv[1], '/app/main.cjs');
+  assert.equal(process.argv[1], '/__thinpack__/main.cjs');
   process.send('worker-ok', () => process.disconnect());
 }
 ",
@@ -805,9 +811,9 @@ if (cluster.isPrimary) {
     PackedTest {
         name: "packed::stdin-pipe",
         directory: "stdin-pipe",
-        entry: "/app/main.cjs",
+        entry: "/__thinpack__/main.cjs",
         files: &[(
-            "/app/main.cjs",
+            "/__thinpack__/main.cjs",
             r"
 const assert = require('node:assert/strict');
 const { spawn } = require('node:child_process');
@@ -844,9 +850,9 @@ if (process.argv[2] === 'child') {
     PackedTest {
         name: "packed::process-env-export",
         directory: "process-env-export",
-        entry: "/app/main.mjs",
+        entry: "/__thinpack__/main.mjs",
         files: &[(
-            "/app/main.mjs",
+            "/__thinpack__/main.mjs",
             "import { env, pid } from 'node:process';\nif (env !== process.env) throw new Error('env mismatch');\nif (pid !== process.pid) throw new Error('pid mismatch');\nconsole.log('process exports ok');\n",
         )],
         capabilities: &[],
@@ -855,10 +861,10 @@ if (process.argv[2] === 'child') {
     PackedTest {
         name: SELF_EXEC_GUARD_TEST_NAME,
         directory: "self-exec-guard",
-        entry: "/app/main.cjs",
+        entry: "/__thinpack__/main.cjs",
         files: &[
             (
-                "/app/main.cjs",
+                "/__thinpack__/main.cjs",
                 r"
 const assert = require('node:assert/strict');
 const { fork, spawn, spawnSync } = require('node:child_process');
@@ -874,7 +880,7 @@ if (args.length === 2 && args[0] === '--require' && args[1] === 'app-owned') {
   assert.match(child.stdout, /child-arg ok/);
   console.log('self-arg ok');
 } else if (args.length === 1 && args[0] === '--fork-arg-check') {
-  const child = fork('/app/worker.cjs', ['--require', 'fork-owned'], { silent: true });
+  const child = fork('/__thinpack__/worker.cjs', ['--require', 'fork-owned'], { silent: true });
   let output = '';
   child.stdout.setEncoding('utf8');
   child.stdout.on('data', (chunk) => { output += chunk; });
@@ -892,9 +898,9 @@ if (args.length === 2 && args[0] === '--require' && args[1] === 'app-owned') {
   }
   const child = spawn(process.execPath, [
     '--require',
-    '/app/preflight.cjs',
+    '/__thinpack__/preflight.cjs',
     '--import',
-    'file:///app/loader.mjs',
+    'file:///__thinpack__/loader.mjs',
     ...args,
   ], { stdio: 'inherit' });
   child.on('error', (error) => {
@@ -908,7 +914,7 @@ if (args.length === 2 && args[0] === '--require' && args[1] === 'app-owned') {
 ",
             ),
             (
-                "/app/worker.cjs",
+                "/__thinpack__/worker.cjs",
                 r"
 if (process.argv[2] === '--require' && process.argv[3] === 'fork-owned') {
   console.log('fork --require fork-owned');
@@ -922,10 +928,10 @@ if (process.argv[2] === '--require' && process.argv[3] === 'fork-owned') {
     PackedTest {
         name: SELF_SCRIPT_TEST_NAME,
         directory: "self-spawn-script",
-        entry: "/app/main.cjs",
+        entry: "/__thinpack__/main.cjs",
         files: &[
             (
-                "/app/main.cjs",
+                "/__thinpack__/main.cjs",
                 r"
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -976,21 +982,21 @@ if (process.argv.includes('--direct-arg')) {
 ",
             ),
             (
-                "/app/sub.cjs",
+                "/__thinpack__/sub.cjs",
                 r"
 const assert = require('node:assert/strict');
-assert.equal(process.argv[1], '/app/sub.cjs');
-assert.equal(__filename, '/app/sub.cjs');
-assert.equal(__dirname, '/app');
+assert.equal(process.argv[1], '/__thinpack__/sub.cjs');
+assert.equal(__filename, '/__thinpack__/sub.cjs');
+assert.equal(__dirname, '/__thinpack__');
 assert.equal(require.main, module);
 console.log('SUB_RAN', process.argv.slice(2).join(' '));
 ",
             ),
             (
-                "/app/sub.mjs",
+                "/__thinpack__/sub.mjs",
                 r"
 import assert from 'node:assert/strict';
-assert.equal(process.argv[1], '/app/sub.mjs');
+assert.equal(process.argv[1], '/__thinpack__/sub.mjs');
 console.log('ESM_SUB', process.argv.slice(2).join(' '));
 ",
             ),
@@ -1001,10 +1007,10 @@ console.log('ESM_SUB', process.argv.slice(2).join(' '));
     PackedTest {
         name: "packed::self-exec-script-resolution",
         directory: "self-exec-script-resolution",
-        entry: "/app/main.cjs",
+        entry: "/__thinpack__/main.cjs",
         files: &[
             (
-                "/app/main.cjs",
+                "/__thinpack__/main.cjs",
                 r"
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -1022,22 +1028,22 @@ const run = (args) => {
   return result.stdout.trim();
 };
 
-const child = '/app/child.js';
-const noext = '/app/child';
+const child = '/__thinpack__/child.js';
+const noext = '/__thinpack__/child';
 const cases = [
-  [['--', child, 'HELLO'], 'CHILD|HELLO|/app/child.js|/app/child.js'],
-  [[child, 'HELLO'], 'CHILD|HELLO|/app/child.js|/app/child.js'],
-  [['--', noext, 'HELLO'], 'CHILD|HELLO|/app/child|/app/child.js'],
-  [[noext, 'HELLO'], 'CHILD|HELLO|/app/child|/app/child.js'],
-  [['--', child, 'HELLO', '--', 'TAIL'], 'CHILD|HELLO|/app/child.js|/app/child.js|--|TAIL'],
+  [['--', child, 'HELLO'], 'CHILD|HELLO|/__thinpack__/child.js|/__thinpack__/child.js'],
+  [[child, 'HELLO'], 'CHILD|HELLO|/__thinpack__/child.js|/__thinpack__/child.js'],
+  [['--', noext, 'HELLO'], 'CHILD|HELLO|/__thinpack__/child|/__thinpack__/child.js'],
+  [[noext, 'HELLO'], 'CHILD|HELLO|/__thinpack__/child|/__thinpack__/child.js'],
+  [['--', child, 'HELLO', '--', 'TAIL'], 'CHILD|HELLO|/__thinpack__/child.js|/__thinpack__/child.js|--|TAIL'],
 ];
 for (const [args, expected] of cases) {
   assert.equal(run(args), expected, `spawn ${JSON.stringify(args)}`);
 }
 
 // @babel/node re-executes process.execPath with `-- <extensionless> --version`.
-const chain = run(['--', '/app/entry', '--version', '--', 'null']);
-assert.equal(chain, 'ENTRY|/app/entry|/app/entry.js|--version|--|null');
+const chain = run(['--', '/__thinpack__/entry', '--version', '--', 'null']);
+assert.equal(chain, 'ENTRY|/__thinpack__/entry|/__thinpack__/entry.js|--version|--|null');
 
 // A self-spawn may also dispatch to an extensionless host script, keeping the
 // unresolved path in process.argv[1] like Node.
@@ -1051,9 +1057,9 @@ assert.equal(host.arg, 'hostarg');
 console.log('self-exec script resolution ok');
 ",
             ),
-            ("/app/package.json", r#"{"type": "module"}"#),
+            ("/__thinpack__/package.json", r#"{"type": "module"}"#),
             (
-                "/app/child.js",
+                "/__thinpack__/child.js",
                 r"
 import assert from 'node:assert/strict';
 import { fileURLToPath } from 'node:url';
@@ -1063,7 +1069,7 @@ console.log(
 ",
             ),
             (
-                "/app/entry.js",
+                "/__thinpack__/entry.js",
                 r"
 import { fileURLToPath } from 'node:url';
 console.log(
@@ -1078,9 +1084,9 @@ console.log(
     PackedTest {
         name: PROCESS_ARGV_TEST_NAME,
         directory: "process-argv",
-        entry: "/app/main.js",
+        entry: "/__thinpack__/main.js",
         files: &[(
-            "/app/main.js",
+            "/__thinpack__/main.js",
             r"
 const assert = require('node:assert/strict');
 
@@ -1097,7 +1103,7 @@ assert.equal(typeof __thinpack.core, 'object');
 assert.equal(typeof __thinpack.core.ops, 'object');
 assert.equal(__thinpack.core.ops.op_loader_is_packed(), true);
 assert.ok(Array.isArray(process.argv));
-assert.equal(process.argv[1], '/app/main.js');
+assert.equal(process.argv[1], '/__thinpack__/main.js');
 if (process.argv.length === 2) {
   assert.deepEqual(process.argv.slice(2), []);
 } else {
@@ -1113,9 +1119,9 @@ if (process.argv.length === 2) {
     PackedTest {
         name: "packed::process-listeners",
         directory: "process-listeners",
-        entry: "/app/main.js",
+        entry: "/__thinpack__/main.js",
         files: &[(
-            "/app/main.js",
+            "/__thinpack__/main.js",
             r"
 const assert = require('node:assert/strict');
 const seen = [];
@@ -1146,9 +1152,9 @@ setTimeout(() => {
     PackedTest {
         name: "packed::process-identity",
         directory: "process-identity",
-        entry: "/app/main.js",
+        entry: "/__thinpack__/main.js",
         files: &[(
-            "/app/main.js",
+            "/__thinpack__/main.js",
             r"
 const assert = require('node:assert/strict');
 const EventEmitter = require('node:events');
@@ -1177,9 +1183,9 @@ console.log('process identity ok');
     PackedTest {
         name: "packed::stdio-writable-sink",
         directory: "stdio-writable-sink",
-        entry: "/app/main.js",
+        entry: "/__thinpack__/main.js",
         files: &[(
-            "/app/main.js",
+            "/__thinpack__/main.js",
             r"
 const assert = require('node:assert/strict');
 const { Writable } = require('node:stream');
@@ -1218,9 +1224,9 @@ setImmediate(() => {
     PackedTest {
         name: "packed::stdio-event-emitter",
         directory: "stdio-event-emitter",
-        entry: "/app/main.js",
+        entry: "/__thinpack__/main.js",
         files: &[(
-            "/app/main.js",
+            "/__thinpack__/main.js",
             r"
 const assert = require('node:assert/strict');
 const { Readable } = require('node:stream');
@@ -1284,16 +1290,16 @@ setTimeout(() => console.log('stdio event emitter ok'), 20);
     PackedTest {
         name: "packed::bytecode-cache-env",
         directory: "bytecode-cache-env",
-        entry: "/app/main.js",
+        entry: "/__thinpack__/main.js",
         files: &[
             (
-                "/app/main.js",
+                "/__thinpack__/main.js",
                 "const assert = require('node:assert/strict');\n\
                  const value = require('./dependency.js');\n\
                  assert.equal(value, 42);\n\
                  console.log('bytecode cache app ok');\n",
             ),
-            ("/app/dependency.js", "module.exports = 42;\n"),
+            ("/__thinpack__/dependency.js", "module.exports = 42;\n"),
         ],
         capabilities: &["assert"],
         error: None,
@@ -1301,9 +1307,9 @@ setTimeout(() => console.log('stdio event emitter ok'), 20);
     PackedTest {
         name: "packed::process-esm-exports",
         directory: "process-esm-exports",
-        entry: "/app/main.mjs",
+        entry: "/__thinpack__/main.mjs",
         files: &[(
-            "/app/main.mjs",
+            "/__thinpack__/main.mjs",
             r"
 import assert from 'node:assert/strict';
 import process from 'node:process';
@@ -1329,9 +1335,9 @@ console.log('process esm exports ok');
     PackedTest {
         name: "packed::process-source-maps-surface",
         directory: "process-source-maps-surface",
-        entry: "/app/main.cjs",
+        entry: "/__thinpack__/main.cjs",
         files: &[(
-            "/app/main.cjs",
+            "/__thinpack__/main.cjs",
             r"
 const assert = require('node:assert/strict');
 assert.equal(process.sourceMapsEnabled, false);
@@ -1356,9 +1362,9 @@ console.log('process source maps ok');
     PackedTest {
         name: "packed::process-report",
         directory: "process-report",
-        entry: "/app/main.mjs",
+        entry: "/__thinpack__/main.mjs",
         files: &[(
-            "/app/main.mjs",
+            "/__thinpack__/main.mjs",
             r"
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -1560,9 +1566,9 @@ console.log('process report ok');
     PackedTest {
         name: "packed::process-natives-binding",
         directory: "process-natives-binding",
-        entry: "/app/main.cjs",
+        entry: "/__thinpack__/main.cjs",
         files: &[(
-            "/app/main.cjs",
+            "/__thinpack__/main.cjs",
             r"
 const assert = require('node:assert/strict');
 const natives = process.binding('natives');
@@ -1579,9 +1585,9 @@ console.log('process natives binding ok');
     PackedTest {
         name: "packed::process-constants-binding",
         directory: "process-constants-binding",
-        entry: "/app/main.cjs",
+        entry: "/__thinpack__/main.cjs",
         files: &[(
-            "/app/main.cjs",
+            "/__thinpack__/main.cjs",
             r"
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -1601,9 +1607,9 @@ console.log('process constants binding ok');
     PackedTest {
         name: "packed::process-versions-undici-present",
         directory: "process-versions-undici-present",
-        entry: "/app/main.js",
+        entry: "/__thinpack__/main.js",
         files: &[(
-            "/app/main.js",
+            "/__thinpack__/main.js",
             r"
 const assert = require('node:assert/strict');
 const proc = require('node:process');
@@ -1666,9 +1672,9 @@ console.log('linked capability versions present ok');
     PackedTest {
         name: "packed::process-versions-optional-libs-omitted",
         directory: "process-versions-optional-libs-omitted",
-        entry: "/app/main.js",
+        entry: "/__thinpack__/main.js",
         files: &[(
-            "/app/main.js",
+            "/__thinpack__/main.js",
             r"
 const assert = require('node:assert/strict');
 const modules = globalThis.__thinpack_builtin_modules;
@@ -1746,9 +1752,9 @@ console.log('optional library versions omitted ok');
     PackedTest {
         name: "packed::process-versions-selective-capabilities",
         directory: "process-versions-selective-capabilities",
-        entry: "/app/main.mjs",
+        entry: "/__thinpack__/main.mjs",
         files: &[(
-            "/app/main.mjs",
+            "/__thinpack__/main.mjs",
             r"
 import assert from 'node:assert/strict';
 
@@ -1803,9 +1809,9 @@ console.log('selective capability versions ok');
     PackedTest {
         name: "packed::process-versions-node-gyp-build-discovery",
         directory: "process-versions-node-gyp-build-discovery",
-        entry: "/app/main.js",
+        entry: "/__thinpack__/main.js",
         files: &[(
-            "/app/main.js",
+            "/__thinpack__/main.js",
             r"
 const assert = require('node:assert/strict');
 // Compute the target tags node-gyp-build@4 derives from process.versions and
@@ -1871,9 +1877,9 @@ console.log('node-gyp-build discovery ok');
     PackedTest {
         name: "packed::process-memory-usage",
         directory: "process-memory-usage",
-        entry: "/app/main.js",
+        entry: "/__thinpack__/main.js",
         files: &[(
-            "/app/main.js",
+            "/__thinpack__/main.js",
             r"
 const assert = require('node:assert/strict');
 const before = process.memoryUsage();
@@ -1907,9 +1913,9 @@ console.log('memory usage ok');
     PackedTest {
         name: "packed::os-process-priority",
         directory: "os-process-priority",
-        entry: "/app/main.js",
+        entry: "/__thinpack__/main.js",
         files: &[(
-            "/app/main.js",
+            "/__thinpack__/main.js",
             r"
 const assert = require('node:assert/strict');
 const os = require('node:os');
@@ -1967,22 +1973,22 @@ console.log('os priority ok');
     PackedTest {
         name: "packed::process-main-module",
         directory: "process-main-module",
-        entry: "/app/main.cjs",
+        entry: "/__thinpack__/main.cjs",
         files: &[
             (
-                "/app/main.cjs",
+                "/__thinpack__/main.cjs",
                 r"
 const assert = require('node:assert/strict');
 assert.ok(process.mainModule);
 assert.equal(process.mainModule, require.main);
-assert.equal(process.mainModule.filename, '/app/main.cjs');
-assert.equal(process.mainModule.id, '/app/main.cjs');
-assert.equal(require('./child.cjs'), '/app/main.cjs');
+assert.equal(process.mainModule.filename, '/__thinpack__/main.cjs');
+assert.equal(process.mainModule.id, '/__thinpack__/main.cjs');
+assert.equal(require('./child.cjs'), '/__thinpack__/main.cjs');
 console.log('process.mainModule ok');
 ",
             ),
             (
-                "/app/child.cjs",
+                "/__thinpack__/child.cjs",
                 "module.exports = require.main ? require.main.filename : null;\n",
             ),
         ],
@@ -1992,9 +1998,9 @@ console.log('process.mainModule ok');
     PackedTest {
         name: "packed::os-freemem-memavailable",
         directory: "os-freemem-memavailable",
-        entry: "/app/main.cjs",
+        entry: "/__thinpack__/main.cjs",
         files: &[(
-            "/app/main.cjs",
+            "/__thinpack__/main.cjs",
             r"
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -2020,9 +2026,9 @@ console.log('os.freemem ok');
     PackedTest {
         name: "packed::stdin-non-tty-surface",
         directory: "stdin-non-tty-surface",
-        entry: "/app/main.js",
+        entry: "/__thinpack__/main.js",
         files: &[(
-            "/app/main.js",
+            "/__thinpack__/main.js",
             r"
 const assert = require('node:assert/strict');
 const readline = require('node:readline');
@@ -2047,9 +2053,9 @@ console.log('non-TTY stdin surface ok');
     PackedTest {
         name: "packed::sea-default-not-sea",
         directory: "sea-default-not-sea",
-        entry: "/app/main.js",
+        entry: "/__thinpack__/main.js",
         files: &[(
-            "/app/main.js",
+            "/__thinpack__/main.js",
             r"
 const assert = require('node:assert/strict');
 const sea = require('node:sea');
@@ -2076,9 +2082,9 @@ console.log('sea default ok');
     PackedTest {
         name: "packed::process-report-uncaught-exception",
         directory: "process-report-uncaught-exception",
-        entry: "/app/main.cjs",
+        entry: "/__thinpack__/main.cjs",
         files: &[(
-            "/app/main.cjs",
+            "/__thinpack__/main.cjs",
             r"
 const assert = require('node:assert/strict');
 const { spawnSync } = require('node:child_process');
@@ -2109,9 +2115,9 @@ console.log('process report uncaught ok');
     PackedTest {
         name: "packed::self-exec-flags-and-env-file",
         directory: "self-exec-flags-and-env-file",
-        entry: "/app/main.cjs",
+        entry: "/__thinpack__/main.cjs",
         files: &[(
-            "/app/main.cjs",
+            "/__thinpack__/main.cjs",
             r#"
 const assert = require('node:assert/strict');
 const { spawnSync } = require('node:child_process');

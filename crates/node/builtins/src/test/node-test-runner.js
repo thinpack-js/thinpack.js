@@ -1747,7 +1747,7 @@ async function executeRun(runner, options, stream) {
   const cwd = options.cwd ?? process.cwd();
   // Match Node's isolation:'none' runner: absolute paths are passed through
   // unchanged and relative paths resolve against cwd. Thinpack payload paths
-  // are POSIX `/app/...` paths on every platform, including Windows, where
+  // are POSIX `/__thinpack__/...` paths on every platform, including Windows, where
   // path.resolve would otherwise prepend the current drive letter.
   const resolveFile = (file) => isAbsolute(file) ? file : resolve(cwd, file);
   if (files.length > 0) runner.entryFile = resolveFile(files[0]);

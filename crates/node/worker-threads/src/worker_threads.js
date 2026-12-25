@@ -52,7 +52,7 @@
   };
 
   // Packed payload paths are POSIX absolute paths. Win32 `path.resolve` rebases
-  // them onto the current drive (`/app/main.js` -> `C:\app\main.js`), a path the
+  // them onto the current drive (`/__thinpack__/main.js` -> `C:\__thinpack__\main.js`), a path the
   // virtual fs never holds, so absolute payload paths keep their POSIX root and
   // only relative scripts resolve against the host working directory.
   const scriptPath = (filename) =>

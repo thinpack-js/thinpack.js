@@ -29,12 +29,12 @@ fn cjs_top_level_return_can_be_packed() {
     let pack = thinpack_pack::read_from_executable(&output)
         .expect("read packed executable")
         .expect("packed payload");
-    assert_eq!(pack.manifest.entry, "/app/main.cjs");
+    assert_eq!(pack.manifest.entry, "/__thinpack__/main.cjs");
     let entry = pack
         .manifest
         .files
         .iter()
-        .find(|file| file.path == "/app/main.cjs")
+        .find(|file| file.path == "/__thinpack__/main.cjs")
         .expect("packed CJS entry");
     assert_eq!(pack.slice_of(entry).as_deref(), Some(source.as_bytes()));
 }
@@ -194,7 +194,7 @@ fn a_workspace_packs_a_hoisted_dependency() {
     let pack = thinpack_pack::read_from_executable(&output)
         .expect("read packed executable")
         .expect("packed payload");
-    assert_eq!(pack.manifest.entry, "/app/packages/app/main.js");
+    assert_eq!(pack.manifest.entry, "/__thinpack__/packages/app/main.js");
     let files: Vec<&str> = pack
         .manifest
         .files
@@ -202,11 +202,11 @@ fn a_workspace_packs_a_hoisted_dependency() {
         .map(|file| file.path.as_str())
         .collect();
     for expected in [
-        "/app/package.json",
-        "/app/packages/app/package.json",
-        "/app/packages/app/main.js",
-        "/app/node_modules/hoisted/package.json",
-        "/app/node_modules/hoisted/index.js",
+        "/__thinpack__/package.json",
+        "/__thinpack__/packages/app/package.json",
+        "/__thinpack__/packages/app/main.js",
+        "/__thinpack__/node_modules/hoisted/package.json",
+        "/__thinpack__/node_modules/hoisted/index.js",
     ] {
         assert!(files.contains(&expected), "missing {expected}: {files:?}");
     }
@@ -267,7 +267,7 @@ fn a_pnpm_workspace_packs_a_hoisted_symlinked_dependency() {
     let pack = thinpack_pack::read_from_executable(&output)
         .expect("read packed executable")
         .expect("packed payload");
-    assert_eq!(pack.manifest.entry, "/app/packages/app/main.js");
+    assert_eq!(pack.manifest.entry, "/__thinpack__/packages/app/main.js");
     let files: Vec<&str> = pack
         .manifest
         .files
@@ -275,11 +275,11 @@ fn a_pnpm_workspace_packs_a_hoisted_symlinked_dependency() {
         .map(|file| file.path.as_str())
         .collect();
     assert!(
-        files.contains(&"/app/node_modules/hoisted/index.js"),
+        files.contains(&"/__thinpack__/node_modules/hoisted/index.js"),
         "{files:?}"
     );
     assert!(
-        files.contains(&"/app/node_modules/hoisted/package.json"),
+        files.contains(&"/__thinpack__/node_modules/hoisted/package.json"),
         "{files:?}"
     );
     assert!(
@@ -337,7 +337,7 @@ fn an_explicit_root_packs_a_hoisted_dependency() {
     let pack = thinpack_pack::read_from_executable(&output)
         .expect("read packed executable")
         .expect("packed payload");
-    assert_eq!(pack.manifest.entry, "/app/project/main.js");
+    assert_eq!(pack.manifest.entry, "/__thinpack__/project/main.js");
     let files: Vec<&str> = pack
         .manifest
         .files
@@ -345,7 +345,7 @@ fn an_explicit_root_packs_a_hoisted_dependency() {
         .map(|file| file.path.as_str())
         .collect();
     assert!(
-        files.contains(&"/app/node_modules/hoisted/index.js"),
+        files.contains(&"/__thinpack__/node_modules/hoisted/index.js"),
         "{files:?}"
     );
 }
@@ -408,7 +408,7 @@ fn root_choice_cannot_escape_a_workspace_declaration_without_explicit_root() {
     let pack = thinpack_pack::read_from_executable(&output)
         .expect("read packed executable")
         .expect("packed payload");
-    assert_eq!(pack.manifest.entry, "/app/tools/tool/main.js");
+    assert_eq!(pack.manifest.entry, "/__thinpack__/tools/tool/main.js");
 }
 
 #[test]
@@ -571,18 +571,18 @@ fn a_resolved_package_manifest_packs_its_declared_bin() {
         .map(|file| file.path.as_str())
         .collect();
     for expected in [
-        "/app/node_modules/tool/package.json",
-        "/app/node_modules/tool/bin/tool.js",
-        "/app/node_modules/tool/bin/helper.js",
+        "/__thinpack__/node_modules/tool/package.json",
+        "/__thinpack__/node_modules/tool/bin/tool.js",
+        "/__thinpack__/node_modules/tool/bin/helper.js",
     ] {
         assert!(files.contains(&expected), "missing {expected}: {files:?}");
     }
     assert!(
-        !files.contains(&"/app/node_modules/tool/bin/other.js"),
+        !files.contains(&"/__thinpack__/node_modules/tool/bin/other.js"),
         "packed an unselected bin: {files:?}"
     );
     assert!(
-        !files.contains(&"/app/node_modules/tool/unused.js"),
+        !files.contains(&"/__thinpack__/node_modules/tool/unused.js"),
         "packed an undeclared package file: {files:?}"
     );
 }
@@ -625,15 +625,15 @@ fn a_node_modules_package_bin_packs_with_its_package_as_project_root() {
     let pack = thinpack_pack::read_from_executable(&output)
         .expect("read packed executable")
         .expect("packed payload");
-    assert_eq!(pack.manifest.entry, "/app/bin/tool.js");
+    assert_eq!(pack.manifest.entry, "/__thinpack__/bin/tool.js");
     let files: Vec<&str> = pack
         .manifest
         .files
         .iter()
         .map(|file| file.path.as_str())
         .collect();
-    assert!(files.contains(&"/app/bin/tool.js"), "{files:?}");
-    assert!(files.contains(&"/app/lib/x.js"), "{files:?}");
+    assert!(files.contains(&"/__thinpack__/bin/tool.js"), "{files:?}");
+    assert!(files.contains(&"/__thinpack__/lib/x.js"), "{files:?}");
 }
 
 #[test]
@@ -669,7 +669,7 @@ fn a_typeless_js_file_with_esm_syntax_is_packed_as_esm() {
         .manifest
         .formats
         .iter()
-        .find(|record| record.path == "/app/main.js")
+        .find(|record| record.path == "/__thinpack__/main.js")
         .expect("the detected format is recorded");
     assert_eq!(format.format, thinpack_pack::Format::Esm);
 }
@@ -729,7 +729,7 @@ fn custom_conditions_select_the_export_target() {
         pack.manifest
             .files
             .iter()
-            .any(|file| file.path == "/app/node_modules/pkg/custom.js"),
+            .any(|file| file.path == "/__thinpack__/node_modules/pkg/custom.js"),
         "{:?}",
         pack.manifest
             .files
@@ -742,7 +742,7 @@ fn custom_conditions_select_the_export_target() {
             .manifest
             .files
             .iter()
-            .any(|file| file.path == "/app/node_modules/pkg/default.js"),
+            .any(|file| file.path == "/__thinpack__/node_modules/pkg/default.js"),
         "packed the default condition"
     );
 }
@@ -789,7 +789,7 @@ fn a_symlinked_package_manifest_is_packed() {
         pack.manifest
             .files
             .iter()
-            .any(|file| file.path == "/app/node_modules/linked/package.json"),
+            .any(|file| file.path == "/__thinpack__/node_modules/linked/package.json"),
         "missing linked manifest: {:?}",
         pack.manifest
             .files
@@ -841,7 +841,7 @@ fn a_directory_manifest_with_an_escaping_main_is_packed() {
         pack.manifest
             .files
             .iter()
-            .any(|file| file.path == "/app/lib/package.json"),
+            .any(|file| file.path == "/__thinpack__/lib/package.json"),
         "missing directory manifest: {:?}",
         pack.manifest
             .files
@@ -886,7 +886,7 @@ fn a_nested_target_manifest_is_packed() {
         pack.manifest
             .files
             .iter()
-            .any(|file| file.path == "/app/lib/target/package.json"),
+            .any(|file| file.path == "/__thinpack__/lib/target/package.json"),
         "missing nested manifest: {:?}",
         pack.manifest
             .files

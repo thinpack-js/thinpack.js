@@ -194,7 +194,7 @@ impl StaticDirPolicy for ProjectDirectories<'_> {
     ) -> io::Result<DirectoryExpansion> {
         let directory = normalize(directory);
         // The payload is rooted at the project, so a directory above it cannot
-        // be reached from `/app`. Leave it to the host.
+        // be reached from `/__thinpack__`. Leave it to the host.
         if !directory.starts_with(self.root) {
             return Ok(DirectoryExpansion::skipped("is outside the project root"));
         }
@@ -262,7 +262,7 @@ fn expand_includes(root: &Path, includes: &[PathBuf]) -> Result<Vec<PathBuf>> {
             root.join(include)
         };
         let path = normalize(&joined);
-        // A packed executable only sees the virtual `/app` tree, so an include
+        // A packed executable only sees the virtual `/__thinpack__` tree, so an include
         // outside the project root would ship as unreachable weight.
         if !path.starts_with(&root) {
             bail!(
