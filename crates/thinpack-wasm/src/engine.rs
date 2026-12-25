@@ -61,11 +61,11 @@ impl StoreInner {
         self.host_envs.borrow_mut().push(env);
     }
 
-    pub(crate) fn alloc_extern_ref(&self, host_info: *mut c_void) -> ExternRef {
+    pub(crate) fn alloc_extern_ref(self: &Rc<Self>, host_info: *mut c_void) -> ExternRef {
         let host_ref = HostExternRef::new_boxed(host_info);
         let raw = ptr::NonNull::from(host_ref.as_ref());
         self.host_extern_refs.borrow_mut().push(host_ref);
-        ExternRef::from_host_ref(raw)
+        ExternRef::from_host_ref(raw, Rc::clone(self))
     }
 }
 

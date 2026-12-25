@@ -917,13 +917,14 @@
     }
   };
   if (nativePrepareDesc !== undefined && nativePrepareDesc.configurable) {
+    let currentPrepareValue = nativePrepareDesc.value;
     Object.defineProperty(Error, "prepareStackTrace", {
       configurable: true,
       enumerable: nativePrepareDesc.enumerable,
       get() {
         return nativePrepareDesc.get !== undefined
           ? nativePrepareDesc.get.call(this)
-          : nativePrepareDesc.value;
+          : currentPrepareValue;
       },
       set(value) {
         if (typeof value === "function" && !callSitePatched) {
@@ -935,9 +936,7 @@
         if (nativePrepareDesc.set !== undefined) {
           nativePrepareDesc.set.call(this, value);
         } else {
-          Object.defineProperty(Error, "prepareStackTrace", {
-            value, writable: true, enumerable: true, configurable: true,
-          });
+          currentPrepareValue = value;
         }
       },
     });
@@ -1214,41 +1213,22 @@
     value: ThinpackRegExp, writable: true, enumerable: false, configurable: true,
   });
 
-  // Node/V8 expose legacy RegExp static properties backed by the last
-  // successful match. `regexp_legacy.rs` wraps `RegExp.prototype.exec` in C
-  // and stores only the last match array; these getters read it lazily.
+  // Node/V8 expose legacy RegExp static properties backed by an immutable
+  // snapshot of the last successful match captured in C (`regexp_legacy.rs`).
   const stringSlice = String.prototype.slice;
-  const captureText = (value) => (typeof value === "string" ? value : "");
-  const getRegExpInput = () => {
-    const override = core.regexpInputOverride();
-    if (override !== undefined) return override;
-    const result = core.regexpLastResult();
-    return result !== undefined ? captureText(result.input) : "";
-  };
+  const getRegExpInput = () => core.regexpInput();
   const setRegExpInput = function setInput(value) {
     core.setRegexpInputOverride(value);
   };
-  const getRegExpLastMatch = () => {
-    const result = core.regexpLastResult();
-    return result !== undefined ? captureText(result[0]) : "";
-  };
-  const getRegExpLastParen = () => {
-    const result = core.regexpLastResult();
-    if (result === undefined) return "";
-    const count = result.length - 1;
-    return count > 0 ? captureText(result[count]) : "";
-  };
-  const getRegExpLeftContext = () => {
-    const result = core.regexpLastResult();
-    if (result === undefined) return "";
-    return stringSlice.call(captureText(result.input), 0, result.index);
-  };
-  const getRegExpRightContext = () => {
-    const result = core.regexpLastResult();
-    if (result === undefined) return "";
-    const matched = captureText(result[0]);
-    return stringSlice.call(captureText(result.input), result.index + matched.length);
-  };
+  const getRegExpLastMatch = () => core.regexpLastMatch();
+  const getRegExpLastParen = () => core.regexpLastParen();
+  const getRegExpLeftContext = () =>
+    stringSlice.call(core.regexpRawInput(), 0, core.regexpMatchIndex());
+  const getRegExpRightContext = () =>
+    stringSlice.call(
+      core.regexpRawInput(),
+      core.regexpMatchIndex() + core.regexpLastMatch().length,
+    );
   const ignoreRegExpStaticSet = function setStatic() {};
   const defineRegExpLegacyProperty = (name, get, set) => {
     Object.defineProperty(ThinpackRegExp, name, {
@@ -1268,10 +1248,7 @@
   for (let index = 1; index <= 9; index++) {
     defineRegExpLegacyProperty(
       `$${index}`,
-      () => {
-        const result = core.regexpLastResult();
-        return result !== undefined && index < result.length ? captureText(result[index]) : "";
-      },
+      () => core.regexpCapture(index),
       ignoreRegExpStaticSet,
     );
   }

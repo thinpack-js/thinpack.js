@@ -3090,3 +3090,88 @@ fn js_module_host_invokes_global_helpers_and_reports_errors() {
         assert_eq!(thrown.code.as_deref(), Some("ERR_BAD"));
     });
 }
+
+#[test]
+fn review_regressions_prepare_stack_trace_ab_ctor_regexp_snapshot_and_frozen_import_meta() {
+    let mut core = test_core(Extension::new("review-regressions"));
+    core.evaluate(
+        r#"
+        // 1. Lazy Error.prepareStackTrace survives non-function assignment before function assignment.
+        Error.prepareStackTrace = undefined;
+        Error.prepareStackTrace = null;
+        let sawPatchedMethods = false;
+        Error.prepareStackTrace = (_err, callsites) => {
+          const site = callsites[0];
+          sawPatchedMethods =
+            typeof site.getEvalOrigin === "function" &&
+            typeof site.isEval === "function" &&
+            typeof site.getThis === "function";
+          return callsites;
+        };
+        const _sites = new Error("probe").stack;
+        if (!sawPatchedMethods) throw new Error("CallSite prototype was not patched");
+
+        // 2. ArrayBuffer constructor evaluates length & maxByteLength strictly once on 0-length.
+        let lenReads = 0;
+        let maxReads = 0;
+        const lenObj = { valueOf() { lenReads += 1; return lenReads === 1 ? 0 : 1024; } };
+        const optsObj = { get maxByteLength() { maxReads += 1; return maxReads === 1 ? 0 : 1024; } };
+        const rab0 = new ArrayBuffer(lenObj, optsObj);
+        if (lenReads !== 1 || maxReads !== 1) {
+          throw new Error(`double arg eval: len=${lenReads}, max=${maxReads}`);
+        }
+        if (!rab0.resizable || rab0.byteLength !== 0 || rab0.maxByteLength !== 0) {
+          throw new Error("0-length resizable ArrayBuffer lost resizable flag");
+        }
+        let fixedReads = 0;
+        const fixedObj = { valueOf() { fixedReads += 1; return fixedReads === 1 ? 0 : 2048; } };
+        const ab0 = new ArrayBuffer(fixedObj);
+        if (fixedReads !== 1 || ab0.resizable || ab0.byteLength !== 0) {
+          throw new Error(`fixed 0-length AB mismatch: reads=${fixedReads}`);
+        }
+
+        // 3. Mutating RegExp.prototype.exec result cannot corrupt legacy RegExp statics.
+        const match = /(\w+)-(\d+)/.exec("pre-abc-123-post");
+        match.shift();
+        match[0] = "mutated";
+        match.length = 0;
+        match.input = "wrong";
+        match.index = 999;
+        if (
+          RegExp.lastMatch !== "abc-123" ||
+          RegExp.$1 !== "abc" ||
+          RegExp.$2 !== "123" ||
+          RegExp.lastParen !== "123" ||
+          RegExp.input !== "pre-abc-123-post" ||
+          RegExp.leftContext !== "pre-" ||
+          RegExp.rightContext !== "-post"
+        ) {
+          throw new Error("RegExp legacy statics mutated via exec result array");
+        }
+        "#,
+    )
+    .expect("bootstrap regressions");
+
+    // 4. Frozen import.meta throws TypeError on assignment to lazy import.meta.resolve.
+    core.register_module(
+        "file:///app/frozen_meta.mjs",
+        r#"
+        Object.freeze(import.meta);
+        if (typeof import.meta.resolve !== "function") {
+          throw new Error("reading resolve on frozen import.meta failed");
+        }
+        let threwTypeError = false;
+        try {
+          import.meta.resolve = 1;
+        } catch (error) {
+          threwTypeError = error instanceof TypeError;
+        }
+        if (!threwTypeError) {
+          throw new Error("assigning import.meta.resolve on frozen import.meta did not throw TypeError");
+        }
+        "#,
+    )
+    .expect("register frozen import.meta module");
+    core.evaluate_module("file:///app/frozen_meta.mjs")
+        .expect("evaluate frozen import.meta module");
+}

@@ -68,9 +68,11 @@ fn get_or_init_resolve_accessors<'js>(
             let ctx_ptr = call_ctx.as_raw().as_ptr();
             // SAFETY: `ctx_ptr`, `meta`, and `value` are live in `call_ctx`;
             // `JS_DefinePropertyValueStr` consumes the duplicated value.
+            // Pass `JS_PROP_THROW` so assigning `import.meta.resolve` on a
+            // frozen/non-configurable `import.meta` throws `TypeError` in strict mode.
             unsafe {
                 let dup = qjs::JS_DupValue(ctx_ptr, value.as_raw());
-                let flags = c_int::try_from(qjs::JS_PROP_C_W_E).unwrap_or(0);
+                let flags = c_int::try_from(qjs::JS_PROP_C_W_E | qjs::JS_PROP_THROW).unwrap_or(0);
                 if qjs::JS_DefinePropertyValueStr(
                     ctx_ptr,
                     meta.as_raw(),

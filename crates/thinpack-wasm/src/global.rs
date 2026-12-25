@@ -14,7 +14,7 @@ use crate::value::Value;
 pub struct Global {
     raw: *mut RawGlobal,
     ty: GlobalType,
-    _store: Rc<StoreInner>,
+    store: Rc<StoreInner>,
     _imports: Option<Rc<Vec<Extern>>>,
 }
 
@@ -44,7 +44,7 @@ impl Global {
         Self {
             raw,
             ty,
-            _store: store,
+            store,
             _imports: Some(imports),
         }
     }
@@ -57,7 +57,7 @@ impl Global {
         Self {
             raw,
             ty,
-            _store: store,
+            store,
             _imports: None,
         }
     }
@@ -92,7 +92,7 @@ impl Global {
         // SAFETY: `self.raw` is a live global handle and `raw` is writable
         // output storage.
         unsafe { ffi::wasm_global_get(self.raw, std::ptr::from_mut(&mut raw)) };
-        let value = Value::from_raw(&raw)?;
+        let value = Value::from_raw(&raw, &self.store)?;
         if value.ty() != self.ty.value {
             return Err(Error::TypeMismatch {
                 expected: self.ty.value,
@@ -121,6 +121,11 @@ impl Global {
                 expected: self.ty.value,
                 found: value.ty(),
             });
+        }
+        if let Value::ExternRef(Some(reference)) = &value
+            && !Rc::ptr_eq(&self.store, reference.store_ref())
+        {
+            return Err(Error::StoreMismatch);
         }
         let raw = value.into_raw()?;
         // SAFETY: `self.raw` is a live global handle and `raw` is a matching

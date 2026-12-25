@@ -90,7 +90,7 @@ impl Table {
                 }
             }
             ValType::ExternRef => {
-                let reference = ExternRef::from_opaque_pointer(raw.cast());
+                let reference = ExternRef::from_opaque_pointer(raw.cast(), &self.store);
                 Ok(Value::ExternRef(reference))
             }
             other => Err(Error::UnsupportedValue(other)),
@@ -122,6 +122,11 @@ impl Table {
         }
         match value {
             Value::ExternRef(reference) => {
+                if let Some(reference) = &reference
+                    && !Rc::ptr_eq(&self.store, reference.store_ref())
+                {
+                    return Err(Error::StoreMismatch);
+                }
                 let pointer =
                     reference.map_or(ptr::null_mut(), |reference| reference.opaque_pointer());
                 // SAFETY: `self.raw` is a live table handle; WAMR's C API
@@ -194,7 +199,9 @@ impl Table {
                 for step in 0..delta {
                     let index = previous.checked_add(step).ok_or(Error::TableGrowFailed)?;
                     let value = match &initial {
-                        Value::ExternRef(Some(reference)) => Value::ExternRef(Some(*reference)),
+                        Value::ExternRef(Some(reference)) => {
+                            Value::ExternRef(Some(reference.clone()))
+                        }
                         Value::FuncRef(Some(reference)) => {
                             Value::FuncRef(Some(reference.try_clone()?))
                         }

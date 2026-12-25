@@ -10,6 +10,22 @@ struct RawContext {
 }
 
 impl RawContext {
+    fn new_ctx(rt: *mut qjs::JSRuntime) -> *mut qjs::JSContext {
+        // SAFETY: `rt` is a live isolated `JSRuntime`; configure minimal compile-only intrinsics.
+        unsafe {
+            let ctx = qjs::JS_NewContextRaw(rt);
+            if ctx.is_null() {
+                return std::ptr::null_mut();
+            }
+            if qjs::JS_AddIntrinsicEval(ctx) < 0 {
+                qjs::JS_FreeContext(ctx);
+                return std::ptr::null_mut();
+            }
+            qjs::JS_AddIntrinsicRegExpCompiler(ctx);
+            ctx
+        }
+    }
+
     fn new() -> Option<Self> {
         // SAFETY: isolated compile-only QuickJS runtime/context; freed on thread exit.
         unsafe {
@@ -17,16 +33,27 @@ impl RawContext {
             if rt.is_null() {
                 return None;
             }
-            let ctx = qjs::JS_NewContextRaw(rt);
+            let ctx = Self::new_ctx(rt);
             let guard = Self { rt, ctx };
             if guard.ctx.is_null() {
                 return None;
             }
-            if qjs::JS_AddIntrinsicEval(guard.ctx) < 0 {
-                return None;
-            }
-            qjs::JS_AddIntrinsicRegExpCompiler(guard.ctx);
             Some(guard)
+        }
+    }
+
+    /// Replaces the `JSContext` on the same `JSRuntime` so any `JSModuleDef`
+    /// appended to `ctx->loaded_modules` during a `JS_EVAL_TYPE_MODULE` probe
+    /// is immediately unlinked and freed rather than accumulating across calls.
+    fn reset_context(&mut self) -> bool {
+        // SAFETY: `self.rt` is live and uniquely owned here.
+        unsafe {
+            if !self.ctx.is_null() {
+                qjs::JS_FreeContext(self.ctx);
+                self.ctx = std::ptr::null_mut();
+            }
+            self.ctx = Self::new_ctx(self.rt);
+            !self.ctx.is_null()
         }
     }
 }
@@ -110,14 +137,15 @@ pub fn is_esm_syntax(source: &str) -> bool {
         if slot.is_none() {
             *slot = RawContext::new();
         }
-        let Some(guard) = slot.as_ref() else {
+        let Some(guard) = slot.as_mut() else {
             return false;
         };
 
         // SAFETY: mirrors QuickJS-NG's `JS_DetectModule` with a cached isolated
-        // compile-only context; every allocated JSValue/exception is freed before
-        // returning so no state leaks across probes.
-        unsafe {
+        // compile-only context; every allocated JSValue/exception is freed and
+        // the context is recycled after module compilation so no `JSModuleDef`
+        // leaks in `ctx->loaded_modules`.
+        let (is_esm, touched_module) = unsafe {
             let filename = c"[esm detect]";
             let cjs_flags =
                 (qjs::JS_EVAL_TYPE_GLOBAL | qjs::JS_EVAL_FLAG_COMPILE_ONLY).cast_signed();
@@ -144,28 +172,36 @@ pub fn is_esm_syntax(source: &str) -> bool {
                 filename.as_ptr(),
                 esm_flags,
             );
-            if !qjs::JS_IsException(esm_val) {
-                qjs::JS_FreeValue(guard.ctx, esm_val);
-                return true;
-            }
+            let esm_failed = qjs::JS_IsException(esm_val);
             qjs::JS_FreeValue(guard.ctx, esm_val);
-            let exc = qjs::JS_GetException(guard.ctx);
-            let mut len: qjs::size_t = 0;
-            let msg_ptr = qjs::JS_ToCStringLen2(guard.ctx, &raw mut len, exc, false);
-            let is_esm = if msg_ptr.is_null() {
-                false
+            if esm_failed {
+                let exc = qjs::JS_GetException(guard.ctx);
+                let mut len: qjs::size_t = 0;
+                let msg_ptr = qjs::JS_ToCStringLen2(guard.ctx, &raw mut len, exc, false);
+                let detected = if msg_ptr.is_null() {
+                    if qjs::JS_HasException(guard.ctx) {
+                        qjs::JS_FreeValue(guard.ctx, qjs::JS_GetException(guard.ctx));
+                    }
+                    false
+                } else {
+                    let matched = usize::try_from(len).is_ok_and(|byte_len| {
+                        let bytes = std::slice::from_raw_parts(msg_ptr.cast::<u8>(), byte_len);
+                        std::str::from_utf8(bytes)
+                            .is_ok_and(|msg| msg.contains("ReferenceError: could not load module"))
+                    });
+                    qjs::JS_FreeCString(guard.ctx, msg_ptr);
+                    matched
+                };
+                qjs::JS_FreeValue(guard.ctx, exc);
+                (detected, true)
             } else {
-                let detected = usize::try_from(len).is_ok_and(|byte_len| {
-                    let bytes = std::slice::from_raw_parts(msg_ptr.cast::<u8>(), byte_len);
-                    std::str::from_utf8(bytes)
-                        .is_ok_and(|msg| msg.contains("ReferenceError: could not load module"))
-                });
-                qjs::JS_FreeCString(guard.ctx, msg_ptr);
-                detected
-            };
-            qjs::JS_FreeValue(guard.ctx, exc);
-            is_esm
+                (true, true)
+            }
+        };
+        if touched_module && !guard.reset_context() {
+            *slot = None;
         }
+        is_esm
     })
 }
 
@@ -198,5 +234,12 @@ mod tests {
         assert!(is_esm_syntax("for await (const item of [1, 2]) {}"));
         assert!(is_esm_syntax("await import('node:path');"));
         assert!(is_esm_syntax("#!/usr/bin/env node\nimport 'node:fs';"));
+
+        for index in 0..64 {
+            assert!(is_esm_syntax(&format!(
+                "export const value_{index} = {index};"
+            )));
+            assert!(!is_esm_syntax(&format!("const value_{index} = {index};")));
+        }
     }
 }

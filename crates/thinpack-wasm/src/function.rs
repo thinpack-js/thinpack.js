@@ -3,7 +3,7 @@
 use std::ffi::c_void;
 use std::fmt;
 use std::ptr;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use std::slice;
 
 use smallvec::SmallVec;
@@ -19,6 +19,7 @@ type HostCallback = dyn Fn(&[Value]) -> Result<Vec<Value>, Error>;
 pub(crate) struct HostFnEnv {
     callback: Box<HostCallback>,
     store: *mut RawStore,
+    store_inner: Weak<StoreInner>,
     result_types: Vec<ValType>,
 }
 
@@ -125,6 +126,11 @@ impl Function {
                     found: value.ty(),
                 });
             }
+            if let Value::ExternRef(Some(reference)) = value
+                && !Rc::ptr_eq(&self.store, reference.store_ref())
+            {
+                return Err(Error::StoreMismatch);
+            }
             raw_args.push(value.to_raw()?);
         }
 
@@ -157,7 +163,7 @@ impl Function {
 
         let mut results = SmallVec::with_capacity(raw_results.len());
         for (raw, expected) in raw_results.iter().zip(self.ty.results()) {
-            let value = Value::from_raw(raw)?;
+            let value = Value::from_raw(raw, &self.store)?;
             if value.ty() != *expected {
                 return Err(Error::TypeMismatch {
                     expected: *expected,
@@ -232,7 +238,10 @@ unsafe extern "C" fn host_trampoline(
     // SAFETY: `env` points to the `HostFnEnv` anchored in `StoreInner::host_envs`,
     // which stays alive for the entire lifetime of the WAMR store.
     let host = unsafe { &*env.cast::<HostFnEnv>() };
-    let values = match read_host_args(args) {
+    let Some(store_inner) = host.store_inner.upgrade() else {
+        return ffi::new_trap(host.store, "wasm store dropped");
+    };
+    let values = match read_host_args(args, &store_inner) {
         Ok(values) => values,
         Err(error) => return ffi::new_trap(host.store, &error.to_string()),
     };
@@ -240,13 +249,16 @@ unsafe extern "C" fn host_trampoline(
         Ok(values) => values,
         Err(error) => return ffi::new_trap(host.store, &error.to_string()),
     };
-    if let Err(error) = write_host_results(host, results, &returned) {
+    if let Err(error) = write_host_results(host, &store_inner, results, &returned) {
         return ffi::new_trap(host.store, &error.to_string());
     }
     ptr::null_mut()
 }
 
-fn read_host_args(args: *const RawVec) -> Result<SmallVec<[Value; 8]>, Error> {
+fn read_host_args(
+    args: *const RawVec,
+    store: &Rc<StoreInner>,
+) -> Result<SmallVec<[Value; 8]>, Error> {
     if args.is_null() {
         return Ok(SmallVec::new());
     }
@@ -261,11 +273,15 @@ fn read_host_args(args: *const RawVec) -> Result<SmallVec<[Value; 8]>, Error> {
     let data = raw.data.cast::<RawVal>();
     // SAFETY: WAMR initialized `raw.num_elems` `wasm_val_t` entries at `data`.
     let values = unsafe { slice::from_raw_parts(data, raw.num_elems) };
-    values.iter().map(Value::from_raw).collect()
+    values
+        .iter()
+        .map(|val| Value::from_raw(val, store))
+        .collect()
 }
 
 fn write_host_results(
     host: &HostFnEnv,
+    store: &Rc<StoreInner>,
     results: *mut RawVec,
     returned: &[Value],
 ) -> Result<(), Error> {
@@ -281,6 +297,11 @@ fn write_host_results(
                 expected: *expected,
                 found: value.ty(),
             });
+        }
+        if let Value::ExternRef(Some(reference)) = value
+            && !Rc::ptr_eq(store, reference.store_ref())
+        {
+            return Err(Error::StoreMismatch);
         }
     }
     if results.is_null() {
@@ -320,6 +341,7 @@ pub(crate) fn create_host_function(
     let env = Rc::new(HostFnEnv {
         callback: Box::new(callback),
         store: store.raw(),
+        store_inner: Rc::downgrade(&store),
         result_types: ty.results().to_vec(),
     });
     let env_pointer = Rc::as_ptr(&env).cast_mut().cast::<c_void>();

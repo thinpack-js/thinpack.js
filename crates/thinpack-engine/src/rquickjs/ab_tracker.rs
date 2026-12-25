@@ -493,6 +493,7 @@ unsafe extern "C" fn array_buffer_ctor(
         return qjs::JS_EXCEPTION;
     }
     let mut max_len: u64 = 0;
+    let mut has_max_byte_length = false;
     // SAFETY: `JS_IsObject` only inspects the value tag.
     let has_options = slice.len() >= 2 && unsafe { qjs::JS_IsObject(slice[1]) };
     if has_options {
@@ -504,6 +505,7 @@ unsafe extern "C" fn array_buffer_ctor(
         }
         // SAFETY: `JS_IsUndefined` only inspects the value tag.
         if !unsafe { qjs::JS_IsUndefined(val) } {
+            has_max_byte_length = true;
             let mut max_u64: u64 = 0;
             // SAFETY: `val` is owned; read `maxByteLength` as index via `JS_ToIndex`.
             let rc = unsafe { qjs::JS_ToIndex(ctx, &raw mut max_u64, val) };
@@ -522,10 +524,38 @@ unsafe extern "C" fn array_buffer_ctor(
         }
     }
     if len == 0 && max_len == 0 {
-        // Empty fixed-length `ArrayBuffer(0)` has 0 bytes to track.
-        // SAFETY: `ctx`, `native_ctor`, `new_target`, `arg_values` are live.
+        // Pass already-coerced values so user `valueOf`/`maxByteLength` getters
+        // are never evaluated twice (and cannot mutate between checks).
+        if !has_max_byte_length {
+            // SAFETY: `ctx`, `native_ctor`, and `new_target` are live; 0-byte fixed AB.
+            return unsafe {
+                qjs::JS_CallConstructor2(ctx, native_ctor, new_target, 0, ptr::null_mut())
+            };
+        }
+        // SAFETY: construct a temporary `{ maxByteLength: 0 }` object to preserve
+        // `resizable === true` without re-reading user options.
         return unsafe {
-            qjs::JS_CallConstructor2(ctx, native_ctor, new_target, arg_count, arg_values)
+            let opts = qjs::JS_NewObject(ctx);
+            if qjs::JS_IsException(opts) {
+                return qjs::JS_EXCEPTION;
+            }
+            let zero = qjs::JS_MKVAL(qjs::JS_TAG_INT, 0);
+            if qjs::JS_DefinePropertyValueStr(
+                ctx,
+                opts,
+                c"maxByteLength".as_ptr(),
+                zero,
+                c_int::try_from(qjs::JS_PROP_C_W_E).unwrap_or(0),
+            ) < 0
+            {
+                qjs::JS_FreeValue(ctx, opts);
+                return qjs::JS_EXCEPTION;
+            }
+            let mut coerced = [zero, opts];
+            let ret =
+                qjs::JS_CallConstructor2(ctx, native_ctor, new_target, 2, coerced.as_mut_ptr());
+            qjs::JS_FreeValue(ctx, opts);
+            ret
         };
     }
     if len > MAX_ARRAY_BUFFER_LEN {
@@ -691,9 +721,9 @@ unsafe extern "C" fn typed_array_ctor<const KIND: usize>(
         return qjs::JS_EXCEPTION;
     }
     if len == 0 {
-        // SAFETY: 0-length view has 0 bytes to track.
+        // SAFETY: 0-length view has 0 bytes to track; pass 0 args to avoid re-coercion.
         return unsafe {
-            qjs::JS_CallConstructor2(ctx, native_ctor, new_target, arg_count, arg_values)
+            qjs::JS_CallConstructor2(ctx, native_ctor, new_target, 0, ptr::null_mut())
         };
     }
     let shift = TYPED_ARRAY_SPECS[KIND].shift;

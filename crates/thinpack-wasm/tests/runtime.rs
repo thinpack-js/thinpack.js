@@ -295,7 +295,7 @@ fn extern_references_in_tables() {
         let reference = store.extern_ref(host_info);
         assert_eq!(reference.host_info(), host_info);
         table
-            .set(0, Value::ExternRef(Some(reference)))
+            .set(0, Value::ExternRef(Some(reference.clone())))
             .expect("set externref");
         let loaded = table.get(0).expect("get externref");
         match loaded {
@@ -461,7 +461,7 @@ fn host_function_externref_values() {
             .host_func(
                 FuncType::new([ValType::ExternRef], [ValType::ExternRef]),
                 |args| match args {
-                    [Value::ExternRef(reference)] => Ok(vec![Value::ExternRef(*reference)]),
+                    [Value::ExternRef(reference)] => Ok(vec![Value::ExternRef(reference.clone())]),
                     _ => Err(Error::trap("unexpected externref args")),
                 },
             )
@@ -659,4 +659,35 @@ fn trap_captures_stack_frames() {
             other => panic!("expected Error::Trap, got {other:?}"),
         }
     });
+}
+
+#[test]
+fn extern_ref_keeps_store_alive_and_rejects_cross_store_table_set() {
+    let Some(engine) = engine() else {
+        return;
+    };
+    let marker = 0x5678_u32;
+    let host_info = (&raw const marker).cast_mut().cast::<c_void>();
+    let detached_ref = {
+        let store = engine.store().expect("create store");
+        let reference = store.extern_ref(host_info);
+        drop(store);
+        reference
+    };
+    assert_eq!(detached_ref.host_info(), host_info);
+    let formatted = format!("{detached_ref:?}");
+    assert!(formatted.contains("ExternRef"), "{formatted}");
+
+    let other_store = engine.store().expect("create second store");
+    let module = other_store
+        .compile(&EXTERNREF_TABLE_MODULE)
+        .expect("compile");
+    let instance = other_store
+        .instantiate(&module, Imports::new())
+        .expect("instantiate");
+    let table = instance.table("table").expect("table");
+    assert_eq!(
+        table.set(0, Value::ExternRef(Some(detached_ref))),
+        Err(Error::StoreMismatch)
+    );
 }
