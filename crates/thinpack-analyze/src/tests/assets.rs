@@ -2804,27 +2804,59 @@ fn included_virtual_app_assets_do_not_warn_as_missing() {
         "{:?}",
         nested_analysis.warnings
     );
+    let nested_warnings: Vec<String> = nested_analysis
+        .warnings
+        .iter()
+        .map(|warning| warning.message.replace('\\', "/"))
+        .collect();
     assert!(
-        nested_analysis.warnings.iter().any(|warning| warning
-            .message
-            .contains("static asset /app/data.txt is missing")),
-        "{:?}",
-        nested_analysis.warnings
-    );
-    assert!(
-        nested_analysis.warnings.iter().any(|warning| warning
-            .message
-            .contains("static asset /etc/missing.conf is missing")),
-        "{:?}",
-        nested_analysis.warnings
-    );
-    assert!(
-        !nested_analysis
-            .warnings
+        nested_warnings
             .iter()
-            .any(|warning| warning.message.contains("/app/src/data.txt")),
+            .any(|message| message.contains("static asset /app/data.txt is missing")),
         "{:?}",
         nested_analysis.warnings
+    );
+    assert!(
+        nested_warnings
+            .iter()
+            .any(|message| message.contains("static asset /etc/missing.conf is missing")),
+        "{:?}",
+        nested_analysis.warnings
+    );
+    assert!(
+        !nested_warnings
+            .iter()
+            .any(|message| message.contains("/app/src/data.txt")),
+        "{:?}",
+        nested_analysis.warnings
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn included_virtual_app_assets_match_windows_drive_project_paths() {
+    let fs = MemoryFs::new(&[
+        ("C:\\project\\package.json", r#"{"name":"app"}"#),
+        (
+            "C:\\project\\src\\asset.js",
+            "const fs = require('node:fs');\n\
+             fs.readFileSync('/app/src/data.txt', 'utf8');\n\
+             fs.readFileSync('/app/data.txt', 'utf8');\n",
+        ),
+        ("C:\\project\\src\\data.txt", "nested\n"),
+    ]);
+    let roots = [PathBuf::from("C:\\project\\src\\data.txt")];
+    let analysis = analyze_roots(Path::new("C:\\project\\src\\asset.js"), &roots, &fs).unwrap();
+    let messages: Vec<String> = analysis
+        .warnings
+        .iter()
+        .map(|warning| warning.message.replace('\\', "/"))
+        .collect();
+    assert_eq!(messages.len(), 1, "{:?}", analysis.warnings);
+    assert!(
+        messages[0].contains("static asset /app/data.txt is missing"),
+        "{:?}",
+        analysis.warnings
     );
 }
 

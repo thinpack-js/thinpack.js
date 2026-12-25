@@ -427,12 +427,7 @@ fn run_default(directory: &str) -> Result<(), String> {
 
 fn run_no_legacy_tzdata(directory: &str) -> Result<(), String> {
     let host_zoneinfo = std::path::Path::new("/usr/share/zoneinfo");
-    if !host_zoneinfo.join("Asia/Kolkata").is_file() {
-        return Ok(());
-    }
-    let (temp, binary) = build(directory, NO_LEGACY_TZDATA_SOURCE)?;
-    let tzdir = temp.path().join("zoneinfo");
-    for modern in [
+    let modern_zones = [
         "Asia/Kolkata",
         "Europe/Kyiv",
         "Europe/Brussels",
@@ -442,7 +437,16 @@ fn run_no_legacy_tzdata(directory: &str) -> Result<(), String> {
         "America/New_York",
         "America/Los_Angeles",
         "Pacific/Port_Moresby",
-    ] {
+    ];
+    if !modern_zones
+        .iter()
+        .all(|zone| host_zoneinfo.join(zone).is_file())
+    {
+        return Ok(());
+    }
+    let (temp, binary) = build(directory, NO_LEGACY_TZDATA_SOURCE)?;
+    let tzdir = temp.path().join("zoneinfo");
+    for modern in modern_zones {
         let src = host_zoneinfo.join(modern);
         let dst = tzdir.join(modern);
         let parent = dst.parent().ok_or("zoneinfo entry has no parent")?;
