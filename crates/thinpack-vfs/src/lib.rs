@@ -69,6 +69,16 @@ pub fn normalize_windows_payload_path(path: &str, resolve_dot_segments: bool) ->
     Some(normalized)
 }
 
+/// Converts a payload [`thinpack_pack::Format`] into [`Format`].
+const fn resolve_format(format: thinpack_pack::Format) -> Format {
+    match format {
+        thinpack_pack::Format::CommonJs => Format::CommonJs,
+        thinpack_pack::Format::Esm => Format::Esm,
+        thinpack_pack::Format::Json => Format::Json,
+        thinpack_pack::Format::Native => Format::Native,
+    }
+}
+
 /// The blob range a file record names, when it fits the blob.
 fn file_range(record: &thinpack_pack::FileRecord, blob_len: usize) -> Option<Range<usize>> {
     let start = usize::try_from(record.offset).ok()?;
@@ -143,7 +153,7 @@ impl Vfs {
                     record.path
                 )));
             }
-            formats.insert(path, record.format);
+            formats.insert(path, resolve_format(record.format));
         }
 
         Ok(Self {

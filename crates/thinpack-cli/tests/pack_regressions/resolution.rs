@@ -671,7 +671,7 @@ fn a_typeless_js_file_with_esm_syntax_is_packed_as_esm() {
         .iter()
         .find(|record| record.path == "/app/main.js")
         .expect("the detected format is recorded");
-    assert_eq!(format.format, thinpack_resolve::Format::Esm);
+    assert_eq!(format.format, thinpack_pack::Format::Esm);
 }
 
 #[test]

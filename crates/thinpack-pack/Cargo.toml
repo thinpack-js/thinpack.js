@@ -13,7 +13,6 @@ brotli = { version = "9", optional = true }
 brotli-decompressor = "6"
 rayon = { workspace = true, optional = true }
 same-file = { version = "1", optional = true }
-thinpack-resolve.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 object = { workspace = true, features = ["read_core", "macho", "std"] }

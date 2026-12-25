@@ -9,8 +9,6 @@ use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::ops::Range;
 use std::path::Path;
 
-use thinpack_resolve::Format;
-
 mod chunked;
 
 use chunked::ChunkedBlob;
@@ -132,6 +130,39 @@ pub struct AssetRecord {
     pub key: String,
     pub offset: u64,
     pub length: u32,
+}
+
+/// Module format recorded in a payload [`FormatRecord`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Format {
+    CommonJs,
+    Esm,
+    Json,
+    /// A Node-API native addon (`.node`) loaded as a shared library.
+    Native,
+}
+
+impl Format {
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::CommonJs => "commonjs",
+            Self::Esm => "esm",
+            Self::Json => "json",
+            Self::Native => "native",
+        }
+    }
+
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "commonjs" => Some(Self::CommonJs),
+            "esm" => Some(Self::Esm),
+            "json" => Some(Self::Json),
+            "native" => Some(Self::Native),
+            _ => None,
+        }
+    }
 }
 
 /// A file whose module format packing detected instead of deriving it from its
@@ -1196,6 +1227,22 @@ mod tests {
         // capabilities_hash = 0
         bytes.extend_from_slice(&0u64.to_le_bytes());
         assert!(Manifest::decode(&bytes).is_err());
+    }
+
+    #[test]
+    fn format_name_and_parse_roundtrip() {
+        for (format, expected) in [
+            (Format::CommonJs, "commonjs"),
+            (Format::Esm, "esm"),
+            (Format::Json, "json"),
+            (Format::Native, "native"),
+        ] {
+            assert_eq!(format.name(), expected);
+            assert_eq!(Format::parse(format.name()), Some(format));
+        }
+        assert_eq!(Format::parse(""), None);
+        assert_eq!(Format::parse("module"), None);
+        assert_eq!(Format::parse("ESM"), None);
     }
 
     #[test]

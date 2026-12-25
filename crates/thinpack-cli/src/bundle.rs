@@ -435,7 +435,12 @@ fn build_manifest(
             .filter_map(|(path, format)| {
                 virtual_path(root, path).map(|path| FormatRecord {
                     path,
-                    format: *format,
+                    format: match *format {
+                        thinpack_resolve::Format::CommonJs => thinpack_pack::Format::CommonJs,
+                        thinpack_resolve::Format::Esm => thinpack_pack::Format::Esm,
+                        thinpack_resolve::Format::Json => thinpack_pack::Format::Json,
+                        thinpack_resolve::Format::Native => thinpack_pack::Format::Native,
+                    },
                 })
             })
             .collect(),
