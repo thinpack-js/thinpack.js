@@ -351,6 +351,7 @@ def verify(archive, skip_install, windows_seed_size=None):
             shutil.copyfile(sums, mirror / "SHA256SUMS")
             shutil.copyfile(metadata, mirror / "thinpack-release.toml")
             install = workspace / "installed"
+            install_data = workspace / "installed-data"
             install_env = {
                 **os.environ,
                 "THINPACK_VERSION": manifest["version"],
@@ -358,9 +359,13 @@ def verify(archive, skip_install, windows_seed_size=None):
                 "THINPACK_BACKEND": backend,
                 "THINPACK_STATIC": "1" if target.endswith("-musl") else "0",
                 "THINPACK_INSTALL_DIR": str(install),
+                "THINPACK_DATA_DIR": str(install_data),
                 "TMPDIR": str(workspace),
             }
             sp.run(["sh", ROOT / "scripts/install.sh"], env=install_env, check=True)
+            bin_entries = sorted(p.name for p in install.iterdir())
+            if bin_entries != ["thinpack"]:
+                raise ValueError(f"installer polluted bin dir {install}: {bin_entries}")
             detached(install, workspace / "installed smoke", target, backend)
 
 

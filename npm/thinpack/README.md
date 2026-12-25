@@ -1,6 +1,6 @@
 # `thinpack` (npm launcher)
 
-Zero-dependency launcher so JS/TS developers can run Thinpack without `curl | sh`:
+Zero-dependency launcher so JavaScript / Node.js developers can run Thinpack without `curl | sh` (compile TypeScript to JavaScript with `tsc`, `esbuild`, or `tsdown` before packing):
 
 ```sh
 npx thinpack pack app.js -o app

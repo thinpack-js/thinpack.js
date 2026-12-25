@@ -5,8 +5,8 @@ use std::process::{Command, Output};
 use std::time::{Duration, SystemTime};
 
 use super::support::{
-    TempDir, all_capability_names, copy_cli, fake_link_kit, fake_runtime, listed_capabilities,
-    run_pack, run_pack_raw, run_with_timeout,
+    TempDir, all_capability_names, ambient_capabilities, copy_cli, fake_link_kit, fake_runtime,
+    listed_capabilities, run_pack, run_pack_raw, run_with_timeout,
 };
 
 const VER: &str = env!("CARGO_PKG_VERSION");
@@ -394,9 +394,20 @@ fn cache_subcommands_dir_info_prune_and_clean_manage_cache_buckets() {
         .unwrap();
     put(&new_qbc, vec![2u8; 600 * 1024]);
     put(&h.cache.join("wasm/libiwasm.so"), vec![3u8; 4096]);
+    put(
+        &h.cache
+            .join(format!("kits/{VER}/aarch64-apple-darwin/kit.json")),
+        vec![4u8; 2048],
+    );
+    put(
+        &h.cache.join(format!(
+            "launcher/thinpack-{VER}-x86_64-unknown-linux-gnu/thinpack"
+        )),
+        vec![5u8; 4096],
+    );
 
     let info = h.ok(r, "cache info");
-    for s in ["templates", "bytecode", "wasm", "total"] {
+    for s in ["templates", "bytecode", "wasm", "kits", "launcher", "total"] {
         assert!(info.contains(s), "{info}");
     }
     let env = Some(("THINPACK_BC_CACHE_MAX_MB", OsStr::new("1")));
@@ -406,7 +417,89 @@ fn cache_subcommands_dir_info_prune_and_clean_manage_cache_buckets() {
 
     h.ok(r, "cache clean --wasm");
     assert!(!h.cache.join("wasm").exists() && h.cache.join("bytecode").exists());
-    assert!(h.cache.join("link-kits").exists());
+    assert!(
+        h.cache.join("link-kits").exists()
+            && h.cache.join("kits").exists()
+            && h.cache.join("launcher").exists()
+    );
+    let cleaned_kits = h.ok(r, "cache clean --kits");
+    assert!(cleaned_kits.contains("cleaned kits") && !h.cache.join("kits").exists());
+    assert!(h.cache.join("launcher").exists() && h.cache.join("bytecode").exists());
+    let cleaned_launcher = h.ok(r, "cache clean --launcher");
+    assert!(cleaned_launcher.contains("cleaned launcher") && !h.cache.join("launcher").exists());
+    assert!(h.cache.join("bytecode").exists() && h.cache.join("link-kits").exists());
     h.ok(r, "cache clean --all");
     assert!(!h.cache.join("bytecode").exists() && !h.cache.join("link-kits").exists());
+}
+
+#[test]
+fn templates_command_displays_human_readable_sizes_and_capabilities() {
+    let h = Harness::new("templates-display");
+    let r = h.root();
+
+    assert_eq!(h.ok(r, "templates").trim(), "no templates cached yet");
+
+    let kit_id = "a".repeat(64);
+    let ambient: Vec<String> = ambient_capabilities()
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    let mut with_extras = ambient.clone();
+    with_extras.push("fs".to_owned());
+    with_extras.push("crypto".to_owned());
+    let all_caps: Vec<String> = all_capability_names()
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+
+    for caps in [&ambient, &with_extras, &all_caps] {
+        let refs: Vec<_> = caps.iter().map(String::as_str).collect();
+        let hash = thinpack_caps::capabilities_hash(&refs);
+        let dir = h.cache.join(format!("link-kits/{kit_id}/{hash:016x}"));
+        let path = dir.join("thinpack-rt");
+        write_runtime(&path, caps, hash);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+
+            for d in [
+                h.cache.as_path(),
+                &h.cache.join("link-kits"),
+                &h.cache.join(format!("link-kits/{kit_id}")),
+                &dir,
+            ] {
+                fs::set_permissions(d, fs::Permissions::from_mode(0o700)).unwrap();
+            }
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+    }
+
+    let out = h.ok(r, "templates");
+    let lines: Vec<_> = out.lines().collect();
+    assert!(
+        lines[0].contains("version")
+            && lines[0].contains("backend")
+            && lines[0].contains("target")
+            && lines[0].contains("size")
+            && lines[0].contains("modules")
+            && lines[0].contains("capabilities"),
+        "unexpected header:\n{out}"
+    );
+    assert!(out.contains("ambient ("), "missing ambient summary:\n{out}");
+    assert!(
+        out.contains("ambient + crypto, fs"),
+        "missing extras summary:\n{out}"
+    );
+    assert!(
+        lines.iter().any(|l| l.ends_with("  all")),
+        "missing all-capabilities row:\n{out}"
+    );
+    assert!(
+        out.contains("3 templates, ") && out.contains(" total (cache: "),
+        "missing summary footer:\n{out}"
+    );
+    assert!(
+        !out.contains(&kit_id),
+        "raw 64-char kit hash should not clutter template rows:\n{out}"
+    );
 }

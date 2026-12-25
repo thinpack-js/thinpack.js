@@ -5,12 +5,12 @@ use serde::Deserialize;
 use thinpack_link::Target;
 use thinpack_pack::Backend;
 
-/// Pack a JavaScript/TypeScript entry's module graph and needed built-ins into a single executable.
+/// Pack a JavaScript entry's module graph and needed built-ins into a single executable.
 #[derive(Debug, Parser)]
 #[command(
     name = "thinpack",
     version,
-    about = "Pack a JavaScript/TypeScript app and its needed Node built-ins into a single executable.",
+    about = "Pack a JavaScript app and its needed Node built-ins into a single executable.",
     after_long_help = "Thinpack finds its link kit beside the installed executable.\n\n\
         `--with` adds built-in capability modules and `--without` removes them from the\n\
         derived set; both accept comma-separated names or repeated flags.\n\
@@ -79,6 +79,12 @@ pub(crate) struct CacheCleanArgs {
     /// Clear cached WAMR WebAssembly shared libraries.
     #[arg(long)]
     pub wasm: bool,
+    /// Clear downloaded standalone cross-compilation link kits.
+    #[arg(long)]
+    pub kits: bool,
+    /// Clear release distributions cached by the npm launcher.
+    #[arg(long)]
+    pub launcher: bool,
     /// Clear all cache buckets.
     #[arg(long)]
     pub all: bool,
@@ -154,7 +160,7 @@ pub(crate) struct CommonArgs {
                        directory's matching files; other computed paths need `--include`."
 )]
 pub(crate) struct PackArgs {
-    /// Entry JavaScript/TypeScript module or package directory (defaults to config `entry`).
+    /// Entry JavaScript module or package directory (defaults to config `entry`).
     #[arg(value_name = "entry.js")]
     pub entry: Option<PathBuf>,
     #[command(flatten)]
@@ -195,7 +201,7 @@ pub(crate) struct RunArgs {
     /// Link and run with only the entry's exact derived capability closure instead of the shared dev runtime.
     #[arg(long)]
     pub exact_capabilities: bool,
-    /// Entry JavaScript/TypeScript module followed by arguments forwarded to the script.
+    /// Entry JavaScript module followed by arguments forwarded to the script.
     #[arg(trailing_var_arg = true, value_name = "entry.js [args...]")]
     pub command: Vec<String>,
 }
@@ -600,7 +606,15 @@ mod tests {
         else {
             panic!("cache clean");
         };
-        assert!(c.templates && c.bytecode && !c.wasm && !c.all);
+        assert!(c.templates && c.bytecode && !c.wasm && !c.kits && !c.launcher && !c.all);
+
+        let Command::Cache(CacheArgs {
+            command: CacheCommand::Clean(c),
+        }) = parse("cache clean --kits --launcher").unwrap().command
+        else {
+            panic!("cache clean kits/launcher");
+        };
+        assert!(!c.templates && !c.bytecode && !c.wasm && c.kits && c.launcher && !c.all);
     }
 
     #[test]

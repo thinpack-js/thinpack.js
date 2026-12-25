@@ -319,7 +319,8 @@ fn prune_bytecode_dir(dir: &Path, max_bytes: u64) -> Result<(usize, u64)> {
 }
 
 fn clean_cache(root: &Path, args: &CacheCleanArgs) -> Result<(Vec<&'static str>, u64)> {
-    let all = args.all || (!args.templates && !args.bytecode && !args.wasm);
+    let all = args.all
+        || (!args.templates && !args.bytecode && !args.wasm && !args.kits && !args.launcher);
     let (mut cleaned, mut freed) = (Vec::new(), 0u64);
     let exe = std::env::current_exe()
         .ok()
@@ -327,9 +328,14 @@ fn clean_cache(root: &Path, args: &CacheCleanArgs) -> Result<(Vec<&'static str>,
 
     for &(label, subdir, _) in BUCKETS {
         let selected = all
-            || (label == "templates" && args.templates)
-            || (label == "bytecode" && args.bytecode)
-            || (label == "wasm" && args.wasm);
+            || match label {
+                "templates" => args.templates,
+                "bytecode" => args.bytecode,
+                "wasm" => args.wasm,
+                "kits" => args.kits,
+                "launcher" => args.launcher,
+                _ => false,
+            };
         if !selected {
             continue;
         }
@@ -373,7 +379,7 @@ fn remove_real_dir_all(dir: &Path) -> Result<u64> {
     clippy::cast_precision_loss,
     reason = "human-readable byte formatting only needs 1 decimal place of precision"
 )]
-fn format_bytes(bytes: u64) -> String {
+pub(crate) fn format_bytes(bytes: u64) -> String {
     let units = [
         (1u64 << 30, 2, "GiB"),
         (1 << 20, 1, "MiB"),
@@ -419,9 +425,24 @@ mod tests {
         put(&r.join("bytecode/0001.qbc"), &[2; 2048]);
         put(&r.join("bytecode/0002.qbc"), &[3; 1024]);
         put(&r.join("wasm/libiwasm.so"), &[4; 4096]);
+        put(
+            &r.join("kits/0.8.12/aarch64-apple-darwin/kit.json"),
+            &[5; 512],
+        );
+        put(
+            &r.join("launcher/thinpack-0.8.12-x86_64-unknown-linux-gnu/thinpack"),
+            &[6; 1536],
+        );
 
         let info = format_cache_info(r);
-        for s in ["templates", "bytecode", "wasm", "8.0 KiB"] {
+        for s in [
+            "templates",
+            "bytecode",
+            "wasm",
+            "kits",
+            "launcher",
+            "10.0 KiB",
+        ] {
             assert!(info.contains(s), "{info}");
         }
         let bc = CacheCleanArgs {
@@ -430,8 +451,27 @@ mod tests {
         };
         assert_eq!(clean_cache(r, &bc).unwrap(), (vec!["bytecode"], 3072));
         assert!(
-            !r.join("bytecode").exists() && r.join("link-kits").exists() && r.join("wasm").exists()
+            !r.join("bytecode").exists()
+                && r.join("link-kits").exists()
+                && r.join("wasm").exists()
+                && r.join("kits").exists()
+                && r.join("launcher").exists()
         );
+        let kits_only = CacheCleanArgs {
+            kits: true,
+            ..Default::default()
+        };
+        assert_eq!(clean_cache(r, &kits_only).unwrap(), (vec!["kits"], 512));
+        assert!(!r.join("kits").exists() && r.join("launcher").exists());
+        let launcher_only = CacheCleanArgs {
+            launcher: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            clean_cache(r, &launcher_only).unwrap(),
+            (vec!["launcher"], 1536)
+        );
+        assert!(!r.join("launcher").exists() && r.join("link-kits").exists());
         let all = CacheCleanArgs {
             all: true,
             ..Default::default()

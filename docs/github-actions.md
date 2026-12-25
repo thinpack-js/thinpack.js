@@ -13,11 +13,15 @@ returns the executable path as `binary` and the platform triple as `target`.
 
 You can either run one native runner per target (recommended when you also want to
 smoke-test every executable on its own OS) or cross-pack multiple targets from a single
-Linux runner using `target`. Build or install your app's dependencies before packing.
-Users don't need Node.js to run the result. When `target` is omitted on a Windows x64
-runner, `target` keeps the published asset label `x86_64-pc-windows-msvc` (when `target`
-is set explicitly, Windows resolves to `x86_64-pc-windows-gnullvm`). For GNU PE releases,
-`thinpack-release.toml` records the build target `x86_64-pc-windows-gnullvm`.
+Linux runner using `target`. Thinpack targets JavaScript (`.js`, `.mjs`, `.cjs`) and
+does not support TypeScript directly — install dependencies and run your TypeScript/JS
+build step (for example `npm run build` with `tsc`, `esbuild`, or `tsdown`) before the
+Thinpack action step, then point `entry` at the emitted JavaScript file (such as
+`dist/cli.js`). Users don't need Node.js to run the result. When `target` is omitted on
+a Windows x64 runner, `target` keeps the published asset label `x86_64-pc-windows-msvc`
+(when `target` is set explicitly, Windows resolves to `x86_64-pc-windows-gnullvm`). For
+GNU PE releases, `thinpack-release.toml` records the build target
+`x86_64-pc-windows-gnullvm`.
 
 The action selects the GNU archive on Linux. Kit-bearing Linux GNU archives
 require glibc 2.36 or later. Consult the pinned release's metadata for its exact

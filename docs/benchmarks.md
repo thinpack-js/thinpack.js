@@ -32,10 +32,12 @@ extracted archive. [Fixture and baseline instructions](../tests/apps/README.md)
 ## 0.8.7 app sizes
 
 The current Size workflow baseline (`aefe4cea`) for Linux x86_64 with the GNU QuickJS release
-kit (Debian 12) and the pinned fixtures in `tests/apps/`. Sizes are MiB with `gzip -9` in
-parentheses; full byte counts live in [`tests/apps/baseline.toml`](../tests/apps/baseline.toml).
+kit (Debian 12) and the pinned fixtures in `tests/apps/`. Sizes are MiB; full byte counts live
+in [`tests/apps/baseline.toml`](../tests/apps/baseline.toml). Bun and Node.js SEA single-file
+sizes were not re-measured in `v0.8.7` — see the matched `v0.5.0` cross-runtime snapshot below
+for side-by-side executable sizes from a single run.
 
-| App | Thinpack 0.8.7 | gzip |
+| App | Thinpack `0.8.7` (MiB) | gzip (MiB) |
 | --- | ---: | ---: |
 | Hello World | 2.62 | 1.40 |
 | `js-yaml@5.5.0` | 3.00 | 1.67 |
@@ -45,20 +47,16 @@ parentheses; full byte counts live in [`tests/apps/baseline.toml`](../tests/apps
 | `tsc` (`typescript@5.9.3`) | 5.20 | 3.30 |
 | `pi-coding-agent@1.8.0` | 11.13 | 7.58 |
 
-Relative to the v0.5 Bun/Node SEA reference sizes below, the pinned apps are **14–55× smaller
-than Node.js 26.12.0 SEA** and **10–40× smaller than Bun 1.4.4 `--compile`** (`tsc` is ~29×
-smaller than Node.js SEA and ~21× smaller than Bun `--compile`).
+## v0.5.0 cross-runtime size reference
 
-## v0.5 cross-runtime size reference
-
-These are fresh `v0.5.0` measurements on Linux x86_64 (Intel Core i5-13600KF, 20 logical
-CPUs, glibc 2.44) using the pinned fixtures in `tests/apps/`. Thinpack uses the Linux x64
-GNU QuickJS release link kit. Bun 1.4.4 uses `bun build --compile`. Node.js 26.12.0 SEA
-bundles each entry with esbuild 0.25.10 (`--bundle --platform=node --format=cjs`) and
-injects the blob with postject 1.0.0-alpha.6. Sizes are MiB with `gzip -9` in parentheses;
+These are matched `v0.5.0` measurements on Linux x86_64 (Intel Core i5-13600KF, 20 logical
+CPUs, glibc 2.44) using the pinned fixtures in `tests/apps/`. Thinpack `0.5.0` uses the Linux
+x64 GNU QuickJS release link kit. Bun `1.4.4` uses `bun build --compile`. Node.js `26.12.0`
+SEA bundles each entry with esbuild `0.25.10` (`--bundle --platform=node --format=cjs`) and
+injects the blob with postject `1.0.0-alpha.6`. Sizes are MiB with `gzip -9` in parentheses;
 lower is better.
 
-| App | Thinpack 0.5.0 | Bun 1.4.4 `--compile` | Node.js 26.12.0 SEA |
+| App | Thinpack `0.5.0` | Bun `1.4.4` `--compile` | Node.js `26.12.0` SEA |
 | --- | ---: | ---: | ---: |
 | Hello World | 2.20 (1.16) | 104.07 (49.24) | 143.50 (44.84) |
 | `js-yaml@5.5.0` | 2.59 (1.43) | 104.29 (49.28) | 143.69 (44.88) |
@@ -67,6 +65,10 @@ lower is better.
 | `prettier@3.10.1` | 4.84 (3.20) | 110.04 (50.85) | 143.50 (44.84) |
 | `tsc` (`typescript@5.9.3`) | 4.55 (2.92) | 109.56 (50.18) | 149.69 (45.85) |
 | `pi-coding-agent@1.8.0` | 10.28 (6.95) | 115.90 (51.41) | 158.32 (47.57) |
+
+In this matched `v0.5.0` run, Thinpack `0.5.0` artifacts were **15–65× smaller than Node.js
+`26.12.0` SEA** and **11–47× smaller than Bun `1.4.4` `--compile`** (`tsc` was **33×** smaller
+than Node.js SEA and **24×** smaller than Bun `--compile`).
 
 Thinpack artifacts were produced by `cargo xtask apps --dist <unpacked-release>` from the
 same fixtures; the packed hello executable is 2,306,865 bytes. The other two tools need
@@ -91,7 +93,7 @@ The table below shows median wall time and peak resident set size (`wait4` `ru_m
 recorded at commit `aefe4cea` on Linux x86_64 (Intel Core i5-13600KF, 20 logical CPUs,
 glibc 2.44) with a local `libstdc++`-free QuickJS link kit.
 
-| Workload | Node.js wall ms | Bun wall ms | Thinpack wall ms | Node.js RSS MiB | Bun RSS MiB | Thinpack RSS MiB |
+| Workload | Node.js `26.12.0` wall ms | Bun `1.4.4` wall ms | Thinpack `0.8.7` wall ms | Node.js `26.12.0` RSS MiB | Bun `1.4.4` RSS MiB | Thinpack `0.8.7` RSS MiB |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | startup | 14.68 | 3.68 | 6.90 | 46.1 | 18.8 | 5.8 |
 | cjs-load | 20.88 | 6.97 | 9.02 | 49.6 | 24.6 | 5.9 |
@@ -121,8 +123,13 @@ glibc 2.44) with a local `libstdc++`-free QuickJS link kit.
   `require-cache` dropped **39.44 → 20.44 ms** (beating both Node.js 27.84 ms and Bun
   52.57 ms), `crypto` RSS dropped **14.8 → 8.4 MiB** (work 1.08 ms vs Node.js 1.34 ms), and
   `compression` dropped **26.26 → 22.63 ms** (work 3.35 ms vs Node.js 7.64 ms).
-- **Compute-heavy JavaScript is still slower.** `tsc` takes **3.27 s** versus 0.45 s for
-  Node.js and 0.43 s for Bun (7.3× Node.js).
+- **Compute-heavy and regex-heavy JavaScript is substantially slower (no JIT).** Because
+  QuickJS-NG is an interpreter with no JIT and a backtracking regex engine, sustained JS
+  compute lags V8 and JSC significantly: `tsc` takes **3.27 s** versus 0.45 s for Node.js
+  `26.12.0` (**7.3× slower**) and 0.43 s for Bun `1.4.4` (**7.5× slower**), and tight
+  regex/parser loops can be even slower relative to JIT engines. Do not read the 13-workload
+  in-process `work_ms` geomean (dominated by short native-op and module-loading workloads) as
+  general JS compute throughput.
 - **The equal-weight wall-time geomean is startup-dominated.** Thinpack's 15-workload
   wall geomean is **0.95× Node.js** and **2.02× Bun**, while summing median wall times gives
   **3,597 ms** for Thinpack versus **803 ms** for Node.js and **629 ms** for Bun (4.5×

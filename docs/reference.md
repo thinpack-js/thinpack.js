@@ -4,7 +4,7 @@
 
 ## Downloads and runtime choices
 
-The installer fetches the [latest published release](https://github.com/thinpack-js/thinpack.js/releases/latest), not a build of `main`. Check the release assets for your OS, architecture, and backend. Archives can be checked against `SHA256SUMS`. Set `THINPACK_INSTALL_DIR` to change the install directory or `THINPACK_VERSION` to pin a published release.
+The installer fetches the [latest published release](https://github.com/thinpack-js/thinpack.js/releases/latest), not a build of `main`. Check the release assets for your OS, architecture, and backend. Archives can be checked against `SHA256SUMS`. Unpacked distributions are placed under `${XDG_DATA_HOME:-~/.local/share}/thinpack/dist-<sha256>` and only the `thinpack` executable is symlinked into `~/.local/bin/thinpack`. Set `THINPACK_INSTALL_DIR` to change the command symlink directory, `THINPACK_DATA_DIR` to change the unpacked distribution directory, or `THINPACK_VERSION` to pin a published release.
 
 `thinpack-release.toml` lists each archive's backend, target, and minimum glibc version where applicable. The installer uses it to choose a compatible archive.
 
@@ -39,10 +39,10 @@ your platform, then run the CLI in the staging directory under `dist/`.
 | `pack [entry] [-o <out>]` | analyze the module graph and write a single-file artifact; `<entry>` may be a file, a package directory (such as `.`), or omitted when configured in `thinpack.json` / `package.json#thinpack`; `-o` creates missing parent directories automatically |
 | `run [options] <entry> [args...]` | run `<entry>` using a cached shared dev runtime (all kit-supported capabilities) so edit-run loops skip relinking; place Thinpack flags before `<entry>` and pass script arguments directly after `<entry>` (an explicit `--` right after `<entry>` is stripped) |
 | `--exact-capabilities` | (`run`) link and run with only the entry's exact derived capability closure instead of the shared dev runtime (also implied when `--without` is passed) |
-| `cache <dir\|info\|prune\|clean>` | print the cache root (`dir`), show per-bucket disk usage (`info` / `status`), prune stale templates, older fetched kits, and LRU-trim `.qbc` bytecode (`prune`), or delete cache buckets (`clean [--templates] [--bytecode] [--wasm] [--all]`) |
+| `cache <dir\|info\|prune\|clean>` | print the cache root (`dir`), show per-bucket disk usage (`info` / `status`), prune stale templates, older fetched kits, and LRU-trim `.qbc` bytecode (`prune`), or delete cache buckets (`clean [--templates] [--bytecode] [--wasm] [--kits] [--launcher] [--all]`) |
 | `target <list\|add\|remove>` | list supported targets and installation status (`list`), download and verify a standalone link kit into the cache (`add <target> [--offline]`), or remove a cached target kit (`remove <target>`) |
 | `warm-cache <packed-executable>` | pre-compile the artifact's modules into the bytecode cache without running app code |
-| `templates` | list cached linked runtimes |
+| `templates` | list cached linked runtimes with sizes and capability summaries |
 | `capabilities` | list the module names accepted by this CLI |
 | `--root <path>` | set the project root explicitly; it must be a directory containing the entry |
 | `--config <path>` `--no-config` | load an explicit `thinpack.json` or `package.json` configuration, or ignore project configuration files |
@@ -51,7 +51,7 @@ your platform, then run the CLI in the staging directory under `dist/`.
 | `--offline` | (`pack`, `target add`) refuse automatic network downloads of missing link kits (also `THINPACK_OFFLINE=1`) |
 | `--backend <quickjs>` | require the installed kit to use the QuickJS engine for `pack` or `run` |
 | `--asset <key>=<path>` | (`pack`) embed a `node:sea` asset and opt into `isSea()` |
-| `--include <path\|glob>` | (`pack`) pack extra files, directories, or glob patterns (for example `assets/**/*.json`) relative to the project root; matched JavaScript and TypeScript files are analyzed too |
+| `--include <path\|glob>` | (`pack`) pack extra files, directories, or glob patterns (for example `assets/**/*.json`) relative to the project root; matched JavaScript files are analyzed too |
 | `--with <module>` `--without <module>` | override the derived capability set (comma-separated or repeated). `--without` enforces dependency invariants: ambient modules cannot be removed, and removing a dependency of another included module fails naming all transitive dependents. |
 | `--allow-missing <package>` | (`pack`, `run`) allow a missing package (turns it into a warning); use only for dependencies an inactive feature branch loads |
 | `--conditions <name>` `-C <name>` | add custom `exports`/`imports` conditions, like Node's `--conditions`; the payload records them for runtime resolution |
@@ -150,7 +150,7 @@ that root:
 Use `thinpack cache dir`, `thinpack cache info`, `thinpack cache prune` (removes templates from
 older versions/inactive kits, removes fetched kits from older Thinpack versions, and LRU-trims
 `.qbc` files to `THINPACK_BC_CACHE_MAX_MB`), and `thinpack cache clean` (`--templates`,
-`--bytecode`, `--wasm`, or `--all`) to inspect and reclaim disk space.
+`--bytecode`, `--wasm`, `--kits`, `--launcher`, or `--all`) to inspect and reclaim disk space.
 
 ## Cross-compiling
 
@@ -529,33 +529,20 @@ case points at `.cjs` and at removing the declaration. `.cjs` and `.mjs` fix the
 extension and keep the parser's own diagnostic. The runtime keeps the same check for modules that
 reach it another way.
 
-TypeScript follows the same format rules: `.mts` and `.cts` fix the format, and `.ts` reads the
-package scope like `.js`. Packing strips types in place with Thinpack's OXC-powered strip-only
-pass (`crates/thinpack-ts-strip/`, matching Node.js / `amaro` strip-only semantics), so the
-executable carries JavaScript and links no runtime TypeScript stripper unless the `ts_strip`
-capability is selected for `module.stripTypeScriptTypes` (a static reference selects it; dynamic
-access or runtime host `.ts` loading can request it with `--with ts_strip`). Only erasable syntax
-is accepted: `enum`, `namespace`, parameter properties, `import x = require()`, `export =`,
-angle-bracket type assertions, `.tsx`, and `.jsx` fail at pack time with a pre-build hint,
-matching Node without `--experimental-transform-types`. Relative imports from `.ts`/`.mts`/`.cts`
-files must use the explicit on-disk `.ts`/`.mts`/`.cts` extension (`NodeNext` `.js` -> `.ts` and
-extensionless specifiers fail with a targeted hint naming the matching on-disk file). TypeScript
-under `node_modules` is not stripped either: Node refuses it with
-`ERR_UNSUPPORTED_NODE_MODULES_TYPE_STRIPPING`, so packing rejects it instead of building an
-artifact that behaves differently. TypeScript outside the payload is not stripped at run time
-unless `ts_strip` is linked, a `require.extensions` handler compiles it (for example `ts-node`),
-or code calls `module.stripTypeScriptTypes` explicitly. A declaration file that a packed module
-names and that sits beside it joins the payload as data, so the TypeScript compiler finds its
-standard library without `--include`.
-
-If your project uses syntax that needs transformation (such as enums, parameter properties, or
-JSX/TSX), `NodeNext` `.js` import remapping, or `tsconfig.json` path aliases, pre-compile with
-`tsc`, `esbuild`, or `tsdown` first and pass the emitted JavaScript entry point to Thinpack:
+Thinpack targets **JavaScript** (`.js`, `.mjs`, `.cjs`) and does **not** support TypeScript
+directly. Compile TypeScript projects to JavaScript first with `tsc`, `esbuild`, or `tsdown`,
+and pass the emitted JavaScript entry point to Thinpack:
 
 ```sh
 npm run build
 thinpack pack dist/cli.js -o my-cli
 ```
+
+A `.d.ts` declaration file that a packed JavaScript tool names and that sits beside it (such as
+the TypeScript compiler's bundled standard library declarations) still joins the payload as data
+when referenced. For Node.js 26 API compatibility, `node:module` exposes `stripTypeScriptTypes`
+when the optional `ts_strip` capability is linked (static reference or `--with ts_strip`), but
+this is not general TypeScript project support.
 
 ### Native addons
 
@@ -582,9 +569,7 @@ Linux ELF, macOS and Windows QuickJS link kits export the canonical `napi_*` and
 `node_api_*` symbol list from `crates/thinpack-napi/napi-symbols.txt`
 (validated during kit builds). Linux runtime addon loading is exercised with real addons;
 macOS and Windows export configuration is build-validated, while native addon execution
-there is not verified locally. In a packed executable Jest uses the loader's
-`unrs-resolver` JavaScript fallback because the native binding resolves paths against the
-host file system, while an unpacked runtime loads the real binding.
+there is not verified locally.
 
 ## Built-in modules and capabilities
 
@@ -610,9 +595,9 @@ On-demand runtime capabilities (selected by global references, static analysis, 
 - `wasm`: `WebAssembly`, backed by a WAMR 2.4.6 shared library embedded in the payload and loaded
   dynamically only when selected (0 bytes added to apps that do not use WebAssembly; unsupported on
   static musl).
-- `ts_strip`: runtime OXC strip-only TypeScript pass (matching `amaro` semantics) for
-  `module.stripTypeScriptTypes` and host `.ts`/`.mts`/`.cts` loading (pack-time `.ts`/`.mts`/`.cts`
-  stripping requires no runtime stripper).
+- `ts_strip`: optional runtime OXC strip-only pass for Node.js 26's `node:module.stripTypeScriptTypes`
+  API (linked only when referenced or requested with `--with ts_strip`; Thinpack does not support
+  TypeScript source projects directly — compile TS to JS before packing).
 
 `http2` and `sqlite` are optional: a package probing for them does not fail the pack. A module
 that was not compiled in throws `ERR_UNKNOWN_BUILTIN_MODULE` on `require`, matching Node.
@@ -708,11 +693,12 @@ differences, implementation limits, and source locations. At a high level:
   while host `Memory.grow`, imported memories/tables, and `v128`/`funcref` call marshalling remain
   limited by WAMR's wasm-c-api.
 - **TypeScript & modules ([TypeScript](gaps.md#typescript),
-  [Modules and module resolution](gaps.md#modules-and-module-resolution)):** Direct TS input uses
-  Node.js strip-only mode (erasable syntax only, explicit `.ts`/`.mts`/`.cts` extensions, no
-  `.tsx`/`.jsx` or `node_modules` stripping). Resolution is lexical (`--preserve-symlinks`),
-  runtime `require` monkey-patching (`Module._resolveFilename` / `module.paths`) is unsupported,
-  and packed files live under the read-only `/__thinpack__` virtual mount.
+  [Modules and module resolution](gaps.md#modules-and-module-resolution)):** Thinpack targets
+  JavaScript (`.js`/`.mjs`/`.cjs`) and does **not** support TypeScript directly — compile
+  TypeScript to JavaScript (`tsc`, `esbuild`, or `tsdown`) before `thinpack pack`. Resolution is
+  lexical (`--preserve-symlinks`), runtime `require` monkey-patching
+  (`Module._resolveFilename` / `module.paths`) is unsupported, and packed files live under the
+  read-only `/__thinpack__` virtual mount.
 - **Native addons & platform ([Native addons](gaps.md#native-addons),
   [Process and platform](gaps.md#process-and-platform),
   [Child processes](gaps.md#child-processes), [Worker threads](gaps.md#worker-threads)):**

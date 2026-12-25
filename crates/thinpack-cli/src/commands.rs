@@ -1,9 +1,13 @@
+use std::collections::BTreeSet;
+use std::fmt::Write as _;
+use std::fs;
 use std::path::Path;
 use std::process::{Command, ExitStatus};
 
 use anyhow::{Context as _, Result, anyhow};
 
 use crate::bundle;
+use crate::cache;
 use crate::capabilities::{analyze_entry, print_capabilities, with_analysis_error_hint};
 use crate::config;
 use crate::link_kit::{self, Selection};
@@ -174,34 +178,143 @@ fn exit_code(status: ExitStatus) -> i32 {
     status.code().unwrap_or(1)
 }
 
+const MAX_CAPABILITY_PREVIEW: usize = 8;
+
 pub(crate) fn templates_command() -> Result<()> {
     let root = thinpack_secure_fs::cache_root()?;
     let mut entries = link_kit::cached_runtimes(&root, None)
         .filter_map(|path| {
             let cached = templates::inspect_cached(&path, None, None).ok()?;
-            Some((cached, path))
+            let size = fs::symlink_metadata(&path).map_or(0, |meta| meta.len());
+            Some((cached, path, size))
         })
         .collect::<Vec<_>>();
     if entries.is_empty() {
         println!("no templates cached yet");
         return Ok(());
     }
-    println!(
-        "{:<10} {:<8} {:<28} {:>9}  path",
-        "version", "backend", "target", "modules"
+    entries.sort_unstable_by(|left, right| {
+        left.0
+            .target
+            .cmp(&right.0.target)
+            .then_with(|| left.0.info.version.cmp(&right.0.info.version))
+            .then_with(|| {
+                left.0
+                    .info
+                    .capabilities
+                    .len()
+                    .cmp(&right.0.info.capabilities.len())
+            })
+            .then_with(|| {
+                left.0
+                    .info
+                    .capabilities_hash
+                    .cmp(&right.0.info.capabilities_hash)
+            })
+            .then_with(|| left.1.cmp(&right.1))
+    });
+    print!("{}", format_templates(&root, &entries));
+    Ok(())
+}
+
+fn format_templates(
+    root: &Path,
+    entries: &[(templates::CachedTemplate, std::path::PathBuf, u64)],
+) -> String {
+    let mut total_bytes = 0u64;
+    let rows: Vec<_> = entries
+        .iter()
+        .map(|(cached, _, size)| {
+            total_bytes = total_bytes.saturating_add(*size);
+            (
+                cached.info.version.as_str(),
+                cached.info.backend.name(),
+                cached.target.as_str(),
+                cache::format_bytes(*size),
+                cached.info.capabilities.len().to_string(),
+                format_template_capabilities(&cached.info.capabilities),
+            )
+        })
+        .collect();
+
+    let vw = rows.iter().fold("version".len(), |w, r| w.max(r.0.len()));
+    let bw = rows.iter().fold("backend".len(), |w, r| w.max(r.1.len()));
+    let tw = rows.iter().fold("target".len(), |w, r| w.max(r.2.len()));
+    let sw = rows.iter().fold("size".len(), |w, r| w.max(r.3.len()));
+    let mw = rows.iter().fold("modules".len(), |w, r| w.max(r.4.len()));
+
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "{:<vw$}  {:<bw$}  {:<tw$}  {:>sw$}  {:>mw$}  capabilities",
+        "version", "backend", "target", "size", "modules"
     );
-    entries.sort_unstable_by(|left, right| left.1.cmp(&right.1));
-    for (cached, path) in entries {
-        println!(
-            "{:<10} {:<8} {:<28} {:>9}  {}",
-            cached.info.version,
-            cached.info.backend,
-            cached.target,
-            cached.info.capabilities.len(),
-            path.display()
+    for (version, backend, target, size, modules, capabilities) in &rows {
+        let _ = writeln!(
+            out,
+            "{version:<vw$}  {backend:<bw$}  {target:<tw$}  {size:>sw$}  {modules:>mw$}  {capabilities}"
         );
     }
-    Ok(())
+    let noun = if rows.len() == 1 {
+        "template"
+    } else {
+        "templates"
+    };
+    let _ = writeln!(
+        out,
+        "\n{} {noun}, {} total (cache: {})",
+        rows.len(),
+        cache::format_bytes(total_bytes),
+        root.join("link-kits").display()
+    );
+    out
+}
+
+fn ambient_capability_names() -> BTreeSet<&'static str> {
+    let roots: Vec<String> = thinpack_caps::baseline()
+        .map(|module| module.name.to_owned())
+        .collect();
+    thinpack_caps::closure(&roots)
+        .map(|modules| modules.into_iter().map(|m| m.name).collect())
+        .unwrap_or_default()
+}
+
+fn format_capability_preview(names: &[&str]) -> String {
+    if names.len() <= MAX_CAPABILITY_PREVIEW {
+        names.join(", ")
+    } else {
+        format!(
+            "{}, +{} more",
+            names[..MAX_CAPABILITY_PREVIEW].join(", "),
+            names.len() - MAX_CAPABILITY_PREVIEW
+        )
+    }
+}
+
+fn format_template_capabilities(capabilities: &[String]) -> String {
+    if capabilities.is_empty() {
+        return "-".to_owned();
+    }
+    let present: BTreeSet<&str> = capabilities.iter().map(String::as_str).collect();
+    let all: BTreeSet<&str> = thinpack_caps::MODULES.iter().map(|m| m.name).collect();
+    let missing: Vec<&str> = all.difference(&present).copied().collect();
+    if missing.is_empty() {
+        return "all".to_owned();
+    }
+    if missing.len() <= 3 && present.len() > all.len() / 2 {
+        return format!("all except {}", missing.join(", "));
+    }
+    let ambient = ambient_capability_names();
+    if !ambient.is_empty() && ambient.is_subset(&present) {
+        let extras: Vec<&str> = present.difference(&ambient).copied().collect();
+        if extras.is_empty() {
+            let base: Vec<&str> = ambient.into_iter().collect();
+            return format!("ambient ({})", base.join(", "));
+        }
+        return format!("ambient + {}", format_capability_preview(&extras));
+    }
+    let sorted: Vec<&str> = present.into_iter().collect();
+    format_capability_preview(&sorted)
 }
 
 pub(crate) fn target_command(args: TargetArgs) -> Result<()> {
@@ -299,4 +412,60 @@ pub(crate) fn target_command(args: TargetArgs) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_template_capabilities_summarizes_common_shapes() {
+        assert_eq!(format_template_capabilities(&[]), "-");
+
+        let all: Vec<String> = thinpack_caps::MODULES
+            .iter()
+            .map(|m| m.name.to_owned())
+            .collect();
+        assert_eq!(format_template_capabilities(&all), "all");
+
+        let mut without_wasm = all;
+        without_wasm.retain(|name| name != "wasm");
+        assert_eq!(
+            format_template_capabilities(&without_wasm),
+            "all except wasm"
+        );
+
+        let ambient: Vec<String> = ambient_capability_names()
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let ambient_text = format_template_capabilities(&ambient);
+        assert!(
+            ambient_text.starts_with("ambient (") && ambient_text.contains("console"),
+            "{ambient_text}"
+        );
+
+        let mut with_two = ambient.clone();
+        with_two.extend(["path".to_owned(), "fs".to_owned()]);
+        assert_eq!(
+            format_template_capabilities(&with_two),
+            "ambient + fs, path"
+        );
+
+        let mut with_many = ambient;
+        with_many.extend(
+            [
+                "assert", "crypto", "dns", "events", "fs", "http", "https", "net", "os", "path",
+            ]
+            .into_iter()
+            .map(str::to_owned),
+        );
+        assert_eq!(
+            format_template_capabilities(&with_many),
+            "ambient + assert, crypto, dns, events, fs, http, https, net, +2 more"
+        );
+
+        let partial = vec!["fs".to_owned(), "console".to_owned()];
+        assert_eq!(format_template_capabilities(&partial), "console, fs");
+    }
 }

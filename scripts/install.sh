@@ -7,7 +7,8 @@
 #
 # Environment:
 #   THINPACK_VERSION      version or tag to install (default: the latest release)
-#   THINPACK_INSTALL_DIR  where the command goes (default: ~/.local/bin)
+#   THINPACK_INSTALL_DIR  where the thinpack command symlink goes (default: ~/.local/bin)
+#   THINPACK_DATA_DIR     where unpacked distributions live (default: ${XDG_DATA_HOME:-~/.local/share}/thinpack)
 #   THINPACK_BASE_URL     download location with the release assets (default: the GitHub release)
 #   THINPACK_STATIC       1 forces the static Linux build; ignored on other platforms
 #   THINPACK_BACKEND      quickjs (only supported backend)
@@ -16,8 +17,20 @@ set -eu
 REPOSITORY="thinpack-js/thinpack.js"
 LATEST_URL="https://github.com/${REPOSITORY}/releases/latest"
 RELEASE_URL="https://github.com/${REPOSITORY}/releases/download"
-: "${HOME:?HOME is not set; set THINPACK_INSTALL_DIR to choose a directory}"
-INSTALL_DIR="${THINPACK_INSTALL_DIR:-${HOME}/.local/bin}"
+if [ -n "${THINPACK_INSTALL_DIR:-}" ]; then
+    INSTALL_DIR="${THINPACK_INSTALL_DIR}"
+else
+    : "${HOME:?HOME is not set; set THINPACK_INSTALL_DIR to choose a directory}"
+    INSTALL_DIR="${HOME}/.local/bin"
+fi
+if [ -n "${THINPACK_DATA_DIR:-}" ]; then
+    DATA_DIR="${THINPACK_DATA_DIR}"
+elif [ -n "${XDG_DATA_HOME:-}" ]; then
+    DATA_DIR="${XDG_DATA_HOME}/thinpack"
+else
+    : "${HOME:?HOME is not set; set THINPACK_DATA_DIR or XDG_DATA_HOME to choose a data directory}"
+    DATA_DIR="${HOME}/.local/share/thinpack"
+fi
 
 say() { printf '%s\n' "$@"; }
 fail() {
@@ -221,10 +234,12 @@ digest() {
 version=$(release_version)
 base=$(release_base "${version}")
 work=$(mktemp -d)
-install_stage=""
+data_stage=""
+bin_stage=""
 cleanup() {
     rm -rf "${work}"
-    if [ -n "${install_stage}" ]; then rm -rf "${install_stage}"; fi
+    if [ -n "${data_stage}" ]; then rm -rf "${data_stage}"; fi
+    if [ -n "${bin_stage}" ]; then rm -rf "${bin_stage}"; fi
 }
 trap cleanup EXIT
 
@@ -262,32 +277,52 @@ expected=$(fetch "${base}/SHA256SUMS" | grep -F "  ${downloaded}" | cut -d' ' -f
 actual=$(digest "${work}/${downloaded}")
 [ "${expected}" = "${actual}" ] || fail "checksum mismatch: expected ${expected}, got ${actual}"
 
-mkdir -p "${INSTALL_DIR}"
+mkdir -p "${INSTALL_DIR}" "${DATA_DIR}"
 INSTALL_DIR=$(cd "${INSTALL_DIR}" && pwd -P)
-# Extract beside the final destination so moving a verified kit is one rename.
-install_stage=$(mktemp -d "${INSTALL_DIR}/.thinpack.XXXXXX")
-tar -xzf "${work}/${downloaded}" -C "${install_stage}"
-bundle="${install_stage}/${staging}"
+DATA_DIR=$(cd "${DATA_DIR}" && pwd -P)
+if [ -d "${INSTALL_DIR}/thinpack" ]; then
+    fail "${INSTALL_DIR}/thinpack is a directory"
+fi
+# Extract beside the final data destination so moving a verified kit is one rename.
+data_stage=$(mktemp -d "${DATA_DIR}/.thinpack.XXXXXX")
+tar -xzf "${work}/${downloaded}" -C "${data_stage}"
+bundle="${data_stage}/${staging}"
 [ -x "${bundle}/thinpack" ] || fail "missing executable thinpack in ${downloaded}"
 [ -f "${bundle}/link-kit/kit.json" ] || fail "incomplete link kit in ${downloaded}"
 if [ ! -x "${bundle}/host/bin/lld" ] && [ ! -x "${bundle}/host/bin/ld" ] &&
     [ ! -x "${bundle}/link-kit/bin/rust-lld" ] && [ ! -x "${bundle}/link-kit/bin/ld" ]; then
     fail "incomplete host linker in ${downloaded}"
 fi
-installed=".thinpack-${actual}"
-if [ ! -d "${INSTALL_DIR}/${installed}" ]; then
-    mv "${bundle}" "${INSTALL_DIR}/${installed}"
+installed="dist-${actual}"
+if [ -L "${DATA_DIR}/${installed}" ] ||
+    { [ -e "${DATA_DIR}/${installed}" ] && [ ! -d "${DATA_DIR}/${installed}" ]; }; then
+    fail "refusing to overwrite non-directory ${DATA_DIR}/${installed}"
 fi
-ln -s "${installed}/thinpack" "${install_stage}/thinpack"
-mv -f "${install_stage}/thinpack" "${INSTALL_DIR}/thinpack"
-for old in "${INSTALL_DIR}"/.thinpack-*; do
+if [ ! -d "${DATA_DIR}/${installed}" ]; then
+    mv "${bundle}" "${DATA_DIR}/${installed}"
+fi
+# Stage the symlink inside INSTALL_DIR so replacing the command is one rename.
+bin_stage=$(mktemp -d "${INSTALL_DIR}/.thinpack.XXXXXX")
+ln -s "${DATA_DIR}/${installed}/thinpack" "${bin_stage}/thinpack"
+mv -f "${bin_stage}/thinpack" "${INSTALL_DIR}/thinpack"
+for old in "${DATA_DIR}"/dist-*; do
     [ -e "${old}" ] || [ -L "${old}" ] || continue
     old_name=${old##*/}
-    if [ "${old_name}" != "${installed}" ] && [ -d "${old}" ] && [ ! -L "${old}" ]; then
+    if [ "${old_name}" != "${installed}" ] && [ -d "${old}" ] && [ ! -L "${old}" ] &&
+        { [ -f "${old}/link-kit/kit.json" ] || [ -x "${old}/thinpack" ]; }; then
         rm -rf "${old}"
     fi
 done
-say "installed thinpack ${version} in ${INSTALL_DIR}"
+# Clean up legacy in-bin distribution directories left by earlier installer versions.
+for old in "${INSTALL_DIR}"/.thinpack-*; do
+    [ -e "${old}" ] || [ -L "${old}" ] || continue
+    if [ -d "${old}" ] && [ ! -L "${old}" ] &&
+        { [ -f "${old}/link-kit/kit.json" ] || [ -x "${old}/thinpack" ]; }; then
+        rm -rf "${old}"
+    fi
+done
+say "installed thinpack ${version} -> ${INSTALL_DIR}/thinpack"
+say "distribution data: ${DATA_DIR}/${installed}"
 
 case ":${PATH:-}:" in
     *":${INSTALL_DIR}:"*)

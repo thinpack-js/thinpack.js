@@ -1089,3 +1089,194 @@ test("launcher subprocess propagates child SIGTERM and SIGINT signals", (t) => {
     fs.rmSync(workDir, { recursive: true, force: true });
   }
 });
+
+function buildSyntheticElf({ is64 = true, le = true, interp = null } = {}) {
+  const ehSize = is64 ? 64 : 52;
+  const phEntSize = is64 ? 56 : 32;
+  const interpBytes = interp !== null ? Buffer.from(`${interp}\0`, "utf8") : null;
+  const phNum = interpBytes ? 2 : 1;
+  const phOff = ehSize;
+  const interpOff = phOff + phNum * phEntSize;
+  const totalSize = interpOff + (interpBytes ? interpBytes.length : 0);
+  const buf = Buffer.alloc(totalSize);
+
+  const writeU16 = (off, val) => (le ? buf.writeUInt16LE(val, off) : buf.writeUInt16BE(val, off));
+  const writeU32 = (off, val) => (le ? buf.writeUInt32LE(val, off) : buf.writeUInt32BE(val, off));
+  const writeU64 = (off, val) =>
+    le ? buf.writeBigUInt64LE(BigInt(val), off) : buf.writeBigUInt64BE(BigInt(val), off);
+
+  buf[0] = 0x7f;
+  buf[1] = 0x45;
+  buf[2] = 0x4c;
+  buf[3] = 0x46;
+  buf[4] = is64 ? 2 : 1;
+  buf[5] = le ? 1 : 2;
+  buf[6] = 1; // EV_CURRENT
+  if (is64) {
+    writeU64(32, phOff);
+    writeU16(54, phEntSize);
+    writeU16(56, phNum);
+  } else {
+    writeU32(28, phOff);
+    writeU16(42, phEntSize);
+    writeU16(44, phNum);
+  }
+
+  // First program header: PT_LOAD (type 1)
+  writeU32(phOff, 1);
+  if (interpBytes) {
+    // Second program header: PT_INTERP (type 3)
+    const entry = phOff + phEntSize;
+    writeU32(entry, 3);
+    if (is64) {
+      writeU64(entry + 8, interpOff);
+      writeU64(entry + 32, interpBytes.length);
+    } else {
+      writeU32(entry + 4, interpOff);
+      writeU32(entry + 16, interpBytes.length);
+    }
+    interpBytes.copy(buf, interpOff);
+  }
+  return buf;
+}
+
+test("readElfInterpreter and hostGlibc detect Linux libc without spawning ldd", () => {
+  const workDir = makeTempDir("thinpack-elf-test-");
+  const muslElf64 = path.join(workDir, "node-musl-64");
+  const glibcElf64 = path.join(workDir, "node-glibc-64");
+  const muslElf32Be = path.join(workDir, "node-musl-32be");
+  const staticElf = path.join(workDir, "node-static");
+  const nonElf = path.join(workDir, "not-elf");
+
+  try {
+    fs.writeFileSync(muslElf64, buildSyntheticElf({ is64: true, le: true, interp: "/lib/ld-musl-x86_64.so.1" }));
+    fs.writeFileSync(glibcElf64, buildSyntheticElf({ is64: true, le: true, interp: "/lib64/ld-linux-x86-64.so.2" }));
+    fs.writeFileSync(muslElf32Be, buildSyntheticElf({ is64: false, le: false, interp: "/lib/ld-musl-arm.so.1" }));
+    fs.writeFileSync(staticElf, buildSyntheticElf({ is64: true, le: true, interp: null }));
+    fs.writeFileSync(nonElf, "#!/bin/sh\necho hi\n");
+
+    assert.equal(launcher.readElfInterpreter(muslElf64), "/lib/ld-musl-x86_64.so.1");
+    assert.equal(launcher.readElfInterpreter(glibcElf64), "/lib64/ld-linux-x86-64.so.2");
+    assert.equal(launcher.readElfInterpreter(muslElf32Be), "/lib/ld-musl-arm.so.1");
+    assert.equal(launcher.readElfInterpreter(staticElf), null);
+    assert.equal(launcher.readElfInterpreter(nonElf), null);
+    assert.equal(launcher.readElfInterpreter(path.join(workDir, "missing")), null);
+
+    const failCall = (name) => () => {
+      throw new Error(`${name} must not be called`);
+    };
+
+    // 1. Non-Linux skips all detection.
+    assert.equal(
+      launcher.hostGlibc("darwin", {
+        execPath: glibcElf64,
+        getReport: failCall("getReport"),
+        spawnLdd: failCall("ldd"),
+      }),
+      null,
+    );
+
+    // 2. Dynamic musl ELF returns null directly from PT_INTERP without getReport or ldd.
+    assert.equal(
+      launcher.hostGlibc("linux", {
+        execPath: muslElf64,
+        getReport: failCall("getReport"),
+        spawnLdd: failCall("ldd"),
+      }),
+      null,
+    );
+
+    // 3. Dynamic glibc ELF reads glibcVersionRuntime from process.report without spawning ldd.
+    assert.deepEqual(
+      launcher.hostGlibc("linux", {
+        execPath: glibcElf64,
+        getReport: () => ({ header: { glibcVersionRuntime: "2.39" } }),
+        spawnLdd: failCall("ldd"),
+      }),
+      [2, 39],
+    );
+
+    // 4. Static non-glibc binary with Linux report omitting glibcVersionRuntime returns null without ldd.
+    assert.equal(
+      launcher.hostGlibc("linux", {
+        execPath: staticElf,
+        getReport: () => ({ header: { osName: "Linux" } }),
+        spawnLdd: failCall("ldd"),
+      }),
+      null,
+    );
+
+    // 5. Fallback to ldd only when both ELF inspection and process.report are inconclusive.
+    let lddCalls = 0;
+    assert.deepEqual(
+      launcher.hostGlibc("linux", {
+        execPath: glibcElf64,
+        getReport: () => ({ header: { osName: "Linux" } }),
+        spawnLdd: () => {
+          lddCalls += 1;
+          return { stdout: "ldd (Debian GLIBC 2.36-9+deb12u9) 2.36\n", stderr: "", error: null };
+        },
+      }),
+      [2, 36],
+    );
+    assert.equal(lddCalls, 1);
+
+    assert.deepEqual(
+      launcher.hostGlibc("linux", {
+        execPath: glibcElf64,
+        getReport: null,
+        spawnLdd: () => {
+          lddCalls += 1;
+          return { stdout: "ldd (GNU libc) 2.40.1\n", stderr: "", error: null };
+        },
+      }),
+      [2, 40, 1],
+    );
+    assert.equal(lddCalls, 2);
+  } finally {
+    fs.rmSync(workDir, { recursive: true, force: true });
+  }
+});
+
+test("cached Linux launcher invocation never spawns ldd", (t) => {
+  if (process.platform !== "linux") {
+    t.skip("Linux-only zero-spawn launcher check");
+    return;
+  }
+
+  const workDir = makeTempDir("thinpack-no-ldd-");
+  const cacheDir = path.join(workDir, "cache");
+  const fakeBinDir = path.join(workDir, "bin");
+  const lddMarker = path.join(workDir, "ldd-was-spawned");
+  const version = "0.8.12";
+  const prefix = launcher.platformPrefix(process.platform, process.arch);
+  const glibc = launcher.hostGlibc("linux");
+  const suffix = glibc && launcher.atLeast(glibc, launcher.DEFAULT_GNU_MIN_GLIBC) ? "-gnu" : "-musl";
+  const dirName = `thinpack-${version}-${prefix}${suffix}`;
+
+  try {
+    fs.mkdirSync(fakeBinDir, { recursive: true });
+    // Poison ldd at the front of PATH to prove it is never spawned on cached runs.
+    const poisonLdd = path.join(fakeBinDir, "ldd");
+    fs.writeFileSync(
+      poisonLdd,
+      `#!/bin/sh\necho invoked > "${lddMarker}"\nexit 99\n`,
+      { mode: 0o755 },
+    );
+    createFakeInstalledDir(cacheDir, dirName, "#!/bin/sh\necho zero-ldd-ok\n");
+
+    const res = spawnSync(process.execPath, [launcherPath, "--version"], {
+      env: {
+        PATH: `${fakeBinDir}:${process.env.PATH || ""}`,
+        THINPACK_VERSION: version,
+        THINPACK_CACHE_DIR: cacheDir,
+      },
+      encoding: "utf8",
+    });
+    assert.equal(res.status, 0, `launcher failed: ${res.stderr}`);
+    assert.equal(res.stdout.trim(), "zero-ldd-ok");
+    assert.equal(fs.existsSync(lddMarker), false, "cached Linux run must not spawn ldd");
+  } finally {
+    fs.rmSync(workDir, { recursive: true, force: true });
+  }
+});

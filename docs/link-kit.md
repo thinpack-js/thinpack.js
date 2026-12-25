@@ -4,8 +4,10 @@
 
 A distribution ships the `thinpack` executable, a host linker tool (`host/`), and a target
 link kit (`link-kit/`) for its target and JavaScript engine. Keep both directories next to
-the executable when moving an unpacked archive. The Unix installer places them together and
-exposes the command through a symlink. The target kit is relocatable data; the host tool is
+the executable when moving an unpacked archive. The Unix installer places them together under
+`${XDG_DATA_HOME:-~/.local/share}/thinpack/dist-<sha256>` (override with
+`THINPACK_DATA_DIR`) and exposes only the `thinpack` command through a symlink in
+`~/.local/bin` (override with `THINPACK_INSTALL_DIR`). The target kit is relocatable data; the host tool is
 the `lld` driver plus its host runtime libraries, or the static GNU `ld` in a native musl
 distribution.
 

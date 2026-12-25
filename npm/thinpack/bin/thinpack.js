@@ -21,6 +21,10 @@ const DEFAULT_RENAME_RETRIES = 5;
 const DEFAULT_RENAME_RETRY_DELAY_MS = 50;
 const MAX_REDIRECTS = 5;
 const MAX_TEXT_BYTES = 10 * 1024 * 1024;
+const ELF_PT_INTERP = 3;
+const MAX_ELF_PHNUM = 256;
+const MAX_ELF_PH_BYTES = 65536;
+const MAX_ELF_INTERP_BYTES = 4096;
 
 const RETRYABLE_HTTP_STATUSES = new Set([408, 429]);
 const RETRYABLE_ERROR_CODES = new Set([
@@ -65,10 +69,125 @@ function parseGlibcVersion(output) {
     : [Number(match[1]), Number(match[2])];
 }
 
-function hostGlibc(platform = process.platform) {
+function readElfInterpreter(execPath = process.execPath) {
+  let fd;
+  try {
+    fd = fs.openSync(execPath, "r");
+    const hdr = Buffer.allocUnsafe(64);
+    const read = fs.readSync(fd, hdr, 0, 64, 0);
+    if (read < 52 || hdr[0] !== 0x7f || hdr[1] !== 0x45 || hdr[2] !== 0x4c || hdr[3] !== 0x46) {
+      return null;
+    }
+    const eiClass = hdr[4];
+    const eiData = hdr[5];
+    if ((eiClass !== 1 && eiClass !== 2) || (eiData !== 1 && eiData !== 2)) {
+      return null;
+    }
+    const is64 = eiClass === 2;
+    if (is64 && read < 64) return null;
+    const le = eiData === 1;
+    const readU16 = (buf, off) => (le ? buf.readUInt16LE(off) : buf.readUInt16BE(off));
+    const readU32 = (buf, off) => (le ? buf.readUInt32LE(off) : buf.readUInt32BE(off));
+    const readU64 = (buf, off) => Number(le ? buf.readBigUInt64LE(off) : buf.readBigUInt64BE(off));
+
+    const phoff = is64 ? readU64(hdr, 32) : readU32(hdr, 28);
+    const phentsize = readU16(hdr, is64 ? 54 : 42);
+    const phnum = readU16(hdr, is64 ? 56 : 44);
+    const minEntSize = is64 ? 56 : 32;
+    if (
+      !Number.isSafeInteger(phoff) ||
+      phoff <= 0 ||
+      phentsize < minEntSize ||
+      phnum === 0 ||
+      phnum > MAX_ELF_PHNUM ||
+      phentsize * phnum > MAX_ELF_PH_BYTES
+    ) {
+      return null;
+    }
+
+    const pht = Buffer.allocUnsafe(phentsize * phnum);
+    if (fs.readSync(fd, pht, 0, pht.length, phoff) < pht.length) return null;
+
+    for (let i = 0; i < phnum; i++) {
+      const off = i * phentsize;
+      if (readU32(pht, off) !== ELF_PT_INTERP) continue;
+      const fileOff = is64 ? readU64(pht, off + 8) : readU32(pht, off + 4);
+      const fileSize = is64 ? readU64(pht, off + 32) : readU32(pht, off + 16);
+      if (
+        !Number.isSafeInteger(fileOff) ||
+        fileOff < 0 ||
+        fileSize <= 0 ||
+        fileSize > MAX_ELF_INTERP_BYTES
+      ) {
+        return null;
+      }
+      const buf = Buffer.allocUnsafe(fileSize);
+      const n = fs.readSync(fd, buf, 0, fileSize, fileOff);
+      if (n <= 0) return null;
+      const nul = buf.indexOf(0);
+      const end = nul === -1 ? n : Math.min(nul, n);
+      return buf.subarray(0, end).toString("utf8") || null;
+    }
+    return null;
+  } catch {
+    return null;
+  } finally {
+    if (fd !== undefined) {
+      try {
+        fs.closeSync(fd);
+      } catch {}
+    }
+  }
+}
+
+function isMuslInterpreter(interp) {
+  return typeof interp === "string" && /(?:^|\/)ld-musl/.test(interp);
+}
+
+function isGlibcInterpreter(interp) {
+  return typeof interp === "string" && /(?:^|\/)ld-linux/.test(interp);
+}
+
+function parseGlibcRuntimeHeader(version) {
+  if (typeof version !== "string") return null;
+  const trimmed = version.trim();
+  if (!/^\d+\.\d+(?:\.\d+)?$/.test(trimmed)) return null;
+  return parseGlibcVersion(trimmed);
+}
+
+function hostGlibc(platform = process.platform, options = {}) {
   if (platform !== "linux") return null;
-  const result = spawnSync("ldd", ["--version"], { encoding: "utf8" });
-  if (result.error) return null;
+
+  const execPath = options.execPath ?? process.execPath;
+  const interp = readElfInterpreter(execPath);
+  if (isMuslInterpreter(interp)) return null;
+
+  const getReport =
+    options.getReport !== undefined
+      ? options.getReport
+      : typeof process.report?.getReport === "function"
+        ? () => process.report.getReport()
+        : null;
+  if (typeof getReport === "function") {
+    try {
+      const header = getReport()?.header;
+      if (header && typeof header === "object") {
+        const runtimeVersion = parseGlibcRuntimeHeader(header.glibcVersionRuntime);
+        if (runtimeVersion) return runtimeVersion;
+        // Node's Linux report omits glibcVersionRuntime on non-glibc runtimes (e.g. static musl).
+        if (header.glibcVersionRuntime === undefined && !isGlibcInterpreter(interp)) {
+          return null;
+        }
+      }
+    } catch {}
+  }
+
+  // Fallback only when both ELF inspection and process.report are inconclusive.
+  const runLdd =
+    options.spawnLdd ??
+    (() => spawnSync("ldd", ["--version"], { encoding: "utf8" }));
+  const result = runLdd();
+  if (!result || result.error) return null;
   return parseGlibcVersion(`${result.stdout || ""}${result.stderr || ""}`);
 }
 
@@ -915,7 +1034,11 @@ async function ensureBinary(options = {}) {
   const exeName = platform === "win32" ? "thinpack.exe" : "thinpack";
   const root = cacheRoot(env, platform, homedir);
   const forceStatic = env.THINPACK_STATIC === "1";
-  const glibc = options.glibc !== undefined ? options.glibc : hostGlibc(platform);
+  const glibc = forceStatic
+    ? null
+    : options.glibc !== undefined
+      ? options.glibc
+      : hostGlibc(platform);
   const netOptions = {
     env,
     timeoutMs: options.timeoutMs ?? DEFAULT_TIMEOUT_MS,
@@ -1099,6 +1222,7 @@ module.exports = {
   parseReleaseManifest,
   placeExtractedDir,
   platformPrefix,
+  readElfInterpreter,
   resolveConfig,
   shouldUseProxy,
   validateHttpUrl,

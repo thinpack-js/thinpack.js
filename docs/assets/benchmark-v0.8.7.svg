@@ -130,5 +130,5 @@
   <text x="614.0" y="709.0" fill="#94a3b8" font-family="Inter, system-ui, -apple-system, Segoe UI, sans-serif" font-size="9.5" font-weight="400" text-anchor="start">In-process work: 0.80× Node.js geomean.</text>
   <line x1="32.0" y1="730.0" x2="868.0" y2="730.0" stroke="#22314a" stroke-width="1" opacity="1"/>
   <text x="32.0" y="749.0" fill="#64748b" font-family="Inter, system-ui, -apple-system, Segoe UI, sans-serif" font-size="9.2" font-weight="500" text-anchor="start">Suite note: 15-workload wall geomean 0.95× Node.js (0.80× in-process work); total wall time is 4.5× Node.js.</text>
-  <text x="32.0" y="765.0" fill="#64748b" font-family="Inter, system-ui, -apple-system, Segoe UI, sans-serif" font-size="9.2" font-weight="400" text-anchor="start">Sizes: Debian 12 Size CI (aefe4cea); runtime: pinned suite (aefe4cea, i5-13600KF) · docs/benchmarks.md · thinpack.dev/benchmarks</text>
+  <text x="32.0" y="765.0" fill="#64748b" font-family="Inter, system-ui, -apple-system, Segoe UI, sans-serif" font-size="9.2" font-weight="400" text-anchor="start">Sizes: Thinpack v0.8.7 Debian 12 Size CI (aefe4cea; Bun/Node SEA sizes: v0.5.0 ref); runtime: pinned suite (aefe4cea, i5-13600KF) · docs/benchmarks.md</text>
 </svg>

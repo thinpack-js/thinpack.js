@@ -17,8 +17,14 @@ usage are documented in the [runtime reference](reference.md).
 
 ## Engine
 
-- Thinpack uses unmodified QuickJS-NG 0.18 as an interpreter: there is no JIT
-  and no native backtrace/source-text capture. QuickJS also stores lexical scope
+- Thinpack uses unmodified QuickJS-NG 0.18 as an interpreter: there is **no
+  JIT**, no native backtrace/source-text capture, and a backtracking regex
+  engine. Sustained CPU-bound JavaScript and regex/parser-heavy hot loops run
+  substantially slower than V8 (Node.js) or JavaScriptCore (Bun) — for example,
+  the `tsc` benchmark takes `3.27 s` vs `0.45 s` in Node.js `26.12.0` (**7.3×
+  slower**) and `0.43 s` in Bun `1.4.4` (**7.5× slower**), and tight
+  regex/parser workloads can show even larger gaps (see
+  [Benchmarks](benchmarks.md)). QuickJS also stores lexical scope
   ids in 16 bits. For functions that exceed that limit, the loader rewrites safe
   `if`/`else` blocks as arrow IIFEs; blocks containing `var`, `return`, `break`,
   `continue`, `await`, `yield`, `with`, direct `eval`, `function` or `class` are
@@ -66,8 +72,22 @@ usage are documented in the [runtime reference](reference.md).
 
 ## Internationalization
 
-- There is no full ICU data and no `Temporal`. QuickJS-NG ships without ICU;
-  `Intl.DateTimeFormat` is implemented by the fallback in
+- **No full ICU data, no `Temporal`, and non-English formatting falls back to
+  English in several APIs.** QuickJS-NG ships without ICU:
+  - `Intl.DateTimeFormat` and `Intl.DisplayNames` embed **English-only** CLDR
+    48.0 data: non-English locales return English month, weekday, era,
+    day-period, and display names/patterns while preserving the requested locale
+    tag.
+  - Calendars and numbering systems always format as Gregorian/Latin
+    (`gregory`/`latn`), even when non-Gregorian calendars or non-Latin numbering
+    systems are accepted and echoed in `resolvedOptions()`.
+  - `Intl.NumberFormat`, `Intl.RelativeTimeFormat`, and `Intl.ListFormat`
+    bundle data only for a fixed set of major locales and fall back to English
+    patterns for all other locales.
+  - `Intl.Collator`, `Intl.Locale`, and `Intl.DurationFormat` are deterministic
+    English approximations without ICU collation tables (locale-specific sorting
+    such as Swedish, German, or CJK collation order does not match Node/ICU).
+- `Intl.DateTimeFormat` is implemented by the fallback in
   `crates/thinpack-rt/src/bootstrap/intl_fallback.js` with Jiff-backed IANA
   transitions/default-zone lookup (`crates/thinpack-rt/src/intl.rs`) and
   embedded CLDR 48.0 English formatting/name data
@@ -75,13 +95,11 @@ usage are documented in the [runtime reference](reference.md).
   DST/half-hour offsets, host default time zone and `TZ`, requested components,
   `formatToParts`, `resolvedOptions`, hour cycles, fractional seconds,
   date/time styles and `timeZoneName` `short`/`long`/`shortOffset`/`longOffset`
-  (plus generic styles) match Node 26 for the English data. Limitations:
-  non-English locales use the English names/patterns while preserving the
-  requested locale tag, `calendar`/`numberingSystem` stay `gregory`/`latn`,
-  generic zone names follow CLDR metazone data rather than ICU region fallback
-  for every zone, and historical metazone changes are not modeled.
-  `formatRange`/`formatRangeToParts` and the `dayPeriod` component option are
-  implemented for English CLDR 48.0 data.
+  (plus generic styles) match Node 26 for the English data. Generic zone names
+  follow CLDR metazone data rather than ICU region fallback for every zone, and
+  historical metazone changes are not modeled. `formatRange`/`formatRangeToParts`
+  and the `dayPeriod` component option are implemented for English CLDR 48.0
+  data.
 - `Intl.DisplayNames` is backed by embedded CLDR 48.0 English display names
   (`crates/thinpack-rt/src/bootstrap/intl_display_names.js`) and matches Node
   26 for `of()`/`resolvedOptions()` and its `type`, `style`, `fallback` and
@@ -152,29 +170,18 @@ usage are documented in the [runtime reference](reference.md).
 
 ## TypeScript
 
-- Packing strips `.ts`/`.mts`/`.cts` in place with an OXC-powered strip-only
-  pass matching Node.js / `amaro` semantics (`crates/thinpack-ts-strip/`), so a
-  packed app never needs a runtime TypeScript parser unless `ts_strip` is
-  selected. The accepted syntax is Node's erasable subset: `enum`, `namespace`,
-  parameter properties, `import x = require()`, `export =`, angle-bracket type
-  assertions, `.tsx`, and `.jsx` fail at pack time with a pre-build hint
-  (`tsc`, `esbuild`, or `tsdown`), matching Node without
-  `--experimental-transform-types`. Relative imports from `.ts`/`.mts`/`.cts`
-  must use explicit on-disk `.ts`/`.mts`/`.cts` extensions; `NodeNext` `.js` ->
-  `.ts` or extensionless specifiers fail with a targeted diagnostic naming the
-  on-disk TypeScript file (`crates/thinpack-analyze/src/typescript.rs`).
-- Type-only imports are erased before dependency analysis, so a module named
-  only by `import type` does not have to resolve. Node resolves static
-  specifiers before stripping and can fail there.
-- `node:module` exposes `stripTypeScriptTypes` with the same strip-only pass
-  (linked when the `ts_strip` capability is selected by a static reference or
-  `--with ts_strip`), so runtime callers accept the same erasable syntax and
-  reject transform-only syntax like Node 26.
-- When the `ts_strip` capability is linked (`--with ts_strip`), the runtime
-  also strips host `.ts`/`.mts`/`.cts` files outside the payload on `require()`
-  and `import()`. Without `ts_strip`, requiring or importing a host TypeScript
-  file fails with `ERR_UNKNOWN_FILE_EXTENSION` unless a `require.extensions`
-  handler is registered (as `ts-node` does). `.tsx` remains unsupported.
+- **TypeScript is not supported directly.** Thinpack targets JavaScript
+  (`.js`, `.mjs`, `.cjs`). Compile TypeScript projects to JavaScript with
+  `tsc`, `esbuild`, or `tsdown` before running `thinpack pack` on the emitted
+  JavaScript entry point. Features such as `tsconfig.json` resolution/paths,
+  `NodeNext` `.js` → `.ts` remapping, `.tsx`/`.jsx`, `enum`, `namespace`,
+  parameter properties, decorators, and TypeScript packages under `node_modules`
+  are not supported.
+- For Node.js 26 API parity, `node:module` exposes `stripTypeScriptTypes`
+  backed by an optional OXC strip-only capability (`ts_strip`, linked only when
+  statically referenced or requested with `--with ts_strip`), accepting only
+  Node's erasable syntax subset and rejecting transform-only constructs. It is a
+  runtime API compatibility feature, not direct TypeScript CLI packing support.
 
 ## TLS
 
@@ -314,11 +321,7 @@ usage are documented in the [runtime reference](reference.md).
 - Node-API async contexts and callback scopes are tracked for API validation
   but are not wired to `async_hooks`, and `napi_fatal_exception` surfaces as a
   pending exception on the next callback instead of Node's fatal-exception
-  teardown. In a packed executable Jest still uses the loader's pure-JavaScript
-  `unrs-resolver` fallback because the native binding resolves paths against
-  the host file system and cannot see the virtual `/__thinpack__` tree; an
-  unpacked runtime loads the real `.node` binding
-  (`crates/thinpack-loader/src/module.js`).
+  teardown.
 
 ## Modules and module resolution
 

@@ -733,6 +733,14 @@ mod installer {
         }
 
         fn install(&self, static_: bool) -> Output {
+            self.install_with_env(static_, &[])
+        }
+
+        fn install_with_env(
+            &self,
+            static_: bool,
+            extra_env: &[(&str, &std::path::Path)],
+        ) -> Output {
             let path = std::iter::once(self.bin.clone())
                 .chain(std::env::split_paths(
                     &std::env::var_os("PATH").unwrap_or_default(),
@@ -750,11 +758,25 @@ mod installer {
                     format!("file://{}", self.assets.display()),
                 )
                 .env("THINPACK_INSTALL_DIR", &self.install)
-                .env_remove("THINPACK_STATIC");
+                .env_remove("THINPACK_STATIC")
+                .env_remove("THINPACK_DATA_DIR")
+                .env_remove("XDG_DATA_HOME");
             if static_ {
                 command.env("THINPACK_STATIC", "1");
             }
+            for &(key, val) in extra_env {
+                command.env(key, val);
+            }
             command.output().expect("run the installer")
+        }
+
+        fn bin_entries(&self) -> Vec<String> {
+            let mut names: Vec<_> = fs::read_dir(&self.install)
+                .expect("read install bin dir")
+                .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            names
         }
     }
 
@@ -818,5 +840,111 @@ mod installer {
         mac.predate_manifest();
         assert_eq!(mac.installed(false), DARWIN);
         assert_eq!(mac.installed(true), DARWIN);
+    }
+
+    #[test]
+    fn install_places_distribution_in_data_dir_and_keeps_bin_dir_clean() {
+        let release = Mirror::new(GLIBC_HOST);
+        release.publish(&[(GNU, Some("2.39")), (MUSL, None)]);
+
+        // Seed a legacy `.thinpack-*` directory in the bin dir to verify migration cleanup.
+        let legacy = release.install.join(".thinpack-0000000000000000");
+        fs::create_dir_all(legacy.join("link-kit")).expect("create legacy dir");
+        fs::write(legacy.join("link-kit/kit.json"), "{}").expect("write legacy kit.json");
+
+        // 1. Default XDG fallback uses `$HOME/.local/share/thinpack/dist-<sha256>`.
+        assert_eq!(release.installed(false), GNU);
+        assert_eq!(release.bin_entries(), vec!["thinpack"]);
+        assert!(
+            !legacy.exists(),
+            "legacy .thinpack-* dir must be cleaned up"
+        );
+        let link_target = fs::read_link(release.install.join("thinpack")).expect("read symlink");
+        let default_data = release
+            .root
+            .path()
+            .canonicalize()
+            .expect("canonical root")
+            .join(".local/share/thinpack");
+        assert!(
+            link_target.starts_with(&default_data),
+            "symlink {link_target:?} should point into {default_data:?}"
+        );
+        let dist_dir = link_target.parent().expect("dist dir");
+        assert!(
+            dist_dir
+                .file_name()
+                .expect("dist name")
+                .to_string_lossy()
+                .starts_with("dist-")
+        );
+        assert!(dist_dir.join("link-kit/kit.json").is_file());
+        assert!(dist_dir.join("host/bin/lld").is_file());
+
+        // Seed an unrelated `dist-other/` directory in DATA_DIR to verify cleanup leaves it alone.
+        let unrelated = default_data.join("dist-other");
+        fs::create_dir_all(&unrelated).expect("create unrelated dist dir");
+        fs::write(unrelated.join("keep.txt"), "keep").expect("write keep.txt");
+
+        // 2. Switching to the static archive atomically replaces the symlink and prunes the old dist-*.
+        assert_eq!(release.installed(true), MUSL);
+        assert_eq!(release.bin_entries(), vec!["thinpack"]);
+        assert!(
+            unrelated.join("keep.txt").is_file(),
+            "unrelated dist-other/ must be preserved"
+        );
+        let data_entries: Vec<_> = fs::read_dir(&default_data)
+            .expect("read data dir")
+            .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            data_entries.len(),
+            2,
+            "expected new dist-* plus preserved dist-other: {data_entries:?}"
+        );
+        assert!(!dist_dir.exists(), "previous dist dir should be removed");
+
+        // 3. Respects `XDG_DATA_HOME` and `THINPACK_DATA_DIR` precedence.
+        let xdg_home = release.root.path().join("custom-xdg");
+        let out = release.install_with_env(false, &[("XDG_DATA_HOME", &xdg_home)]);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let xdg_target = fs::read_link(release.install.join("thinpack")).expect("read symlink");
+        assert!(xdg_target.starts_with(xdg_home.canonicalize().unwrap().join("thinpack")));
+
+        let custom_data = release.root.path().join("explicit-data");
+        let out = release.install_with_env(
+            false,
+            &[
+                ("XDG_DATA_HOME", &xdg_home),
+                ("THINPACK_DATA_DIR", &custom_data),
+            ],
+        );
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let custom_target = fs::read_link(release.install.join("thinpack")).expect("read symlink");
+        assert!(custom_target.starts_with(custom_data.canonicalize().unwrap()));
+        assert_eq!(release.bin_entries(), vec!["thinpack"]);
+
+        // 4. Symlink-to-directory at `INSTALL_DIR/thinpack` fails cleanly instead of moving inside it.
+        let dir_target = release.root.path().join("some-dir");
+        fs::create_dir_all(&dir_target).expect("create dir target");
+        fs::remove_file(release.install.join("thinpack")).expect("remove thinpack symlink");
+        std::os::unix::fs::symlink(&dir_target, release.install.join("thinpack"))
+            .expect("symlink to dir");
+        let dir_link_err = release.install(false);
+        assert!(!dir_link_err.status.success());
+        assert!(
+            String::from_utf8_lossy(&dir_link_err.stderr).contains("is a directory"),
+            "{}",
+            String::from_utf8_lossy(&dir_link_err.stderr)
+        );
+        assert!(!dir_target.join("thinpack").exists());
     }
 }
