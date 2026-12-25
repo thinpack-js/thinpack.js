@@ -111,6 +111,10 @@ pub(crate) struct ModuleStore {
     /// `JS_ReadModule`, distinguishing real loader/syntax errors from corrupt
     /// `.qbc` files.
     read_module_dep_error: bool,
+    /// When `true` (used by `--warm-cache`), bypasses host-provided in-memory
+    /// precompiled bytecode (`ModuleLoader::load_bytecode`) so ES modules write
+    /// `.qbc` files to the configured on-disk bytecode cache.
+    pub(crate) skip_embedded_bytecode: bool,
 }
 
 impl ModuleStore {
@@ -891,9 +895,12 @@ fn declare_module_ptr(
 
     let can_use_bytecode = !has_static_import_attributes(source);
     // Prefer in-memory precompiled bytecode from the host loader (e.g., packed
-    // VFS payload) before ever touching the on-disk `.qbc` cache.
-    let mut skip_cache_write = if can_use_bytecode
+    // VFS payload) before ever touching the on-disk `.qbc` cache, unless disk
+    // cache warming explicitly opted out.
+    let use_embedded_bytecode = can_use_bytecode
         && allow_embedded_bytecode
+        && !registered.modules.borrow().skip_embedded_bytecode;
+    let mut skip_cache_write = if use_embedded_bytecode
         && let Some(loader) = registered.host_loader()
         && let Some(bytes) = loader.load_bytecode(name)
     {
@@ -2186,5 +2193,48 @@ mod tests {
             core2.evaluate("globalThis.__memRes").unwrap(),
             OpValue::Text("a:42".to_owned())
         );
+    }
+
+    #[test]
+    fn disabling_embedded_bytecode_preference_writes_disk_qbc_cache() {
+        let src_a = "import { b } from './b.mjs'; export const out = `a:${b}`;\n";
+        let src_b = "export const b = 42;\n";
+        let bc_a = compile_test_module_bytecode("file:///warm/a.mjs", src_a);
+        let bc_b = compile_test_module_bytecode("file:///warm/b.mjs", src_b);
+
+        let cache = ScopedBytecodeCache::new("warm-bypass-embedded");
+        let lookups = Rc::new(Cell::new(0));
+        let loader = InMemoryBytecodeLoader {
+            modules: HashMap::from([
+                (
+                    "file:///warm/a.mjs".to_owned(),
+                    ModuleSource::javascript(src_a),
+                ),
+                (
+                    "file:///warm/b.mjs".to_owned(),
+                    ModuleSource::javascript(src_b),
+                ),
+            ]),
+            bytecode: HashMap::from([
+                ("file:///warm/a.mjs".to_owned(), bc_a),
+                ("file:///warm/b.mjs".to_owned(), bc_b),
+            ]),
+            bc_lookups: Rc::clone(&lookups),
+        };
+        let mut core = RuntimeCore::new().expect("warm runtime");
+        core.set_module_loader(Rc::new(loader))
+            .expect("warm loader");
+        core.set_prefer_embedded_bytecode(false);
+        let before = cache.qbc_files();
+        core.precompile_host_module("file:///warm/a.mjs")
+            .expect("warm precompile");
+        let after = cache.qbc_files();
+        assert!(
+            after.len() >= before.len() + 2,
+            "expected at least 2 new .qbc files during warm-cache, before={}, after={}",
+            before.len(),
+            after.len()
+        );
+        assert_eq!(lookups.get(), 0);
     }
 }

@@ -722,6 +722,8 @@ impl RQuickJsRuntime {
         let promise_hook = context.with(|ctx| {
             // SAFETY: `ctx` is live and belongs to a single `JSRuntime`.
             let rt_ptr = unsafe { qjs::JS_GetRuntime(ctx.as_raw().as_ptr()) };
+            #[cfg(windows)]
+            configure_windows_stack_size(rt_ptr);
             core::PromiseHookController::new(
                 rt_ptr,
                 Rc::clone(&modules),
@@ -924,6 +926,10 @@ impl RQuickJsRuntime {
         })
     }
 
+    pub(crate) fn set_prefer_embedded_bytecode(&self, prefer: bool) {
+        self.registered.modules.borrow_mut().skip_embedded_bytecode = !prefer;
+    }
+
     pub(crate) fn register_module(&self, specifier: &str, source: &str) {
         self.registered
             .modules
@@ -1118,6 +1124,62 @@ impl RQuickJsRuntime {
             *self.last_formatted_exception.borrow_mut() = first_formatted;
         }
         exceptions
+    }
+}
+
+/// Upper bound on `QuickJS`'s software stack guard on Windows.
+///
+/// `QuickJS-NG` defaults to 1 MiB (`JS_DEFAULT_STACK_SIZE`), which is too tight
+/// in Windows MSVC debug builds where unoptimized `JS_CallInternal` frames take
+/// ~10-12 KiB each and nested builtin `require()` chains (such as `node:cluster`
+/// loading `node:stream` and `node:buffer`) exceed 1 MiB even though
+/// `thinpack-rt` reserves an 8 MiB main-thread stack.
+#[cfg(any(windows, test))]
+const MAX_WINDOWS_JS_STACK_SIZE: usize = 4 * 1024 * 1024;
+/// Minimum OS stack headroom kept below `QuickJS`'s software stack guard for
+/// Rust unwinding, exception formatting, and Windows's stack guard page.
+#[cfg(any(windows, test))]
+const WINDOWS_JS_STACK_SAFETY_MARGIN: usize = 512 * 1024;
+
+#[cfg(any(windows, test))]
+fn compute_windows_max_stack_size(sp: usize, low: usize, high: usize) -> Option<usize> {
+    if sp <= low || sp > high {
+        return None;
+    }
+    let available = sp - low;
+    let reserve = WINDOWS_JS_STACK_SAFETY_MARGIN.min(available / 2);
+    let usable = available.saturating_sub(reserve);
+    (usable > 0).then(|| usable.min(MAX_WINDOWS_JS_STACK_SIZE))
+}
+
+#[cfg(windows)]
+#[inline(never)]
+fn configure_windows_stack_size(rt_ptr: *mut qjs::JSRuntime) {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentThreadStackLimits(low_limit: *mut usize, high_limit: *mut usize);
+    }
+
+    let mut low: usize = 0;
+    let mut high: usize = 0;
+    // SAFETY: `GetCurrentThreadStackLimits` writes the current thread's stack
+    // reservation bounds (`DeallocationStack` and `StackBase`) into the two
+    // out pointers.
+    unsafe { GetCurrentThreadStackLimits(&raw mut low, &raw mut high) };
+    let sp = (&raw const low).addr();
+    let Some(limit) = compute_windows_max_stack_size(sp, low, high) else {
+        return;
+    };
+    let Ok(limit) = qjs::size_t::try_from(limit) else {
+        return;
+    };
+    // SAFETY: `rt_ptr` is the live runtime whose lock is held by the caller;
+    // updating `stack_top` here anchors `stack_limit = stack_top - limit` to
+    // this stack frame so at least `WINDOWS_JS_STACK_SAFETY_MARGIN` bytes stay
+    // reserved above `low`.
+    unsafe {
+        qjs::JS_UpdateStackTop(rt_ptr);
+        qjs::JS_SetMaxStackSize(rt_ptr, limit);
     }
 }
 
@@ -1446,6 +1508,38 @@ mod next_tick_tests {
         assert_eq!(
             eval_text(&mut core, "events.join(',')"),
             "realm-p1,realm-nt,realm-p2"
+        );
+    }
+
+    #[test]
+    fn computes_windows_js_stack_limit_within_thread_bounds() {
+        const MIB: usize = 1024 * 1024;
+        const KIB: usize = 1024;
+        let low = 0x0010_0000_usize;
+
+        // 8 MiB `thinpack-rt` main thread caps at 4 MiB, leaving ~3.9 MiB reserve.
+        assert_eq!(
+            super::compute_windows_max_stack_size(low + 8 * MIB - 64 * KIB, low, low + 8 * MIB),
+            Some(4 * MIB)
+        );
+        // 2 MiB worker / cargo-test thread keeps 512 KiB reserve (~1.44 MiB JS stack).
+        assert_eq!(
+            super::compute_windows_max_stack_size(low + 2 * MIB - 64 * KIB, low, low + 2 * MIB),
+            Some(2 * MIB - 64 * KIB - 512 * KIB)
+        );
+        // Small stacks reserve half of available space instead of underflowing.
+        assert_eq!(
+            super::compute_windows_max_stack_size(low + 512 * KIB, low, low + 512 * KIB),
+            Some(256 * KIB)
+        );
+        // Invalid or out-of-range stack pointers fall back to QuickJS's default.
+        assert_eq!(
+            super::compute_windows_max_stack_size(low, low, low + MIB),
+            None
+        );
+        assert_eq!(
+            super::compute_windows_max_stack_size(low + MIB + 1, low, low + MIB),
+            None
         );
     }
 }

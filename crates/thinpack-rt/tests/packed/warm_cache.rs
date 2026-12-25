@@ -136,10 +136,75 @@ pub(super) fn run_test() -> Outcome {
     if let Err(error) = exercise(directory.path(), &binary) {
         return Outcome::Failed(error);
     }
+    if let Err(error) = exercise_default_disabled_cjs_warm_cache(directory.path()) {
+        return Outcome::Failed(error);
+    }
     if let Err(error) = exercise_esm_bytecode_cache(directory.path()) {
         return Outcome::Failed(error);
     }
     Outcome::Passed
+}
+
+fn exercise_default_disabled_cjs_warm_cache(root: &Path) -> Result<(), String> {
+    const CJS_ENTRY: &str = "/__thinpack__/cjs_app.cjs";
+    const CJS_FILES: &[(&str, &str)] = &[(
+        CJS_ENTRY,
+        r"
+const fs = require('node:fs');
+fs.writeFileSync('cjs-ran-marker', 'ran');
+console.log('CJS_APP_OK');
+",
+    )];
+
+    let bin_dir = root.join("cjs-disabled-bin");
+    fs::create_dir_all(&bin_dir)
+        .map_err(|error| format!("cannot create {}: {error}", bin_dir.display()))?;
+    let binary =
+        build_packed_payload_with_options(CJS_ENTRY, CJS_FILES, &[], &["fs"], &bin_dir, false)
+            .map_err(|error| format!("cannot build bytecode_cache=false CJS binary: {error}"))?;
+
+    // Normal execution with `bytecode_cache = false` must write zero `.qbc` files.
+    let normal_cache = root.join("cjs-disabled-normal-cache");
+    let normal_dir = run_in(
+        root,
+        "cjs-disabled-normal-run",
+        &normal_cache,
+        Command::new(&binary),
+        "CJS_APP_OK",
+    )?;
+    if !normal_dir.join("cjs-ran-marker").exists() {
+        return Err("bytecode_cache=false CJS binary did not execute".to_owned());
+    }
+    if normal_cache.join("bytecode").exists() {
+        return Err(
+            "normal execution of bytecode_cache=false CJS binary unexpectedly created bytecode cache"
+                .to_owned(),
+        );
+    }
+
+    // Explicit `--warm-cache` with `THINPACK_CACHE` must populate `.qbc` files
+    // in `<THINPACK_CACHE>/bytecode` without running app code.
+    let warm_cache = root.join("cjs-disabled-warm-cache");
+    let mut warm_cmd = Command::new(env!("CARGO_BIN_EXE_thinpack-rt"));
+    warm_cmd.arg("--warm-cache").arg(&binary);
+    let warm_dir = run_in(
+        root,
+        "cjs-disabled-warm",
+        &warm_cache,
+        warm_cmd,
+        "warmed 1 modules",
+    )?;
+    if warm_dir.join("cjs-ran-marker").exists() {
+        return Err("warm-cache evaluated bytecode_cache=false CJS app code".to_owned());
+    }
+    let warmed_qbc = qbc_stamps(&warm_cache.join("bytecode"))?;
+    if warmed_qbc.is_empty() {
+        return Err(
+            "explicit --warm-cache on bytecode_cache=false CJS binary created 0 .qbc files"
+                .to_owned(),
+        );
+    }
+    Ok(())
 }
 
 fn exercise(root: &Path, binary: &Path) -> Result<(), String> {
@@ -414,38 +479,45 @@ fn verify_esm_cache_disabled(
         return Err("THINPACK_NO_BC_CACHE=1 created bytecode cache during ESM run".to_owned());
     }
 
-    // 5. `Manifest.bytecode_cache = false` (`--no-bytecode-cache`) disables both
-    //    `--warm-cache` and ESM execution caching by default.
-    let disabled_cache = root.join("esm-disabled-manifest-cache");
-    let mut disabled_warm = Command::new(env!("CARGO_BIN_EXE_thinpack-rt"));
-    disabled_warm.arg("--warm-cache").arg(disabled_binary);
-    run_in(
-        root,
-        "esm-disabled-warm",
-        &disabled_cache,
-        disabled_warm,
-        "warmed 0 modules",
-    )?;
-    if disabled_cache.join("bytecode").exists() {
-        return Err(
-            "manifest bytecode_cache=false created bytecode cache during warm-cache".to_owned(),
-        );
-    }
+    // 5. `Manifest.bytecode_cache = false` (the default) disables disk caching
+    //    on normal execution, while explicit `--warm-cache` still populates
+    //    `THINPACK_CACHE/bytecode` without evaluating app code.
+    let disabled_run_cache = root.join("esm-disabled-manifest-run-cache");
     run_in(
         root,
         "esm-disabled-run",
-        &disabled_cache,
+        &disabled_run_cache,
         Command::new(disabled_binary),
         EXPECTED_ESM_OUTPUT,
     )?;
-    if disabled_cache.join("bytecode").exists() {
+    if disabled_run_cache.join("bytecode").exists() {
         return Err(
             "manifest bytecode_cache=false created bytecode cache during ESM run".to_owned(),
+        );
+    }
+    let disabled_warm_cache = root.join("esm-disabled-manifest-warm-cache");
+    let mut disabled_warm = Command::new(env!("CARGO_BIN_EXE_thinpack-rt"));
+    disabled_warm.arg("--warm-cache").arg(disabled_binary);
+    let disabled_warm_dir = run_in(
+        root,
+        "esm-disabled-warm",
+        &disabled_warm_cache,
+        disabled_warm,
+        "warmed 9 modules",
+    )?;
+    if disabled_warm_dir.join("esm-ran-marker").exists() {
+        return Err("warm-cache evaluated bytecode_cache=false ESM app code".to_owned());
+    }
+    if qbc_stamps(&disabled_warm_cache.join("bytecode"))?.len() < 8 {
+        return Err(
+            "explicit --warm-cache on bytecode_cache=false ESM binary did not populate .qbc files"
+                .to_owned(),
         );
     }
 
     // 6. Explicit `THINPACK_BC_CACHE_DIR` still warms a `manifest.bytecode_cache = false`
     //    binary cleanly without touching `THINPACK_CACHE/bytecode`.
+    let explicit_parent_cache = root.join("esm-disabled-explicit-parent-cache");
     let explicit_bc = root.join("esm-disabled-explicit-bc-dir");
     fs::create_dir_all(&explicit_bc)
         .map_err(|error| format!("cannot create {}: {error}", explicit_bc.display()))?;
@@ -454,7 +526,7 @@ fn verify_esm_cache_disabled(
         .arg("--warm-cache")
         .arg(disabled_binary)
         .current_dir(root)
-        .env("THINPACK_CACHE", &disabled_cache)
+        .env("THINPACK_CACHE", &explicit_parent_cache)
         .env("THINPACK_BC_CACHE_DIR", &explicit_bc)
         .env_remove("THINPACK_NO_BC_CACHE")
         .stdin(Stdio::null());
@@ -468,7 +540,7 @@ fn verify_esm_cache_disabled(
     if qbc_stamps(&explicit_bc)?.len() < 8 {
         return Err("explicit THINPACK_BC_CACHE_DIR warm did not populate .qbc files".to_owned());
     }
-    if disabled_cache.join("bytecode").exists() {
+    if explicit_parent_cache.join("bytecode").exists() {
         return Err(
             "explicit THINPACK_BC_CACHE_DIR warm unexpectedly created THINPACK_CACHE/bytecode"
                 .to_owned(),

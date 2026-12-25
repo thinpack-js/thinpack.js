@@ -288,7 +288,10 @@ pub(crate) fn warm_from_executable(path: &Path) -> Result<usize, Box<dyn std::er
 
 pub(crate) fn warm(pack: &Arc<Pack>) -> Result<usize, Box<dyn std::error::Error>> {
     validate_pack(pack)?;
-    if !prepare_bytecode_cache(pack.manifest.bytecode_cache) {
+    // Explicit `--warm-cache` warms the on-disk bytecode cache even when the
+    // packed manifest defaults to `bytecode_cache = false`; `THINPACK_NO_BC_CACHE`
+    // still opts out.
+    if !prepare_bytecode_cache(true) {
         return Ok(0);
     }
     let input = Main::File(PathBuf::from(&pack.manifest.entry));
@@ -316,6 +319,7 @@ pub(crate) fn warm(pack: &Arc<Pack>) -> Result<usize, Box<dyn std::error::Error>
     let compiled = scripts.len() + modules.len();
     event_loop(false)?.block_on(async move {
         let mut runtime = isolate_runtime(input, &fs, assets, false, false, None, None)?;
+        runtime.core_mut().set_prefer_embedded_bytecode(false);
         for (name, source) in scripts {
             runtime.execute_script(&name, &source)?;
         }

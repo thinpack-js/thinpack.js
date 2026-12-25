@@ -270,6 +270,17 @@ impl RuntimeCore {
         self.finish_backend_call(result)
     }
 
+    /// Configures whether host-provided in-memory precompiled ES module bytecode
+    /// (`ModuleLoader::load_bytecode`) is preferred over compiling to the on-disk
+    /// `.qbc` cache.
+    ///
+    /// Enabled by default so normal execution of packed payloads loads embedded
+    /// bytecode without touching disk; `--warm-cache` disables it so explicit
+    /// warming populates `.qbc` files on disk.
+    pub fn set_prefer_embedded_bytecode(&mut self, prefer: bool) {
+        self.runtime.set_prefer_embedded_bytecode(prefer);
+    }
+
     /// Installs a synchronous host module loader for specifiers not present in the
     /// registered module store.
     ///
