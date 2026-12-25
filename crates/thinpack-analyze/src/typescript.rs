@@ -5,6 +5,7 @@
 //! in place instead of regenerating the source. The payload carries JavaScript
 //! that preserves line breaks and therefore its `Function#toString` output.
 
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
 use thinpack_resolve::Resolver;
@@ -95,15 +96,28 @@ pub(crate) fn relative_import_hint(
     is_import: bool,
     resolver: &Resolver<'_>,
 ) -> Option<String> {
-    if !is_typescript_source(from) || !thinpack_resolve::is_relative_specifier(specifier) {
+    if !is_typescript_source(from) {
         return None;
     }
+    let (raw_path, suffix) = if is_import {
+        split_query_or_hash(specifier)
+    } else {
+        (specifier, "")
+    };
+    if !thinpack_resolve::is_relative_specifier(raw_path) {
+        return None;
+    }
+    let path_spec: Cow<'_, str> = if raw_path.contains('\\') {
+        Cow::Owned(raw_path.replace('\\', "/"))
+    } else {
+        Cow::Borrowed(raw_path)
+    };
     let base = from.parent().unwrap_or_else(|| Path::new("/"));
 
-    if let Some((ts_ext, ts_specifier)) = mapped_ts_specifier(specifier) {
+    if let Some((ts_ext, ts_specifier)) = mapped_ts_specifier(&path_spec) {
         let candidate = thinpack_resolve::normalize(&base.join(&ts_specifier));
         if is_strip_ts_file(&candidate, resolver) {
-            let example = example_statement(&ts_specifier, is_import);
+            let example = example_statement(&ts_specifier, suffix, is_import);
             return Some(format!(
                 "Found {} on disk: Node.js strip-only TypeScript requires the on-disk `{ts_ext}` extension — use `{example}`, or {PREBUILD_HINT}",
                 candidate.display()
@@ -112,18 +126,24 @@ pub(crate) fn relative_import_hint(
         return None;
     }
 
-    let dir_only = matches!(specifier, "." | "..") || specifier.ends_with(['/', '\\']);
-    if !dir_only && has_module_extension(specifier) {
+    let dir_only = matches!(path_spec.as_ref(), "." | "..") || path_spec.ends_with('/');
+    if !dir_only && has_module_extension(&path_spec) {
         return None;
     }
 
     let (ts_ext, ts_specifier, candidate) =
-        find_extensionless_ts_candidate(specifier, base, dir_only, resolver)?;
-    let example = example_statement(&ts_specifier, is_import);
+        find_extensionless_ts_candidate(&path_spec, base, dir_only, resolver)?;
+    let example = example_statement(&ts_specifier, suffix, is_import);
     Some(format!(
         "Found {} on disk: Node.js strip-only TypeScript does not resolve extensionless imports — use the explicit `{ts_ext}` extension (`{example}`), or {PREBUILD_HINT}",
         candidate.display()
     ))
+}
+
+fn split_query_or_hash(specifier: &str) -> (&str, &str) {
+    specifier
+        .find(['?', '#'])
+        .map_or((specifier, ""), |index| specifier.split_at(index))
 }
 
 fn mapped_ts_specifier(specifier: &str) -> Option<(&'static str, String)> {
@@ -162,7 +182,7 @@ fn find_extensionless_ts_candidate(
         }
     }
 
-    let base_spec = specifier.trim_end_matches(['/', '\\']);
+    let base_spec = specifier.trim_end_matches('/');
     for ext in EXTENSIONS {
         let ts_specifier = format!("{base_spec}/index{ext}");
         let candidate = thinpack_resolve::normalize(&base.join(&ts_specifier));
@@ -178,10 +198,10 @@ fn is_strip_ts_file(path: &Path, resolver: &Resolver<'_>) -> bool {
     resolver.is_file(path) && !thinpack_resolve::is_declaration(path)
 }
 
-fn example_statement(specifier: &str, is_import: bool) -> String {
+fn example_statement(specifier: &str, suffix: &str, is_import: bool) -> String {
     if is_import {
-        format!("import '{specifier}'")
+        format!("import '{specifier}{suffix}'")
     } else {
-        format!("require('{specifier}')")
+        format!("require('{specifier}{suffix}')")
     }
 }

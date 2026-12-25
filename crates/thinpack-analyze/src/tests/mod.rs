@@ -784,6 +784,133 @@ fn typescript_extensionless_directory_import_reports_actionable_hint() {
         ".",
         &["/app/index.ts", "import './index.ts'"],
     );
+    assert_resolve_hint(
+        "/app/sub/main.ts",
+        &[
+            (
+                "/app/sub/main.ts",
+                "import { root } from '..';\nconsole.log(root);\n",
+            ),
+            ("/app/index.ts", "export const root: number = 1;\n"),
+        ],
+        "..",
+        &["/app/index.ts", "import '../index.ts'"],
+    );
+    assert_resolve_hint(
+        "/app/sub/main.ts",
+        &[
+            (
+                "/app/sub/main.ts",
+                "import { root } from '../';\nconsole.log(root);\n",
+            ),
+            ("/app/index.ts", "export const root: number = 1;\n"),
+        ],
+        "../",
+        &["/app/index.ts", "import '../index.ts'"],
+    );
+}
+
+#[test]
+fn typescript_relative_import_hints_preserve_esm_query_hash_and_normalize_backslashes() {
+    assert_resolve_hint(
+        "/app/main.ts",
+        &[
+            (
+                "/app/main.ts",
+                "import { add } from './helper.js?v=1';\nconsole.log(add);\n",
+            ),
+            ("/app/helper.ts", "export const add = (a: number) => a;\n"),
+        ],
+        "./helper.js?v=1",
+        &["/app/helper.ts", "import './helper.ts?v=1'"],
+    );
+    assert_resolve_hint(
+        "/app/main.ts",
+        &[
+            (
+                "/app/main.ts",
+                "import { add } from './helper.js#frag';\nconsole.log(add);\n",
+            ),
+            ("/app/helper.ts", "export const add = (a: number) => a;\n"),
+        ],
+        "./helper.js#frag",
+        &["/app/helper.ts", "import './helper.ts#frag'"],
+    );
+    assert_resolve_hint(
+        "/app/main.ts",
+        &[
+            (
+                "/app/main.ts",
+                "import { add } from './helper?v=1';\nconsole.log(add);\n",
+            ),
+            ("/app/helper.ts", "export const add = (a: number) => a;\n"),
+        ],
+        "./helper?v=1",
+        &["/app/helper.ts", "import './helper.ts?v=1'"],
+    );
+    assert_resolve_hint(
+        "/app/main.ts",
+        &[
+            (
+                "/app/main.ts",
+                "import { add } from './helper/#hash';\nconsole.log(add);\n",
+            ),
+            (
+                "/app/helper/index.ts",
+                "export const add = (a: number) => a;\n",
+            ),
+        ],
+        "./helper/#hash",
+        &["/app/helper/index.ts", "import './helper/index.ts#hash'"],
+    );
+    for (files, expected_specifier, expected_path, expected_snippet) in [
+        (
+            &[
+                (
+                    "/app/main.cts",
+                    "const h = require('.\\\\sub\\\\helper.cjs');\nconsole.log(h);\n",
+                ),
+                ("/app/sub/helper.cts", "exports.value = 1 as number;\n"),
+            ][..],
+            ".\\sub\\helper.cjs",
+            "/app/sub/helper.cts",
+            "require('./sub/helper.cts')",
+        ),
+        (
+            &[
+                (
+                    "/app/main.cts",
+                    "const h = require('.\\\\helper');\nconsole.log(h);\n",
+                ),
+                ("/app/helper/index.ts", "export const value: number = 1;\n"),
+            ][..],
+            ".\\helper",
+            "/app/helper/index.ts",
+            "require('./helper/index.ts')",
+        ),
+    ] {
+        let fs = MemoryFs::new(files);
+        match analyze(Path::new("/app/main.cts"), &fs) {
+            Err(Error::Resolve {
+                specifier,
+                from,
+                message,
+            }) => {
+                assert_eq!(specifier, expected_specifier);
+                assert_eq!(from, PathBuf::from("/app/main.cts"));
+                assert!(
+                    message.replace('\\', "/").contains(expected_path),
+                    "missing {expected_path:?} in {message}"
+                );
+                // Assert directly on the raw message so backslash normalization is verified.
+                assert!(
+                    message.contains(expected_snippet),
+                    "missing normalized snippet {expected_snippet:?} in {message}"
+                );
+            }
+            other => panic!("expected resolve error, got {other:?}"),
+        }
+    }
 }
 
 #[test]
@@ -817,6 +944,16 @@ fn typescript_relative_import_hints_skip_non_matching_cases() {
             &[
                 ("/app/main.ts", "import './types.d';\n"),
                 ("/app/types.d.ts", "export type T = number;\n"),
+            ][..],
+        ),
+        (
+            "/app/main.cts",
+            &[
+                (
+                    "/app/main.cts",
+                    "const h = require('./helper?v=1');\nconsole.log(h);\n",
+                ),
+                ("/app/helper.ts", "export const x: number = 1;\n"),
             ][..],
         ),
     ] {
