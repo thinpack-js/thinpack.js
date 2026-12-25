@@ -355,6 +355,67 @@
     return 8;
   };
 
+  // Advances `start` past one full UAX #29 grapheme cluster in `cps`.
+  const advanceGraphemeCluster = (cps, start) => {
+    const n = cps.length;
+    let prevCls = graphemeClass(cps[start]);
+    let riCount = prevCls === GB_RI ? 1 : 0;
+    let extPictState = isExtendedPictographic(cps[start]) ? 1 : 0;
+    let indicState = isIndicConsonant(cps[start]) ? 1 : 0;
+    let i = start + 1;
+
+    while (i < n) {
+      const code = cps[i];
+      const cls = graphemeClass(code);
+      const extPict = isExtendedPictographic(code);
+      const indicCons = isIndicConsonant(code);
+      const indicLink = isIndicLinker(code);
+
+      let shouldBreak = true;
+      if (prevCls === GB_CR && cls === GB_LF) {
+        shouldBreak = false; // GB3
+      } else if (prevCls === GB_CONTROL || prevCls === GB_CR || prevCls === GB_LF) {
+        shouldBreak = true; // GB4
+      } else if (cls === GB_CONTROL || cls === GB_CR || cls === GB_LF) {
+        shouldBreak = true; // GB5
+      } else if (prevCls === GB_L &&
+          (cls === GB_L || cls === GB_V || cls === GB_LV || cls === GB_LVT)) {
+        shouldBreak = false; // GB6
+      } else if ((prevCls === GB_LV || prevCls === GB_V) && (cls === GB_V || cls === GB_T)) {
+        shouldBreak = false; // GB7
+      } else if ((prevCls === GB_LVT || prevCls === GB_T) && cls === GB_T) {
+        shouldBreak = false; // GB8
+      } else if (cls === GB_EXTEND || cls === GB_ZWJ) {
+        shouldBreak = false; // GB9
+      } else if (cls === GB_SPACING_MARK) {
+        shouldBreak = false; // GB9a
+      } else if (prevCls === GB_PREPEND) {
+        shouldBreak = false; // GB9b
+      } else if (indicState === 2 && indicCons) {
+        shouldBreak = false; // GB9c
+      } else if (extPictState === 2 && extPict) {
+        shouldBreak = false; // GB11
+      } else if (prevCls === GB_RI && cls === GB_RI && (riCount & 1) === 1) {
+        shouldBreak = false; // GB12/13
+      }
+      if (shouldBreak) break;
+
+      riCount = cls === GB_RI ? (prevCls === GB_RI ? riCount + 1 : 1) : 0;
+      if (extPict) extPictState = 1;
+      else if (cls === GB_EXTEND && extPictState === 1) extPictState = 1;
+      else if (cls === GB_ZWJ && extPictState === 1) extPictState = 2;
+      else extPictState = 0;
+
+      if (indicCons) indicState = 1;
+      else if (indicLink && (indicState === 1 || indicState === 2)) indicState = 2;
+      else if (!((cls === GB_EXTEND || cls === GB_ZWJ) && indicState > 0)) indicState = 0;
+
+      prevCls = cls;
+      i += 1;
+    }
+    return i;
+  };
+
   const computeWordSegments = (text) => {
     const len = text.length;
     const bounds = [0];
@@ -431,11 +492,8 @@
         bounds.push(i < n ? offs[i] : len);
         wordLike.push(true);
       } else {
-        // Single grapheme punctuation / symbol token.
-        i += 1;
-        while (i < n && (isGraphemeExtend(cps[i]) || cps[i] === 0x200d)) {
-          i += 1;
-        }
+        // Single grapheme punctuation / symbol / emoji token (WB3c/WB15/WB16).
+        i = advanceGraphemeCluster(cps, i);
         bounds.push(i < n ? offs[i] : len);
         wordLike.push(false);
       }
@@ -576,15 +634,23 @@
     return entry;
   };
 
+  const SEGMENTS_DATA = new WeakMap();
+
   const SegmentsPrototype = {
     containing(codeUnitIndex) {
-      const text = this._text;
+      const data = SEGMENTS_DATA.get(this);
+      if (data === undefined) {
+        throw new TypeError(
+          "Method %Segments.prototype%.containing called on incompatible receiver",
+        );
+      }
+      const text = data.text;
       let index = +codeUnitIndex;
       if (Number.isNaN(index) || index === 0) index = 0;
       else if (!Number.isFinite(index)) return undefined;
       else index = Math.trunc(index);
       if (index < 0 || index >= text.length) return undefined;
-      const bounds = this._bounds;
+      const bounds = data.bounds;
       let lo = 0;
       let hi = bounds.length - 2;
       while (lo <= hi) {
@@ -594,15 +660,19 @@
         } else if (index >= bounds[mid + 1]) {
           lo = mid + 1;
         } else {
-          return makeSegmentEntry(text, bounds, this._wordLike, mid);
+          return makeSegmentEntry(text, bounds, data.wordLike, mid);
         }
       }
       return undefined;
     },
     [Symbol.iterator]() {
-      const text = this._text;
-      const bounds = this._bounds;
-      const wordLike = this._wordLike;
+      const data = SEGMENTS_DATA.get(this);
+      if (data === undefined) {
+        throw new TypeError(
+          "Method %Segments.prototype%[@@iterator] called on incompatible receiver",
+        );
+      }
+      const { text, bounds, wordLike } = data;
       const count = bounds.length - 1;
       let cursor = 0;
       return {
@@ -669,10 +739,10 @@
         }
       }
       const segments = Object.create(SegmentsPrototype);
-      Object.defineProperties(segments, {
-        _text: { value: text },
-        _bounds: { value: cached.bounds },
-        _wordLike: { value: cached.wordLike },
+      SEGMENTS_DATA.set(segments, {
+        text,
+        bounds: cached.bounds,
+        wordLike: cached.wordLike,
       });
       return segments;
     }
@@ -1638,6 +1708,11 @@
     if (eIdx !== -1) {
       exp = Number(str.slice(eIdx + 1));
       str = str.slice(0, eIdx);
+      if (!Number.isFinite(exp)) {
+        return exp > 0
+          ? { kind: "infinity", negative }
+          : { kind: "finite", negative, digits: "0", mag: 0 };
+      }
     }
     const dotIdx = str.indexOf(".");
     let intPart = dotIdx === -1 ? str : str.slice(0, dotIdx);
@@ -1692,6 +1767,9 @@
       const decMatch = /^([+-]?)(?:(\d+(?:\.\d*)?|\.\d+)(?:[eE]([+-]?\d+))?)$/.exec(trimmed);
       if (decMatch !== null) {
         const negative = decMatch[1] === "-";
+        if (!Number.isFinite(Number(trimmed))) {
+          return { kind: "infinity", negative };
+        }
         const body = decMatch[3] !== undefined ? `${decMatch[2]}e${decMatch[3]}` : decMatch[2];
         return parseDecimalString(body, negative);
       }
@@ -1783,7 +1861,8 @@
         effRem = 0;
       } else {
         const twice = r * 2n;
-        if (twice < inc) effRem = 1;
+        if (twice + 1n < inc) effRem = 1;
+        else if (twice + 1n === inc) effRem = remState === 0 ? 1 : remState;
         else if (twice === inc) effRem = remState === 0 ? 2 : 3;
         else effRem = 3;
       }
@@ -1955,36 +2034,33 @@
 
     const hasSd = rawMnsd !== undefined || rawMxsd !== undefined;
     const hasFd = rawMnfd !== undefined || rawMxfd !== undefined;
-    let needSd = hasSd;
-    let needFd = hasFd;
-    let resolvedPriority = roundingPriority;
-
-    if (!hasSd && !hasFd) {
-      if (notation === "compact") {
-        needSd = true;
-        needFd = true;
-        resolvedPriority = "morePrecision";
-      } else {
-        needFd = true;
-      }
-    }
+    const compactDefault = !hasSd && !hasFd && notation === "compact" && roundingPriority === "auto";
+    const needSd = hasSd || roundingPriority !== "auto" || compactDefault;
+    const needFd = hasFd || roundingPriority !== "auto" || compactDefault || (!hasSd && !hasFd);
+    const resolvedPriority = compactDefault ? "morePrecision" : roundingPriority;
 
     let minSig;
     let maxSig;
     if (needSd) {
-      if (hasSd) {
+      if (compactDefault) {
+        minSig = 1;
+        maxSig = 2;
+      } else if (hasSd) {
         minSig = readNumberOption(source, "minimumSignificantDigits", 1, 21, 1);
         maxSig = readNumberOption(source, "maximumSignificantDigits", minSig, 21, 21);
       } else {
         minSig = 1;
-        maxSig = 2;
+        maxSig = 21;
       }
     }
 
     let minFrac;
     let maxFrac;
     if (needFd) {
-      if (hasFd) {
+      if (compactDefault) {
+        minFrac = 0;
+        maxFrac = 0;
+      } else if (hasFd) {
         const parsedMnfd = readNumberOption(source, "minimumFractionDigits", 0, 100, undefined);
         const parsedMxfd = readNumberOption(source, "maximumFractionDigits", 0, 100, undefined);
         if (parsedMnfd === undefined) {
@@ -2000,9 +2076,6 @@
           minFrac = parsedMnfd;
           maxFrac = parsedMxfd;
         }
-      } else if (notation === "compact") {
-        minFrac = 0;
-        maxFrac = 0;
       } else {
         minFrac = mnfdDefault;
         maxFrac = mxfdDefault;
@@ -2025,8 +2098,11 @@
     }
 
     if (roundingIncrement !== 1) {
-      if (roundingType !== "fractionDigits" || minFrac !== maxFrac) {
-        throw new RangeError("Invalid roundingIncrement with current digit options.");
+      if (roundingType !== "fractionDigits") {
+        throw new TypeError("RoundingType is not fractionDigits");
+      }
+      if (minFrac !== maxFrac) {
+        throw new RangeError("maximumFractionDigits value is out of range.");
       }
     }
 
@@ -3460,14 +3536,15 @@
         "standard",
         "Intl.PluralRules",
       );
+      const compactDisplay = readEnumOption(
+        source,
+        "compactDisplay",
+        ["short", "long"],
+        "short",
+        "Intl.PluralRules",
+      );
       if (this.#notation === "compact") {
-        this.#compactDisplay = readEnumOption(
-          source,
-          "compactDisplay",
-          ["short", "long"],
-          "short",
-          "Intl.PluralRules",
-        );
+        this.#compactDisplay = compactDisplay;
       }
       this.#digits = resolveDigitOptions(source, 0, 3, this.#notation, "Intl.PluralRules");
     }
