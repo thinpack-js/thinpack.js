@@ -1221,7 +1221,7 @@ impl IncludedPayload<'_> {
                         asset.display()
                     ),
                     false,
-                    WarningHint::IncludeOrAsset,
+                    WarningHint::IncludePath,
                 ));
             }
         }

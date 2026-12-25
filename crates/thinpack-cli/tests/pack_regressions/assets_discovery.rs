@@ -693,3 +693,36 @@ fn outside_root_data_file_warning_fails_under_strict() {
         "{stderr}"
     );
 }
+
+#[test]
+fn missing_fs_static_asset_warning_suggests_only_include() {
+    let directory = TempDir::new("missing-fs-asset-hint");
+    let root = directory.path();
+    let entry = root.join("main.js");
+    fs::write(
+        &entry,
+        "const fs = require('node:fs');\n\
+         const path = require('node:path');\n\
+         console.log(fs.readFileSync(path.join(__dirname, 'missing.txt'), 'utf8'));\n",
+    )
+    .expect("write entry");
+
+    let listed = run_pack(
+        Path::new(env!("CARGO_BIN_EXE_thinpack")),
+        root,
+        &entry,
+        &["--list-capabilities"],
+    );
+    assert!(
+        listed.status.success(),
+        "analysis failed:\n{}",
+        String::from_utf8_lossy(&listed.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&listed.stderr);
+    assert!(stderr.contains("static asset"), "{stderr}");
+    assert!(stderr.contains("--include <path>"), "{stderr}");
+    assert!(
+        !stderr.contains("--asset"),
+        "fs static asset warning must not suggest --asset: {stderr}"
+    );
+}

@@ -653,6 +653,121 @@ fn comma_delimited_overrides_report_unknown_names() {
     assert!(error.contains("thinpack capabilities"), "{error}");
 }
 
+#[test]
+fn without_rejects_ambient_modules_and_hard_dependencies() {
+    let directory = TempDir::new("without-invariants");
+    let hello = directory.path().join("hello.js");
+    fs::write(&hello, "console.log('hello');\n").expect("write hello entry");
+    let net = directory.path().join("net.js");
+    fs::write(&net, "fetch('https://example.com');\n").expect("write fetch entry");
+    let cli = Path::new(env!("CARGO_BIN_EXE_thinpack"));
+
+    // Ambient modules and their transitive hard deps cannot be excluded.
+    for (module, expected_detail) in [
+        ("url", "ambient"),
+        ("process", "ambient"),
+        ("querystring", "url"),
+    ] {
+        let result = run_pack(
+            cli,
+            directory.path(),
+            &hello,
+            &["--list-capabilities", "--without", module],
+        );
+        assert!(
+            !result.status.success(),
+            "--without {module} must fail:\n{}",
+            String::from_utf8_lossy(&result.stdout)
+        );
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(
+            stderr.contains(module) && stderr.contains(expected_detail),
+            "--without {module}: {stderr}"
+        );
+    }
+
+    // Hard dependency `tls` of active `fetch` cannot be excluded alone.
+    let tls_conflict = run_pack(
+        cli,
+        directory.path(),
+        &net,
+        &["--list-capabilities", "--without", "tls"],
+    );
+    assert!(
+        !tls_conflict.status.success(),
+        "--without tls with fetch must fail"
+    );
+    let stderr = String::from_utf8_lossy(&tls_conflict.stderr);
+    assert!(
+        stderr.contains("tls") && stderr.contains("fetch") && stderr.contains("--without"),
+        "{stderr}"
+    );
+
+    // Excluding both `tls` and `fetch` succeeds cleanly.
+    let without_both = run_pack(
+        cli,
+        directory.path(),
+        &net,
+        &[
+            "--list-capabilities",
+            "--without",
+            "tls",
+            "--without",
+            "fetch",
+        ],
+    );
+    assert!(
+        without_both.status.success(),
+        "--without tls --without fetch failed:\n{}",
+        String::from_utf8_lossy(&without_both.stderr)
+    );
+    let names = listed_capabilities(&without_both.stdout);
+    assert!(!names.iter().any(|name| name == "fetch"), "{names:?}");
+    assert!(!names.iter().any(|name| name == "tls"), "{names:?}");
+
+    // `http2` is an optional dependency of `fetch`, so `--without http2` succeeds.
+    let without_http2 = run_pack(
+        cli,
+        directory.path(),
+        &net,
+        &["--list-capabilities", "--without", "http2"],
+    );
+    assert!(
+        without_http2.status.success(),
+        "--without http2 with fetch failed:\n{}",
+        String::from_utf8_lossy(&without_http2.stderr)
+    );
+    let names = listed_capabilities(&without_http2.stdout);
+    assert!(names.iter().any(|name| name == "fetch"), "{names:?}");
+    assert!(!names.iter().any(|name| name == "http2"), "{names:?}");
+}
+
+#[test]
+fn pack_accepts_no_bytecode_cache_flag() {
+    let directory = TempDir::new("pack-no-bytecode-cache");
+    let entry = directory.path().join("main.js");
+    fs::write(&entry, "console.log('ok');\n").expect("write entry");
+    fake_link_kit(
+        &directory.path().join("link-kit"),
+        env!("CARGO_PKG_VERSION"),
+    );
+    let output = directory.path().join("packed-app");
+    let output_arg = output.to_str().expect("output path is UTF-8");
+
+    let packed = run_pack(
+        Path::new(env!("CARGO_BIN_EXE_thinpack")),
+        directory.path(),
+        &entry,
+        &["--no-bytecode-cache", "--output", output_arg],
+    );
+    assert!(
+        packed.status.success(),
+        "pack --no-bytecode-cache failed:\n{}",
+        String::from_utf8_lossy(&packed.stderr)
+    );
+    assert!(output.is_file());
+}
+
 fn executable_compression(path: &Path) -> u8 {
     let executable = fs::read(path).expect("read packed executable");
     let trailer_start = executable

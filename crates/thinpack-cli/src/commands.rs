@@ -53,6 +53,7 @@ pub(crate) fn pack_command(mut options: PackOptions) -> Result<()> {
         &options.common.conditions,
         options.common.strict,
         options.compression,
+        !options.no_bytecode_cache,
     )
     .map_err(with_analysis_error_hint)?;
     let (payload_len, total) = bundle::write(

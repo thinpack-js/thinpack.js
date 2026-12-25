@@ -73,6 +73,7 @@ pub(crate) fn build(
     conditions: &[String],
     strict: bool,
     level: CompressionLevel,
+    bytecode_cache: bool,
 ) -> Result<Bundle> {
     let mut warnings = Vec::new();
     let files = analysis.payload_files(root, &HostFs, |message| warnings.push(message))?;
@@ -89,6 +90,7 @@ pub(crate) fn build(
         assets,
         conditions,
         level,
+        bytecode_cache,
     )?;
     Ok(Bundle { manifest, blob })
 }
@@ -403,7 +405,9 @@ fn build_manifest(
     assets: &[AssetInput],
     conditions: &[String],
     level: CompressionLevel,
+    bytecode_cache: bool,
 ) -> Result<(Manifest, Vec<u8>)> {
+    let _ = bytecode_cache; // wired to Manifest.bytecode_cache in Wave 1 integration
     let (records, asset_records, blob) = pack_blob(files, assets, level)?;
     let manifest = Manifest {
         entry: virtual_path(root, entry).expect("the project root contains the entry"),
@@ -503,6 +507,7 @@ mod tests {
             &[],
             &[],
             CompressionLevel::Balanced,
+            true,
         )
         .unwrap();
 
@@ -560,6 +565,7 @@ mod tests {
             &assets,
             &[],
             CompressionLevel::Balanced,
+            true,
         )
         .unwrap();
 
@@ -594,6 +600,7 @@ mod tests {
             &dup,
             &[],
             CompressionLevel::Balanced,
+            true,
         )
         .expect_err("duplicate asset key must fail");
         assert!(

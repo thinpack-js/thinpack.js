@@ -428,7 +428,7 @@ fn node_gyp_build_selects_warns_or_skips_dynamic_directories() {
     assert!(
         matches!(
             &warning.hint,
-            Some(crate::WarningHint::IncludeOrAssetPath(path))
+            Some(crate::WarningHint::IncludeSpecificPath(path))
                 if path
                     .to_string_lossy()
                     .replace('\\', "/")
@@ -653,7 +653,7 @@ fn require_addon_handles_matching_direct_missing_and_dynamic_calls() {
     assert!(
         matches!(
             &warning.hint,
-            Some(crate::WarningHint::IncludeOrAssetPath(path))
+            Some(crate::WarningHint::IncludeSpecificPath(path))
                 if path.to_string_lossy().replace('\\', "/")
                     == "/app/node_modules/widget/prebuilds/linux-x64"
         ),
