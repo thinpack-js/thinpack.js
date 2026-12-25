@@ -74,8 +74,10 @@ fn check_chunked_blob_len_u64(length: u64) -> Result<(), Error> {
 }
 
 /// Runtime API level used when selecting templates with the same package version.
-/// Level 2 adds support for chunked Brotli payloads.
-pub const TEMPLATE_API: &str = "2";
+///
+/// Level 2 added support for chunked Brotli payloads; level 3 requires payload
+/// format version 8 (`/__thinpack__` VFS root and manifest flags).
+pub const TEMPLATE_API: &str = "3";
 
 pub const TRAILER_LEN: usize = 24;
 pub const MACHO_PAYLOAD_SEGMENT: &str = "__DATA_CONST";

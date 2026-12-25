@@ -695,7 +695,7 @@ fn load_embedded_library_from<T>(
             (path, false)
         } else {
             match write_embedded_library(bytes, directory, &path) {
-                Ok(path) => (path, true),
+                Ok((path, freshly_written)) => (path, freshly_written),
                 Err(error) => {
                     failures.push(format!("{}: {error}", path.display()));
                     continue;
@@ -752,7 +752,11 @@ fn cached_library_matches(path: &Path, expected_len: usize) -> bool {
     true
 }
 
-fn write_embedded_library(bytes: &[u8], directory: &Path, path: &Path) -> io::Result<PathBuf> {
+fn write_embedded_library(
+    bytes: &[u8],
+    directory: &Path,
+    path: &Path,
+) -> io::Result<(PathBuf, bool)> {
     let suffix = format!(".{}", library_extension());
     let mut temporary = tempfile::Builder::new()
         .prefix(".thinpack-wamr-")
@@ -770,13 +774,13 @@ fn write_embedded_library(bytes: &[u8], directory: &Path, path: &Path) -> io::Re
     #[cfg(windows)]
     {
         if cached_library_matches(path, bytes.len()) {
-            return Ok(path.to_path_buf());
+            return Ok((path.to_path_buf(), false));
         }
         let _ = fs::remove_file(path);
     }
     temporary
         .persist(path)
-        .map(|_| path.to_path_buf())
+        .map(|_| (path.to_path_buf(), true))
         .map_err(|error| error.error)
 }
 
@@ -1042,9 +1046,10 @@ mod tests {
         let directory = root.path();
         let destination = directory.join("libiwasm.so");
         fs::write(&destination, b"preexisting bytes").expect("write preexisting file");
-        let written =
+        let (written, freshly_written) =
             write_embedded_library(b"trusted bytes", directory, &destination).expect("write");
         assert_eq!(written, destination);
+        assert!(freshly_written);
         assert_eq!(
             fs::read(&destination).expect("read destination"),
             b"trusted bytes"
@@ -1056,9 +1061,10 @@ mod tests {
         fs::write(&outside, b"outside bytes").expect("write outside file");
         let link = directory.join("linked.so");
         symlink(&outside, &link).expect("create symlink");
-        let written =
+        let (written, freshly_written) =
             write_embedded_library(b"replacement bytes", directory, &link).expect("write symlink");
         assert_eq!(written, link);
+        assert!(freshly_written);
         assert!(
             fs::symlink_metadata(&link)
                 .expect("link metadata")
@@ -1159,6 +1165,11 @@ mod tests {
         assert_eq!(attempts, 2);
         assert!(loaded.starts_with(&exec_dir));
         assert!(loaded.exists());
+        assert!(
+            cached_path.exists(),
+            "pre-existing cached library {} must not be deleted on dlopen failure",
+            cached_path.display()
+        );
     }
 
     #[test]
