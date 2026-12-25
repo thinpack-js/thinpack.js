@@ -94,7 +94,7 @@ def check_overlay(runtime, output):
     prefix = template + bytes(-len(template) % 8)
     trailer = struct.Struct("<Q8sII")
     size, magic, version, reserved = trailer.unpack_from(image, len(image) - trailer.size)
-    if ((magic, version, reserved) != (b"THINPACK", 7, 0) or size == 0
+    if ((magic, version, reserved) != (b"THINPACK", 8, 0) or size == 0
             or len(image) != len(prefix) + size + trailer.size or not image.startswith(prefix)):
         raise ValueError(f"{output}: expected the selected PE with a Thinpack payload overlay")
 
