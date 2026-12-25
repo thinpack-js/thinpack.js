@@ -28,7 +28,8 @@ fn missing_optional_dependency_only_warns() {
     assert_eq!(error.missing_package(), Some("required-dep"));
     let text = error.to_string();
     assert!(
-        text.contains("cannot resolve `required-dep` from /app/main.js:"),
+        text.replace('\\', "/")
+            .contains("cannot resolve `required-dep` from /app/main.js:"),
         "{text}"
     );
     assert!(!text.contains("--"), "{text}");
@@ -653,12 +654,16 @@ fn a_package_root_computed_load_records_package_runtime_fallback() {
     assert!(!analysis.files.contains(&PathBuf::from(
         "/app/node_modules/@scope/tool/tests/tool.test.js"
     )));
-    assert!(analysis.warnings.iter().any(|warning| {
-        warning
-            .message
-            .contains("including the runtime files of package")
-            && warning.message.contains("@scope/tool")
-    }));
+    assert!(
+        analysis.warnings.iter().any(|warning| {
+            warning
+                .message
+                .contains("including the runtime files of package")
+                && warning.message.replace('\\', "/").contains("@scope/tool")
+        }),
+        "{:?}",
+        analysis.warnings
+    );
 }
 
 #[test]
@@ -2821,4 +2826,41 @@ fn out_of_root_monorepo_symlinks_mount_deterministically_and_still_reject_direct
         analysis_c.payload_layout(&app_c, &HostFs, |_| {}),
         Err(Error::OutsideRoot { .. })
     ));
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinked_project_root_maps_payload_without_spurious_parent_symlinks() {
+    use std::os::unix::fs::symlink;
+    use thinpack_resolve::HostFs;
+
+    let (_guard, base) = temp_host_dir("symlinked-root");
+    let real_parent = base.join("private/var");
+    let real_root = real_parent.join("app");
+    write_host_file(&real_root, "package.json", r#"{"name":"app"}"#);
+    write_host_file(
+        &real_root,
+        "main.js",
+        "module.exports = require('./dep');\n",
+    );
+    write_host_file(&real_root, "dep.js", "module.exports = 42;\n");
+
+    let link_parent = base.join("var");
+    symlink(&real_parent, &link_parent).unwrap();
+    let link_root = link_parent.join("app");
+    let link_entry = link_root.join("main.js");
+
+    let analysis = analyze(&link_entry, &HostFs).unwrap();
+    let layout = analysis
+        .payload_layout(&link_root, &HostFs, |_| {})
+        .unwrap();
+    assert_eq!(layout.entry, "/__thinpack__/main.js");
+    let paths: Vec<&str> = layout.files.iter().map(|file| file.path.as_str()).collect();
+    assert!(paths.contains(&"/__thinpack__/main.js"), "{paths:?}");
+    assert!(paths.contains(&"/__thinpack__/dep.js"), "{paths:?}");
+    assert!(
+        layout.symlinks.is_empty(),
+        "parent root symlink must not leak into payload symlinks: {:?}",
+        layout.symlinks
+    );
 }

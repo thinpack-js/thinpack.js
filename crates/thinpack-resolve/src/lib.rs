@@ -186,6 +186,9 @@ impl<T: FileSystem + ?Sized> FileSystem for &T {
     }
 }
 
+/// Maximum number of symbolic link hops followed before reporting a loop.
+const MAX_SYMLINK_HOPS: usize = 40;
+
 #[derive(Debug)]
 pub struct HostFs;
 
@@ -203,11 +206,25 @@ impl FileSystem for HostFs {
     }
 
     fn read_link(&self, path: &Path) -> io::Result<PathBuf> {
-        std::fs::read_link(path)
+        #[cfg(windows)]
+        {
+            std::fs::read_link(path).map(strip_windows_verbatim_prefix)
+        }
+        #[cfg(not(windows))]
+        {
+            std::fs::read_link(path)
+        }
     }
 
     fn realpath(&self, path: &Path) -> io::Result<PathBuf> {
-        std::fs::canonicalize(path).map(strip_windows_verbatim_prefix)
+        #[cfg(windows)]
+        {
+            realpath_host_walk(path)
+        }
+        #[cfg(not(windows))]
+        {
+            std::fs::canonicalize(path)
+        }
     }
 
     fn entry_kind(&self, path: &Path) -> EntryKind {
@@ -380,8 +397,6 @@ impl<'a> Resolver<'a> {
     }
 
     fn record_symlinks_along(&self, path: &Path) {
-        const MAX_SYMLINK_HOPS: usize = 40;
-
         let mut current = PathBuf::new();
         let mut remaining: VecDeque<OsString> = VecDeque::new();
         for component in path.components() {
@@ -1079,20 +1094,174 @@ pub(crate) fn is_scope_boundary(component: &OsStr) -> bool {
     is_node_modules(component) || is_external_mount(component)
 }
 
-#[cfg(not(windows))]
-const fn strip_windows_verbatim_prefix(path: PathBuf) -> PathBuf {
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LinkEntry {
+    File,
+    Dir,
+    Symlink,
+}
+
+#[cfg(any(windows, test))]
+enum WalkStep {
+    Prefix(OsString),
+    RootDir,
+    ParentDir,
+    Normal(OsString),
+}
+
+#[cfg(any(windows, test))]
+fn push_steps_front(remaining: &mut VecDeque<WalkStep>, path: &Path) {
+    for step in path
+        .components()
+        .rev()
+        .filter_map(|component| match component {
+            Component::Prefix(prefix) => Some(WalkStep::Prefix(prefix.as_os_str().to_os_string())),
+            Component::RootDir => Some(WalkStep::RootDir),
+            Component::CurDir => None,
+            Component::ParentDir => Some(WalkStep::ParentDir),
+            Component::Normal(part) => Some(WalkStep::Normal(part.to_os_string())),
+        })
+    {
+        remaining.push_front(step);
+    }
+}
+
+#[cfg(any(windows, test))]
+fn is_windows_volume_guid(path: &Path) -> bool {
+    path.to_str().is_some_and(|text| {
+        text.strip_prefix(r"\\?\")
+            .or_else(|| text.strip_prefix(r"\??\"))
+            .is_some_and(|rest| {
+                rest.get(..7)
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case("volume{"))
+            })
+    })
+}
+
+#[cfg(any(windows, test))]
+fn strip_windows_verbatim_prefix(path: PathBuf) -> PathBuf {
+    if let Some(text) = path.to_str()
+        && let Some(rest) = text.strip_prefix(r"\\?\")
+    {
+        let bytes = rest.as_bytes();
+        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            return PathBuf::from(rest);
+        }
+    }
     path
 }
 
-#[cfg(windows)]
-fn strip_windows_verbatim_prefix(path: PathBuf) -> PathBuf {
-    let text = path.to_string_lossy();
-    if let Some(rest) = text.strip_prefix(r"\\?\")
-        && !rest.starts_with("UNC\\")
-    {
-        return PathBuf::from(rest);
+/// Resolves symbolic links (and NTFS directory junctions on Windows) by walking
+/// path components without calling `GetFinalPathNameByHandleW`.
+///
+/// Keeping non-symlink components intact preserves Windows 8.3 short paths such
+/// as `C:\Users\RUNNER~1\...` when no symlink is traversed, matching Node.js's
+/// `fs.realpathSync` and keeping CJS/ESM module cache keys consistent.
+#[cfg(any(windows, test))]
+fn realpath_walk(
+    path: &Path,
+    mut lstat: impl FnMut(&Path) -> io::Result<LinkEntry>,
+    mut read_link: impl FnMut(&Path) -> io::Result<PathBuf>,
+) -> io::Result<PathBuf> {
+    if path.as_os_str().is_empty() {
+        return Err(io::Error::from(io::ErrorKind::NotFound));
     }
-    path
+    let mut current = PathBuf::new();
+    let mut remaining = VecDeque::new();
+    push_steps_front(&mut remaining, path);
+
+    let mut hops = 0usize;
+    let mut verified_end = false;
+    while let Some(step) = remaining.pop_front() {
+        match step {
+            WalkStep::Prefix(prefix) => {
+                current.push(prefix);
+                verified_end = false;
+            }
+            WalkStep::RootDir => {
+                current.push(Component::RootDir.as_os_str());
+                verified_end = false;
+            }
+            WalkStep::ParentDir => {
+                current.pop();
+                verified_end = false;
+            }
+            WalkStep::Normal(part) => {
+                current.push(&part);
+                match lstat(&current)? {
+                    LinkEntry::Symlink => {
+                        hops += 1;
+                        if hops > MAX_SYMLINK_HOPS {
+                            return Err(io::Error::other("too many levels of symbolic links"));
+                        }
+                        let target = read_link(&current)?;
+                        if is_windows_volume_guid(&target) {
+                            verified_end = true;
+                            continue;
+                        }
+                        let target = strip_windows_verbatim_prefix(target);
+                        match target.components().next() {
+                            Some(Component::Prefix(_)) => {
+                                current.clear();
+                            }
+                            Some(Component::RootDir) => {
+                                let prefix = current
+                                    .components()
+                                    .next()
+                                    .filter(|component| matches!(component, Component::Prefix(_)))
+                                    .map(|component| component.as_os_str().to_os_string());
+                                current.clear();
+                                if let Some(prefix) = prefix {
+                                    current.push(prefix);
+                                }
+                            }
+                            _ => {
+                                current.pop();
+                            }
+                        }
+                        push_steps_front(&mut remaining, &target);
+                        verified_end = false;
+                    }
+                    LinkEntry::File => {
+                        if !remaining.is_empty() {
+                            return Err(io::Error::from(io::ErrorKind::NotADirectory));
+                        }
+                        verified_end = true;
+                    }
+                    LinkEntry::Dir => {
+                        verified_end = true;
+                    }
+                }
+            }
+        }
+    }
+    if !verified_end {
+        let _ = lstat(&current)?;
+    }
+    Ok(current)
+}
+
+#[cfg(any(windows, test))]
+fn realpath_host_walk(path: &Path) -> io::Result<PathBuf> {
+    if path.as_os_str().is_empty() {
+        return Err(io::Error::from(io::ErrorKind::NotFound));
+    }
+    let absolute = strip_windows_verbatim_prefix(std::path::absolute(path)?);
+    realpath_walk(
+        &absolute,
+        |candidate| {
+            let meta = std::fs::symlink_metadata(candidate)?;
+            Ok(if meta.file_type().is_symlink() {
+                LinkEntry::Symlink
+            } else if meta.is_dir() {
+                LinkEntry::Dir
+            } else {
+                LinkEntry::File
+            })
+        },
+        |candidate| std::fs::read_link(candidate),
+    )
 }
 
 /// # Errors
@@ -2565,6 +2734,206 @@ mod tests {
             !resolver
                 .manifests()
                 .contains(&root.join("pj-real/package.json"))
+        );
+    }
+
+    #[test]
+    fn strip_windows_verbatim_prefix_handles_drive_unc_and_volume_paths() {
+        assert_eq!(
+            strip_windows_verbatim_prefix(PathBuf::from(r"\\?\C:\Users\RUNNER~1\app.js")),
+            PathBuf::from(r"C:\Users\RUNNER~1\app.js")
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(PathBuf::from(r"\\?\d:\pkg\index.js")),
+            PathBuf::from(r"d:\pkg\index.js")
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(PathBuf::from(r"\\?\UNC\server\share\file.js")),
+            PathBuf::from(r"\\?\UNC\server\share\file.js")
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(PathBuf::from(r"\\?\Volume{01234567}\app.js")),
+            PathBuf::from(r"\\?\Volume{01234567}\app.js")
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(PathBuf::from(r"C:\Users\RUNNER~1\app.js")),
+            PathBuf::from(r"C:\Users\RUNNER~1\app.js")
+        );
+        assert!(is_windows_volume_guid(Path::new(
+            r"\\?\Volume{01234567-89ab-cdef}\"
+        )));
+        assert!(is_windows_volume_guid(Path::new(
+            r"\??\VOLUME{01234567-89ab-cdef}\"
+        )));
+        assert!(!is_windows_volume_guid(Path::new(r"\\?\C:\Users\RUNNER~1")));
+    }
+
+    #[test]
+    fn realpath_walk_preserves_non_symlink_components_and_resolves_symlinks() {
+        let mut entries: BTreeMap<PathBuf, LinkEntry> = [
+            ("/", LinkEntry::Dir),
+            ("/Users", LinkEntry::Dir),
+            ("/Users/RUNNER~1", LinkEntry::Dir),
+            ("/Users/RUNNER~1/app", LinkEntry::Dir),
+            ("/Users/RUNNER~1/app/main.js", LinkEntry::File),
+            ("/Users/RUNNER~1/app/node_modules", LinkEntry::Dir),
+            ("/Users/RUNNER~1/app/node_modules/.pnpm", LinkEntry::Dir),
+            ("/Users/RUNNER~1/app/node_modules/.pnpm/pkg", LinkEntry::Dir),
+            (
+                "/Users/RUNNER~1/app/node_modules/.pnpm/pkg/index.js",
+                LinkEntry::File,
+            ),
+            ("/Users/RUNNER~1/app/node_modules/pkg", LinkEntry::Symlink),
+            ("/Users/RUNNER~1/other", LinkEntry::Dir),
+            ("/Users/RUNNER~1/other/sibling.js", LinkEntry::File),
+            ("/Users/RUNNER~1/app/dir-link", LinkEntry::Symlink),
+            ("/Users/RUNNER~1/other/sub", LinkEntry::Dir),
+            ("/Users/RUNNER~1/app/chained", LinkEntry::Symlink),
+            ("/Users/RUNNER~1/app/loop-a", LinkEntry::Symlink),
+            ("/Users/RUNNER~1/app/loop-b", LinkEntry::Symlink),
+            ("/Users/RUNNER~1/app/vol-mount", LinkEntry::Symlink),
+            ("/Users/RUNNER~1/app/vol-mount/data.js", LinkEntry::File),
+        ]
+        .into_iter()
+        .map(|(p, k)| (PathBuf::from(p), k))
+        .collect();
+        let links: BTreeMap<PathBuf, PathBuf> = [
+            ("/Users/RUNNER~1/app/node_modules/pkg", ".pnpm/pkg"),
+            ("/Users/RUNNER~1/app/dir-link", "../other/sub"),
+            (
+                "/Users/RUNNER~1/app/chained",
+                "/Users/RUNNER~1/app/node_modules/pkg",
+            ),
+            ("/Users/RUNNER~1/app/loop-a", "./loop-b"),
+            ("/Users/RUNNER~1/app/loop-b", "./loop-a"),
+            ("/Users/RUNNER~1/app/vol-mount", r"\\?\Volume{01234567}\"),
+        ]
+        .into_iter()
+        .map(|(l, t)| (PathBuf::from(l), PathBuf::from(t)))
+        .collect();
+        let walk = |entries: &BTreeMap<PathBuf, LinkEntry>, input: &str| {
+            realpath_walk(
+                Path::new(input),
+                |c| {
+                    entries
+                        .get(c)
+                        .copied()
+                        .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))
+                },
+                |c| {
+                    links
+                        .get(c)
+                        .cloned()
+                        .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))
+                },
+            )
+        };
+
+        for (input, expected) in [
+            ("/Users/RUNNER~1/app/main.js", "/Users/RUNNER~1/app/main.js"),
+            (
+                "/Users/RUNNER~1/app/node_modules/pkg/index.js",
+                "/Users/RUNNER~1/app/node_modules/.pnpm/pkg/index.js",
+            ),
+            (
+                "/Users/RUNNER~1/app/chained/index.js",
+                "/Users/RUNNER~1/app/node_modules/.pnpm/pkg/index.js",
+            ),
+            (
+                "/Users/RUNNER~1/app/dir-link/../sibling.js",
+                "/Users/RUNNER~1/other/sibling.js",
+            ),
+            (
+                "/Users/RUNNER~1/app/vol-mount/data.js",
+                "/Users/RUNNER~1/app/vol-mount/data.js",
+            ),
+            ("/", "/"),
+        ] {
+            assert_eq!(walk(&entries, input).unwrap(), PathBuf::from(expected));
+        }
+        for (input, kind) in [
+            ("/Users/RUNNER~1/app/missing.js", io::ErrorKind::NotFound),
+            ("", io::ErrorKind::NotFound),
+            (
+                "/Users/RUNNER~1/app/main.js/../main.js",
+                io::ErrorKind::NotADirectory,
+            ),
+        ] {
+            assert_eq!(walk(&entries, input).unwrap_err().kind(), kind, "{input}");
+        }
+        assert!(walk(&entries, "/Users/RUNNER~1/app/loop-a").is_err());
+        entries.remove(Path::new("/"));
+        assert_eq!(
+            walk(&entries, "/").unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+    }
+
+    #[test]
+    fn memory_fs_virtual_paths_resolve_without_spurious_symlinks() {
+        let fs = MemoryFs::new(&[
+            ("/app/src/main.js", ""),
+            ("/app/src/util.js", ""),
+            ("/app/shared/helper.js", ""),
+            (
+                "/app/node_modules/@scope/pkg/package.json",
+                r#"{"name":"@scope/pkg","main":"index.js"}"#,
+            ),
+            ("/app/node_modules/@scope/pkg/index.js", ""),
+        ]);
+        let resolver = Resolver::new(&fs);
+        assert_eq!(
+            resolver
+                .resolve_path("./util", Path::new("/app/src/main.js"))
+                .unwrap(),
+            PathBuf::from("/app/src/util.js")
+        );
+        assert_eq!(
+            resolver
+                .resolve_path("../shared/helper", Path::new("/app/src/main.js"))
+                .unwrap(),
+            PathBuf::from("/app/shared/helper.js")
+        );
+        assert_eq!(
+            resolver
+                .resolve_path("@scope/pkg", Path::new("/app/src/main.js"))
+                .unwrap(),
+            PathBuf::from("/app/node_modules/@scope/pkg/index.js")
+        );
+        assert!(resolver.symlinks().is_empty());
+        assert_eq!(
+            resolver
+                .realpath(Path::new("/app/src/../src/main.js"))
+                .unwrap(),
+            PathBuf::from("/app/src/main.js")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn realpath_host_walk_matches_host_symlinks_and_parent_traversal() {
+        use std::os::unix::fs::symlink;
+
+        let (_guard, root) = make_temp_dir("host-walk");
+        let target = write_fixture(&root, "real/nested/file.js", "");
+        let sibling = write_fixture(&root, "real/sibling.js", "");
+        symlink("real/nested", root.join("link-dir")).unwrap();
+        symlink("link-dir/file.js", root.join("link-file.js")).unwrap();
+
+        assert_eq!(realpath_host_walk(&target).unwrap(), target);
+        assert_eq!(
+            realpath_host_walk(&root.join("link-file.js")).unwrap(),
+            target
+        );
+        assert_eq!(
+            realpath_host_walk(&root.join("link-dir/../sibling.js")).unwrap(),
+            sibling
+        );
+        assert_eq!(
+            realpath_host_walk(&root.join("does-not-exist.js"))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::NotFound
         );
     }
 }

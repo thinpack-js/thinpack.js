@@ -281,30 +281,43 @@ fn push_path_or_dir(
 
 fn expand_includes(root: &Path, includes: &[PathBuf]) -> Result<Vec<PathBuf>> {
     let root = normalize(root);
+    let realpath_root =
+        thinpack_resolve::FileSystem::realpath(&HostFs, &root).unwrap_or_else(|_| root.clone());
     let canonical_root = std::fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
     let mut files = Vec::new();
     for include in includes {
         // Isolate the root-relative portion so metachars in `root` (e.g. `/tmp/proj[1]`) stay literal.
         let (rel, joined) = if include.is_absolute() {
-            (
-                include.strip_prefix(&root).ok().map(Path::to_path_buf),
-                include.clone(),
-            )
+            match (
+                include.strip_prefix(&root),
+                include.strip_prefix(&realpath_root),
+            ) {
+                (Ok(relative), _) => (Some(relative.to_path_buf()), include.clone()),
+                (Err(_), Ok(relative)) => {
+                    let relative = relative.to_path_buf();
+                    let mapped = root.join(&relative);
+                    (Some(relative), mapped)
+                }
+                (Err(_), Err(_)) => (None, include.clone()),
+            }
         } else {
             (Some(include.clone()), root.join(include))
         };
         let probe = rel.as_deref().unwrap_or(include.as_path());
-        let path = normalize(&joined);
+        let mut path = normalize(&joined);
         if has_glob_metachar(&probe.to_string_lossy()) {
-            if path.starts_with(&root)
-                && let Ok(meta) = std::fs::metadata(&path)
-            {
+            if let Ok(meta) = std::fs::metadata(&path) {
                 let canonical = std::fs::canonicalize(&path)
                     .with_context(|| format!("cannot resolve --include path {}", path.display()))?;
-                if !canonical.starts_with(&canonical_root) {
+                let Ok(relative) = canonical.strip_prefix(&canonical_root) else {
                     return Err(outside_root_error(include, &canonical, &root));
-                }
-                push_path_or_dir(path, &meta, &mut files)?;
+                };
+                let resolved = if path.starts_with(&root) {
+                    path
+                } else {
+                    normalize(&root.join(relative))
+                };
+                push_path_or_dir(resolved, &meta, &mut files)?;
                 continue;
             }
             expand_include_glob(
@@ -318,7 +331,13 @@ fn expand_includes(root: &Path, includes: &[PathBuf]) -> Result<Vec<PathBuf>> {
             continue;
         }
         if !path.starts_with(&root) {
-            return Err(outside_root_error(include, &path, &root));
+            if let Ok(canonical) = std::fs::canonicalize(&path)
+                && let Ok(relative) = canonical.strip_prefix(&canonical_root)
+            {
+                path = normalize(&root.join(relative));
+            } else {
+                return Err(outside_root_error(include, &path, &root));
+            }
         }
         let meta = std::fs::metadata(&path).map_err(|err| {
             anyhow!(
@@ -550,13 +569,22 @@ fn format_capabilities_table(
     with_overrides: &[String],
     root: &Path,
 ) -> String {
+    let canonical_root = thinpack_resolve::FileSystem::realpath(&HostFs, root)
+        .unwrap_or_else(|_| root.to_path_buf());
     let rows: Vec<_> = capabilities
         .iter()
         .map(|&m| {
             (
                 m.name,
                 m.builtins.join(", "),
-                module_provenance(analysis, capabilities, with_overrides, root, m),
+                module_provenance(
+                    analysis,
+                    capabilities,
+                    with_overrides,
+                    root,
+                    &canonical_root,
+                    m,
+                ),
             )
         })
         .collect();
@@ -576,6 +604,7 @@ fn module_provenance(
     capabilities: &[&'static Module],
     with_overrides: &[String],
     root: &Path,
+    canonical_root: &Path,
     module: &'static Module,
 ) -> String {
     let direct: Vec<String> = module
@@ -585,7 +614,13 @@ fn module_provenance(
         .flatten()
         .collect::<BTreeSet<_>>()
         .into_iter()
-        .map(|f| f.strip_prefix(root).unwrap_or(f).display().to_string())
+        .map(|f| {
+            f.strip_prefix(root)
+                .or_else(|_| f.strip_prefix(canonical_root))
+                .unwrap_or(f)
+                .display()
+                .to_string()
+        })
         .collect();
 
     let mut reasons = Vec::new();
@@ -980,5 +1015,84 @@ mod tests {
                 assert!(row.contains(n), "missing {n:?} in {row}");
             }
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn expand_includes_and_provenance_work_under_a_symlinked_project_root() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let real_parent = dir.path().join("private/var");
+        let real_proj = real_parent.join("proj[1]");
+        write(&real_parent.join("outside.txt"), "secret");
+        write(
+            &real_proj.join("node_modules/@babel/preset-typescript/lib/index.js"),
+            "module.exports = 1;\n",
+        );
+        write(&real_proj.join("assets/a.json"), "{}");
+        write(
+            &real_proj.join("src/cli.js"),
+            "const fs = require('node:fs');\nconsole.log(typeof fs);\n",
+        );
+
+        let link_parent = dir.path().join("var");
+        symlink(&real_parent, &link_parent).unwrap();
+        let link_proj = link_parent.join("proj[1]");
+        let canonical_proj = thinpack_resolve::FileSystem::realpath(&HostFs, &real_proj).unwrap();
+
+        // Canonicalized absolute paths (like Babel config discovery on macOS) and globs succeed.
+        let preset_files = expand_includes(
+            &link_proj,
+            &[canonical_proj.join("node_modules/@babel/preset-typescript")],
+        )
+        .unwrap();
+        assert_eq!(
+            preset_files,
+            vec![normalize(
+                &link_proj.join("node_modules/@babel/preset-typescript/lib/index.js")
+            )]
+        );
+        let glob_files =
+            expand_includes(&link_proj, &[canonical_proj.join("assets/*.json")]).unwrap();
+        assert_eq!(
+            glob_files,
+            vec![normalize(&link_proj.join("assets/a.json"))]
+        );
+        // Non-canonical include under a canonical root also succeeds.
+        let alias_files =
+            expand_includes(&canonical_proj, &[link_proj.join("assets/a.json")]).unwrap();
+        assert_eq!(
+            alias_files,
+            vec![normalize(&canonical_proj.join("assets/a.json"))]
+        );
+        // Escapes outside the canonical root remain rejected.
+        let err = expand_includes(&link_proj, &[canonical_proj.join("../outside.txt")])
+            .expect_err("outside path must be rejected");
+        assert!(
+            err.to_string().contains("outside the project root"),
+            "{err}"
+        );
+
+        // Provenance strips canonicalized paths cleanly against the symlinked root.
+        let common = CommonOptions {
+            entry: Some(link_proj.join("src/cli.js")),
+            root: Some(link_proj),
+            no_config: true,
+            ..Default::default()
+        };
+        let analyzed = analyze_entry(&common, None).unwrap();
+        let table = format_capabilities_table(
+            &analyzed.analysis,
+            &analyzed.capabilities,
+            &[],
+            &analyzed.root,
+        );
+        let fs_row = table
+            .lines()
+            .find(|line| line.split_whitespace().next() == Some("fs"))
+            .expect("fs capability row");
+        assert!(fs_row.ends_with("src/cli.js"), "{fs_row}");
+        assert!(!fs_row.contains("private/var"), "{fs_row}");
     }
 }

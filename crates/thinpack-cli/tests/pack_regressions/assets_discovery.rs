@@ -637,6 +637,95 @@ fn a_babel_config_preset_is_packed_without_an_include() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn a_babel_config_preset_is_packed_under_a_symlinked_project_root() {
+    use std::os::unix::fs::symlink;
+
+    let directory = TempDir::new("babel-config-preset-symlink-root");
+    let real_parent = directory.path().join("private/var");
+    let real_root = real_parent.join("project");
+    fs::create_dir_all(&real_root).expect("create real project directory");
+    let link_parent = directory.path().join("var");
+    symlink(&real_parent, &link_parent).expect("create macOS-style /var -> /private/var symlink");
+    let root = link_parent.join("project");
+
+    fs::write(real_root.join("package.json"), r#"{ "name": "babel-app" }"#)
+        .expect("write project manifest");
+    fs::write(
+        real_root.join(".babelrc"),
+        r#"{ "presets": ["@babel/preset-typescript"] }"#,
+    )
+    .expect("write babel config");
+    let tool = real_root.join("node_modules/@babel/cli");
+    let preset = real_root.join("node_modules/@babel/preset-typescript");
+    let plugin = real_root.join("node_modules/@babel/plugin-transform-typescript");
+    for dir in [&tool, &preset, &plugin] {
+        fs::create_dir_all(dir).expect("create package directory");
+    }
+    fs::write(
+        tool.join("package.json"),
+        r#"{ "name": "@babel/cli", "bin": "bin/babel.js" }"#,
+    )
+    .expect("write tool manifest");
+    fs::create_dir_all(tool.join("bin")).expect("create bin directory");
+    fs::write(tool.join("bin/babel.js"), "module.exports = 1;\n").expect("write tool entry");
+    fs::write(
+        preset.join("package.json"),
+        r#"{ "name": "@babel/preset-typescript", "main": "lib/index.js" }"#,
+    )
+    .expect("write preset manifest");
+    fs::create_dir_all(preset.join("lib")).expect("create preset lib");
+    fs::write(
+        preset.join("lib/index.js"),
+        "module.exports = require('@babel/plugin-transform-typescript');\n",
+    )
+    .expect("write preset entry");
+    fs::write(
+        plugin.join("package.json"),
+        r#"{ "name": "@babel/plugin-transform-typescript", "main": "index.js" }"#,
+    )
+    .expect("write plugin manifest");
+    fs::write(plugin.join("index.js"), "module.exports = 1;\n").expect("write plugin entry");
+
+    fake_link_kit(&root.join("link-kit"), env!("CARGO_PKG_VERSION"));
+    let entry = root.join("node_modules/@babel/cli/bin/babel.js");
+    let output = root.join("packed-app");
+    let result = run_pack(
+        Path::new(env!("CARGO_BIN_EXE_thinpack")),
+        &root,
+        &entry,
+        &["--output", output.to_str().expect("output path is UTF-8")],
+    );
+    assert!(
+        result.status.success(),
+        "pack failed under symlinked root:\n{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let pack = thinpack_pack::read_from_executable(&output)
+        .expect("read packed executable")
+        .expect("packed payload");
+    let paths: Vec<&str> = pack
+        .manifest
+        .files
+        .iter()
+        .map(|file| file.path.as_str())
+        .collect();
+    assert!(
+        paths.contains(&"/__thinpack__/node_modules/@babel/preset-typescript/lib/index.js"),
+        "{paths:?}"
+    );
+    assert!(
+        paths.contains(&"/__thinpack__/node_modules/@babel/plugin-transform-typescript/index.js"),
+        "{paths:?}"
+    );
+    assert!(
+        pack.manifest.symlinks.is_empty(),
+        "parent root symlink must not leak into manifest symlinks: {:?}",
+        pack.manifest.symlinks
+    );
+}
+
 #[test]
 fn outside_root_data_file_warning_fails_under_strict() {
     let directory = TempDir::new("outside-root-data-strict");

@@ -18,7 +18,7 @@ use anyhow::{Context as _, Result, anyhow, bail};
 use globset::{GlobBuilder, GlobSetBuilder};
 use serde::Deserialize;
 use serde::de::{self, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
-use thinpack_resolve::normalize;
+use thinpack_resolve::{FileSystem as _, HostFs, normalize};
 
 /// Resolve the payload's project root, honoring an explicit `--root` or
 /// discovering the entry's package or workspace root.
@@ -36,7 +36,15 @@ fn explicit_root(entry: &Path, root: &Path) -> Result<PathBuf> {
     if !metadata.is_dir() {
         bail!("--root {} is not a directory", root.display());
     }
-    if !entry.starts_with(&root) {
+    let contained = entry.starts_with(&root)
+        || HostFs
+            .realpath(entry)
+            .ok()
+            .zip(HostFs.realpath(&root).ok())
+            .is_some_and(|(canonical_entry, canonical_root)| {
+                canonical_entry.starts_with(&canonical_root)
+            });
+    if !contained {
         bail!(
             "entry {} is outside --root {}; the project root must contain the entry",
             entry.display(),
@@ -979,5 +987,34 @@ mod tests {
         assert!(workspace_matches(root, &root.join(".hidden/app"), &patterns).unwrap());
         assert!(workspace_matches(root, &root.join("packages/app"), &patterns).unwrap());
         assert!(!workspace_matches(root, &root.join(".hidden/.secret"), &patterns).unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn explicit_root_accepts_symlinked_root_aliases() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let real_parent = dir.path().join("private/var");
+        let real_proj = real_parent.join("app");
+        let real_entry = real_proj.join("src/main.js");
+        let outside = dir.path().join("outside/main.js");
+        write(&real_entry, "module.exports = 1;\n");
+        write(&outside, "module.exports = 2;\n");
+
+        let link_parent = dir.path().join("var");
+        symlink(&real_parent, &link_parent).unwrap();
+        let link_proj = link_parent.join("app");
+        let link_entry = link_proj.join("src/main.js");
+
+        assert_eq!(
+            project_root(&link_entry, Some(&real_proj)).unwrap(),
+            normalize(&real_proj)
+        );
+        assert_eq!(
+            project_root(&real_entry, Some(&link_proj)).unwrap(),
+            normalize(&link_proj)
+        );
+        assert!(project_root(&outside, Some(&link_proj)).is_err());
     }
 }
