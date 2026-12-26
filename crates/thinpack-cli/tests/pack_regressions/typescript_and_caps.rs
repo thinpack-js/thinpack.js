@@ -928,6 +928,134 @@ fn pack_accepts_no_bytecode_cache_flag() {
     assert!(enabled_manifest.bytecode_cache);
 }
 
+#[test]
+fn list_capabilities_reports_structured_provenance_with_filenames() {
+    let cli = Path::new(env!("CARGO_BIN_EXE_thinpack"));
+    let dir = TempDir::new("caps-structured-provenance");
+    let root = dir.path();
+    fs::create_dir_all(root.join("src")).expect("create src dir");
+    fs::write(root.join("package.json"), r#"{"name":"caps-prov"}"#).expect("write manifest");
+    let entry = root.join("src/main.js");
+    for (rel, body) in [
+        (
+            "src/main.js",
+            "require('./intl_global.js');\n\
+             require('./locale_call.js');\n\
+             require('./stream_zip.js');\n\
+             require('./direct_zlib.js');\n",
+        ),
+        (
+            "src/intl_global.js",
+            "module.exports = () => new Intl.Collator('en');\n",
+        ),
+        (
+            "src/locale_call.js",
+            "module.exports = () => (1234).toLocaleString('de-DE');\n",
+        ),
+        (
+            "src/stream_zip.js",
+            "const { CompressionStream } = require('node:stream/web');\n\
+             module.exports = CompressionStream;\n",
+        ),
+        (
+            "src/direct_zlib.js",
+            "module.exports = require('node:zlib');\n",
+        ),
+    ] {
+        fs::write(root.join(rel), body).expect("write fixture file");
+    }
+
+    let listed = run_pack(cli, root, &entry, &["--list-capabilities"]);
+    assert!(
+        listed.status.success(),
+        "list-capabilities failed:\n{}",
+        String::from_utf8_lossy(&listed.stderr)
+    );
+    let output = String::from_utf8_lossy(&listed.stdout);
+    let rel = |p: &str| Path::new("src").join(p).display().to_string();
+    let row = |name: &str| {
+        output
+            .lines()
+            .find(|line| line.split_whitespace().next() == Some(name))
+            .unwrap_or_else(|| panic!("missing {name} row:\n{output}"))
+    };
+
+    let intl_row = row("intl");
+    assert!(
+        intl_row.contains(&format!("global Intl ({})", rel("intl_global.js")))
+            && intl_row.contains(&format!(
+                "*.toLocaleString(locale) ({})",
+                rel("locale_call.js")
+            )),
+        "unexpected intl provenance: {intl_row}"
+    );
+    let zlib_row = row("zlib");
+    assert!(
+        zlib_row.contains(&format!(
+            "stream/web CompressionStream ({})",
+            rel("stream_zip.js")
+        )) && zlib_row.contains(&rel("direct_zlib.js")),
+        "unexpected zlib provenance: {zlib_row}"
+    );
+}
+
+#[test]
+fn list_capabilities_avoids_false_intl_and_misleading_global_intl_reason() {
+    let cli = Path::new(env!("CARGO_BIN_EXE_thinpack"));
+
+    // 1. Locale-only method calls without `Intl` must report method + filename, not `global Intl`.
+    let locale_only_dir = TempDir::new("caps-locale-only");
+    let locale_entry = locale_only_dir.path().join("format.js");
+    fs::write(
+        &locale_entry,
+        "console.log((42).toLocaleString('en-US'));\n",
+    )
+    .expect("write locale-only entry");
+    let locale_out = run_pack(
+        cli,
+        locale_only_dir.path(),
+        &locale_entry,
+        &["--list-capabilities"],
+    );
+    assert!(locale_out.status.success());
+    let locale_text = String::from_utf8_lossy(&locale_out.stdout);
+    let locale_intl_row = locale_text
+        .lines()
+        .find(|line| line.split_whitespace().next() == Some("intl"))
+        .unwrap_or_else(|| panic!("missing intl row:\n{locale_text}"));
+    assert!(
+        locale_intl_row.contains("*.toLocaleString(locale) (format.js)")
+            && !locale_intl_row.contains("global Intl"),
+        "unexpected locale-only intl row: {locale_intl_row}"
+    );
+
+    // 2. `myObj.toLocaleString("foo")` must NOT falsely pull `intl`.
+    let no_intl_dir = TempDir::new("caps-no-false-intl");
+    let no_intl_entry = no_intl_dir.path().join("app.js");
+    fs::write(
+        &no_intl_entry,
+        "const myObj = { toLocaleString(x) { return x; } };\n\
+         console.log(myObj.toLocaleString('foo'));\n\
+         function formatAny(obj) { return obj.toLocaleString('foo'); }\n\
+         console.log(formatAny(myObj));\n",
+    )
+    .expect("write no-intl entry");
+    let no_intl_out = run_pack(
+        cli,
+        no_intl_dir.path(),
+        &no_intl_entry,
+        &["--list-capabilities"],
+    );
+    assert!(no_intl_out.status.success());
+    let no_intl_text = String::from_utf8_lossy(&no_intl_out.stdout);
+    assert!(
+        !no_intl_text
+            .lines()
+            .any(|line| line.split_whitespace().next() == Some("intl")),
+        "myObj.toLocaleString('foo') falsely pulled intl:\n{no_intl_text}"
+    );
+}
+
 fn executable_compression(path: &Path) -> u8 {
     let executable = fs::read(path).expect("read packed executable");
     let trailer_start = executable

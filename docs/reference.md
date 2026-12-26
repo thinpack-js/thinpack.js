@@ -57,7 +57,7 @@ your platform, then run the CLI in the staging directory under `dist/`.
 | `--allow-missing <package>` | (`pack`, `run`) allow a missing package (turns it into a warning); use only for dependencies an inactive feature branch loads |
 | `--conditions <name>` `-C <name>` | add custom `exports`/`imports` conditions, like Node's `--conditions`; the payload records them for runtime resolution |
 | `--compression <fast\|balanced\|max>` | (`pack`) compress the app payload. `balanced` is the default. `fast` favors packing speed and `max` compresses the whole payload with solid Brotli for size (and disables pack-time bytecode precompilation unless `--precompile` is also passed). |
-| `--precompile` `--no-precompile` | (`pack`) embed or skip pack-time precompiled QuickJS-NG bytecode (CJS and ESM) in the payload for zero-disk-write warm startup; enabled by default for `fast`/`balanced`, off by default for `--compression max` |
+| `--precompile` `--no-precompile` | (`pack`) embed or skip pack-time precompiled QuickJS-NG bytecode (CJS and ESM) in the payload for zero-disk-write warm startup; enabled by default for `fast`/`balanced`, off by default for `--compression max`. Precompiled bytecode strips function source text (`JS_WRITE_OBJ_STRIP_SOURCE`) while keeping exact stack line/column locations; pass `--no-precompile` if code relies on `fn.toString()` reflection |
 | `--bytecode-cache` `--no-bytecode-cache` | (`pack`) opt into or disable the end-user on-disk `.qbc` bytecode cache for the packed executable; defaults to **off** (`bytecode_cache: false` in the payload manifest) so packed executables write zero files to `$HOME/.cache/thinpack/bytecode/` by default |
 | `--strict` | a `require`/`import` that cannot be statically evaluated is an error; missing optional dependencies only warn |
 | `--list-capabilities` | (`pack`) print the derived capability provenance table (`module`, `builtins`, `required by`) and exit |
@@ -518,11 +518,15 @@ By default, packed executables start warm with **zero disk writes**:
 - **Pack-time bytecode precompilation (`--precompile` / `--no-precompile`, config `"precompile"`):**
   Enabled by default for `--compression fast` and `--compression balanced`; disabled by default for
   `--compression max` (to minimize binary size). `thinpack pack` precompiles both CommonJS scripts
-  and ES modules into QuickJS-NG bytecode and embeds the bytecode slices directly inside the payload
-  (format-v8 manifest, template API level 4), eliminating cold-start JS parsing without writing any
-  files to disk. Huge generated functions near QuickJS's 16-bit lexical-scope limit, ES modules with
-  static import attributes, JSON/non-UTF-8 files, and unparseable optional files fall back cleanly
-  to source.
+  and ES modules into QuickJS-NG bytecode with function source text stripped
+  (`JS_WRITE_OBJ_STRIP_SOURCE`, preserving function names and exact stack line/column locations)
+  and embeds the bytecode slices directly inside the payload (format-v8 manifest, template API
+  level 4), eliminating cold-start JS parsing without writing any files to disk. Built-in runtime
+  scripts and modules are also precompiled at build time into the runtime binary (`thinpack-js`).
+  Pass `--no-precompile` (or `"precompile": false`) if application code relies on
+  `Function.prototype.toString()` source reflection. Huge generated functions near QuickJS's 16-bit
+  lexical-scope limit, ES modules with static import attributes, JSON/non-UTF-8 files, and
+  unparseable optional files fall back cleanly to source.
 - **Opt-in on-disk `.qbc` bytecode cache (`--bytecode-cache` / `--no-bytecode-cache`, config
   `"bytecodeCache"`):** Defaults to **off** (`bytecode_cache: false` in the format-v8 manifest), so
   packed executables write zero files to `$HOME/.cache/thinpack/bytecode/` unless explicitly
@@ -701,7 +705,7 @@ crates/
   thinpack-child/    spawned-process table, stdio pipes and IPC channel shared by child_process and cluster
   thinpack-napi/     capability-gated Node-API (`.node`) bridge onto QuickJS
   thinpack-wasm/     WAMR 2.4.6 WebAssembly wrapper (static `libiwasm.a` in link kits; dynamic dev fallback)
-  thinpack-js/       proc macro: brotli-compress the embedded JavaScript at build time
+  thinpack-js/       proc macro: minify, precompile QuickJS-NG bytecode, and brotli-compress embedded JavaScript at build time
   thinpack-node-internals/  vendored Node internals: primordials, errors, inspect, encoding bindings
   thinpack-cli/      the thinpack CLI (links rquickjs for pack-time bytecode precompilation)
   thinpack-rt/       the thinpack-rt runtime binary
@@ -714,8 +718,8 @@ crates/
 
 The runtime uses `rquickjs` 0.15 with unmodified QuickJS-NG 0.18 sources (no QuickJS C patches are
 carried). Link kits build WAMR 2.4.6 from pinned upstream sources as a static archive
-(`inputs/libiwasm.a`, `static-wamr`) with Thinpack's three host-side patches
-(`scripts/link-kit/wamr/{table-grow,memory-grow,memory-import}.patch`), which linker GC drops to
+(`inputs/libiwasm.a`, `static-wamr`) with Thinpack's four host-side patches
+(`scripts/link-kit/wamr/{table-grow,memory-grow,memory-import,silent-trap}.patch`), which linker GC drops to
 0 bytes unless the `wasm` capability is selected. `thinpack-engine` owns the engine seam and its
 `rquickjs` implementation (`crates/thinpack-engine/src/rquickjs/`); capability crates declare
 engine-neutral `thinpack_engine::Extension` values; `capabilities.toml` is the single source of
@@ -746,28 +750,33 @@ replacement. **[Compatibility gaps](gaps.md)** is the single authoritative catal
 differences, implementation limits, and source locations. At a high level:
 
 - **Interpreter & performance ([Engine](gaps.md#engine)):** Unmodified QuickJS-NG 0.18 has no JIT,
-  no native backtrace/source-text capture, and a backtracking regex engine. Compute-heavy JS and
-  regex/parser-heavy workloads run slower than V8/JSC. Pack-time bytecode precompilation
+  no native source-text capture for error snippets, and a backtracking regex engine. Compute-heavy
+  JS and regex/parser-heavy workloads run slower than V8/JSC. Pack-time bytecode precompilation
   (`--precompile`, default for `fast`/`balanced`, off for `--compression max`) removes cold-start
-  parse overhead for precompiled modules without disk writes, while pre-bundling large multi-file
-  CLIs (`esbuild` / `rolldown` / `tsdown`) further cuts per-file module loading overhead and
-  payload size.
+  parse overhead for precompiled modules without disk writes and strips function source text
+  (`JS_WRITE_OBJ_STRIP_SOURCE`, keeping exact stack line/column locations; pass `--no-precompile`
+  if code relies on `fn.toString()` reflection), while pre-bundling large multi-file CLIs
+  (`esbuild` / `rolldown` / `tsdown`) further cuts per-file module loading overhead and payload
+  size.
 - **Internationalization & Web APIs ([Internationalization](gaps.md#internationalization),
   [Globals](gaps.md#globals)):** No full ICU dataset and no `Temporal`. `Intl` is an optional
   capability (`[modules.intl]`) with honest ECMA-402 locale resolution (`supportedLocalesOf` and
   `resolvedOptions().locale` report supported English/CLDR locales rather than echoing unsupported
   non-English tags): `Intl.DateTimeFormat` (Jiff/IANA + CLDR 48.0 English) and `Intl.DisplayNames`
   (CLDR 48.0 English) are English-only; `NumberFormat`, `PluralRules`, `RelativeTimeFormat`, and
-  `ListFormat` cover bundled major locales with `"en-US"` fallback; `Collator`, `Locale`, and
-  `DurationFormat` remain English approximations. `EventSource` is implemented over native Rust
-  `fetch` behind `--experimental-eventsource`.
+  `ListFormat` cover bundled major locales with `"en-US"` fallback; `Collator` implements
+  DUCET/UCA-aligned English/Latin collation weights without non-English ICU tailorings; `Locale`
+  and `DurationFormat` remain English approximations. `URLPattern` is implemented (global and
+  `node:url`), and `EventSource` is implemented over native Rust `fetch` behind
+  `--experimental-eventsource`.
 - **WebAssembly ([Engine](gaps.md#engine)):** Link-kit builds statically embed WAMR 2.4.6
   (`inputs/libiwasm.a`, built from pinned upstream sources +
-  `scripts/link-kit/wamr/{table-grow,memory-grow,memory-import}.patch`) only when `wasm` is
-  selected — 0 bytes otherwise, with no runtime shared-library extraction, working on static musl
-  and `noexec` mounts. Host `Memory.grow()`, imported `Memory`, host `Table.grow()`, and trap stack
-  frames are supported, while imported tables, snapshotted numeric-only imported globals, and
-  `v128`/`funcref` call marshalling remain limited by WAMR's wasm-c-api.
+  `scripts/link-kit/wamr/{table-grow,memory-grow,memory-import,silent-trap}.patch`) only when
+  `wasm` is selected — 0 bytes otherwise, with no runtime shared-library extraction, working on
+  static musl and `noexec` mounts. Host `Memory.grow()`, imported `Memory`, host `Table.grow()`,
+  silent trap handling, and trap stack frames are supported, while imported tables, snapshotted
+  numeric-only imported globals, and `v128`/`funcref` call marshalling remain limited by WAMR's
+  wasm-c-api.
 - **TypeScript & modules ([TypeScript](gaps.md#typescript),
   [Modules and module resolution](gaps.md#modules-and-module-resolution)):** Both `thinpack run`
   and `thinpack pack` support Node.js-style strip-only TypeScript (`.ts`/`.mts`/`.cts`, erasable

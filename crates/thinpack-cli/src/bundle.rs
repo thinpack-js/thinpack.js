@@ -32,7 +32,6 @@ impl Runtime {
     ) -> Result<(Self, WasmSupport)> {
         let selected = Selection::open(
             target,
-            options.common.backend,
             options.link_kit.as_deref(),
             options.offline,
             required,

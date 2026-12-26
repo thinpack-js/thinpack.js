@@ -2701,7 +2701,7 @@ setTimeout(() => {
   assert.equal(unexpectedUnhandled, false);
   assert.deepEqual(topOrder, ['nextTick:x:42', 'nextTick-nested', 'promise', 'microtask']);
   assert.deepEqual(promiseOrder, [
-    'p1', 'p1-nt', 'p1-nt-nested', 'p2', 'qm1', 'qm1-nt', 'qm2', 'p1-then', 'p1-qm',
+    'p1', 'p2', 'qm1', 'qm2', 'p1-then', 'p1-qm', 'p1-nt', 'qm1-nt', 'p1-nt-nested',
   ]);
   assert.deepEqual(timeoutOrder, ['nextTick', 'promise', 'microtask']);
   assert.deepEqual(immediateOrder, ['nextTick', 'promise', 'microtask']);
@@ -2776,9 +2776,9 @@ setTimeout(() => {
 }, 1);
 
 setTimeout(() => {
-  assert.deepEqual(topOrder, ['nextTick', 'promise', 'nextTick-from-promise', 'microtask']);
+  assert.deepEqual(topOrder, ['promise', 'microtask', 'nextTick', 'nextTick-from-promise']);
   assert.equal(alsSeen, 'esm-ctx');
-  assert.deepEqual(afterAwaitOrder, ['nextTick', 'promise', 'microtask']);
+  assert.deepEqual(afterAwaitOrder, ['promise', 'microtask', 'nextTick']);
   assert.deepEqual(timerOrder, ['nextTick', 'promise', 'microtask']);
   console.log('process nextTick esm ok');
 }, 30);

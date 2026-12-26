@@ -727,15 +727,12 @@ ignore = "urlToHttpOptions reports a different ERR_INVALID_ARG_TYPE message"
 
 [tests."parallel/test-urlpattern-invalidthis.js"]
 module = "url"
-ignore = "URLPattern is not implemented"
 
 [tests."parallel/test-urlpattern-types.js"]
 module = "url"
-ignore = "URLPattern is not implemented"
 
 [tests."parallel/test-urlpattern.js"]
 module = "url"
-ignore = "URLPattern is not implemented"
 
 # --- util ---
 
@@ -817,7 +814,6 @@ module = "util"
 
 [tests."parallel/test-util-parse-env.js"]
 module = "util"
-ignore = "util.parseEnv is not implemented"
 
 [tests."parallel/test-util-primordial-monkeypatching.js"]
 module = "util"

@@ -189,12 +189,17 @@ fn list_capabilities_aligns_columns_dynamically_and_reports_full_provenance() {
         let ok = !line.trim_end().ends_with("  -") && &line[col - 2..col] == "  ";
         assert!(ok, "{line}\n{stdout}");
     }
+    let cli = Path::new("src").join("cli.js").display().to_string();
+    let fetch_reason = format!("global fetch ({cli})");
+    let wasm_reason = format!("global WebAssembly ({cli})");
+    let encoding_reason = format!("TextDecoder(encoding) ({cli})");
+    let perf_reason = format!("global performance ({cli})");
     for s in [
-        "src/cli.js",
-        "analyzer (fetch)",
-        "analyzer (wasm)",
-        "analyzer (encoding)",
-        "global performance",
+        cli.as_str(),
+        fetch_reason.as_str(),
+        wasm_reason.as_str(),
+        encoding_reason.as_str(),
+        perf_reason.as_str(),
         "(--with)",
         "(ambient)",
         "via fetch",

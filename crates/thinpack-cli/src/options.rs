@@ -3,7 +3,6 @@ use std::path::PathBuf;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use serde::Deserialize;
 use thinpack_link::Target;
-use thinpack_pack::Backend;
 
 /// Pack a JavaScript entry's module graph and needed built-ins into a single executable.
 #[derive(Debug, Parser)]
@@ -247,9 +246,6 @@ pub(crate) struct CommonOptions {
     pub without: Vec<String>,
     pub allow_missing: Vec<String>,
     pub conditions: Vec<String>,
-    /// Always `None` (the `--backend` CLI flag was removed); retained only while
-    /// `bundle::Runtime::resolve` passes it to `Selection::open`.
-    pub backend: Option<Backend>,
     pub strict: bool,
     pub root: Option<PathBuf>,
     pub config: Option<PathBuf>,
@@ -324,7 +320,6 @@ impl CommonArgs {
             without: flatten_lists(self.without),
             allow_missing: flatten_lists(self.allow_missing),
             conditions,
-            backend: None,
             strict: self.strict,
             root: self.root,
             config: self.config,
@@ -467,7 +462,6 @@ mod tests {
         assert_eq!(o.common.with, vec!["fs", "path", "os"]);
         assert_eq!(o.common.conditions, vec!["browser", "workerd"]);
         assert_eq!(o.compression(), CompressionLevel::Max);
-        assert_eq!(o.common.backend, None);
         assert!(
             o.common.strict
                 && o.full

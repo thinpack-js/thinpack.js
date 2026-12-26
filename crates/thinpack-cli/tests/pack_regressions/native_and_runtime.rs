@@ -581,8 +581,8 @@ fn napi_capability_is_listed_only_when_addons_or_dlopen_are_used() {
     assert!(
         dlopen_text
             .lines()
-            .any(|line| line.starts_with("napi ") && line.contains("analyzer (napi)")),
-        "expected analyzer (napi) provenance:\n{dlopen_text}"
+            .any(|line| line.starts_with("napi ") && line.contains("native addon (dlopen.cjs)")),
+        "expected native addon (dlopen.cjs) provenance:\n{dlopen_text}"
     );
 }
 
@@ -1016,19 +1016,25 @@ fn pack_no_bytecode_cache_disables_runtime_cache_creation() {
 
     let cli = copy_cli(&directory);
     install_quickjs_link_kit(root);
-    let expected_stdout = "{\"val\":42,\"src\":true,\"line\":true}\n";
+    // Default `--precompile` strips function source text (`JS_WRITE_OBJ_STRIP_SOURCE`)
+    // while preserving runtime behavior and exact stack line/column locations;
+    // `--no-precompile` keeps full `Function.prototype.toString()` source text.
+    let expected_stripped = "{\"val\":42,\"src\":false,\"line\":true}\n";
+    let expected_source = "{\"val\":42,\"src\":true,\"line\":true}\n";
+    let read_manifest = |path: &Path| {
+        thinpack_pack::read_manifest_from_executable(path)
+            .expect("read packed manifest")
+            .expect("packed payload")
+    };
 
-    // 1. Default pack disables on-disk cache AND embeds precompiled bytecode.
+    // 1. Default pack disables on-disk cache AND embeds stripped precompiled bytecode.
     let default_output = root.join("app-default");
     pack_all_caps(&cli, root, &entry, &default_output, &[]);
-    let default_manifest = thinpack_pack::read_manifest_from_executable(&default_output)
-        .expect("read default manifest")
-        .expect("default packed payload");
+    let default_manifest = read_manifest(&default_output);
     assert!(!default_manifest.bytecode_cache);
     assert_eq!(default_manifest.bytecode.len(), 2);
-
     let default_cache = root.join("runtime-cache-default");
-    assert_packed_run(&default_output, root, &default_cache, expected_stdout);
+    assert_packed_run(&default_output, root, &default_cache, expected_stripped);
     assert_eq!(count_qbc_files(&default_cache), 0);
 
     // 2. `--no-bytecode-cache` remains accepted for backward compatibility.
@@ -1040,32 +1046,31 @@ fn pack_no_bytecode_cache_disables_runtime_cache_creation() {
         &no_cache_output,
         &["--no-bytecode-cache"],
     );
-    let no_cache_manifest = thinpack_pack::read_manifest_from_executable(&no_cache_output)
-        .expect("read no-cache manifest")
-        .expect("no-cache packed payload");
-    assert!(!no_cache_manifest.bytecode_cache);
+    assert!(!read_manifest(&no_cache_output).bytecode_cache);
     let disabled_cache = root.join("runtime-cache-disabled");
-    assert_packed_run(&no_cache_output, root, &disabled_cache, expected_stdout);
+    assert_packed_run(&no_cache_output, root, &disabled_cache, expected_stripped);
     assert_eq!(count_qbc_files(&disabled_cache), 0);
 
-    // 3. `--bytecode-cache` explicitly opts into on-disk `.qbc` caching.
+    // 3. `--bytecode-cache` opts into on-disk `.qbc` caching; pair with `--no-precompile`
+    // so user modules exercise the disk cache (builtins are precompiled at build time)
+    // and preserve full `fn.toString()` source text.
     let opt_in_output = root.join("app-opt-in-cache");
-    pack_all_caps(&cli, root, &entry, &opt_in_output, &["--bytecode-cache"]);
-    let opt_in_manifest = thinpack_pack::read_manifest_from_executable(&opt_in_output)
-        .expect("read opt-in manifest")
-        .expect("opt-in packed payload");
-    assert!(opt_in_manifest.bytecode_cache);
+    pack_all_caps(
+        &cli,
+        root,
+        &entry,
+        &opt_in_output,
+        &["--bytecode-cache", "--no-precompile"],
+    );
+    assert!(read_manifest(&opt_in_output).bytecode_cache);
     let enabled_cache = root.join("runtime-cache-enabled");
-    assert_packed_run(&opt_in_output, root, &enabled_cache, expected_stdout);
+    assert_packed_run(&opt_in_output, root, &enabled_cache, expected_source);
     assert!(count_qbc_files(&enabled_cache) > 0);
 
     // 4. `--compression max` omits bytecode unless `--precompile` is set; `--no-precompile` skips it.
     let max_output = root.join("app-max");
     pack_all_caps(&cli, root, &entry, &max_output, &["--compression", "max"]);
-    let max_manifest = thinpack_pack::read_manifest_from_executable(&max_output)
-        .expect("read max manifest")
-        .expect("max packed payload");
-    assert_eq!(max_manifest.bytecode, []);
+    assert_eq!(read_manifest(&max_output).bytecode, []);
 
     let max_precompiled = root.join("app-max-precompile");
     pack_all_caps(
@@ -1075,17 +1080,14 @@ fn pack_no_bytecode_cache_disables_runtime_cache_creation() {
         &max_precompiled,
         &["--compression", "max", "--precompile"],
     );
-    let max_precompiled_manifest = thinpack_pack::read_manifest_from_executable(&max_precompiled)
-        .expect("read max+precompile manifest")
-        .expect("max+precompile packed payload");
-    assert_eq!(max_precompiled_manifest.bytecode.len(), 2);
+    assert_eq!(read_manifest(&max_precompiled).bytecode.len(), 2);
 
     let no_precompile = root.join("app-no-precompile");
     pack_all_caps(&cli, root, &entry, &no_precompile, &["--no-precompile"]);
-    let no_precompile_manifest = thinpack_pack::read_manifest_from_executable(&no_precompile)
-        .expect("read no-precompile manifest")
-        .expect("no-precompile packed payload");
-    assert_eq!(no_precompile_manifest.bytecode, []);
+    assert_eq!(read_manifest(&no_precompile).bytecode, []);
+    let no_precompile_cache = root.join("runtime-cache-no-precompile");
+    assert_packed_run(&no_precompile, root, &no_precompile_cache, expected_source);
+    assert_eq!(count_qbc_files(&no_precompile_cache), 0);
 }
 
 #[cfg(target_os = "linux")]
@@ -1107,6 +1109,7 @@ fn pack_precompiles_esm_with_cycles_import_attributes_and_zero_disk_writes() {
                cycle: readCycle(),\n\
                attr: attrVal,\n\
                cjs: cjs.double(21),\n\
+               cjsName: cjs.double.name,\n\
                cjsSrc: cjs.double.toString().includes('x * 2'),\n\
                metaMain: import.meta.main,\n\
              }));\n",
@@ -1184,7 +1187,7 @@ fn pack_precompiles_esm_with_cycles_import_attributes_and_zero_disk_writes() {
         &output,
         root,
         &cache_dir,
-        "{\"cycle\":\"A->B(A)\",\"attr\":\"ok:9\",\"cjs\":42,\"cjsSrc\":true,\"metaMain\":true}\n",
+        "{\"cycle\":\"A->B(A)\",\"attr\":\"ok:9\",\"cjs\":42,\"cjsName\":\"double\",\"cjsSrc\":false,\"metaMain\":true}\n",
     );
     assert_eq!(count_qbc_files(&cache_dir), 0);
 }

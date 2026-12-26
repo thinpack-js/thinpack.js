@@ -590,13 +590,6 @@ pub(crate) fn eval_cached_extension_code<'js>(
 
 /// Evaluates an embedded global [`ExtensionFileSource`], using precompiled
 /// `QuickJS-NG` bytecode when embedded or falling back to source compilation.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "exposed for `rquickjs/mod.rs` BOOTSTRAP flip at merge"
-    )
-)]
 pub(crate) fn eval_extension_file<'js>(
     ctx: &Ctx<'js>,
     file: &ExtensionFileSource,
@@ -976,6 +969,20 @@ mod tests {
 
     #[test]
     fn eval_extension_file_runs_source_and_precompiled_scripts() {
+        assert!(super::super::BOOTSTRAP.is_precompiled_bytecode());
+        let crate::source::LoadedExtensionCode::Bytecode(bootstrap_bytes) = super::super::BOOTSTRAP
+            .load_script_code()
+            .expect("decode precompiled bootstrap bytecode")
+        else {
+            panic!("expected BOOTSTRAP to embed precompiled QuickJS bytecode");
+        };
+        assert!(
+            bootstrap_bytes
+                .windows(super::super::BOOTSTRAP.specifier.len())
+                .any(|w| w == super::super::BOOTSTRAP.specifier.as_bytes()),
+            "precompiled BOOTSTRAP bytecode must carry exact filename atom"
+        );
+
         let runtime = rquickjs::Runtime::new().expect("runtime");
         let context = rquickjs::Context::full(&runtime).expect("context");
         context.with(|ctx| {

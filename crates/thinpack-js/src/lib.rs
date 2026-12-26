@@ -246,9 +246,7 @@ fn js_expanded(input: TokenStream, mangle_top_level: bool) -> TokenStream {
     let is_module = Path::new(&path)
         .extension()
         .is_some_and(|ext| ext.eq_ignore_ascii_case("mjs"));
-    // `rquickjs/mod.rs` still loads `BOOTSTRAP` via `ExtensionFileSource::load()`;
-    // keep it as Brotli JS source until that callsite switches to `core::eval_extension_file`.
-    let allow_bytecode = !is_module && path != "rquickjs/bootstrap.js";
+    let allow_bytecode = !is_module;
     let body = [
         Ident::new("const", span).into(),
         Ident::new("_", span).into(),

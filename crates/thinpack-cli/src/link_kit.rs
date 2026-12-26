@@ -398,7 +398,6 @@ impl Selection {
 
     pub(crate) fn open(
         target: Target,
-        _backend: Option<Backend>,
         explicit_kit: Option<&Path>,
         offline: bool,
         required: &[&'static Module],
@@ -408,7 +407,7 @@ impl Selection {
     }
 
     pub(crate) fn open_host(required: &[&'static Module]) -> Result<Self> {
-        Self::open(host_target()?, None, None, false, required)
+        Self::open(host_target()?, None, false, required)
     }
 
     /// Open the host link kit selecting all capabilities supported by that kit
@@ -682,7 +681,7 @@ pub(crate) fn resolve_artifact(
                 .ok_or_else(|| anyhow!("artifact requires unknown capability `{name}`"))
         })
         .collect::<Result<Vec<_>>>()?;
-    let selection = Selection::open(host, Some(target.backend), None, false, &modules)?;
+    let selection = Selection::open(host, None, false, &modules)?;
     if !selection.info.matches_target(target) {
         bail!(
             "link kit selection has capabilities hash {:016x}; the artifact requires {:016x}",

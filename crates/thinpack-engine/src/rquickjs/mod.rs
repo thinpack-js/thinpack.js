@@ -189,11 +189,9 @@
     reason = "internal rquickjs module; public exports are documented at the crate root"
 )]
 
-use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::fmt;
 use std::rc::Rc;
-use std::sync::LazyLock;
 use std::time::Instant;
 
 use rquickjs::{Ctx, Function, Object, Persistent, Runtime, Value, qjs};
@@ -364,15 +362,6 @@ const BOOTSTRAP: ExtensionFileSource = ExtensionFileSource::new_compressed(
     "thinpack:engine/bootstrap",
     thinpack_js::js_script!("rquickjs/bootstrap.js"),
 );
-
-fn bootstrap_source() -> &'static str {
-    static SOURCE: LazyLock<Cow<'static, str>> = LazyLock::new(|| {
-        BOOTSTRAP
-            .load()
-            .expect("embedded engine bootstrap source is valid")
-    });
-    &SOURCE
-}
 
 #[derive(Default)]
 pub(crate) struct BridgeHelpers {
@@ -798,7 +787,7 @@ impl RQuickJsRuntime {
                 )?;
                 ab_tracker::install_array_buffer_tracker(&ctx, &self.ab_tracker)?;
                 install_view_getters(&ctx)?;
-                core::eval_script_with_name(&ctx, BOOTSTRAP.specifier, bootstrap_source())?;
+                core::eval_extension_file(&ctx, &BOOTSTRAP)?;
                 let helpers = engine_helpers(&ctx)?;
                 regexp_legacy::install_regexp_legacy_hook(&ctx, &helpers, &self.regexp_legacy)?;
                 install_promise_bridge(&ctx, &self.dispatcher)?;
