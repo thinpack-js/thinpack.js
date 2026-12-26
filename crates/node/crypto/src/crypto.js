@@ -40,12 +40,28 @@
   const subtleSyntaxError = (message) => domException(message, "SyntaxError");
   const subtleOperationError = (message) => domException(message, "OperationError");
 
-  const ED25519_SPKI_PREFIX = Uint8Array.from([
-    0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
-  ]);
-  const X25519_SPKI_PREFIX = Uint8Array.from([
-    0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x6e, 0x03, 0x21, 0x00,
-  ]);
+  const OKP_ALGORITHMS = {
+    __proto__: null,
+    ed25519: {
+      name: "Ed25519",
+      kind: "ed25519",
+      spkiPrefix: Uint8Array.from([
+        0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
+      ]),
+      publicUsages: ["verify"],
+      privateUsages: ["sign"],
+      jwkAlg: "Ed25519",
+    },
+    x25519: {
+      name: "X25519",
+      kind: "x25519",
+      spkiPrefix: Uint8Array.from([
+        0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x6e, 0x03, 0x21, 0x00,
+      ]),
+      publicUsages: [],
+      privateUsages: ["deriveKey", "deriveBits"],
+    },
+  };
 
   const subtleOpError = (error, defaultDomName = "OperationError") => {
     const [code, detail] = opErrorParts(error);
@@ -61,6 +77,14 @@
       return subtleDataError(detail);
     }
     return domException(detail, defaultDomName);
+  };
+
+  const subtleOp = async (fn, defaultDomName = "OperationError") => {
+    try {
+      return await fn();
+    } catch (error) {
+      throw subtleOpError(error, defaultDomName);
+    }
   };
 
   class CryptoKey {
@@ -601,16 +625,13 @@
         const api = isEncrypt ? "createCipheriv" : "createDecipheriv";
         throw notImplemented(`${api} with authTagLength != 16`);
       }
-      try {
-        this.#stateId = ops.op_crypto_cipher_create(
-          `aes-${this.#spec.bits}-${this.#spec.mode}`,
-          keyBytes,
-          ivBytes,
-          isEncrypt ? 1 : 0,
-        );
-      } catch (error) {
-        throw opFailure(error);
-      }
+      this.#stateId = callOp(
+        ops.op_crypto_cipher_create,
+        `aes-${this.#spec.bits}-${this.#spec.mode}`,
+        keyBytes,
+        ivBytes,
+        isEncrypt ? 1 : 0,
+      );
       cipherFinalizer.register(this, this.#stateId, this);
     }
 
@@ -661,26 +682,18 @@
       if (this.#finalized) {
         throw new Error("Trying to add data in unsupported state");
       }
-      let result;
-      try {
-        result = wrapBytes(ops.op_crypto_cipher_update(
-          this.#stateId,
-          decode(data, inputEncoding),
-          this.#autoPadding ? 1 : 0,
-        ));
-      } catch (error) {
-        throw opFailure(error);
-      }
+      const result = wrapBytes(callOp(
+        ops.op_crypto_cipher_update,
+        this.#stateId,
+        decode(data, inputEncoding),
+        this.#autoPadding ? 1 : 0,
+      ));
       return output(result, outputEncoding);
     }
 
     setAAD(data) {
       if (this.#finalized) throw invalidCipherState("setAAD");
-      try {
-        ops.op_crypto_cipher_set_aad(this.#stateId, decode(data));
-      } catch (error) {
-        throw opFailure(error);
-      }
+      callOp(ops.op_crypto_cipher_set_aad, this.#stateId, decode(data));
       return this;
     }
 
@@ -696,11 +709,7 @@
       const id = this.#stateId;
       this.#stateId = null;
       cipherFinalizer.unregister(this);
-      try {
-        return wrapBytes(ops.op_crypto_cipher_final(id, this.#autoPadding ? 1 : 0));
-      } catch (error) {
-        throw opFailure(error);
-      }
+      return wrapBytes(callOp(ops.op_crypto_cipher_final, id, this.#autoPadding ? 1 : 0));
     }
   }
 
@@ -738,11 +747,7 @@
 
     setAuthTag(tag) {
       if (this._isFinalized()) throw invalidCipherState("setAuthTag");
-      try {
-        ops.op_crypto_cipher_set_tag(this._stateId(), decode(tag));
-      } catch (error) {
-        throw opFailure(error);
-      }
+      callOp(ops.op_crypto_cipher_set_tag, this._stateId(), decode(tag));
       this.#tagSet = true;
       return this;
     }
@@ -921,14 +926,10 @@
   const signData = (digest, data, key) => {
     const info = signKeyInfo(key);
     const algorithm = signingOperation(digest, info);
-    try {
-      const signature = wrapBytes(
-        ops.op_crypto_sign(algorithm, info.der, data, info.padding, info.saltLength),
-      );
-      return algorithm.startsWith("ecdsa") ? ecdsaRawToDer(signature) : signature;
-    } catch (error) {
-      throw opFailure(error);
-    }
+    const signature = wrapBytes(
+      callOp(ops.op_crypto_sign, algorithm, info.der, data, info.padding, info.saltLength),
+    );
+    return algorithm.startsWith("ecdsa") ? ecdsaRawToDer(signature) : signature;
   };
 
   const verifyData = (digest, data, key, bytes) => {
@@ -941,14 +942,18 @@
       if (raw !== null) candidates.push(raw);
     }
     for (const candidate of candidates) {
-      try {
-        if (
-          ops.op_crypto_verify(algorithm, info.der, candidate, data, info.padding, info.saltLength)
-        ) {
-          return true;
-        }
-      } catch (error) {
-        throw opFailure(error);
+      if (
+        callOp(
+          ops.op_crypto_verify,
+          algorithm,
+          info.der,
+          candidate,
+          data,
+          info.padding,
+          info.saltLength,
+        )
+      ) {
+        return true;
       }
     }
     return false;
@@ -985,14 +990,9 @@
       const id = this.#stateId;
       this.#stateId = null;
       hashFinalizer.unregister(this);
-      let signature;
-      try {
-        signature = wrapBytes(
-          ops.op_crypto_sign_digest(algorithm, info.der, id, info.padding, info.saltLength),
-        );
-      } catch (error) {
-        throw opFailure(error);
-      }
+      const signature = wrapBytes(
+        callOp(ops.op_crypto_sign_digest, algorithm, info.der, id, info.padding, info.saltLength),
+      );
       return output(signature, outputEncoding);
     }
   }
@@ -1031,13 +1031,15 @@
       const id = this.#stateId;
       this.#stateId = null;
       hashFinalizer.unregister(this);
-      try {
-        return ops.op_crypto_verify_digest(
-          algorithm, info.der, bytes, id, info.padding, info.saltLength,
-        );
-      } catch (error) {
-        throw opFailure(error);
-      }
+      return callOp(
+        ops.op_crypto_verify_digest,
+        algorithm,
+        info.der,
+        bytes,
+        id,
+        info.padding,
+        info.saltLength,
+      );
     }
   }
 
@@ -1104,20 +1106,16 @@
       ? Buffer.alloc(0)
       : rsaInput(oaepLabel, "key.oaepLabel", encoding);
     const data = rsaInput(buffer, "buffer", encoding);
-    try {
-      const result = ops.op_crypto_rsa_cipher(
-        operation,
-        keyDer(keyObject),
-        data,
-        padding,
-        oaepHash,
-        mgf1Hash,
-        label,
-      );
-      return wrapBytes(result);
-    } catch (error) {
-      throw opFailure(error);
-    }
+    return wrapBytes(callOp(
+      ops.op_crypto_rsa_cipher,
+      operation,
+      keyDer(keyObject),
+      data,
+      padding,
+      oaepHash,
+      mgf1Hash,
+      label,
+    ));
   };
 
   const privateEncrypt = (key, buffer) =>
@@ -1563,6 +1561,9 @@
   const subtleAlgorithmName = (algorithm) =>
     typeof algorithm === "string" ? algorithm : algorithm?.name;
 
+  const copyArrayBuffer = ({ buffer, byteOffset, byteLength }) =>
+    buffer.slice(byteOffset, byteOffset + byteLength);
+
   const normalizeKeyUsages = (usages, allowed) => {
     const list = [];
     const seen = new Set();
@@ -1576,6 +1577,14 @@
       }
     }
     return list;
+  };
+
+  const validateOkpUsages = (okp, isPrivate, usages) => {
+    const valid = normalizeKeyUsages(usages, isPrivate ? okp.privateUsages : okp.publicUsages);
+    if (isPrivate && valid.length === 0) {
+      throw subtleSyntaxError("Usages cannot be empty when importing a private key");
+    }
+    return valid;
   };
 
   const checkJwkUsages = (jwk, usages, extractable) => {
@@ -1601,6 +1610,30 @@
     return spki;
   };
 
+  const makeAsymmetricKey = (type, extractable, algorithm, usages, kind, der, extra) => new CryptoKey({
+    type,
+    extractable: Boolean(extractable),
+    algorithm,
+    usages,
+    _kind: kind,
+    ...(type === "private"
+      ? { _pkcs8: der, _key: der }
+      : { _key: spkiToRing(der), _spki: der }),
+    ...extra,
+  });
+
+  const asymmetricAlgoMeta = (rawName, algorithm, modulusLength) => {
+    const isEc = rawName === "ECDSA" || rawName === "ECDSA_P384";
+    const curve = isEc && (algorithm?.namedCurve === "P-384" || rawName === "ECDSA_P384")
+      ? "P-384"
+      : "P-256";
+    const kind = isEc ? (curve === "P-384" ? "ec384" : "ec") : "rsa";
+    const algo = { name: isEc ? "ECDSA" : rawName, hash: { name: hashNameOf(algorithm) } };
+    if (isEc) algo.namedCurve = curve;
+    else if (modulusLength !== undefined) algo.modulusLength = modulusLength;
+    return { kind, algorithm: algo };
+  };
+
   const deriveX25519Bits = async (algorithm, baseKey, length) => {
     if (baseKey?.type !== "private" || baseKey._kind !== "x25519") {
       throw subtleInvalidAccess("X25519 derivation requires an X25519 private key");
@@ -1609,15 +1642,8 @@
     if (peer?.type !== "public" || peer._kind !== "x25519") {
       throw subtleInvalidAccess("X25519 derivation requires an X25519 public key");
     }
-    let shared;
-    try {
-      shared = await ops.op_crypto_diffie_hellman_async(baseKey._pkcs8, peer._spki);
-    } catch (error) {
-      throw subtleOpError(error, "OperationError");
-    }
-    if (length === null || length === undefined) {
-      return asArrayBuffer(shared);
-    }
+    const shared = await subtleOp(() => ops.op_crypto_diffie_hellman_async(baseKey._pkcs8, peer._spki));
+    if (length === null || length === undefined) return asArrayBuffer(shared);
     if (typeof length !== "number" || !Number.isInteger(length) || length < 0 || length > 256) {
       throw subtleOperationError(`Invalid X25519 derived bit length: ${length}`);
     }
@@ -1625,48 +1651,55 @@
     const byteLength = Math.ceil(length / 8);
     const result = shared.slice(0, byteLength);
     const remainder = length % 8;
-    if (remainder !== 0) {
-      result[byteLength - 1] &= 0xff << (8 - remainder);
-    }
+    if (remainder !== 0) result[byteLength - 1] &= 0xff << (8 - remainder);
     return asArrayBuffer(result);
+  };
+
+  const subtleAesCipher = async (action, isEncrypt, algorithm, key, data) => {
+    const rawName = subtleAlgorithmName(algorithm);
+    const name = normalizeAlgorithm(rawName);
+    if (key._kind !== "aes" || (name !== "aesgcm" && name !== "aescbc")) {
+      throw subtleNotSupported(`subtle.${action} does not support algorithm '${rawName}'`);
+    }
+    const bits = key._key.length * 8;
+    const iv = toBytes(algorithm.iv);
+    if (name === "aesgcm") {
+      if ((algorithm.tagLength ?? 128) !== 128) {
+        throw subtleNotSupported(`subtle.${action} does not support AES-GCM tagLength != 128`);
+      }
+      const aad = algorithm.additionalData ? toBytes(algorithm.additionalData) : EMPTY_BYTES;
+      return asArrayBuffer(await subtleOp(() => ops.op_crypto_cipher_async(
+        `aes-${bits}-gcm`, key._key, iv, aad, toBytes(data), isEncrypt, 0,
+      )));
+    }
+    return asArrayBuffer(await subtleOp(() => ops.op_crypto_cipher_async(
+      `aes-${bits}-cbc`, key._key, iv, EMPTY_BYTES, toBytes(data), isEncrypt, 1,
+    )));
   };
 
   const subtle = {
     async digest(algorithm, data) {
       const name = subtleAlgorithmName(algorithm);
-      try {
-        const bytes = await ops.op_crypto_hash_async(normalizeAlgorithm(name), toBytes(data));
-        return asArrayBuffer(bytes);
-      } catch (error) {
-        throw subtleOpError(error, "NotSupportedError");
-      }
+      const bytes = await subtleOp(
+        () => ops.op_crypto_hash_async(normalizeAlgorithm(name), toBytes(data)),
+        "NotSupportedError",
+      );
+      return asArrayBuffer(bytes);
     },
 
     async importKey(format, keyData, algorithm, extractable, usages) {
       const rawName = subtleAlgorithmName(algorithm);
       const normalized = normalizeAlgorithm(rawName);
-      const isEd25519 = normalized === "ed25519";
-      const isX25519 = normalized === "x25519";
+      const okp = OKP_ALGORITHMS[normalized];
 
       if (format === "raw") {
         const key = toBytes(keyData).slice();
-        if (isEd25519 || isX25519) {
-          const allowed = isEd25519 ? ["verify"] : [];
-          const validUsages = normalizeKeyUsages(usages, allowed);
-          const spki = wrapRawOkpSpki(isEd25519 ? ED25519_SPKI_PREFIX : X25519_SPKI_PREFIX, key);
-          try {
-            await ops.op_crypto_import_key_async("public", "spki", spki);
-          } catch (error) {
-            throw subtleOpError(error, "DataError");
-          }
-          return new CryptoKey({
-            type: "public",
-            extractable: Boolean(extractable),
-            algorithm: { name: isEd25519 ? "Ed25519" : "X25519" },
-            usages: validUsages,
-            _kind: isEd25519 ? "ed25519" : "x25519",
+        if (okp) {
+          const validUsages = validateOkpUsages(okp, false, usages);
+          const spki = wrapRawOkpSpki(okp.spkiPrefix, key);
+          await subtleOp(() => ops.op_crypto_import_key_async("public", "spki", spki), "DataError");
+          return makeAsymmetricKey("public", extractable, { name: okp.name }, validUsages, okp.kind, spki, {
             _key: key,
-            _spki: spki,
           });
         }
         const isAes = normalized === "aesgcm" || normalized === "aescbc";
@@ -1688,95 +1721,28 @@
         });
       }
 
-      const hashName = hashNameOf(algorithm);
-      if (format === "spki") {
-        const spki = toBytes(keyData).slice();
-        let parsed;
-        try {
-          parsed = await ops.op_crypto_import_key_async("public", "spki", spki);
-        } catch (error) {
-          throw subtleOpError(error, "DataError");
-        }
-        const ringKey = spkiToRing(spki);
-        if (isEd25519 || isX25519) {
-          const expectedKind = isEd25519 ? "ed25519" : "x25519";
-          if (parsed.kind !== expectedKind) {
-            throw subtleDataError(`Expected ${isEd25519 ? "Ed25519" : "X25519"} SPKI key`);
+      if (format === "spki" || format === "pkcs8") {
+        const isPrivate = format === "pkcs8";
+        const keyType = isPrivate ? "private" : "public";
+        const input = isPrivate ? toBytes(keyData) : toBytes(keyData).slice();
+        const parsed = await subtleOp(
+          () => ops.op_crypto_import_key_async(keyType, format, input),
+          "DataError",
+        );
+        const der = isPrivate ? wrapBytes(parsed.der) : input;
+        if (okp) {
+          if (parsed.kind !== okp.kind) {
+            throw subtleDataError(`Expected ${okp.name} ${isPrivate ? "PKCS#8" : "SPKI"} key`);
           }
-          const validUsages = normalizeKeyUsages(usages, isEd25519 ? ["verify"] : []);
-          return new CryptoKey({
-            type: "public",
-            extractable: Boolean(extractable),
-            algorithm: { name: isEd25519 ? "Ed25519" : "X25519" },
-            usages: validUsages,
-            _kind: expectedKind,
-            _key: ringKey,
-            _spki: spki,
-          });
+          const validUsages = validateOkpUsages(okp, isPrivate, usages);
+          return makeAsymmetricKey(keyType, extractable, { name: okp.name }, validUsages, okp.kind, der);
         }
-        const isEc = rawName === "ECDSA" || rawName === "ECDSA_P384";
-        const curve = isEc && (algorithm?.namedCurve === "P-384" || rawName === "ECDSA_P384")
-          ? "P-384"
-          : "P-256";
-        const kind = isEc ? (curve === "P-384" ? "ec384" : "ec") : "rsa";
-        const algorithm_ = { name: isEc ? "ECDSA" : rawName, hash: { name: hashName } };
-        if (isEc) algorithm_.namedCurve = curve;
-        else algorithm_.modulusLength = parsed.modulusLength;
-        return new CryptoKey({
-          type: "public",
-          extractable: Boolean(extractable),
-          algorithm: algorithm_,
-          usages: Array.from(usages ?? []),
-          _kind: kind,
-          _key: ringKey,
-          _spki: spki,
-        });
-      }
-
-      if (format === "pkcs8") {
-        let parsed;
-        try {
-          parsed = await ops.op_crypto_import_key_async("private", "pkcs8", toBytes(keyData));
-        } catch (error) {
-          throw subtleOpError(error, "DataError");
-        }
-        const der = wrapBytes(parsed.der);
-        if (isEd25519 || isX25519) {
-          const expectedKind = isEd25519 ? "ed25519" : "x25519";
-          if (parsed.kind !== expectedKind) {
-            throw subtleDataError(`Expected ${isEd25519 ? "Ed25519" : "X25519"} PKCS#8 key`);
-          }
-          const allowed = isEd25519 ? ["sign"] : ["deriveKey", "deriveBits"];
-          const validUsages = normalizeKeyUsages(usages, allowed);
-          if (validUsages.length === 0) {
-            throw subtleSyntaxError("Usages cannot be empty when importing a private key");
-          }
-          return new CryptoKey({
-            type: "private",
-            extractable: Boolean(extractable),
-            algorithm: { name: isEd25519 ? "Ed25519" : "X25519" },
-            usages: validUsages,
-            _kind: expectedKind,
-            _pkcs8: der,
-            _key: der,
-          });
-        }
-        const isEc = rawName === "ECDSA" || rawName === "ECDSA_P384";
-        const curve = isEc && (algorithm?.namedCurve === "P-384" || rawName === "ECDSA_P384")
-          ? "P-384"
-          : "P-256";
-        const kind = isEc ? (curve === "P-384" ? "ec384" : "ec") : "rsa";
-        const algorithm_ = { name: isEc ? "ECDSA" : rawName, hash: { name: hashName } };
-        if (isEc) algorithm_.namedCurve = curve;
-        return new CryptoKey({
-          type: "private",
-          extractable: Boolean(extractable),
-          algorithm: algorithm_,
-          usages: Array.from(usages ?? []),
-          _kind: kind,
-          _pkcs8: der,
-          _key: der,
-        });
+        const { kind, algorithm: algo } = asymmetricAlgoMeta(
+          rawName,
+          algorithm,
+          isPrivate ? undefined : parsed.modulusLength,
+        );
+        return makeAsymmetricKey(keyType, extractable, algo, Array.from(usages ?? []), kind, der);
       }
 
       if (format === "jwk") {
@@ -1785,89 +1751,32 @@
         }
         const jwk = { ...keyData };
         const isPrivate = jwk.d !== undefined;
-        if (isEd25519 || isX25519) {
-          const expectedCurve = isEd25519 ? "Ed25519" : "X25519";
-          if (jwk.kty !== "OKP" || jwk.crv !== expectedCurve) {
-            throw subtleDataError(`Expected OKP JWK with crv '${expectedCurve}'`);
+        const keyType = isPrivate ? "private" : "public";
+        if (okp) {
+          if (jwk.kty !== "OKP" || jwk.crv !== okp.name) {
+            throw subtleDataError(`Expected OKP JWK with crv '${okp.name}'`);
           }
-          const allowed = isPrivate
-            ? (isEd25519 ? ["sign"] : ["deriveKey", "deriveBits"])
-            : (isEd25519 ? ["verify"] : []);
-          const validUsages = normalizeKeyUsages(usages, allowed);
-          if (isPrivate && validUsages.length === 0) {
-            throw subtleSyntaxError("Usages cannot be empty when importing a private key");
-          }
+          const validUsages = validateOkpUsages(okp, isPrivate, usages);
           checkJwkUsages(jwk, validUsages, Boolean(extractable));
-          let imported;
-          try {
-            imported = await ops.op_crypto_import_jwk_async(isPrivate ? "private" : "public", jwk);
-          } catch (error) {
-            throw subtleOpError(error, "DataError");
-          }
-          const der = wrapBytes(imported.der);
-          const kind = isEd25519 ? "ed25519" : "x25519";
-          if (isPrivate) {
-            return new CryptoKey({
-              type: "private",
-              extractable: Boolean(extractable),
-              algorithm: { name: expectedCurve },
-              usages: validUsages,
-              _kind: kind,
-              _pkcs8: der,
-              _key: der,
-            });
-          }
-          return new CryptoKey({
-            type: "public",
-            extractable: Boolean(extractable),
-            algorithm: { name: expectedCurve },
-            usages: validUsages,
-            _kind: kind,
-            _key: spkiToRing(der),
-            _spki: der,
-          });
+          const imported = await subtleOp(() => ops.op_crypto_import_jwk_async(keyType, jwk), "DataError");
+          return makeAsymmetricKey(
+            keyType, extractable, { name: okp.name }, validUsages, okp.kind, wrapBytes(imported.der),
+          );
         }
-
         const isEc = jwk.kty === "EC" && (jwk.crv === "P-256" || jwk.crv === "P-384");
         if (jwk.kty !== "RSA" && !isEc) {
           throw subtleNotSupported(`subtle.importKey does not support JWK kty '${jwk.kty ?? ""}'`);
         }
-        let imported;
-        try {
-          imported = await ops.op_crypto_import_jwk_async(isPrivate ? "private" : "public", jwk);
-        } catch (error) {
-          throw subtleOpError(error, "DataError");
-        }
-        const der = wrapBytes(imported.der);
+        const imported = await subtleOp(() => ops.op_crypto_import_jwk_async(keyType, jwk), "DataError");
         const kind = isEc ? (jwk.crv === "P-384" ? "ec384" : "ec") : "rsa";
-        const algorithm_ = {
+        const algo = {
           name: isEc ? "ECDSA" : (rawName === "RSA-PSS" ? "RSA-PSS" : "RSASSA-PKCS1-v1_5"),
-          hash: { name: hashName },
+          hash: { name: hashNameOf(algorithm) },
+          ...(isEc ? { namedCurve: jwk.crv } : { modulusLength: imported.modulusLength }),
         };
-        if (isEc) algorithm_.namedCurve = kind === "ec384" ? "P-384" : "P-256";
-        else algorithm_.modulusLength = imported.modulusLength;
-        if (isPrivate) {
-          return new CryptoKey({
-            type: "private",
-            extractable: Boolean(extractable),
-            algorithm: algorithm_,
-            usages: Array.from(usages ?? []),
-            _kind: kind,
-            _pkcs8: der,
-            _key: der,
-            _jwk: jwk,
-          });
-        }
-        return new CryptoKey({
-          type: "public",
-          extractable: Boolean(extractable),
-          algorithm: algorithm_,
-          usages: Array.from(usages ?? []),
-          _kind: kind,
-          _key: spkiToRing(der),
-          _spki: der,
-          _jwk: jwk,
-        });
+        return makeAsymmetricKey(
+          keyType, extractable, algo, Array.from(usages ?? []), kind, wrapBytes(imported.der), { _jwk: jwk },
+        );
       }
 
       throw subtleNotSupported(`subtle.importKey does not support format '${format}'`);
@@ -1876,45 +1785,22 @@
     async generateKey(algorithm, extractable, usages) {
       const name = subtleAlgorithmName(algorithm);
       const normalized = normalizeAlgorithm(name);
-      if (normalized === "ed25519" || normalized === "x25519") {
-        const isEd = normalized === "ed25519";
-        const algoName = isEd ? "Ed25519" : "X25519";
-        const allowed = isEd ? ["sign", "verify"] : ["deriveKey", "deriveBits"];
-        const validUsages = normalizeKeyUsages(usages, allowed);
-        const publicUsages = isEd ? validUsages.filter((u) => u === "verify") : [];
-        const privateUsages = isEd
-          ? validUsages.filter((u) => u === "sign")
-          : validUsages.filter((u) => u === "deriveKey" || u === "deriveBits");
+      const okp = OKP_ALGORITHMS[normalized];
+      if (okp) {
+        const validUsages = normalizeKeyUsages(usages, [...okp.publicUsages, ...okp.privateUsages]);
+        const publicUsages = validUsages.filter((u) => okp.publicUsages.includes(u));
+        const privateUsages = validUsages.filter((u) => okp.privateUsages.includes(u));
         if (privateUsages.length === 0) {
           throw subtleSyntaxError("Usages cannot be empty when creating a key");
         }
-        let pair;
-        try {
-          pair = await ops.op_crypto_generate_key_pair_async({ type: normalized });
-        } catch (error) {
-          throw subtleOpError(error, "OperationError");
-        }
-        const spki = wrapBytes(pair.publicKey.der);
-        const pkcs8 = wrapBytes(pair.privateKey.der);
+        const pair = await subtleOp(() => ops.op_crypto_generate_key_pair_async({ type: okp.kind }));
         return {
-          publicKey: new CryptoKey({
-            type: "public",
-            extractable: true,
-            algorithm: { name: algoName },
-            usages: publicUsages,
-            _kind: normalized,
-            _key: spkiToRing(spki),
-            _spki: spki,
-          }),
-          privateKey: new CryptoKey({
-            type: "private",
-            extractable: Boolean(extractable),
-            algorithm: { name: algoName },
-            usages: privateUsages,
-            _kind: normalized,
-            _pkcs8: pkcs8,
-            _key: pkcs8,
-          }),
+          publicKey: makeAsymmetricKey(
+            "public", true, { name: okp.name }, publicUsages, okp.kind, wrapBytes(pair.publicKey.der),
+          ),
+          privateKey: makeAsymmetricKey(
+            "private", extractable, { name: okp.name }, privateUsages, okp.kind, wrapBytes(pair.privateKey.der),
+          ),
         };
       }
       if (normalized === "aesgcm" || normalized === "aescbc") {
@@ -1954,42 +1840,24 @@
         throw subtleInvalidAccess("key is not extractable");
       }
       if (format === "raw") {
-        if (key.type === "secret") {
-          return key._key.buffer.slice(key._key.byteOffset, key._key.byteOffset + key._key.byteLength);
-        }
-        if (key.type === "public" && (key._kind === "ed25519" || key._kind === "x25519")) {
-          return key._key.buffer.slice(key._key.byteOffset, key._key.byteOffset + key._key.byteLength);
+        if (key.type === "secret" || (key.type === "public" && OKP_ALGORITHMS[key._kind])) {
+          return copyArrayBuffer(key._key);
         }
         throw subtleInvalidAccess(`Cannot export ${key.type} key in raw format`);
       }
-      if (format === "pkcs8") {
-        if (key.type !== "private" || !key._pkcs8) {
-          throw subtleInvalidAccess("Cannot export key in pkcs8 format");
-        }
-        return key._pkcs8.buffer.slice(key._pkcs8.byteOffset, key._pkcs8.byteOffset + key._pkcs8.byteLength);
-      }
-      if (format === "spki") {
-        if (key.type !== "public" || !key._spki) {
-          throw subtleInvalidAccess("Cannot export key in spki format");
-        }
-        return key._spki.buffer.slice(key._spki.byteOffset, key._spki.byteOffset + key._spki.byteLength);
+      if (format === "pkcs8" || format === "spki") {
+        const bytes = format === "pkcs8"
+          ? (key.type === "private" && key._pkcs8)
+          : (key.type === "public" && key._spki);
+        if (!bytes) throw subtleInvalidAccess(`Cannot export key in ${format} format`);
+        return copyArrayBuffer(bytes);
       }
       if (format === "jwk") {
         const der = key.type === "private" ? key._pkcs8 : key._spki;
         if (der) {
-          let exported;
-          try {
-            exported = ops.op_crypto_export_jwk(key.type, der);
-          } catch (error) {
-            throw subtleOpError(error, "OperationError");
-          }
-          const jwk = {
-            key_ops: [...key.usages],
-            ext: true,
-            ...(key._kind === "ed25519" ? { alg: "Ed25519" } : {}),
-            ...exported,
-          };
-          return jwk;
+          const exported = await subtleOp(() => ops.op_crypto_export_jwk(key.type, der));
+          const alg = OKP_ALGORITHMS[key._kind]?.jwkAlg;
+          return { key_ops: [...key.usages], ext: true, ...(alg ? { alg } : {}), ...exported };
         }
         if (key._jwk) return { ...key._jwk };
         throw subtleNotSupported(`subtle.exportKey does not support jwk for ${key.type} key`);
@@ -2001,6 +1869,7 @@
       const name = subtleAlgorithmName(algorithm);
       const normalized = normalizeAlgorithm(name);
       if (key.type === "private") {
+        let op;
         if (key._kind === "ed25519") {
           if (normalized !== "ed25519") {
             throw subtleInvalidAccess(`Key algorithm 'Ed25519' does not match '${name}'`);
@@ -2008,25 +1877,17 @@
           if (!key.usages.includes("sign")) {
             throw subtleInvalidAccess("Key does not allow 'sign' usage");
           }
-          try {
-            const signature = await ops.op_crypto_sign_async("ed25519", key._pkcs8, toBytes(data));
-            return asArrayBuffer(signature);
-          } catch (error) {
-            throw subtleOpError(error, "OperationError");
-          }
+          op = "ed25519";
+        } else {
+          const digest = normalizeAlgorithm(hashNameOf(algorithm));
+          if (key._kind === "rsa") op = `rsa-${digest}`;
+          else if (key._kind === "ec384") op = `ecdsa-p384-${digest}`;
+          else if (key._kind === "ec") op = `ecdsa-p256-${digest}`;
+          else throw subtleInvalidAccess(`Cannot sign with ${key.algorithm?.name ?? "unknown"} key`);
         }
-        const digest = normalizeAlgorithm(hashNameOf(algorithm));
-        let op;
-        if (key._kind === "rsa") op = `rsa-${digest}`;
-        else if (key._kind === "ec384") op = `ecdsa-p384-${digest}`;
-        else if (key._kind === "ec") op = `ecdsa-p256-${digest}`;
-        else throw subtleInvalidAccess(`Cannot sign with ${key.algorithm?.name ?? "unknown"} key`);
-        try {
-          const signature = await ops.op_crypto_sign_async(op, key._pkcs8, toBytes(data));
-          return asArrayBuffer(signature);
-        } catch (error) {
-          throw subtleOpError(error, "OperationError");
-        }
+        return asArrayBuffer(
+          await subtleOp(() => ops.op_crypto_sign_async(op, key._pkcs8, toBytes(data))),
+        );
       }
       if (key.type === "public") {
         throw subtleInvalidAccess(`Cannot sign with a public key (${name})`);
@@ -2034,22 +1895,16 @@
       if (normalized !== "hmac") {
         throw subtleNotSupported(`subtle.sign does not support algorithm '${name}'`);
       }
-      try {
-        const signature = await ops.op_crypto_hmac_async(
-          hmacHash(key, algorithm),
-          key._key,
-          toBytes(data),
-        );
-        return asArrayBuffer(signature);
-      } catch (error) {
-        throw subtleOpError(error, "OperationError");
-      }
+      return asArrayBuffer(
+        await subtleOp(() => ops.op_crypto_hmac_async(hmacHash(key, algorithm), key._key, toBytes(data))),
+      );
     },
 
     async verify(algorithm, key, signature, data) {
       const name = subtleAlgorithmName(algorithm);
       const normalized = normalizeAlgorithm(name);
       if (key.type === "public") {
+        let op;
         if (key._kind === "ed25519") {
           if (normalized !== "ed25519") {
             throw subtleInvalidAccess(`Key algorithm 'Ed25519' does not match '${name}'`);
@@ -2057,31 +1912,14 @@
           if (!key.usages.includes("verify")) {
             throw subtleInvalidAccess("Key does not allow 'verify' usage");
           }
-          try {
-            return await ops.op_crypto_verify_async(
-              "ed25519",
-              key._key,
-              toBytes(signature),
-              toBytes(data),
-            );
-          } catch (error) {
-            throw subtleOpError(error, "OperationError");
+          op = "ed25519";
+        } else {
+          op = verifyAlgorithm(algorithm, key);
+          if (op === undefined) {
+            throw subtleNotSupported(`subtle.verify does not support algorithm '${name}'`);
           }
         }
-        const op = verifyAlgorithm(algorithm, key);
-        if (op === undefined) {
-          throw subtleNotSupported(`subtle.verify does not support algorithm '${name}'`);
-        }
-        try {
-          return await ops.op_crypto_verify_async(
-            op,
-            key._key,
-            toBytes(signature),
-            toBytes(data),
-          );
-        } catch (error) {
-          throw subtleOpError(error, "OperationError");
-        }
+        return subtleOp(() => ops.op_crypto_verify_async(op, key._key, toBytes(signature), toBytes(data)));
       }
       if (key.type === "private") {
         throw subtleInvalidAccess(`Cannot verify with a private key (${name})`);
@@ -2090,35 +1928,26 @@
         throw subtleNotSupported(`subtle.verify does not support algorithm '${name}'`);
       }
       const candidate = toBytes(signature).slice();
-      let expected;
-      try {
-        expected = await ops.op_crypto_hmac_async(
-          hmacHash(key, algorithm),
-          key._key,
-          toBytes(data),
-        );
-      } catch (error) {
-        throw subtleOpError(error, "OperationError");
-      }
+      const expected = await subtleOp(
+        () => ops.op_crypto_hmac_async(hmacHash(key, algorithm), key._key, toBytes(data)),
+      );
       return candidate.byteLength === expected.byteLength && timingSafeEqual(expected, candidate);
     },
 
     async deriveBits(algorithm, baseKey, length) {
       const name = subtleAlgorithmName(algorithm);
-      const normalized = normalizeAlgorithm(name);
-      if (normalized === "x25519") {
-        if (!baseKey?.usages?.includes("deriveBits")) {
-          throw subtleInvalidAccess("Key does not allow 'deriveBits' usage");
-        }
-        return deriveX25519Bits(algorithm, baseKey, length);
+      if (normalizeAlgorithm(name) !== "x25519") {
+        throw subtleNotSupported(`subtle.deriveBits does not support algorithm '${name}'`);
       }
-      throw subtleNotSupported(`subtle.deriveBits does not support algorithm '${name}'`);
+      if (!baseKey?.usages?.includes("deriveBits")) {
+        throw subtleInvalidAccess("Key does not allow 'deriveBits' usage");
+      }
+      return deriveX25519Bits(algorithm, baseKey, length);
     },
 
     async deriveKey(algorithm, baseKey, derivedKeyType, extractable, keyUsages) {
       const name = subtleAlgorithmName(algorithm);
-      const normalized = normalizeAlgorithm(name);
-      if (normalized !== "x25519") {
+      if (normalizeAlgorithm(name) !== "x25519") {
         throw subtleNotSupported(`subtle.deriveKey does not support algorithm '${name}'`);
       }
       if (!baseKey?.usages?.includes("deriveKey")) {
@@ -2142,64 +1971,12 @@
       return subtle.importKey("raw", bits, derivedKeyType, extractable, keyUsages);
     },
 
-    async encrypt(algorithm, key, data) {
-      const name = normalizeAlgorithm(subtleAlgorithmName(algorithm));
-      if (key._kind !== "aes") {
-        throw subtleNotSupported(`subtle.encrypt does not support algorithm '${subtleAlgorithmName(algorithm)}'`);
-      }
-      const bits = key._key.length * 8;
-      const iv = toBytes(algorithm.iv);
-      try {
-        if (name === "aesgcm") {
-          if ((algorithm.tagLength ?? 128) !== 128) {
-            throw subtleNotSupported("subtle.encrypt does not support AES-GCM tagLength != 128");
-          }
-          const aad = algorithm.additionalData ? toBytes(algorithm.additionalData) : EMPTY_BYTES;
-          const out = await ops.op_crypto_cipher_async(
-            `aes-${bits}-gcm`, key._key, iv, aad, toBytes(data), 1, 0,
-          );
-          return asArrayBuffer(out);
-        }
-        if (name === "aescbc") {
-          const out = await ops.op_crypto_cipher_async(
-            `aes-${bits}-cbc`, key._key, iv, EMPTY_BYTES, toBytes(data), 1, 1,
-          );
-          return asArrayBuffer(out);
-        }
-      } catch (error) {
-        throw subtleOpError(error, "OperationError");
-      }
-      throw subtleNotSupported(`subtle.encrypt does not support algorithm '${subtleAlgorithmName(algorithm)}'`);
+    encrypt(algorithm, key, data) {
+      return subtleAesCipher("encrypt", 1, algorithm, key, data);
     },
 
-    async decrypt(algorithm, key, data) {
-      const name = normalizeAlgorithm(subtleAlgorithmName(algorithm));
-      if (key._kind !== "aes") {
-        throw subtleNotSupported(`subtle.decrypt does not support algorithm '${subtleAlgorithmName(algorithm)}'`);
-      }
-      const bits = key._key.length * 8;
-      const iv = toBytes(algorithm.iv);
-      try {
-        if (name === "aesgcm") {
-          if ((algorithm.tagLength ?? 128) !== 128) {
-            throw subtleNotSupported("subtle.decrypt does not support AES-GCM tagLength != 128");
-          }
-          const aad = algorithm.additionalData ? toBytes(algorithm.additionalData) : EMPTY_BYTES;
-          const out = await ops.op_crypto_cipher_async(
-            `aes-${bits}-gcm`, key._key, iv, aad, toBytes(data), 0, 0,
-          );
-          return asArrayBuffer(out);
-        }
-        if (name === "aescbc") {
-          const out = await ops.op_crypto_cipher_async(
-            `aes-${bits}-cbc`, key._key, iv, EMPTY_BYTES, toBytes(data), 0, 1,
-          );
-          return asArrayBuffer(out);
-        }
-      } catch (error) {
-        throw subtleOpError(error, "OperationError");
-      }
-      throw subtleNotSupported(`subtle.decrypt does not support algorithm '${subtleAlgorithmName(algorithm)}'`);
+    decrypt(algorithm, key, data) {
+      return subtleAesCipher("decrypt", 0, algorithm, key, data);
     },
   };
 

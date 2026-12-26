@@ -17,23 +17,23 @@
 use std::alloc::{Layout, alloc_zeroed, dealloc};
 use std::cell::RefCell;
 use std::collections::VecDeque;
-use std::ffi::{CStr, c_int, c_void};
+use std::ffi::c_void;
 use std::future::Future;
 use std::mem::align_of;
 use std::pin::Pin;
 use std::ptr;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicI32, AtomicI64, AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
+use std::sync::atomic::{AtomicI32, AtomicI64, Ordering};
+use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
 use rquickjs::function::Rest;
-use rquickjs::{Ctx, Exception, Function, Object, Persistent, Value, qjs};
+use rquickjs::object::Property;
+use rquickjs::{Ctx, Exception, Function, IntoJs, Object, Persistent, Promise, Value, qjs};
 use rustc_hash::FxHashMap;
 
 use super::ab_tracker::ArrayBufferTracker;
-use super::convert::{make_js_error, value_into_raw};
 use crate::dispatch::OpDispatcher;
 use crate::error::JsError;
 use crate::extension::DirectOpOutput;
@@ -154,74 +154,91 @@ unsafe extern "C" fn sab_dup(opaque: *mut c_void, pointer: *mut c_void) {
     }
 }
 
-struct WaiterState {
+struct WaiterSlot {
     woken: bool,
-    cancelled: bool,
     waker: Option<Waker>,
 }
 
-struct WaiterEntry {
-    id: u64,
-    state: Mutex<WaiterState>,
+#[derive(Default)]
+struct WaiterHub {
+    next_id: u64,
+    queues: FxHashMap<usize, VecDeque<u64>>,
+    slots: FxHashMap<u64, WaiterSlot>,
 }
 
-impl WaiterEntry {
-    fn new() -> Arc<Self> {
-        let id = NEXT_WAITER_ID.fetch_add(1, Ordering::Relaxed);
-        Arc::new(Self {
+impl WaiterHub {
+    fn register(&mut self, cell_addr: usize) -> u64 {
+        self.next_id += 1;
+        let id = self.next_id;
+        self.queues.entry(cell_addr).or_default().push_back(id);
+        self.slots.insert(
             id,
-            state: Mutex::new(WaiterState {
+            WaiterSlot {
                 woken: false,
-                cancelled: false,
                 waker: None,
-            }),
-        })
+            },
+        );
+        id
+    }
+
+    /// Removes `waiter_id` and reports whether `Atomics.notify` already woke it.
+    fn cancel(&mut self, cell_addr: usize, waiter_id: u64) -> bool {
+        if let Some(queue) = self.queues.get_mut(&cell_addr) {
+            if let Some(pos) = queue.iter().position(|&id| id == waiter_id) {
+                queue.remove(pos);
+            }
+            if queue.is_empty() {
+                self.queues.remove(&cell_addr);
+            }
+        }
+        self.slots.remove(&waiter_id).is_some_and(|slot| slot.woken)
+    }
+
+    fn poll(&mut self, waiter_id: u64, waker: &Waker) -> Option<&'static str> {
+        let Some(slot) = self.slots.get_mut(&waiter_id) else {
+            return Some("timed-out");
+        };
+        if slot.woken {
+            self.slots.remove(&waiter_id);
+            return Some("ok");
+        }
+        if !slot.waker.as_ref().is_some_and(|w| w.will_wake(waker)) {
+            slot.waker = Some(waker.clone());
+        }
+        None
+    }
+
+    fn notify(&mut self, cell_addr: usize, max_count: usize) -> Vec<(u64, Option<Waker>)> {
+        let mut woken = Vec::new();
+        let Some(mut queue) = self.queues.remove(&cell_addr) else {
+            return woken;
+        };
+        while woken.len() < max_count {
+            let Some(id) = queue.pop_front() else {
+                break;
+            };
+            if let Some(slot) = self.slots.get_mut(&id) {
+                slot.woken = true;
+                woken.push((id, slot.waker.take()));
+            }
+        }
+        if !queue.is_empty() {
+            self.queues.insert(cell_addr, queue);
+        }
+        woken
     }
 }
 
-static NEXT_WAITER_ID: AtomicU64 = AtomicU64::new(1);
+/// Process-global async waiter queues and states keyed by shared-memory cell address.
+static WAITERS: LazyLock<Mutex<WaiterHub>> = LazyLock::new(|| Mutex::new(WaiterHub::default()));
 
-/// Process-global async waiter queues keyed by shared-memory cell address.
-///
-/// Lock order is strictly `WAITERS` -> `WaiterEntry::state` everywhere.
-static WAITERS: LazyLock<Mutex<FxHashMap<usize, VecDeque<Arc<WaiterEntry>>>>> =
-    LazyLock::new(|| Mutex::new(FxHashMap::default()));
-
-fn waiters_map() -> MutexGuard<'static, FxHashMap<usize, VecDeque<Arc<WaiterEntry>>>> {
+fn waiters_hub() -> MutexGuard<'static, WaiterHub> {
     WAITERS.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-/// Removes `entry` from `WAITERS` if still queued and marks it cancelled unless
-/// `Atomics.notify` already woke it. Returns `true` if the waiter had already
-/// been woken by `Atomics.notify`.
-fn remove_waiter_if_pending(cell_addr: usize, entry: &Arc<WaiterEntry>) -> bool {
-    let mut map = waiters_map();
-    if let Some(queue) = map.get_mut(&cell_addr) {
-        if let Some(position) = queue.iter().position(|item| item.id == entry.id) {
-            queue.remove(position);
-        }
-        if queue.is_empty() {
-            map.remove(&cell_addr);
-        }
-    }
-    let mut state = entry.state.lock().unwrap_or_else(PoisonError::into_inner);
-    if state.woken {
-        return true;
-    }
-    state.cancelled = true;
-    state.waker = None;
-    false
-}
-
-fn static_str_output(label: &'static str) -> DirectOpOutput {
-    Box::new(move |ctx| {
-        rquickjs::String::from_str(ctx.clone(), label).map(rquickjs::String::into_value)
-    })
 }
 
 struct WaitAsyncFuture {
     cell_addr: usize,
-    entry: Arc<WaiterEntry>,
+    waiter_id: u64,
     sleep: Option<Pin<Box<tokio::time::Sleep>>>,
     finished: bool,
 }
@@ -231,114 +248,56 @@ impl Future for WaitAsyncFuture {
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
-        {
-            let mut state = this
-                .entry
-                .state
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            if state.woken {
-                this.finished = true;
-                return Poll::Ready(Ok(static_str_output("ok")));
-            }
-            if !state
-                .waker
-                .as_ref()
-                .is_some_and(|waker| waker.will_wake(cx.waker()))
-            {
-                state.waker = Some(cx.waker().clone());
-            }
-        }
-        if let Some(sleep) = this.sleep.as_mut()
+        let mut ready = waiters_hub().poll(this.waiter_id, cx.waker());
+        if ready.is_none()
+            && let Some(sleep) = this.sleep.as_mut()
             && sleep.as_mut().poll(cx).is_ready()
         {
-            let woken = remove_waiter_if_pending(this.cell_addr, &this.entry);
-            this.finished = true;
-            let label = if woken { "ok" } else { "timed-out" };
-            return Poll::Ready(Ok(static_str_output(label)));
+            let woken = waiters_hub().cancel(this.cell_addr, this.waiter_id);
+            ready = Some(if woken { "ok" } else { "timed-out" });
         }
-        Poll::Pending
+        let Some(label) = ready else {
+            return Poll::Pending;
+        };
+        this.finished = true;
+        Poll::Ready(Ok(Box::new(move |ctx| label.into_js(ctx))))
     }
 }
 
 impl Drop for WaitAsyncFuture {
     fn drop(&mut self) {
         if !self.finished {
-            let _ = remove_waiter_if_pending(self.cell_addr, &self.entry);
+            let _ = waiters_hub().cancel(self.cell_addr, self.waiter_id);
         }
     }
 }
 
-struct PendingWaitAsync {
-    resolve: qjs::JSValue,
-    reject: qjs::JSValue,
+struct PendingWaiter {
+    cell_addr: usize,
+    waiter_id: u64,
+    deadline: Option<Instant>,
+    resolve: Persistent<Function<'static>>,
 }
 
-impl PendingWaitAsync {
-    unsafe fn free_rt(self, rt: *mut qjs::JSRuntime) {
-        // SAFETY: caller guarantees `rt` is live and `self` uniquely owns both values.
-        unsafe {
-            qjs::JS_FreeValueRT(rt, self.resolve);
-            qjs::JS_FreeValueRT(rt, self.reject);
-        }
-    }
-
-    fn settle_str(self, ctx: &Ctx<'_>, label: &str) -> rquickjs::Result<()> {
-        let js_str = rquickjs::String::from_str(ctx.clone(), label)?;
-        let value = js_str.into_value();
-        self.call_settle(ctx, false, &value)
-    }
-
-    fn call_settle(self, ctx: &Ctx<'_>, is_reject: bool, arg: &Value<'_>) -> rquickjs::Result<()> {
-        let ctx_ptr = ctx.as_raw().as_ptr();
-        let settle_fn = if is_reject { self.reject } else { self.resolve };
-        let mut arg_raw = arg.as_raw();
-        // SAFETY: `ctx_ptr` is live, `settle_fn` is an owned resolving function
-        // created by `JS_NewPromiseCapability`, and `arg` stays rooted across `JS_Call`.
-        let res =
-            unsafe { qjs::JS_Call(ctx_ptr, settle_fn, qjs::JS_UNDEFINED, 1, &raw mut arg_raw) };
-        // SAFETY: `self.resolve` and `self.reject` are uniquely owned by `self`
-        // and released exactly once here.
-        unsafe {
-            qjs::JS_FreeValue(ctx_ptr, self.resolve);
-            qjs::JS_FreeValue(ctx_ptr, self.reject);
-        }
-        // SAFETY: `JS_IsException` only inspects the tag of `res`.
-        if unsafe { qjs::JS_IsException(res) } {
-            return Err(rquickjs::Error::Exception);
-        }
-        // SAFETY: `res` is an owned non-exception value returned by `JS_Call`.
-        unsafe { qjs::JS_FreeValue(ctx_ptr, res) };
+impl PendingWaiter {
+    fn resolve<'js>(self, ctx: &Ctx<'js>, value: impl IntoJs<'js>) -> rquickjs::Result<()> {
+        let _: Value<'js> = self.resolve.restore(ctx)?.call((value,))?;
         Ok(())
     }
-}
-
-struct TrackedWaitAsync {
-    cell_addr: usize,
-    entry: Arc<WaiterEntry>,
-    pending: PendingWaitAsync,
-}
-
-struct LocalWaitAsync {
-    cell_addr: usize,
-    entry: Arc<WaiterEntry>,
-    deadline: Option<Instant>,
-    pending: PendingWaitAsync,
 }
 
 /// Per-runtime tracking of pending `Atomics.waitAsync` JS promises and saved
 /// native `Atomics.notify`.
 ///
 /// Must be cleared in `RQuickJsRuntime::drop` before `JS_FreeRuntime` runs so
-/// every raw `JSValue` and `Persistent` handle is released while the runtime is live.
+/// every `Persistent` handle is released while the runtime is live.
 #[derive(Default)]
 pub(crate) struct SabWaiterTable {
-    rt: Option<*mut qjs::JSRuntime>,
     native_notify: Option<Persistent<Function<'static>>>,
-    pending: FxHashMap<PromiseId, TrackedWaitAsync>,
+    pending: FxHashMap<PromiseId, PendingWaiter>,
     /// Fallback waiters used only when no op dispatcher (`CoreState`) is attached
     /// (bare `RuntimeCore::new()` with zero extensions).
-    local_waiters: FxHashMap<u64, LocalWaitAsync>,
+    local_waiters: FxHashMap<u64, PendingWaiter>,
 }
 
 impl Drop for SabWaiterTable {
@@ -349,26 +308,14 @@ impl Drop for SabWaiterTable {
 
 impl SabWaiterTable {
     pub(crate) fn clear(&mut self) {
-        for waiter in self.pending.values() {
-            let _ = remove_waiter_if_pending(waiter.cell_addr, &waiter.entry);
-        }
-        for waiter in self.local_waiters.values() {
-            let _ = remove_waiter_if_pending(waiter.cell_addr, &waiter.entry);
-        }
-        if let Some(rt) = self.rt.take() {
-            for (_, waiter) in self.pending.drain() {
-                // SAFETY: `rt` is still live when `SabWaiterTable::clear` runs
-                // during `RQuickJsRuntime::drop`.
-                unsafe { waiter.pending.free_rt(rt) };
+        if !self.pending.is_empty() || !self.local_waiters.is_empty() {
+            let mut hub = waiters_hub();
+            for waiter in self.pending.values().chain(self.local_waiters.values()) {
+                let _ = hub.cancel(waiter.cell_addr, waiter.waiter_id);
             }
-            for (_, waiter) in self.local_waiters.drain() {
-                // SAFETY: `rt` is still live when `SabWaiterTable::clear` runs.
-                unsafe { waiter.pending.free_rt(rt) };
-            }
-        } else {
-            self.pending.clear();
-            self.local_waiters.clear();
         }
+        self.pending.clear();
+        self.local_waiters.clear();
         self.native_notify = None;
     }
 
@@ -377,25 +324,7 @@ impl SabWaiterTable {
     }
 
     pub(crate) fn next_local_deadline(&self) -> Option<Instant> {
-        self.local_waiters
-            .values()
-            .filter_map(|waiter| waiter.deadline)
-            .min()
-    }
-
-    fn take_due_local_waiter(&mut self, now: Instant) -> Option<LocalWaitAsync> {
-        let id = self
-            .local_waiters
-            .iter()
-            .filter_map(|(&id, waiter)| {
-                waiter
-                    .deadline
-                    .filter(|&deadline| deadline <= now)
-                    .map(|deadline| (deadline, id))
-            })
-            .min()
-            .map(|(_, id)| id)?;
-        self.local_waiters.remove(&id)
+        self.local_waiters.values().filter_map(|w| w.deadline).min()
     }
 }
 
@@ -412,39 +341,12 @@ pub(crate) fn try_settle_wait_async(
     promise_id: PromiseId,
     value: Result<DirectOpOutput, JsError>,
 ) -> WaitAsyncSettle {
-    let Some(tracked) = waiters.borrow_mut().pending.remove(&promise_id) else {
+    let Some(waiter) = waiters.borrow_mut().pending.remove(&promise_id) else {
         return WaitAsyncSettle::NotOwned(value);
     };
-    let pending = tracked.pending;
     let outcome = match value {
-        Ok(build) => match build(ctx) {
-            Ok(js_val) => pending.call_settle(ctx, false, &js_val),
-            Err(rquickjs::Error::Exception) => {
-                let err = ctx.catch();
-                pending.call_settle(ctx, true, &err)
-            }
-            Err(error) => {
-                let ctx_ptr = ctx.as_raw().as_ptr();
-                // SAFETY: `ctx_ptr` is live and `pending` owns both handles.
-                unsafe {
-                    qjs::JS_FreeValue(ctx_ptr, pending.resolve);
-                    qjs::JS_FreeValue(ctx_ptr, pending.reject);
-                }
-                Err(error)
-            }
-        },
-        Err(error) => match make_js_error(ctx, &error) {
-            Ok(js_err) => pending.call_settle(ctx, true, &js_err),
-            Err(err) => {
-                let ctx_ptr = ctx.as_raw().as_ptr();
-                // SAFETY: `ctx_ptr` is live and `pending` owns both handles.
-                unsafe {
-                    qjs::JS_FreeValue(ctx_ptr, pending.resolve);
-                    qjs::JS_FreeValue(ctx_ptr, pending.reject);
-                }
-                Err(err)
-            }
-        },
+        Ok(build) => build(ctx).and_then(|val| waiter.resolve(ctx, val)),
+        Err(error) => Err(Exception::throw_message(ctx, &error.to_string())),
     };
     WaitAsyncSettle::Settled(outcome)
 }
@@ -456,113 +358,80 @@ pub(crate) fn run_due_local_waiter(
     waiters: &RefCell<SabWaiterTable>,
     now: Instant,
 ) -> rquickjs::Result<bool> {
-    let Some(waiter) = waiters.borrow_mut().take_due_local_waiter(now) else {
+    let waiter = {
+        let mut table = waiters.borrow_mut();
+        let due_id = table
+            .local_waiters
+            .iter()
+            .filter_map(|(&id, w)| w.deadline.filter(|&d| d <= now).map(|d| (d, id)))
+            .min()
+            .map(|(_, id)| id);
+        due_id.and_then(|id| table.local_waiters.remove(&id))
+    };
+    let Some(waiter) = waiter else {
         return Ok(false);
     };
-    let woken = remove_waiter_if_pending(waiter.cell_addr, &waiter.entry);
-    let label = if woken { "ok" } else { "timed-out" };
-    waiter.pending.settle_str(ctx, label)?;
+    let woken = waiters_hub().cancel(waiter.cell_addr, waiter.waiter_id);
+    waiter.resolve(ctx, if woken { "ok" } else { "timed-out" })?;
     Ok(true)
 }
 
-#[derive(Clone, Copy)]
-enum WaitableKind {
-    Int32,
-    BigInt64,
-}
-
 struct WaitableCell {
-    kind: WaitableKind,
-    cell_ptr: *mut u8,
-    cell_addr: usize,
+    is_bigint: bool,
+    index: usize,
+    ptr: *mut u8,
+    addr: usize,
 }
 
-struct WaitableBuffer {
-    kind: WaitableKind,
-    base_ptr: *mut u8,
-    byte_offset: usize,
-    byte_length: usize,
-    bytes_per_element: usize,
+impl WaitableCell {
+    #[expect(
+        clippy::cast_ptr_alignment,
+        reason = "TypedArray element offsets are aligned to element size and sab_alloc aligns backing stores to 16 bytes"
+    )]
+    fn matches(&self, expected: i64) -> bool {
+        if self.is_bigint {
+            debug_assert!(self.addr.is_multiple_of(align_of::<AtomicI64>()));
+            // SAFETY: `self.ptr` points to a live, aligned 64-bit cell in a rooted `SharedArrayBuffer`.
+            unsafe { (&*self.ptr.cast::<AtomicI64>()).load(Ordering::SeqCst) == expected }
+        } else {
+            debug_assert!(self.addr.is_multiple_of(align_of::<AtomicI32>()));
+            // SAFETY: `self.ptr` points to a live, aligned 32-bit cell in a rooted `SharedArrayBuffer`.
+            let current = unsafe { (&*self.ptr.cast::<AtomicI32>()).load(Ordering::SeqCst) };
+            i64::from(current) == expected
+        }
+    }
+
+    fn expected_value(&self, ctx: &Ctx<'_>, value: Option<&Value<'_>>) -> rquickjs::Result<i64> {
+        let ctx_ptr = ctx.as_raw().as_ptr();
+        let raw = value.map_or(qjs::JS_UNDEFINED, Value::as_raw);
+        if self.is_bigint {
+            let mut expected = 0_i64;
+            // SAFETY: `ctx_ptr` and `raw` are live; `JS_ToBigInt64` converts per ECMA-262.
+            if unsafe { qjs::JS_ToBigInt64(ctx_ptr, &raw mut expected, raw) } < 0 {
+                return Err(rquickjs::Error::Exception);
+            }
+            Ok(expected)
+        } else {
+            let mut expected = 0_i32;
+            // SAFETY: `ctx_ptr` and `raw` are live; `JS_ToInt32` converts per ECMA-262.
+            if unsafe { qjs::JS_ToInt32(ctx_ptr, &raw mut expected, raw) } < 0 {
+                return Err(rquickjs::Error::Exception);
+            }
+            Ok(i64::from(expected))
+        }
+    }
 }
 
-fn typed_array_enum_i32(value: qjs::JSTypedArrayEnum) -> c_int {
-    c_int::try_from(i64::from(value)).unwrap_or(-1)
-}
-
-fn validate_waitable_typed_array<'js>(
-    ctx: &Ctx<'js>,
-    typed_array: &Value<'js>,
-) -> rquickjs::Result<Option<WaitableBuffer>> {
-    let raw = typed_array.as_raw();
-    // SAFETY: `JS_GetTypedArrayType` inspects the value tag/class without mutating state.
-    let ta_type = unsafe { qjs::JS_GetTypedArrayType(raw) };
-    let kind = if ta_type == typed_array_enum_i32(qjs::JSTypedArrayEnum_JS_TYPED_ARRAY_INT32) {
-        WaitableKind::Int32
-    } else if ta_type == typed_array_enum_i32(qjs::JSTypedArrayEnum_JS_TYPED_ARRAY_BIG_INT64) {
-        WaitableKind::BigInt64
-    } else {
-        return Ok(None);
+fn arg_to_f64(ctx: &Ctx<'_>, value: Option<&Value<'_>>, default: f64) -> rquickjs::Result<f64> {
+    let Some(value) = value.filter(|v| !v.is_undefined()) else {
+        return Ok(default);
     };
-
-    let ctx_ptr = ctx.as_raw().as_ptr();
-    let mut byte_offset: qjs::size_t = 0;
-    let mut byte_length: qjs::size_t = 0;
-    let mut bytes_per_element: qjs::size_t = 0;
-    // SAFETY: `typed_array` is a live typed array in `ctx`; `JS_GetTypedArrayBuffer`
-    // returns an owned buffer JSValue or `JS_EXCEPTION`.
-    let buffer = unsafe {
-        qjs::JS_GetTypedArrayBuffer(
-            ctx_ptr,
-            raw,
-            &raw mut byte_offset,
-            &raw mut byte_length,
-            &raw mut bytes_per_element,
-        )
-    };
-    // SAFETY: `JS_IsException` only inspects the value tag.
-    if unsafe { qjs::JS_IsException(buffer) } {
+    let mut num = 0.0_f64;
+    // SAFETY: `ctx` and `value` are live; `JS_ToFloat64` writes `num` or throws.
+    if unsafe { qjs::JS_ToFloat64(ctx.as_raw().as_ptr(), &raw mut num, value.as_raw()) } < 0 {
         return Err(rquickjs::Error::Exception);
     }
-    // SAFETY: `JS_IsArrayBuffer` returns `true` for regular `ArrayBuffer` and
-    // `false` for `SharedArrayBuffer`.
-    let is_non_shared = unsafe { qjs::JS_IsArrayBuffer(buffer) };
-    if is_non_shared {
-        // SAFETY: `buffer` is uniquely owned here.
-        unsafe { qjs::JS_FreeValue(ctx_ptr, buffer) };
-        return Ok(None);
-    }
-    let mut buffer_size: qjs::size_t = 0;
-    // SAFETY: `buffer` is a live `SharedArrayBuffer` in `ctx`; `JS_GetArrayBuffer`
-    // returns its backing-store pointer without transferring ownership.
-    let base_ptr = unsafe { qjs::JS_GetArrayBuffer(ctx_ptr, &raw mut buffer_size, buffer) };
-    // SAFETY: `buffer` is uniquely owned here; the backing store stays live while
-    // `typed_array` remains rooted on the caller's stack.
-    unsafe { qjs::JS_FreeValue(ctx_ptr, buffer) };
-    if base_ptr.is_null() {
-        return Err(rquickjs::Error::Exception);
-    }
-    let Ok(byte_offset) = usize::try_from(byte_offset) else {
-        return Ok(None);
-    };
-    let Ok(byte_length) = usize::try_from(byte_length) else {
-        return Ok(None);
-    };
-    let Ok(bytes_per_element) = usize::try_from(bytes_per_element) else {
-        return Ok(None);
-    };
-    let Ok(buffer_size) = usize::try_from(buffer_size) else {
-        return Ok(None);
-    };
-    if bytes_per_element == 0 || byte_offset.saturating_add(byte_length) > buffer_size {
-        return Ok(None);
-    }
-    Ok(Some(WaitableBuffer {
-        kind,
-        base_ptr,
-        byte_offset,
-        byte_length,
-        bytes_per_element,
-    }))
+    Ok(num)
 }
 
 #[expect(
@@ -571,106 +440,83 @@ fn validate_waitable_typed_array<'js>(
     clippy::cast_precision_loss,
     reason = "ECMA-262 ToIndex checks finite non-negative bounds before converting to usize"
 )]
-fn to_atomic_index<'js>(
-    ctx: &Ctx<'js>,
-    index: Option<&Value<'js>>,
-    elem_count: usize,
+fn to_atomic_index(
+    ctx: &Ctx<'_>,
+    index: Option<&Value<'_>>,
+    len: usize,
 ) -> rquickjs::Result<usize> {
-    let Some(value) = index else {
-        return if elem_count == 0 {
-            Err(Exception::throw_range(ctx, "out-of-range index"))
-        } else {
-            Ok(0)
-        };
-    };
-    if value.is_undefined() {
-        return if elem_count == 0 {
-            Err(Exception::throw_range(ctx, "out-of-range index"))
-        } else {
-            Ok(0)
-        };
-    }
-    let mut num = 0.0_f64;
-    // SAFETY: `ctx` and `value` are live; `JS_ToFloat64` writes `num` or throws.
-    if unsafe { qjs::JS_ToFloat64(ctx.as_raw().as_ptr(), &raw mut num, value.as_raw()) } < 0 {
-        return Err(rquickjs::Error::Exception);
-    }
-    let integer = if num.is_nan() || num == 0.0 {
+    let num = arg_to_f64(ctx, index, 0.0)?;
+    let int = if num.is_nan() || num == 0.0 {
         0.0
     } else {
         num.trunc()
     };
-    if integer < 0.0 || !integer.is_finite() || integer >= elem_count as f64 {
+    if int < 0.0 || !int.is_finite() || int >= len as f64 {
         return Err(Exception::throw_range(ctx, "out-of-range index"));
     }
-    let idx = integer as usize;
-    if idx >= elem_count {
-        return Err(Exception::throw_range(ctx, "out-of-range index"));
-    }
-    Ok(idx)
+    let idx = int as usize;
+    (idx < len)
+        .then_some(idx)
+        .ok_or_else(|| Exception::throw_range(ctx, "out-of-range index"))
 }
 
-fn resolve_waitable_cell<'js>(
-    ctx: &Ctx<'js>,
-    typed_array: &Value<'js>,
-    index: Option<&Value<'js>>,
-) -> rquickjs::Result<WaitableCell> {
-    let Some(WaitableBuffer {
-        kind,
-        base_ptr,
-        byte_offset,
-        byte_length,
-        bytes_per_element,
-    }) = validate_waitable_typed_array(ctx, typed_array)?
+/// Validates that `typed_array` is an `Int32Array` or `BigInt64Array` backed by
+/// a `SharedArrayBuffer` and resolves `index` to its atomic cell.
+///
+/// Returns `Ok(None)` without touching `index` when `typed_array` is not a
+/// shared waitable typed array.
+fn resolve_waitable_cell(
+    ctx: &Ctx<'_>,
+    typed_array: &Value<'_>,
+    index: Option<&Value<'_>>,
+) -> rquickjs::Result<Option<WaitableCell>> {
+    let Some(obj) = typed_array.as_object() else {
+        return Ok(None);
+    };
+    let Some((is_bigint, raw, buf)) = obj
+        .as_typed_array::<i32>()
+        .and_then(|ta| ta.as_raw().map(|r| (false, r, ta.arraybuffer())))
+        .or_else(|| {
+            obj.as_typed_array::<i64>()
+                .and_then(|ta| ta.as_raw().map(|r| (true, r, ta.arraybuffer())))
+        })
     else {
-        return Err(Exception::throw_type(
-            ctx,
-            "not an Int32Array or BigInt64Array backed by a SharedArrayBuffer",
-        ));
+        return Ok(None);
     };
-    let elem_count = byte_length / bytes_per_element;
-    let element_index = to_atomic_index(ctx, index, elem_count)?;
-    let elem_offset = byte_offset + element_index * bytes_per_element;
-    // SAFETY: `elem_offset + bytes_per_element <= byte_offset + byte_length <= buffer_size`
-    // was verified in `validate_waitable_typed_array` and `to_atomic_index`.
-    let cell_ptr = unsafe { base_ptr.add(elem_offset) };
-    let cell_addr = cell_ptr.expose_provenance();
-    Ok(WaitableCell {
-        kind,
-        cell_ptr,
-        cell_addr,
-    })
+    // SAFETY: `JS_IsArrayBuffer` is true for regular `ArrayBuffer` and false for `SharedArrayBuffer`.
+    if unsafe { qjs::JS_IsArrayBuffer(buf?.as_value().as_raw()) } {
+        return Ok(None);
+    }
+
+    let bpe = if is_bigint { 8 } else { 4 };
+    let element_index = to_atomic_index(ctx, index, raw.len() / bpe)?;
+    // SAFETY: `element_index * bpe + bpe <= raw.len()` and `typed_array` roots the backing store.
+    let ptr = unsafe { raw.cast::<u8>().as_ptr().add(element_index * bpe) };
+    Ok(Some(WaitableCell {
+        is_bigint,
+        index: element_index,
+        ptr,
+        addr: ptr.expose_provenance(),
+    }))
 }
 
-enum WaitTimeout {
-    Zero,
-    Finite(Duration),
-    Infinite,
-}
-
-fn to_wait_timeout<'js>(
-    ctx: &Ctx<'js>,
-    timeout: Option<&Value<'js>>,
-) -> rquickjs::Result<WaitTimeout> {
-    let Some(value) = timeout else {
-        return Ok(WaitTimeout::Infinite);
-    };
-    if value.is_undefined() {
-        return Ok(WaitTimeout::Infinite);
-    }
-    let mut ms = 0.0_f64;
-    // SAFETY: `ctx` and `value` are live; `JS_ToFloat64` writes `ms` or throws.
-    if unsafe { qjs::JS_ToFloat64(ctx.as_raw().as_ptr(), &raw mut ms, value.as_raw()) } < 0 {
-        return Err(rquickjs::Error::Exception);
-    }
+/// Returns `None` for infinite wait, `Some(Duration::ZERO)` for `<= 0` (immediate
+/// `"timed-out"`), or a positive finite `Duration` clamped to [`MAX_WAIT_TIMEOUT_SECS`].
+fn to_wait_timeout(
+    ctx: &Ctx<'_>,
+    timeout: Option<&Value<'_>>,
+) -> rquickjs::Result<Option<Duration>> {
+    let ms = arg_to_f64(ctx, timeout, f64::INFINITY)?;
     if ms.is_nan() || (ms.is_infinite() && ms.is_sign_positive()) {
-        return Ok(WaitTimeout::Infinite);
+        Ok(None)
+    } else if ms <= 0.0 {
+        Ok(Some(Duration::ZERO))
+    } else {
+        let secs = (ms / 1000.0).min(MAX_WAIT_TIMEOUT_SECS);
+        Ok(Some(
+            Duration::from_secs_f64(secs).max(Duration::from_nanos(1)),
+        ))
     }
-    if ms <= 0.0 {
-        return Ok(WaitTimeout::Zero);
-    }
-    let secs = (ms / 1000.0).min(MAX_WAIT_TIMEOUT_SECS);
-    Ok(WaitTimeout::Finite(Duration::from_secs_f64(secs)))
 }
 
 #[expect(
@@ -679,114 +525,26 @@ fn to_wait_timeout<'js>(
     clippy::cast_precision_loss,
     reason = "count is checked finite and positive and clamped to usize::MAX before casting"
 )]
-fn to_notify_count<'js>(ctx: &Ctx<'js>, count: Option<&Value<'js>>) -> rquickjs::Result<usize> {
-    let Some(value) = count else {
-        return Ok(usize::MAX);
-    };
-    if value.is_undefined() {
-        return Ok(usize::MAX);
-    }
-    let mut num = 0.0_f64;
-    // SAFETY: `ctx` and `value` are live; `JS_ToFloat64` writes `num` or throws.
-    if unsafe { qjs::JS_ToFloat64(ctx.as_raw().as_ptr(), &raw mut num, value.as_raw()) } < 0 {
-        return Err(rquickjs::Error::Exception);
-    }
+fn to_notify_count(ctx: &Ctx<'_>, count: Option<&Value<'_>>) -> rquickjs::Result<usize> {
+    let num = arg_to_f64(ctx, count, f64::INFINITY)?;
     if num.is_nan() || num <= 0.0 {
-        return Ok(0);
+        Ok(0)
+    } else if !num.is_finite() || num >= usize::MAX as f64 {
+        Ok(usize::MAX)
+    } else {
+        Ok(num.trunc() as usize)
     }
-    if !num.is_finite() || num >= usize::MAX as f64 {
-        return Ok(usize::MAX);
-    }
-    Ok(num.trunc() as usize)
 }
 
 fn make_wait_result<'js>(
     ctx: &Ctx<'js>,
     is_async: bool,
-    value: Value<'js>,
+    value: impl IntoJs<'js>,
 ) -> rquickjs::Result<Value<'js>> {
     let result = Object::new(ctx.clone())?;
     result.set("async", is_async)?;
     result.set("value", value)?;
     Ok(result.into_value())
-}
-
-fn make_promise_capability<'js>(
-    ctx: &Ctx<'js>,
-) -> rquickjs::Result<(Value<'js>, PendingWaitAsync)> {
-    let ctx_ptr = ctx.as_raw().as_ptr();
-    let mut resolving = [qjs::JS_UNDEFINED, qjs::JS_UNDEFINED];
-    // SAFETY: `ctx_ptr` is live and `resolving` has room for two owned JSValues.
-    let promise = unsafe { qjs::JS_NewPromiseCapability(ctx_ptr, resolving.as_mut_ptr()) };
-    // SAFETY: `JS_IsException` only inspects the value tag.
-    if unsafe { qjs::JS_IsException(promise) } {
-        return Err(rquickjs::Error::Exception);
-    }
-    // SAFETY: `promise` is a freshly created owned JSValue belonging to `ctx`.
-    let promise_val = unsafe { Value::from_raw(ctx.clone(), promise) };
-    Ok((
-        promise_val,
-        PendingWaitAsync {
-            resolve: resolving[0],
-            reject: resolving[1],
-        },
-    ))
-}
-
-enum ExpectedValue {
-    Int32(i32),
-    BigInt64(i64),
-}
-
-fn to_expected_value<'js>(
-    ctx: &Ctx<'js>,
-    kind: WaitableKind,
-    value: Option<&Value<'js>>,
-) -> rquickjs::Result<ExpectedValue> {
-    let ctx_ptr = ctx.as_raw().as_ptr();
-    let raw = value.map_or(qjs::JS_UNDEFINED, Value::as_raw);
-    match kind {
-        WaitableKind::Int32 => {
-            let mut expected = 0_i32;
-            // SAFETY: `ctx_ptr` and `raw` are live; `JS_ToInt32` converts per ECMA-262.
-            if unsafe { qjs::JS_ToInt32(ctx_ptr, &raw mut expected, raw) } < 0 {
-                return Err(rquickjs::Error::Exception);
-            }
-            Ok(ExpectedValue::Int32(expected))
-        }
-        WaitableKind::BigInt64 => {
-            let mut expected = 0_i64;
-            // SAFETY: `ctx_ptr` and `raw` are live; `JS_ToBigInt64` converts per ECMA-262.
-            if unsafe { qjs::JS_ToBigInt64(ctx_ptr, &raw mut expected, raw) } < 0 {
-                return Err(rquickjs::Error::Exception);
-            }
-            Ok(ExpectedValue::BigInt64(expected))
-        }
-    }
-}
-
-#[expect(
-    clippy::cast_ptr_alignment,
-    reason = "TypedArray element offsets are aligned to element size and sab_alloc aligns backing stores to 16 bytes"
-)]
-fn cell_matches(cell: &WaitableCell, expected: &ExpectedValue) -> bool {
-    match (cell.kind, expected) {
-        (WaitableKind::Int32, ExpectedValue::Int32(expected)) => {
-            debug_assert!(cell.cell_addr.is_multiple_of(align_of::<AtomicI32>()));
-            // SAFETY: `cell.cell_ptr` points to a live, properly aligned 32-bit cell
-            // inside a `SharedArrayBuffer` rooted by the caller's typed array.
-            let current = unsafe { (&*cell.cell_ptr.cast::<AtomicI32>()).load(Ordering::SeqCst) };
-            current == *expected
-        }
-        (WaitableKind::BigInt64, ExpectedValue::BigInt64(expected)) => {
-            debug_assert!(cell.cell_addr.is_multiple_of(align_of::<AtomicI64>()));
-            // SAFETY: `cell.cell_ptr` points to a live, properly aligned 64-bit cell
-            // inside a `SharedArrayBuffer` rooted by the caller's typed array.
-            let current = unsafe { (&*cell.cell_ptr.cast::<AtomicI64>()).load(Ordering::SeqCst) };
-            current == *expected
-        }
-        _ => unreachable!("WaitableKind and ExpectedValue always match"),
-    }
 }
 
 fn atomics_wait_async_impl<'js>(
@@ -795,53 +553,51 @@ fn atomics_wait_async_impl<'js>(
     waiters: &RefCell<SabWaiterTable>,
     args: &[Value<'js>],
 ) -> rquickjs::Result<Value<'js>> {
-    let typed_array = args
+    let cell = args
         .first()
-        .ok_or_else(|| Exception::throw_type(ctx, "not a SharedArrayBuffer TypedArray"))?;
-    let cell = resolve_waitable_cell(ctx, typed_array, args.get(1))?;
-    let expected = to_expected_value(ctx, cell.kind, args.get(2))?;
+        .and_then(|ta| resolve_waitable_cell(ctx, ta, args.get(1)).transpose())
+        .transpose()?
+        .ok_or_else(|| {
+            Exception::throw_type(
+                ctx,
+                "not an Int32Array or BigInt64Array backed by a SharedArrayBuffer",
+            )
+        })?;
+    let expected = cell.expected_value(ctx, args.get(2))?;
     let timeout = to_wait_timeout(ctx, args.get(3))?;
 
     // Check shared memory and enqueue the waiter under the same lock so a
     // concurrent `Atomics.store` + `Atomics.notify` from a worker thread can
     // never be lost between the value check and waiter registration.
-    let entry = {
-        let mut map = waiters_map();
-        if !cell_matches(&cell, &expected) {
-            drop(map);
-            let label = rquickjs::String::from_str(ctx.clone(), "not-equal")?.into_value();
-            return make_wait_result(ctx, false, label);
+    let waiter_id = {
+        let mut hub = waiters_hub();
+        if !cell.matches(expected) {
+            drop(hub);
+            return make_wait_result(ctx, false, "not-equal");
         }
-        if matches!(timeout, WaitTimeout::Zero) {
-            drop(map);
-            let label = rquickjs::String::from_str(ctx.clone(), "timed-out")?.into_value();
-            return make_wait_result(ctx, false, label);
+        if timeout == Some(Duration::ZERO) {
+            drop(hub);
+            return make_wait_result(ctx, false, "timed-out");
         }
-        let entry = WaiterEntry::new();
-        map.entry(cell.cell_addr)
-            .or_default()
-            .push_back(Arc::clone(&entry));
-        entry
+        hub.register(cell.addr)
     };
 
-    let (promise, pending) = match make_promise_capability(ctx) {
-        Ok(pair) => pair,
-        Err(error) => {
-            let _ = remove_waiter_if_pending(cell.cell_addr, &entry);
-            return Err(error);
-        }
+    let (promise, resolve, _) = Promise::new(ctx).inspect_err(|_| {
+        let _ = waiters_hub().cancel(cell.addr, waiter_id);
+    })?;
+    let mut pending_waiter = PendingWaiter {
+        cell_addr: cell.addr,
+        waiter_id,
+        deadline: None,
+        resolve: Persistent::save(ctx, resolve),
     };
 
     let core_state = dispatcher.borrow().as_ref().map(OpDispatcher::core_state);
     if let Some(core_state) = core_state {
-        let sleep = match timeout {
-            WaitTimeout::Finite(duration) => Some(Box::pin(tokio::time::sleep(duration))),
-            WaitTimeout::Infinite | WaitTimeout::Zero => None,
-        };
         let future = Box::pin(WaitAsyncFuture {
-            cell_addr: cell.cell_addr,
-            entry: Arc::clone(&entry),
-            sleep,
+            cell_addr: cell.addr,
+            waiter_id,
+            sleep: timeout.map(|d| Box::pin(tokio::time::sleep(d))),
             finished: false,
         });
         let promise_id = {
@@ -850,28 +606,16 @@ fn atomics_wait_async_impl<'js>(
             state.register_pending_op(id, future);
             id
         };
-        waiters.borrow_mut().pending.insert(
-            promise_id,
-            TrackedWaitAsync {
-                cell_addr: cell.cell_addr,
-                entry,
-                pending,
-            },
-        );
+        waiters
+            .borrow_mut()
+            .pending
+            .insert(promise_id, pending_waiter);
     } else {
-        let deadline = match timeout {
-            WaitTimeout::Finite(duration) => Instant::now().checked_add(duration),
-            WaitTimeout::Infinite | WaitTimeout::Zero => None,
-        };
-        waiters.borrow_mut().local_waiters.insert(
-            entry.id,
-            LocalWaitAsync {
-                cell_addr: cell.cell_addr,
-                entry,
-                deadline,
-                pending,
-            },
-        );
+        pending_waiter.deadline = timeout.and_then(|d| Instant::now().checked_add(d));
+        waiters
+            .borrow_mut()
+            .local_waiters
+            .insert(waiter_id, pending_waiter);
     }
 
     make_wait_result(ctx, true, promise)
@@ -893,89 +637,44 @@ fn atomics_notify_impl<'js>(
         .map(|func| func.clone().restore(ctx))
         .transpose()?;
 
-    let Some(typed_array) = args.first() else {
-        return call_native_notify(ctx, native_notify, args);
-    };
-    let Some(WaitableBuffer {
-        base_ptr,
-        byte_offset,
-        byte_length,
-        bytes_per_element,
-        ..
-    }) = validate_waitable_typed_array(ctx, typed_array)?
+    let Some(cell) = args
+        .first()
+        .and_then(|ta| resolve_waitable_cell(ctx, ta, args.get(1)).transpose())
+        .transpose()?
     else {
         return call_native_notify(ctx, native_notify, args);
     };
-    let elem_count = byte_length / bytes_per_element;
-    let element_index = to_atomic_index(ctx, args.get(1), elem_count)?;
     let max_count = to_notify_count(ctx, args.get(2))?;
     if max_count == 0 {
         return Ok(Value::new_int(ctx.clone(), 0));
     }
-    let elem_offset = byte_offset + element_index * bytes_per_element;
-    // SAFETY: bounds verified by `validate_waitable_typed_array` + `to_atomic_index`.
-    let cell_addr = unsafe { base_ptr.add(elem_offset) }.expose_provenance();
 
-    let mut woken_entries: Vec<(u64, Option<Waker>)> = Vec::new();
-    {
-        let mut map = waiters_map();
-        if let Some(queue) = map.get_mut(&cell_addr) {
-            while woken_entries.len() < max_count {
-                let Some(entry) = queue.pop_front() else {
-                    break;
-                };
-                let mut state = entry.state.lock().unwrap_or_else(PoisonError::into_inner);
-                if state.cancelled {
-                    continue;
-                }
-                state.woken = true;
-                let waker = state.waker.take();
-                woken_entries.push((entry.id, waker));
-            }
-            if queue.is_empty() {
-                map.remove(&cell_addr);
-            }
-        }
-    }
-
+    let woken_entries = waiters_hub().notify(cell.addr, max_count);
     let woken_async = woken_entries.len();
-    for (entry_id, waker) in woken_entries {
+    for (waiter_id, waker) in woken_entries {
         if let Some(waker) = waker {
             waker.wake();
         } else {
-            let local = waiters.borrow_mut().local_waiters.remove(&entry_id);
+            let local = waiters.borrow_mut().local_waiters.remove(&waiter_id);
             if let Some(local) = local {
-                local.pending.settle_str(ctx, "ok")?;
+                let _ = waiters_hub().cancel(local.cell_addr, waiter_id);
+                local.resolve(ctx, "ok")?;
             }
         }
     }
 
-    let remaining = if max_count == usize::MAX {
-        usize::MAX
-    } else {
-        max_count.saturating_sub(woken_async)
-    };
-    let native_woken = if remaining > 0 {
-        if let Some(native) = native_notify {
-            let idx_val = Value::new_number(ctx.clone(), element_index as f64);
-            let woken: f64 = if remaining == usize::MAX {
-                native.call((typed_array.clone(), idx_val))?
-            } else {
-                let count_val = Value::new_number(ctx.clone(), remaining as f64);
-                native.call((typed_array.clone(), idx_val, count_val))?
-            };
-            woken
-        } else {
-            0.0
+    let remaining = max_count.saturating_sub(woken_async);
+    let native_woken = match native_notify {
+        Some(native) if remaining > 0 && max_count == usize::MAX => {
+            native.call::<_, f64>((args[0].clone(), cell.index as f64))?
         }
-    } else {
-        0.0
+        Some(native) if remaining > 0 => {
+            native.call::<_, f64>((args[0].clone(), cell.index as f64, remaining as f64))?
+        }
+        _ => 0.0,
     };
 
-    Ok(Value::new_number(
-        ctx.clone(),
-        woken_async as f64 + native_woken,
-    ))
+    (woken_async as f64 + native_woken).into_js(ctx)
 }
 
 fn call_native_notify<'js>(
@@ -994,52 +693,17 @@ fn call_native_notify<'js>(
 }
 
 fn define_atomics_method<'js>(
-    ctx: &Ctx<'js>,
     atomics: &Object<'js>,
-    name: &CStr,
-    name_str: &str,
-    length: i32,
+    name: &str,
+    length: usize,
     func: Function<'js>,
 ) -> rquickjs::Result<()> {
-    let ctx_ptr = ctx.as_raw().as_ptr();
-    let func_raw = func.as_raw();
-    let name_val = value_into_raw(
-        ctx,
-        rquickjs::String::from_str(ctx.clone(), name_str)?.into_value(),
-    );
-    let configurable = c_int::try_from(qjs::JS_PROP_CONFIGURABLE).expect("JS_PROP_CONFIGURABLE");
-    let method_flags = c_int::try_from(qjs::JS_PROP_WRITABLE | qjs::JS_PROP_CONFIGURABLE)
-        .expect("JS_PROP flags fit c_int");
-    // SAFETY: `ctx_ptr` and `func_raw` are live; `JS_DefinePropertyValueStr` consumes `name_val`.
-    if unsafe {
-        qjs::JS_DefinePropertyValueStr(ctx_ptr, func_raw, c"name".as_ptr(), name_val, configurable)
-    } < 0
-    {
-        return Err(rquickjs::Error::Exception);
-    }
-    let len_val = value_into_raw(ctx, Value::new_int(ctx.clone(), length));
-    // SAFETY: `ctx_ptr` and `func_raw` are live; `JS_DefinePropertyValueStr` consumes `len_val`.
-    if unsafe {
-        qjs::JS_DefinePropertyValueStr(ctx_ptr, func_raw, c"length".as_ptr(), len_val, configurable)
-    } < 0
-    {
-        return Err(rquickjs::Error::Exception);
-    }
-    let func_owned = value_into_raw(ctx, func.into_value());
-    // SAFETY: `ctx_ptr` and `atomics` are live; `JS_DefinePropertyValueStr` consumes `func_owned`.
-    if unsafe {
-        qjs::JS_DefinePropertyValueStr(
-            ctx_ptr,
-            atomics.as_raw(),
-            name.as_ptr(),
-            func_owned,
-            method_flags,
-        )
-    } < 0
-    {
-        return Err(rquickjs::Error::Exception);
-    }
-    Ok(())
+    atomics.prop(
+        name,
+        Property::from(func.with_name(name)?.with_length(length)?)
+            .writable()
+            .configurable(),
+    )
 }
 
 /// Installs the process-global shared backing-store functions and native
@@ -1060,48 +724,47 @@ pub(crate) fn install_shared_array_buffer_hooks<'js>(
         sab_dup: Some(sab_dup),
         sab_opaque: ptr::from_ref(tracker).cast_mut().cast::<c_void>(),
     };
-    let ctx_ptr = ctx.as_raw().as_ptr();
-    // SAFETY: `ctx_ptr` is a live context owned by the runtime for the duration
-    // of this call; `JS_GetRuntime` returns its live runtime without transferring
-    // ownership, `JS_SetSharedArrayBufferFunctions` copies the struct fields, and
-    // `JS_SetCanBlock` only writes a boolean flag enabling `Atomics.wait`.
-    let runtime_ptr = unsafe {
-        let runtime = qjs::JS_GetRuntime(ctx_ptr);
+    // SAFETY: `ctx` is live for the duration of this call; `JS_SetSharedArrayBufferFunctions`
+    // copies `functions`, and `JS_SetCanBlock` enables `Atomics.wait`.
+    unsafe {
+        let runtime = qjs::JS_GetRuntime(ctx.as_raw().as_ptr());
         qjs::JS_SetSharedArrayBufferFunctions(runtime, &raw const functions);
         qjs::JS_SetCanBlock(runtime, true);
-        runtime
-    };
+    }
 
     let Ok(atomics) = ctx.globals().get::<_, Object<'js>>("Atomics") else {
         return Ok(());
     };
-    let native_notify: Option<Function<'js>> = atomics.get("notify").ok();
-    {
-        let mut table = waiters.borrow_mut();
-        table.rt = Some(runtime_ptr);
-        table.native_notify = native_notify.map(|func| Persistent::save(ctx, func));
-    }
+    waiters.borrow_mut().native_notify = atomics
+        .get::<_, Function<'js>>("notify")
+        .ok()
+        .map(|func| Persistent::save(ctx, func));
 
-    let wait_dispatcher = Rc::clone(dispatcher);
-    let wait_table = Rc::clone(waiters);
-    let wait_async_fn = Function::new(
-        ctx.clone(),
-        move |call_ctx: Ctx<'js>, args: Rest<Value<'js>>| -> rquickjs::Result<Value<'js>> {
-            atomics_wait_async_impl(&call_ctx, &wait_dispatcher, &wait_table, &args.0)
-        },
+    let (wait_dispatcher, wait_table) = (Rc::clone(dispatcher), Rc::clone(waiters));
+    define_atomics_method(
+        &atomics,
+        "waitAsync",
+        4,
+        Function::new(
+            ctx.clone(),
+            move |call_ctx: Ctx<'js>, args: Rest<Value<'js>>| {
+                atomics_wait_async_impl(&call_ctx, &wait_dispatcher, &wait_table, &args.0)
+            },
+        )?,
     )?;
 
     let notify_table = Rc::clone(waiters);
-    let notify_fn = Function::new(
-        ctx.clone(),
-        move |call_ctx: Ctx<'js>, args: Rest<Value<'js>>| -> rquickjs::Result<Value<'js>> {
-            atomics_notify_impl(&call_ctx, &notify_table, &args.0)
-        },
-    )?;
-
-    define_atomics_method(ctx, &atomics, c"waitAsync", "waitAsync", 4, wait_async_fn)?;
-    define_atomics_method(ctx, &atomics, c"notify", "notify", 3, notify_fn)?;
-    Ok(())
+    define_atomics_method(
+        &atomics,
+        "notify",
+        3,
+        Function::new(
+            ctx.clone(),
+            move |call_ctx: Ctx<'js>, args: Rest<Value<'js>>| {
+                atomics_notify_impl(&call_ctx, &notify_table, &args.0)
+            },
+        )?,
+    )
 }
 
 #[cfg(test)]
