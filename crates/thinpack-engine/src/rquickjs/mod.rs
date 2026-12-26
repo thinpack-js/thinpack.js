@@ -1724,38 +1724,52 @@ mod next_tick_tests {
 
     #[test]
     fn cross_platform_stack_depth_exceeds_default_without_overflow_ub() {
-        fn measure_on_thread(stack_bytes: usize) -> (i64, String) {
+        const RECURSE_JS: &str = r"
+            let depth = 0;
+            function recurse() {
+              depth++;
+              return recurse();
+            }
+            try {
+              recurse();
+            } catch (error) {
+              JSON.stringify([depth, error.name]);
+            }
+        ";
+
+        fn parse_result(json: &str) -> (i64, String) {
+            let (depth_str, rest) = json
+                .trim_start_matches('[')
+                .trim_end_matches(']')
+                .split_once(',')
+                .expect("two-element JSON array");
+            let depth = depth_str.parse::<i64>().expect("numeric depth");
+            let name = rest.trim_matches('"').to_owned();
+            (depth, name)
+        }
+
+        fn measure_on_thread(stack_bytes: usize, use_default_limit: bool) -> (i64, String) {
             std::thread::Builder::new()
                 .stack_size(stack_bytes)
-                .spawn(|| {
-                    let mut core = RuntimeCore::new().expect("start runtime");
-                    let result = core
-                        .evaluate(
-                            r"
-                            let depth = 0;
-                            function recurse() {
-                              depth++;
-                              return recurse();
-                            }
-                            try {
-                              recurse();
-                            } catch (error) {
-                              JSON.stringify([depth, error.name]);
-                            }
-                            ",
-                        )
-                        .expect("stack overflow caught cleanly in JS");
-                    let OpValue::Text(json) = result else {
-                        panic!("expected JSON text, got {result:?}");
+                .spawn(move || {
+                    let json = if use_default_limit {
+                        let rt = rquickjs::Runtime::new().expect("start default runtime");
+                        let ctx = rquickjs::Context::full(&rt).expect("create default context");
+                        ctx.with(|ctx| {
+                            ctx.eval::<String, _>(RECURSE_JS)
+                                .expect("default stack overflow caught cleanly in JS")
+                        })
+                    } else {
+                        let mut core = RuntimeCore::new().expect("start runtime");
+                        let result = core
+                            .evaluate(RECURSE_JS)
+                            .expect("stack overflow caught cleanly in JS");
+                        let OpValue::Text(json) = result else {
+                            panic!("expected JSON text, got {result:?}");
+                        };
+                        json
                     };
-                    let (depth_str, rest) = json
-                        .trim_start_matches('[')
-                        .trim_end_matches(']')
-                        .split_once(',')
-                        .expect("two-element JSON array");
-                    let depth = depth_str.parse::<i64>().expect("numeric depth");
-                    let name = rest.trim_matches('"').to_owned();
-                    (depth, name)
+                    parse_result(&json)
                 })
                 .expect("spawn stack test thread")
                 .join()
@@ -1764,19 +1778,40 @@ mod next_tick_tests {
 
         // Measure the smaller stack first so glibc's pthread stack cache cannot
         // hand it a previously freed 8 MiB stack.
-        let (depth_2m, err_2m) = measure_on_thread(2 * 1024 * 1024);
+        let (depth_2m, err_2m) = measure_on_thread(2 * 1024 * 1024, false);
         assert_eq!(err_2m, "RangeError");
 
-        let (depth_8m, err_8m) = measure_on_thread(8 * 1024 * 1024);
+        // Measure QuickJS's unmodified 1 MiB default on an 8 MiB thread so the
+        // relative assertions below hold regardless of compiler frame size
+        // (MSVC `/Od` debug builds emit ~15 KiB `JS_CallInternal` frames).
+        let (depth_default, err_default) = measure_on_thread(8 * 1024 * 1024, true);
+        assert_eq!(err_default, "RangeError");
+
+        let (depth_8m, err_8m) = measure_on_thread(8 * 1024 * 1024, false);
         assert_eq!(err_8m, "RangeError");
         assert!(
-            depth_8m >= 8_000,
-            "expected deep JS recursion on 8 MiB stack, got only {depth_8m} frames"
+            depth_default > 0 && depth_8m >= depth_default * 4,
+            "expected 6 MiB JS stack limit to multiply recursion depth over QuickJS's 1 MiB \
+             default, got {depth_8m} vs default {depth_default}"
         );
         assert!(
-            depth_2m >= 1_500 && depth_2m < depth_8m,
+            depth_2m > 0 && depth_8m >= depth_2m * 2,
             "expected safe bounded recursion on 2 MiB stack, got {depth_2m} (vs {depth_8m} on 8 MiB)"
         );
+        // Unoptimized MSVC debug builds give `JS_CallInternal` ~15 KiB stack
+        // frames (~418 frames in 6 MiB vs ~70 in QuickJS's 1 MiB default),
+        // whereas GCC/Clang and all release builds reach ~9k-10.6k+ frames.
+        #[cfg(not(all(target_env = "msvc", debug_assertions)))]
+        {
+            assert!(
+                depth_8m >= 8_000,
+                "expected deep JS recursion on 8 MiB stack, got only {depth_8m} frames"
+            );
+            assert!(
+                depth_2m >= 1_500,
+                "expected safe bounded recursion on 2 MiB stack, got {depth_2m} (vs {depth_8m} on 8 MiB)"
+            );
+        }
     }
 
     #[tokio::test]
