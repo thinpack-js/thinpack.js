@@ -110,10 +110,16 @@ impl Linker {
         if let Some(flavor) = flavor {
             command.args(["-flavor", flavor]);
         }
-        #[cfg(target_os = "macos")]
-        command.env("DYLD_LIBRARY_PATH", request.host_tool.join("lib"));
-        #[cfg(all(unix, not(target_os = "macos")))]
-        command.env("LD_LIBRARY_PATH", request.host_tool.join("lib"));
+        #[cfg(unix)]
+        {
+            let host_lib = request.host_tool.join("lib");
+            if host_lib.is_dir() {
+                #[cfg(target_os = "macos")]
+                command.env("DYLD_LIBRARY_PATH", host_lib);
+                #[cfg(not(target_os = "macos"))]
+                command.env("LD_LIBRARY_PATH", host_lib);
+            }
+        }
         if let Some(system_root) = std::env::var_os("SystemRoot") {
             command.env("SystemRoot", system_root);
         }
@@ -641,6 +647,52 @@ mod tests {
             .filter(|arg| arg.as_str() == "-exported_symbol")
             .count();
         assert_eq!(darwin_count, expected_count);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn host_library_path_is_set_only_when_host_lib_dir_exists() {
+        let temp = TempDir::new();
+        let host = fake_host_tool(&temp.0);
+        let kit = fake_kit(&temp.0, "");
+        let selection = temp.0.join("selection.o");
+        let output = temp.0.join("thinpack-rt");
+        let target = Target::parse("x86_64-unknown-linux-gnu").expect("linux target");
+        let lib_var = if cfg!(target_os = "macos") {
+            "DYLD_LIBRARY_PATH"
+        } else {
+            "LD_LIBRARY_PATH"
+        };
+
+        let request = LinkRequest {
+            target_kit: &kit,
+            host_tool: &host,
+            target,
+            scratch: &temp.0,
+            selection: &selection,
+            payload: None,
+            output: &output,
+            export_napi: false,
+        };
+        let without_lib = Linker::Lld
+            .command(&request)
+            .expect("command without host/lib");
+        assert!(
+            !without_lib.get_envs().any(|(key, _)| key == lib_var),
+            "unexpected {lib_var} when host/lib does not exist"
+        );
+
+        let host_lib = host.join("lib");
+        fs::create_dir_all(&host_lib).expect("create host/lib");
+        let with_lib = Linker::Lld
+            .command(&request)
+            .expect("command with host/lib");
+        assert!(
+            with_lib
+                .get_envs()
+                .any(|(key, value)| key == lib_var && value == Some(host_lib.as_os_str())),
+            "missing {lib_var} when host/lib exists"
+        );
     }
 
     #[test]

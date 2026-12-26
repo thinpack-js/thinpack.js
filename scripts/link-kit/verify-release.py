@@ -50,6 +50,25 @@ def run(*args, **options):
     return sp.check_output(args, text=True, **options)
 
 
+def check_host_linker(host, target):
+    if (host / "lib").exists():
+        raise ValueError(f"{host}: unexpected host/lib directory in standalone linker distribution")
+    if target.endswith("-musl"):
+        return
+    lld_bin = host / "bin/lld"
+    if not lld_bin.is_file():
+        raise ValueError(f"{host}: missing standalone host/bin/lld")
+    if target.endswith("-darwin"):
+        deps = run("/usr/bin/otool", "-L", lld_bin)
+        if "libLLVM" in deps or "@rpath" in deps:
+            raise ValueError(f"{lld_bin}: unexpected dynamic LLVM/rpath dependency:\n{deps}")
+        sp.run(["/usr/bin/codesign", "--verify", "--strict", lld_bin.resolve()], check=True)
+    else:
+        needed = run("readelf", "-d", lld_bin)
+        if any(bad in needed for bad in ("libLLVM", "libstdc++", "libgcc_s", "libz.so")):
+            raise ValueError(f"{lld_bin}: unexpected dynamic dependency:\n{needed}")
+
+
 def platform_checks(runtimes, target):
     if target.endswith("-musl"):
         for runtime in runtimes:
@@ -351,6 +370,7 @@ def verify(archive, skip_install, windows_seed_size=None):
             accept(extracted, workspace, readobj, seed_size=windows_seed_size)
             return
         verify_sums(kit, kit / "SHA256SUMS")
+        check_host_linker(extracted / "host", target)
         if target.endswith("-linux-gnu") and manifest["abi"] != f"glibc-{asset['min_glibc']}":
             raise ValueError("the glibc floor differs between the release and its kit")
 

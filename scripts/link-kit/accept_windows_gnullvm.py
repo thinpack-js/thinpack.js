@@ -16,8 +16,8 @@ from symbols import napi_symbols
 
 
 ROOT = Path(__file__).resolve().parents[2]
-LINKER_DLLS = {"libc++.dll", "libunwind.dll", "libllvm-23.dll"}
-HOST_LINKER_FILES = LINKER_DLLS | {"lld.exe"}
+LINKER_DLLS = set()
+HOST_LINKER_FILES = {"lld.exe"}
 APP = """
 const fs = require('node:fs');
 const { getAsset } = require('node:sea');
@@ -251,6 +251,8 @@ def accept(distribution, work, readobj, seed_size=None):
     cli = detached / "thinpack.exe"
     shutil.copyfile(distribution / cli.name, cli)
     check_pe(readobj, cli, system)
+    if (host / "lib").exists():
+        raise ValueError(f"unexpected host/lib directory in standalone Windows distribution: {host}")
     bin_files = sorted((host / "bin").iterdir())
     if {path.name.lower() for path in bin_files} != HOST_LINKER_FILES:
         raise ValueError(f"unexpected bundled linker host files {bin_files}")

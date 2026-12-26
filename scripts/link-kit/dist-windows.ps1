@@ -99,7 +99,7 @@ set(CMAKE_RC_COMPILER "$ENV{LLVM_MINGW_BIN}/x86_64-w64-mingw32-windres.exe")
 '@ | Set-Content -LiteralPath $env:CMAKE_TOOLCHAIN_FILE
 
   $env:THINPACK_UPSTREAM_NOTICES = (New-Item -ItemType Directory -Path "$root/notices").FullName
-  foreach ($component in @("lld", "libcxx", "libcxxabi", "libunwind", "compiler-rt")) {
+  foreach ($component in @("libcxx", "libcxxabi", "libunwind", "compiler-rt")) {
     Invoke-DownloadWithRetry -Uri "https://raw.githubusercontent.com/llvm/llvm-project/llvmorg-23.1.6/$component/LICENSE.TXT" `
       -OutFile "$env:THINPACK_UPSTREAM_NOTICES/$component.txt"
   }

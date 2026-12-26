@@ -98,7 +98,7 @@ class Notice:
         copy_notices(llvm, licenses / "llvm", ("LICENSE.TXT",))
         upstream = Path(env["THINPACK_UPSTREAM_NOTICES"])
         copy_notices(upstream, licenses / "llvm",
-                     ("lld.txt", "libcxx.txt", "libcxxabi.txt", "libunwind.txt", "compiler-rt.txt"))
+                     ("libcxx.txt", "libcxxabi.txt", "libunwind.txt", "compiler-rt.txt"))
         copy_notices(mingw / "share/mingw32", licenses / "mingw-w64", MINGW_NOTICES)
         copy_notices(rust_docs, licenses / "rust", ("COPYRIGHT-library.html", "COPYRIGHT.html"))
         shutil.copytree(rust_docs / "licenses", licenses / "rust/licenses")
@@ -108,13 +108,16 @@ class Notice:
         text = f"""Thinpack Windows x64 QuickJS link kit
 Actual target: x86_64-pc-windows-gnullvm (GNU PE and system UCRT).
 
-LLVM-MinGW 20261117 (LLVM 23.1.6) supplies the host lld.exe driver (from ld.lld.exe), libLLVM-23.dll,
-libc++.dll, libunwind.dll, LLVM runtime objects, and the MinGW-w64 startup,
-compatibility, and system DLL import archives. Its libmsvcrt.a is the byte-identical
-alias for the MinGW-w64 UCRT archive. The kit carries open-source MinGW-w64
-startup/compatibility code and import interfaces for Windows system DLLs.
-Windows supplies the DLLs themselves. LLVM and MinGW-w64 terms are in
-licenses/llvm and licenses/mingw-w64.
+host/bin/lld.exe is a standalone static LTO-disabled LLD 23.1.8 driver
+(Apache-2.0 WITH LLVM-exception, statically linked against LLVM-MinGW
+libc++/libunwind/libwinpthread and zlib 1.3.1); see host/licenses/.
+
+LLVM-MinGW 20261117 (LLVM 23.1.6) supplies the LLVM runtime objects and the
+MinGW-w64 startup, compatibility, and system DLL import archives. Its
+libmsvcrt.a is the byte-identical alias for the MinGW-w64 UCRT archive. The
+kit carries open-source MinGW-w64 startup/compatibility code and import
+interfaces for Windows system DLLs. Windows supplies the DLLs themselves.
+LLVM and MinGW-w64 terms are in licenses/llvm and licenses/mingw-w64.
 
 Rust {rust_channel} supplies std and compiler_builtins; see licenses/rust.
 

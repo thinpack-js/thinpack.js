@@ -20,14 +20,16 @@ gzip `1,252,894 B` / `1.19 MiB`). The Node.js sources are embedded with Brotli c
 (`thinpack_js::js!`). Use `cargo xtask size <executable>...` to measure an existing release
 runtime or packed app.
 
-The Linux x86_64 GNU release archive (`thinpack-0.8.13-x86_64-unknown-linux-gnu.tar.gz`,
-built at `933657d5`) is **78.40 MiB** (`82,205,323 B`) compressed and **245.52 MiB**
-(`257,446,662 B`) extracted (CLI `7.92 MiB`, bundled `lld` + `libLLVM.so` in `host/` `209.97 MiB`, and
-`link-kit/` `27.62 MiB`). The `host/` size is dominated by Rust's `rust-lld` dynamically linking
-against its 199 MiB shared `libLLVM.so` (carrying LLVM LTO/codegen symbols even though Thinpack
-no longer runs pack-time LTO; static musl archives ship GNU `ld` instead and are ~6× smaller).
-The standalone cross-packing link kit
-(`thinpack-link-kit-0.8.13-x86_64-unknown-linux-gnu.tar.gz`) is **8.12 MiB** (`8,515,426 B`).
+The `v0.8.13` Linux x86_64 GNU release archive (`thinpack-0.8.13-x86_64-unknown-linux-gnu.tar.gz`,
+built at `933657d5`) was **78.40 MiB** (`82,205,323 B`) compressed and **245.52 MiB**
+(`257,446,662 B`) extracted because `host/` bundled Rust's `rust-lld` + `libLLVM.so` (`209.97 MiB`
+raw, `~67 MiB` gzip) alongside CLI (`7.92 MiB`) and `link-kit/` (`27.62 MiB`). Replacing `rust-lld`
+with Thinpack's standalone static, LTO-disabled LLD 23.1.8 build (`scripts/link-kit/lld.py`) cuts
+Linux x86_64 `host/` from **209.97 MiB** to **~9.6 MiB** raw (**~3.5 MiB** gzip) — shrinking the
+full release archive from **78.40 MiB** to **~14.8 MiB** compressed (**~45 MiB** extracted) while
+keeping identical ELF/Mach-O/PE cross-linking and `--gc-sections --icf=safe` performance. The
+standalone cross-packing link kit (`thinpack-link-kit-0.8.13-x86_64-unknown-linux-gnu.tar.gz`) is
+**8.12 MiB** (`8,515,426 B`).
 
 The pinned app fixtures live in `tests/apps/`. The Size workflow (`cargo xtask apps`)
 builds and checksums the same Debian 12 release archive as Release, unpacks it, and measures
