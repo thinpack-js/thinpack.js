@@ -4,6 +4,7 @@ mod bytecode_cache;
 mod promise_hooks;
 mod realm;
 
+#[cfg(feature = "napi")]
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::ffi::{CString, c_char, c_int};

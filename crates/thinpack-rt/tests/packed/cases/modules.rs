@@ -2143,7 +2143,56 @@ assert.ok(
   mappedExtStack,
 );
 
-// 5. Re-disabling via process.setSourceMapsEnabled(false) stops remapping immediately.
+// 5. setSourceMapsSupport() resets omitted options to false, honors nodeModules filtering, and validates arguments.
+const depMod = require('./node_modules/pkg/index.js');
+moduleApi.setSourceMapsSupport(true, { nodeModules: true, generatedCode: true });
+assert.deepEqual(moduleApi.getSourceMapsSupport(), {
+  __proto__: null,
+  enabled: true,
+  nodeModules: true,
+  generatedCode: true,
+});
+let mappedDepStack = '';
+try { depMod.failDep(); } catch (e) { mappedDepStack = String(e.stack); }
+assert.ok(mappedDepStack.includes('dep-orig.ts:10:5'), mappedDepStack);
+
+moduleApi.setSourceMapsSupport(true);
+assert.deepEqual(moduleApi.getSourceMapsSupport(), {
+  __proto__: null,
+  enabled: true,
+  nodeModules: false,
+  generatedCode: false,
+});
+let unmappedDepStack = '';
+try { depMod.failDep(); } catch (e) { unmappedDepStack = String(e.stack); }
+assert.ok(unmappedDepStack.includes('/__thinpack__/node_modules/pkg/index.js:1:'), unmappedDepStack);
+assert.equal(unmappedDepStack.includes('dep-orig.ts'), false, unmappedDepStack);
+
+for (const badArgs of [
+  [true, null],
+  [true, 'bad'],
+  [true, []],
+  [true, { nodeModules: 1 }],
+  [true, { generatedCode: 'yes' }],
+]) {
+  assert.throws(
+    () => moduleApi.setSourceMapsSupport(...badArgs),
+    { code: 'ERR_INVALID_ARG_TYPE' },
+  );
+}
+
+// _compile with a file:// URL filename registers inline source maps under canonicalSourceKey.
+const dynMod = new moduleApi.Module('file:///__thinpack__/virtual-compile.js');
+dynMod._compile(
+  "exports.boom = function(){ throw new Error('dyn'); };\n" +
+  "//# sourceMappingURL=data:application/json;charset=utf-8;base64,eyJ2ZXJzaW9uIjozLCJzb3VyY2VzIjpbImR5bi1vcmlnLnRzIl0sIm5hbWVzIjpbImR5bkJvb20iXSwibWFwcGluZ3MiOiJpQ0FTSUEifQ==\n",
+  'file:///__thinpack__/virtual-compile.js',
+);
+const dynMap = moduleApi.findSourceMap('file:///__thinpack__/virtual-compile.js');
+assert.ok(dynMap instanceof moduleApi.SourceMap);
+assert.equal(dynMap.payload.sources[0], 'file:///__thinpack__/dyn-orig.ts');
+
+// 6. Re-disabling via process.setSourceMapsEnabled(false) stops remapping immediately.
 moduleApi.setSourceMapsSupport(true);
 process.setSourceMapsEnabled(false);
 assert.equal(process.sourceMapsEnabled, false);
@@ -2151,7 +2200,7 @@ let disabledAgain = '';
 try { inlineMod.failInline(); } catch (e) { disabledAgain = String(e.stack); }
 assert.ok(disabledAgain.includes('/__thinpack__/inline-mapped.js:1:'), disabledAgain);
 
-// 6. Uncaught error with source maps enabled renders original sourcesContent snippet.
+// 7. Uncaught error with source maps enabled renders original sourcesContent snippet.
 const child = spawnSync(process.execPath, ['/__thinpack__/uncaught-mapped.js'], {
   encoding: 'utf8',
 });
@@ -2182,6 +2231,10 @@ console.log('source maps v3 ok');
             (
                 "/__thinpack__/dist/external-mapped.js.map",
                 r#"{"version":3,"sourceRoot":"../src","sources":["real.ts"],"sourcesContent":["\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n  throw new Error(\"from real.ts\");\n"],"names":["originalExternalBoom"],"mappings":";YAmBEA"}"#,
+            ),
+            (
+                "/__thinpack__/node_modules/pkg/index.js",
+                "function failDep(){    throw new Error('dep'); }\nmodule.exports = { failDep };\n//# sourceMappingURL=data:application/json;charset=utf-8;base64,eyJ2ZXJzaW9uIjozLCJzb3VyY2VzIjpbImRlcC1vcmlnLnRzIl0sIm5hbWVzIjpbImRlcEJvb20iXSwibWFwcGluZ3MiOiJpQ0FTSUEifQ==\n",
             ),
             (
                 "/__thinpack__/uncaught-mapped.js",

@@ -21,7 +21,7 @@
   const path = require("node:path");
   const { fileURLToPath, toPathIfFileURL } = require("node:thinpack/internal/url");
   const { codes } = require("node:thinpack/internal/errors");
-  const { validateObject, validateOneOf, validateString } = require(
+  const { validateBoolean, validateObject, validateOneOf, validateString } = require(
     "node:thinpack/internal/validators",
   );
 
@@ -203,11 +203,16 @@
   };
   Module.findPackageJSON = () => undefined;
   Module.getSourceMapsSupport = () => internal.getSourceMapsSupport();
-  Module.setSourceMapsSupport = (enabled, options) => {
-    if (typeof enabled !== "boolean") {
-      throw new codes.ERR_INVALID_ARG_TYPE("enabled", "boolean", enabled);
-    }
-    internal.setSourceMapsSupport(enabled, options);
+  Module.setSourceMapsSupport = (enabled, options = {}) => {
+    validateBoolean(enabled, "enabled");
+    validateObject(options, "options");
+    const {
+      nodeModules = false,
+      generatedCode = false,
+    } = options;
+    validateBoolean(nodeModules, "options.nodeModules");
+    validateBoolean(generatedCode, "options.generatedCode");
+    internal.setSourceMapsSupport(enabled, { nodeModules, generatedCode });
     if (globalThis.process !== undefined &&
         typeof globalThis.process.setSourceMapsEnabled === "function") {
       globalThis.process.setSourceMapsEnabled(enabled);

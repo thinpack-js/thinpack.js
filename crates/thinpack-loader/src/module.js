@@ -108,8 +108,9 @@
         : "";
     const body = rewritten || source;
     if (!transformed && body.includes("sourceMappingURL")) {
-      inMemorySources.set(id, body);
-      sourceMapCache.delete(canonicalSourceKey(id));
+      const sourceKey = canonicalSourceKey(id);
+      inMemorySources.set(sourceKey, body);
+      sourceMapCache.delete(sourceKey);
     }
     const code =
       "(function (exports, require, module, __filename, __dirname) {" +
@@ -1128,18 +1129,18 @@
     const enabled = globalThis.process !== undefined
       ? globalThis.process.sourceMapsEnabled === true
       : supportFallbackEnabled;
+    if (supportExplicit && enabled === supportFallbackEnabled) {
+      return Object.assign(Object.create(null), {
+        enabled,
+        nodeModules: supportNodeModules,
+        generatedCode: supportGeneratedCode,
+      });
+    }
     if (!enabled) {
       return Object.assign(Object.create(null), {
         enabled: false,
         nodeModules: false,
         generatedCode: false,
-      });
-    }
-    if (supportExplicit) {
-      return Object.assign(Object.create(null), {
-        enabled: true,
-        nodeModules: supportNodeModules,
-        generatedCode: supportGeneratedCode,
       });
     }
     return Object.assign(Object.create(null), {
@@ -1151,25 +1152,18 @@
 
   const setSourceMapsSupport = (enabled, options) => {
     supportFallbackEnabled = enabled;
-    if (options !== null && typeof options === "object") {
-      supportExplicit = true;
-      if (options.nodeModules !== undefined) {
-        supportNodeModules = Boolean(options.nodeModules);
-      }
-      if (options.generatedCode !== undefined) {
-        supportGeneratedCode = Boolean(options.generatedCode);
-      }
-    } else {
-      supportExplicit = enabled;
-      if (!enabled) {
-        supportNodeModules = false;
-        supportGeneratedCode = false;
-      }
-    }
+    supportExplicit = true;
+    const opts = options !== null && typeof options === "object" ? options : null;
+    supportNodeModules = opts !== null && opts.nodeModules === true;
+    supportGeneratedCode = opts !== null && opts.generatedCode === true;
   };
 
   const remapStackFrame = (file, line, col, funcName) => {
-    if (supportExplicit && !supportNodeModules &&
+    const useExplicit = supportExplicit && (
+      globalThis.process === undefined ||
+      (globalThis.process.sourceMapsEnabled === true) === supportFallbackEnabled
+    );
+    if (useExplicit && !supportNodeModules &&
         (file.includes("/node_modules/") || file.includes("\\node_modules\\"))) {
       return null;
     }
