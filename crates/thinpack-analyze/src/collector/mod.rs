@@ -467,10 +467,7 @@ impl<'a> VisitJs<'a> for NodeRequirements {
     }
 
     fn visit_import_declaration(&mut self, declaration: &ImportDeclaration<'a>) {
-        self.full_nodes |= matches!(
-            declaration.source.value.as_str(),
-            Some("pino" | "process" | "node:process")
-        );
+        self.full_nodes |= declaration.source.value.as_str() == Some("pino");
         walk_js::walk_import_declaration(self, declaration);
     }
 
@@ -526,33 +523,16 @@ impl<'a> VisitJs<'a> for NodeRequirements {
 
     fn visit_variable_declarator(&mut self, declarator: &VariableDeclarator<'a>) {
         if let Some(init) = declarator.init.as_ref() {
-            if is_global_object_candidate(init) {
-                match &declarator.id {
-                    BindingPattern::BindingIdentifier(_) => {
-                        self.full_nodes = true;
-                        return;
-                    }
-                    BindingPattern::ObjectPattern(pattern)
-                        if pattern.properties.iter().any(|property| {
-                            property.key.is_computed()
-                                && property
-                                    .key
-                                    .as_expression()
-                                    .and_then(literal_string_expr)
-                                    .is_none()
-                        }) =>
-                    {
-                        self.full_nodes = true;
-                        return;
-                    }
-                    _ => {}
+            let needs_nodes = match &declarator.id {
+                BindingPattern::BindingIdentifier(_) => is_global_object_candidate(init),
+                BindingPattern::ObjectPattern(pattern) => {
+                    matches!(init.without_parentheses(), Expression::Identifier(id) if id.name == "process")
+                        || (is_global_object_candidate(init)
+                            && pattern.properties.iter().any(|prop| prop.key.is_computed()))
                 }
-            }
-            if matches!(
-                init.without_parentheses(),
-                Expression::Identifier(ident) if ident.name == "process"
-            ) && matches!(declarator.id, BindingPattern::ObjectPattern(_))
-            {
+                _ => false,
+            };
+            if needs_nodes {
                 self.full_nodes = true;
                 return;
             }
@@ -564,16 +544,12 @@ impl<'a> VisitJs<'a> for NodeRequirements {
         if assignment.operator == AssignmentOperator::Assign
             && is_global_object_candidate(&assignment.right)
             && let AssignmentTarget::ObjectAssignmentTarget(pattern) = &assignment.left
-            && pattern.properties.iter().any(|property| match property {
-                AssignmentTargetProperty::AssignmentTargetPropertyProperty(prop) => {
-                    prop.name.is_computed()
-                        && prop
-                            .name
-                            .as_expression()
-                            .and_then(literal_string_expr)
-                            .is_none()
-                }
-                AssignmentTargetProperty::AssignmentTargetPropertyIdentifier(_) => false,
+            && pattern.properties.iter().any(|property| {
+                matches!(
+                    property,
+                    AssignmentTargetProperty::AssignmentTargetPropertyProperty(prop)
+                        if prop.name.is_computed()
+                )
             })
         {
             self.full_nodes = true;
@@ -621,36 +597,66 @@ fn path_specifier(path: &Path) -> String {
     }
 }
 
-fn is_global_object_candidate(expression: &Expression<'_>) -> bool {
+/// Whether `expression` names the global object (`globalThis`/`global`/`self`),
+/// optionally validating scope and chasing local `const` aliases when `semantic` is provided.
+fn is_global_object_expr(
+    expression: &Expression<'_>,
+    semantic: Option<(&Semantic<'_>, bool)>,
+    visiting: &mut FxHashSet<SymbolId>,
+) -> bool {
+    if let Some((sem, _)) = semantic
+        && semantic_util::is_global_object(expression, sem)
+    {
+        return true;
+    }
     match expression.without_parentheses() {
-        Expression::Identifier(ident) => semantic_util::is_global_object_name(ident.name.as_str()),
+        Expression::Identifier(ident) => match semantic {
+            None => semantic_util::is_global_object_name(ident.name.as_str()),
+            Some((sem, true)) => {
+                let Some(symbol) = semantic_util::referenced_symbol(ident, sem.scoping()) else {
+                    return false;
+                };
+                if !visiting.insert(symbol) {
+                    return false;
+                }
+                let matched = semantic_util::initializer(symbol, sem)
+                    .is_some_and(|init| is_global_object_expr(init, semantic, visiting));
+                visiting.remove(&symbol);
+                matched
+            }
+            Some((_, false)) => false,
+        },
         Expression::StaticMemberExpression(member) => {
             semantic_util::is_global_object_name(member.property.name.as_str())
-                && is_global_object_candidate(&member.object)
+                && is_global_object_expr(&member.object, semantic, visiting)
         }
         Expression::ComputedMemberExpression(member) => {
             ast_util::literal_string(&member.expression)
                 .is_some_and(semantic_util::is_global_object_name)
-                && is_global_object_candidate(&member.object)
+                && is_global_object_expr(&member.object, semantic, visiting)
         }
         Expression::LogicalExpression(logical) => {
-            is_global_object_candidate(&logical.left) || is_global_object_candidate(&logical.right)
+            is_global_object_expr(&logical.left, semantic, visiting)
+                || is_global_object_expr(&logical.right, semantic, visiting)
         }
         Expression::ConditionalExpression(cond) => {
-            is_global_object_candidate(&cond.consequent)
-                || is_global_object_candidate(&cond.alternate)
+            is_global_object_expr(&cond.consequent, semantic, visiting)
+                || is_global_object_expr(&cond.alternate, semantic, visiting)
         }
         _ => false,
     }
 }
 
-fn destructuring_property_key<'a>(key: &'a PropertyKey<'a>) -> Option<Cow<'a, str>> {
-    if let Some(name) = ast_util::property_key(key) {
-        return Some(Cow::Borrowed(name));
-    }
-    key.as_expression()
-        .and_then(literal_string_expr)
-        .map(Cow::Owned)
+fn is_global_object_candidate(expression: &Expression<'_>) -> bool {
+    is_global_object_expr(expression, None, &mut FxHashSet::default())
+}
+
+fn static_property_key<'a>(key: &'a PropertyKey<'a>) -> Option<Cow<'a, str>> {
+    ast_util::property_key(key).map(Cow::Borrowed).or_else(|| {
+        key.as_expression()
+            .and_then(literal_string_expr)
+            .map(Cow::Owned)
+    })
 }
 
 /// Evaluates string literals, expressionless templates, and literal string
@@ -662,9 +668,7 @@ fn literal_string_expr(expression: &Expression<'_>) -> Option<String> {
     if let Expression::BinaryExpression(binary) = expression.without_parentheses()
         && binary.operator == BinaryOperator::Addition
     {
-        let left = literal_string_expr(&binary.left)?;
-        let right = literal_string_expr(&binary.right)?;
-        return Some(left + &right);
+        return Some(literal_string_expr(&binary.left)? + &literal_string_expr(&binary.right)?);
     }
     None
 }
@@ -716,179 +720,45 @@ fn text_decoder_global_name(name: &str) -> Option<&'static str> {
     }
 }
 
-fn text_decoder_callee(
-    expression: &Expression<'_>,
-    semantic: &Semantic<'_>,
-    full_nodes: bool,
-) -> Option<&'static str> {
-    match expression.without_parentheses() {
-        Expression::Identifier(identifier)
-            if identifier.is_global_reference(semantic.scoping()) =>
-        {
-            text_decoder_global_name(identifier.name.as_str())
-        }
-        Expression::StaticMemberExpression(member)
-            if is_global_object_with_aliases(&member.object, semantic, full_nodes) =>
-        {
-            text_decoder_global_name(member.property.name.as_str())
-        }
-        Expression::ComputedMemberExpression(member)
-            if is_global_object_with_aliases(&member.object, semantic, full_nodes) =>
-        {
-            let name = literal_string_expr(&member.expression).or_else(|| {
-                full_nodes
-                    .then(|| semantic_util::static_string(&member.expression, semantic))
-                    .flatten()
-            })?;
-            text_decoder_global_name(&name)
-        }
-        _ => None,
-    }
-}
-
-fn is_global_object_with_aliases(
-    expression: &Expression<'_>,
-    semantic: &Semantic<'_>,
-    full_nodes: bool,
-) -> bool {
-    is_global_object_inner(expression, semantic, full_nodes, &mut FxHashSet::default())
-}
-
-fn is_global_object_inner(
-    expression: &Expression<'_>,
-    semantic: &Semantic<'_>,
-    full_nodes: bool,
-    visiting: &mut FxHashSet<SymbolId>,
-) -> bool {
-    if semantic_util::is_global_object(expression, semantic) {
-        return true;
-    }
-    if !full_nodes {
-        return false;
-    }
-    match expression.without_parentheses() {
-        Expression::Identifier(identifier) => {
-            let Some(symbol) = semantic_util::referenced_symbol(identifier, semantic.scoping())
-            else {
-                return false;
-            };
-            if !visiting.insert(symbol) {
-                return false;
-            }
-            let result = semantic_util::initializer(symbol, semantic)
-                .is_some_and(|init| is_global_object_inner(init, semantic, full_nodes, visiting));
-            visiting.remove(&symbol);
-            result
-        }
-        Expression::StaticMemberExpression(member) => {
-            semantic_util::is_global_object_name(member.property.name.as_str())
-                && is_global_object_inner(&member.object, semantic, full_nodes, visiting)
-        }
-        Expression::ComputedMemberExpression(member) => {
-            ast_util::literal_string(&member.expression)
-                .is_some_and(semantic_util::is_global_object_name)
-                && is_global_object_inner(&member.object, semantic, full_nodes, visiting)
-        }
-        Expression::LogicalExpression(logical) => {
-            is_global_object_inner(&logical.left, semantic, full_nodes, visiting)
-                || is_global_object_inner(&logical.right, semantic, full_nodes, visiting)
-        }
-        Expression::ConditionalExpression(cond) => {
-            is_global_object_inner(&cond.consequent, semantic, full_nodes, visiting)
-                || is_global_object_inner(&cond.alternate, semantic, full_nodes, visiting)
-        }
-        _ => false,
-    }
-}
-
 fn global_object_label(expression: &Expression<'_>) -> &'static str {
     match expression.without_parentheses() {
-        Expression::Identifier(ident) => match ident.name.as_str() {
-            "global" => "global",
-            "self" => "self",
-            _ => "globalThis",
-        },
-        Expression::StaticMemberExpression(member) => match member.property.name.as_str() {
-            "global" => "global",
-            "self" => "self",
-            _ => "globalThis",
-        },
+        Expression::Identifier(ident) if ident.name == "global" => "global",
+        Expression::Identifier(ident) if ident.name == "self" => "self",
         _ => "globalThis",
     }
 }
 
-fn is_symbol_key(expression: &Expression<'_>, semantic: &Semantic<'_>, full_nodes: bool) -> bool {
-    is_symbol_key_inner(expression, semantic, full_nodes, &mut FxHashSet::default())
+fn template_edge<'a>(element: Option<&oxc_ast::ast::TemplateElement<'a>>) -> &'a str {
+    element
+        .and_then(|el| el.value.cooked)
+        .and_then(oxc_str::JSStr::as_str)
+        .unwrap_or("")
 }
 
-fn is_symbol_key_inner(
-    expression: &Expression<'_>,
+/// Filters noisy non-capability patterns from `--strict` dynamic global indexing
+/// warnings (symbols, primitive non-string keys, pure writes/deletes, and
+/// namespaced string prefixes/suffixes like `` `__APP_${id}` ``).
+fn is_ignored_dynamic_global_access(
+    key: &Expression<'_>,
+    member: Option<&ComputedMemberExpression<'_>>,
     semantic: &Semantic<'_>,
-    full_nodes: bool,
-    visiting: &mut FxHashSet<SymbolId>,
 ) -> bool {
-    match expression.without_parentheses() {
-        Expression::CallExpression(call) => match call.callee.without_parentheses() {
-            Expression::Identifier(ident) => {
-                ident.name == "Symbol" && ident.is_global_reference(semantic.scoping())
-            }
-            Expression::StaticMemberExpression(member) => matches!(
-                member.object.without_parentheses(),
-                Expression::Identifier(ident)
-                    if ident.name == "Symbol" && ident.is_global_reference(semantic.scoping())
-            ),
-            _ => false,
-        },
-        Expression::StaticMemberExpression(member) => matches!(
-            member.object.without_parentheses(),
-            Expression::Identifier(ident)
-                if ident.name == "Symbol" && ident.is_global_reference(semantic.scoping())
-        ),
-        Expression::Identifier(ident) if full_nodes => {
-            let Some(symbol) = semantic_util::referenced_symbol(ident, semantic.scoping()) else {
-                return false;
-            };
-            if !visiting.insert(symbol) {
-                return false;
-            }
-            let result = semantic_util::initializer(symbol, semantic)
-                .is_some_and(|init| is_symbol_key_inner(init, semantic, full_nodes, visiting));
-            visiting.remove(&symbol);
-            result
-        }
-        _ => false,
-    }
-}
-
-fn is_non_string_primitive_literal(expression: &Expression<'_>) -> bool {
-    matches!(
-        expression.without_parentheses(),
+    if matches!(
+        key.without_parentheses(),
         Expression::NumericLiteral(_)
             | Expression::BigIntLiteral(_)
             | Expression::BooleanLiteral(_)
             | Expression::NullLiteral(_)
             | Expression::RegExpLiteral(_)
-    )
-}
-
-/// Whether a dynamic key expression carries a static prefix or suffix that no
-/// capability global can match (e.g. ``globalThis[`__APP_${id}`]``), avoiding
-/// noisy false-positive `--strict` warnings on namespaced app globals.
-fn cannot_match_any_capability_global(expression: &Expression<'_>) -> bool {
-    let (prefix, suffix) = match expression.without_parentheses() {
+    ) || is_symbol_key(key, semantic)
+        || member.is_some_and(|m| is_pure_write_or_delete(m, semantic))
+    {
+        return true;
+    }
+    let (prefix, suffix) = match key.without_parentheses() {
         Expression::TemplateLiteral(template) => (
-            template
-                .quasis
-                .first()
-                .and_then(|q| q.value.cooked)
-                .and_then(oxc_str::JSStr::as_str)
-                .unwrap_or(""),
-            template
-                .quasis
-                .last()
-                .and_then(|q| q.value.cooked)
-                .and_then(oxc_str::JSStr::as_str)
-                .unwrap_or(""),
+            template_edge(template.quasis.first()),
+            template_edge(template.quasis.last()),
         ),
         Expression::BinaryExpression(binary) if binary.operator == BinaryOperator::Addition => (
             ast_util::literal_string(&binary.left).unwrap_or(""),
@@ -896,47 +766,52 @@ fn cannot_match_any_capability_global(expression: &Expression<'_>) -> bool {
         ),
         _ => return false,
     };
-    if prefix.is_empty() && suffix.is_empty() {
-        return false;
-    }
-    let matches_any = thinpack_caps::MODULES
-        .iter()
-        .flat_map(|module| module.globals.iter().copied())
-        .chain(["TextDecoder", "TextDecoderStream"])
-        .any(|global| {
-            (prefix.is_empty() || global.starts_with(prefix))
-                && (suffix.is_empty() || global.ends_with(suffix))
-        });
-    !matches_any
+    (!prefix.is_empty() || !suffix.is_empty())
+        && !thinpack_caps::MODULES
+            .iter()
+            .flat_map(|module| module.globals.iter().copied())
+            .chain(["TextDecoder", "TextDecoderStream"])
+            .any(|global| global.starts_with(prefix) && global.ends_with(suffix))
 }
 
-fn is_pure_write_or_delete_member(
-    member: &ComputedMemberExpression<'_>,
-    semantic: &Semantic<'_>,
-    full_nodes: bool,
-) -> bool {
-    if !full_nodes {
-        return false;
-    }
-    let nodes = semantic.nodes();
-    let mut current = member.node_id.get();
-    loop {
-        let parent = nodes.parent_id(current);
-        if parent == current {
-            return false;
+fn is_symbol_key(expression: &Expression<'_>, semantic: &Semantic<'_>) -> bool {
+    let expr = match expression.without_parentheses() {
+        Expression::Identifier(ident) => {
+            semantic_util::referenced_symbol(ident, semantic.scoping())
+                .and_then(|symbol| semantic_util::initializer(symbol, semantic))
+                .unwrap_or(expression)
         }
-        match nodes.kind(parent) {
-            AstKind::ParenthesizedExpression(_) => current = parent,
+        other => other,
+    };
+    let callee_or_member = match expr.without_parentheses() {
+        Expression::CallExpression(call) => call.callee.without_parentheses(),
+        other => other,
+    };
+    let root = match callee_or_member {
+        Expression::StaticMemberExpression(member) => member.object.without_parentheses(),
+        other => other,
+    };
+    matches!(
+        root,
+        Expression::Identifier(ident)
+            if ident.name == "Symbol" && ident.is_global_reference(semantic.scoping())
+    )
+}
+
+fn is_pure_write_or_delete(member: &ComputedMemberExpression<'_>, semantic: &Semantic<'_>) -> bool {
+    for ancestor in semantic.nodes().ancestors(member.node_id.get()) {
+        match ancestor.kind() {
+            AstKind::ParenthesizedExpression(_) => {}
+            AstKind::ComputedMemberExpression(m) if m.span == member.span => {}
             AstKind::AssignmentExpression(assignment) => {
                 return assignment.operator == AssignmentOperator::Assign
                     && assignment.left.span().contains_inclusive(member.span);
             }
-            AstKind::UnaryExpression(unary) => {
-                return unary.operator == UnaryOperator::Delete;
-            }
+            AstKind::UnaryExpression(unary) => return unary.operator == UnaryOperator::Delete,
             _ => return false,
         }
     }
+    false
 }
 
 enum ModuleLoads {
@@ -1200,6 +1075,16 @@ impl<'s> SpecifierCollector<'_, 's> {
         self.add_global(name);
     }
 
+    fn record_global_property_key(&mut self, object: &Expression<'_>, key: &PropertyKey<'_>) {
+        if key.is_computed() {
+            if let Some(expr) = key.as_expression() {
+                self.record_global_computed_access(object, expr, None);
+            }
+        } else if let Some(name) = ast_util::property_key(key) {
+            self.record_global_property_access(name);
+        }
+    }
+
     fn record_global_computed_access(
         &mut self,
         object: &Expression<'_>,
@@ -1218,13 +1103,7 @@ impl<'s> SpecifierCollector<'_, 's> {
         for key in &keys {
             self.record_global_property_access(key);
         }
-        if !complete
-            && !is_symbol_key(key_expr, self.semantic, self.full_nodes)
-            && !is_non_string_primitive_literal(key_expr)
-            && !cannot_match_any_capability_global(key_expr)
-            && !member
-                .is_some_and(|m| is_pure_write_or_delete_member(m, self.semantic, self.full_nodes))
-        {
+        if !complete && !is_ignored_dynamic_global_access(key_expr, member, self.semantic) {
             let label = global_object_label(object);
             self.warnings.push(Warning::new(
                 format!(
@@ -1233,6 +1112,17 @@ impl<'s> SpecifierCollector<'_, 's> {
                 ),
                 true,
             ));
+        }
+    }
+
+    fn record_member_capability(&mut self, object: &Expression<'_>, key: &str) {
+        if key == "dlopen" && self.is_process_object(object) {
+            self.select_napi();
+        }
+        if let Some(name) = stream_web_compression_name(key)
+            && self.is_stream_web_object(object)
+        {
+            self.select_stream_web_compression(name);
         }
     }
 
@@ -1263,10 +1153,6 @@ impl<'s> SpecifierCollector<'_, 's> {
         self.select_capability("encoding", CapabilityReason::LegacyEncoding);
     }
 
-    fn select_intl_method(&mut self, method: &'static str) {
-        self.select_capability("intl", CapabilityReason::LocaleMethod(method));
-    }
-
     fn select_napi(&mut self) {
         self.select_capability("napi", CapabilityReason::NativeAddon);
     }
@@ -1277,19 +1163,22 @@ impl<'s> SpecifierCollector<'_, 's> {
     }
 
     fn is_global_object(&self, expression: &Expression<'_>) -> bool {
-        is_global_object_with_aliases(expression, self.semantic, self.full_nodes)
+        is_global_object_expr(
+            expression,
+            Some((self.semantic, self.full_nodes)),
+            &mut FxHashSet::default(),
+        )
     }
 
     fn is_stream_web_object(&self, expression: &Expression<'_>) -> bool {
         if let Expression::AwaitExpression(await_expr) = expression.without_parentheses()
             && let Expression::ImportExpression(import_expr) =
                 await_expr.argument.without_parentheses()
-            && matches!(
+        {
+            return matches!(
                 ast_util::literal_string(&import_expr.source),
                 Some("stream/web" | "node:stream/web")
-            )
-        {
-            return true;
+            );
         }
         self.full_nodes
             && matches!(
@@ -1304,28 +1193,16 @@ impl<'s> SpecifierCollector<'_, 's> {
             .any(|dead| dead.contains_inclusive(span))
     }
 
-    fn record_dead_span(&mut self, span: Span) {
-        self.dead_spans.push(span);
-    }
-
     fn eval_truthiness(&self, expression: &Expression<'_>) -> Option<bool> {
         const_eval::eval_truthiness(expression, self.semantic, self.full_nodes, self.target)
     }
 
-    fn eval_nullish(&self, expression: &Expression<'_>) -> Option<bool> {
-        const_eval::eval_nullish(expression, self.semantic, self.full_nodes, self.target)
-    }
-
     fn is_process_object(&self, expression: &Expression<'_>) -> bool {
         match expression.without_parentheses() {
-            Expression::Identifier(identifier) => {
-                (identifier.name == "process"
-                    && identifier.is_global_reference(self.semantic.scoping()))
-                    || (self.full_nodes
-                        && matches!(
-                            require::module_source(expression, self.semantic),
-                            Some("process" | "node:process")
-                        ))
+            Expression::Identifier(id)
+                if id.name == "process" && id.is_global_reference(self.semantic.scoping()) =>
+            {
+                true
             }
             Expression::StaticMemberExpression(member) => {
                 member.property.name == "process" && self.is_global_object(&member.object)
@@ -1334,14 +1211,69 @@ impl<'s> SpecifierCollector<'_, 's> {
                 ast_util::literal_string(&member.expression) == Some("process")
                     && self.is_global_object(&member.object)
             }
-            Expression::CallExpression(_) => {
+            _ => {
                 self.full_nodes
                     && matches!(
                         require::module_source(expression, self.semantic),
                         Some("process" | "node:process")
                     )
             }
-            _ => false,
+        }
+    }
+
+    fn text_decoder_callee(&self, expression: &Expression<'_>) -> Option<&'static str> {
+        let name: Cow<'_, str> = match expression.without_parentheses() {
+            Expression::Identifier(id) if id.is_global_reference(self.semantic.scoping()) => {
+                Cow::Borrowed(id.name.as_str())
+            }
+            Expression::StaticMemberExpression(member) if self.is_global_object(&member.object) => {
+                Cow::Borrowed(member.property.name.as_str())
+            }
+            Expression::ComputedMemberExpression(member)
+                if self.is_global_object(&member.object) =>
+            {
+                let key = literal_string_expr(&member.expression).or_else(|| {
+                    self.full_nodes
+                        .then(|| semantic_util::static_string(&member.expression, self.semantic))
+                        .flatten()
+                })?;
+                Cow::Owned(key)
+            }
+            _ => return None,
+        };
+        text_decoder_global_name(&name)
+    }
+
+    fn visit_conditional_branches<'a, T: FnOnce(&mut Self), E: FnOnce(&mut Self)>(
+        &mut self,
+        test: &Expression<'a>,
+        consequent: (Span, T),
+        alternate: Option<(Span, E)>,
+    ) where
+        Self: VisitJs<'a>,
+    {
+        self.visit_expression(test);
+        match self.eval_truthiness(test) {
+            Some(true) => {
+                consequent.1(self);
+                if let Some((span, _)) = alternate {
+                    self.dead_spans.push(span);
+                }
+            }
+            Some(false) => {
+                self.dead_spans.push(consequent.0);
+                if let Some((_, visit)) = alternate {
+                    visit(self);
+                }
+            }
+            None => {
+                self.conditional_depth += 1;
+                consequent.1(self);
+                if let Some((_, visit)) = alternate {
+                    visit(self);
+                }
+                self.conditional_depth -= 1;
+            }
         }
     }
 
@@ -1379,41 +1311,21 @@ fn is_builtin_text_encoding(label: &str) -> bool {
 impl<'a> VisitJs<'a> for SpecifierCollector<'a, '_> {
     fn visit_import_declaration(&mut self, declaration: &ImportDeclaration<'a>) {
         self.add_specifier(js_string(declaration.source.value), true);
-        if declaration.specifiers.as_ref().is_some_and(|specifiers| {
-            specifiers.iter().any(|specifier| {
-                matches!(
-                    specifier,
-                    oxc_ast::ast::ImportDeclarationSpecifier::ImportSpecifier(specifier)
-                        if specifier.imported.name() == "stripTypeScriptTypes"
-                )
-            })
-        }) {
-            self.select_ts_strip();
-        }
-        if matches!(
-            declaration.source.value.as_str(),
-            Some("process" | "node:process")
-        ) && declaration.specifiers.as_ref().is_some_and(|specifiers| {
-            specifiers.iter().any(|specifier| {
-                matches!(
-                    specifier,
-                    oxc_ast::ast::ImportDeclarationSpecifier::ImportSpecifier(specifier)
-                        if specifier.imported.name() == "dlopen"
-                )
-            })
-        }) {
-            self.select_napi();
-        }
-        if matches!(
-            declaration.source.value.as_str(),
-            Some("stream/web" | "node:stream/web")
-        ) && let Some(specifiers) = declaration.specifiers.as_ref()
-        {
+        let source = declaration.source.value.as_str();
+        if let Some(specifiers) = &declaration.specifiers {
             for specifier in specifiers {
-                if let oxc_ast::ast::ImportDeclarationSpecifier::ImportSpecifier(specifier) =
-                    specifier
-                    && let Some(name) =
-                        stream_web_compression_name(specifier.imported.name().as_str())
+                let oxc_ast::ast::ImportDeclarationSpecifier::ImportSpecifier(spec) = specifier
+                else {
+                    continue;
+                };
+                let imported = spec.imported.name().as_str();
+                if imported == "stripTypeScriptTypes" {
+                    self.select_ts_strip();
+                } else if imported == "dlopen" && matches!(source, Some("process" | "node:process"))
+                {
+                    self.select_napi();
+                } else if matches!(source, Some("stream/web" | "node:stream/web"))
+                    && let Some(name) = stream_web_compression_name(imported)
                 {
                     self.select_stream_web_compression(name);
                 }
@@ -1471,7 +1383,7 @@ impl<'a> VisitJs<'a> for SpecifierCollector<'a, '_> {
 
     fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
         if let Some(method) = intl::locale_method_call(call, self.semantic, self.full_nodes) {
-            self.select_intl_method(method);
+            self.select_capability("intl", CapabilityReason::LocaleMethod(method));
         }
         if self.call_triggers.assets {
             self.record_mutated_fs_path(call);
@@ -1517,38 +1429,26 @@ impl<'a> VisitJs<'a> for SpecifierCollector<'a, '_> {
     }
 
     fn visit_static_member_expression(&mut self, member: &StaticMemberExpression<'a>) {
-        if member.property.name == "stripTypeScriptTypes" {
+        let property = member.property.name.as_str();
+        if property == "stripTypeScriptTypes" {
             self.select_ts_strip();
         }
-        if member.property.name == "dlopen" && self.is_process_object(&member.object) {
-            self.select_napi();
-        }
-        if let Some(name) = stream_web_compression_name(member.property.name.as_str())
-            && self.is_stream_web_object(&member.object)
-        {
-            self.select_stream_web_compression(name);
-        }
+        self.record_member_capability(&member.object, property);
         if self.is_global_object(&member.object) {
-            self.record_global_property_access(member.property.name.as_str());
+            self.record_global_property_access(property);
         }
         if self.full_nodes
             && let Expression::StaticMemberExpression(bin) = member.object.without_parentheses()
             && bin.property.name == "bin"
         {
-            self.record_bin_read(&bin.object, member.property.name.as_str());
+            self.record_bin_read(&bin.object, property);
         }
         walk_js::walk_static_member_expression(self, member);
     }
 
     fn visit_computed_member_expression(&mut self, member: &ComputedMemberExpression<'a>) {
-        let literal_key = literal_string_expr(&member.expression);
-        if literal_key.as_deref() == Some("dlopen") && self.is_process_object(&member.object) {
-            self.select_napi();
-        }
-        if let Some(name) = literal_key.as_deref().and_then(stream_web_compression_name)
-            && self.is_stream_web_object(&member.object)
-        {
-            self.select_stream_web_compression(name);
+        if let Some(key) = literal_string_expr(&member.expression) {
+            self.record_member_capability(&member.object, &key);
         }
         if self.is_global_object(&member.object) {
             self.record_global_computed_access(&member.object, &member.expression, Some(member));
@@ -1582,13 +1482,7 @@ impl<'a> VisitJs<'a> for SpecifierCollector<'a, '_> {
                         self.record_global_property_access(ident.binding.name.as_str());
                     }
                     AssignmentTargetProperty::AssignmentTargetPropertyProperty(prop) => {
-                        if prop.name.is_computed() {
-                            if let Some(expr) = prop.name.as_expression() {
-                                self.record_global_computed_access(&assignment.right, expr, None);
-                            }
-                        } else if let Some(name) = ast_util::property_key(&prop.name) {
-                            self.record_global_property_access(name);
-                        }
+                        self.record_global_property_key(&assignment.right, &prop.name);
                     }
                 }
             }
@@ -1616,40 +1510,19 @@ impl<'a> VisitJs<'a> for SpecifierCollector<'a, '_> {
 
     fn visit_variable_declarator(&mut self, declarator: &VariableDeclarator<'a>) {
         if let Some(init) = declarator.init.as_ref()
-            && self.is_global_object(init)
             && let BindingPattern::ObjectPattern(pattern) = &declarator.id
         {
-            for property in &pattern.properties {
-                if property.key.is_computed() {
-                    if let Some(expr) = property.key.as_expression() {
-                        self.record_global_computed_access(init, expr, None);
+            if self.is_global_object(init) {
+                for property in &pattern.properties {
+                    self.record_global_property_key(init, &property.key);
+                }
+            } else {
+                for property in &pattern.properties {
+                    if let Some(key) = static_property_key(&property.key) {
+                        self.record_member_capability(init, &key);
                     }
-                } else if let Some(name) = ast_util::property_key(&property.key) {
-                    self.record_global_property_access(name);
                 }
             }
-        }
-        if let Some(init) = declarator.init.as_ref()
-            && self.is_stream_web_object(init)
-            && let BindingPattern::ObjectPattern(pattern) = &declarator.id
-        {
-            for property in &pattern.properties {
-                if let Some(name) = destructuring_property_key(&property.key)
-                    .as_deref()
-                    .and_then(stream_web_compression_name)
-                {
-                    self.select_stream_web_compression(name);
-                }
-            }
-        }
-        if let Some(init) = declarator.init.as_ref()
-            && self.is_process_object(init)
-            && let BindingPattern::ObjectPattern(pattern) = &declarator.id
-            && pattern.properties.iter().any(|property| {
-                destructuring_property_key(&property.key).as_deref() == Some("dlopen")
-            })
-        {
-            self.select_napi();
         }
         if self.full_nodes
             && let Some(symbol) = declarator
@@ -1720,93 +1593,65 @@ impl<'a> VisitJs<'a> for SpecifierCollector<'a, '_> {
 
     fn visit_if_statement(&mut self, statement: &IfStatement<'a>) {
         // The test always runs; skip branches statically proven unreachable.
-        self.visit_expression(&statement.test);
-        match self.eval_truthiness(&statement.test) {
-            Some(true) => {
-                self.visit_statement(&statement.consequent);
-                if let Some(alternate) = &statement.alternate {
-                    self.record_dead_span(alternate.span());
-                }
-            }
-            Some(false) => {
-                self.record_dead_span(statement.consequent.span());
-                if let Some(alternate) = &statement.alternate {
-                    self.visit_statement(alternate);
-                }
-            }
-            None => {
-                self.conditional_depth += 1;
-                self.visit_statement(&statement.consequent);
-                if let Some(alternate) = &statement.alternate {
-                    self.visit_statement(alternate);
-                }
-                self.conditional_depth -= 1;
-            }
-        }
+        self.visit_conditional_branches(
+            &statement.test,
+            (statement.consequent.span(), |this| {
+                this.visit_statement(&statement.consequent);
+            }),
+            statement
+                .alternate
+                .as_ref()
+                .map(|alt| (alt.span(), move |this: &mut Self| this.visit_statement(alt))),
+        );
     }
 
     fn visit_while_statement(&mut self, statement: &WhileStatement<'a>) {
         self.visit_expression(&statement.test);
         if self.eval_truthiness(&statement.test) == Some(false) {
-            self.record_dead_span(statement.body.span());
+            self.dead_spans.push(statement.body.span());
             return;
         }
         self.visit_statement(&statement.body);
     }
 
     fn visit_conditional_expression(&mut self, expression: &ConditionalExpression<'a>) {
-        self.visit_expression(&expression.test);
-        match self.eval_truthiness(&expression.test) {
-            Some(true) => {
-                self.visit_expression(&expression.consequent);
-                self.record_dead_span(expression.alternate.span());
-            }
-            Some(false) => {
-                self.record_dead_span(expression.consequent.span());
-                self.visit_expression(&expression.alternate);
-            }
+        self.visit_conditional_branches(
+            &expression.test,
+            (expression.consequent.span(), |this| {
+                this.visit_expression(&expression.consequent);
+            }),
+            Some((expression.alternate.span(), |this: &mut Self| {
+                this.visit_expression(&expression.alternate);
+            })),
+        );
+    }
+
+    fn visit_logical_expression(&mut self, expression: &LogicalExpression<'a>) {
+        self.visit_expression(&expression.left);
+        let right_runs = match expression.operator {
+            LogicalOperator::And => self.eval_truthiness(&expression.left),
+            LogicalOperator::Or => self.eval_truthiness(&expression.left).map(|v| !v),
+            LogicalOperator::Coalesce => const_eval::eval_nullish(
+                &expression.left,
+                self.semantic,
+                self.full_nodes,
+                self.target,
+            ),
+        };
+        match right_runs {
+            Some(false) => self.dead_spans.push(expression.right.span()),
+            Some(true) => self.visit_expression(&expression.right),
             None => {
                 self.conditional_depth += 1;
-                self.visit_expression(&expression.consequent);
-                self.visit_expression(&expression.alternate);
+                self.visit_expression(&expression.right);
                 self.conditional_depth -= 1;
             }
         }
     }
 
-    fn visit_logical_expression(&mut self, expression: &LogicalExpression<'a>) {
-        self.visit_expression(&expression.left);
-        let (right_reachable, always_runs) = match expression.operator {
-            LogicalOperator::And => {
-                let left = self.eval_truthiness(&expression.left);
-                (left != Some(false), left == Some(true))
-            }
-            LogicalOperator::Or => {
-                let left = self.eval_truthiness(&expression.left);
-                (left != Some(true), left == Some(false))
-            }
-            LogicalOperator::Coalesce => {
-                let left_nullish = self.eval_nullish(&expression.left);
-                (left_nullish != Some(false), left_nullish == Some(true))
-            }
-        };
-        if !right_reachable {
-            self.record_dead_span(expression.right.span());
-            return;
-        }
-        if always_runs {
-            self.visit_expression(&expression.right);
-        } else {
-            self.conditional_depth += 1;
-            self.visit_expression(&expression.right);
-            self.conditional_depth -= 1;
-        }
-    }
-
     fn visit_unary_expression(&mut self, expression: &UnaryExpression<'a>) {
         if expression.operator == UnaryOperator::Typeof
-            && let Some(name) =
-                text_decoder_callee(&expression.argument, self.semantic, self.full_nodes)
+            && let Some(name) = self.text_decoder_callee(&expression.argument)
         {
             self.add_global(name);
             return;
@@ -1815,8 +1660,7 @@ impl<'a> VisitJs<'a> for SpecifierCollector<'a, '_> {
     }
 
     fn visit_new_expression(&mut self, expression: &NewExpression<'a>) {
-        if let Some(name) = text_decoder_callee(&expression.callee, self.semantic, self.full_nodes)
-        {
+        if let Some(name) = self.text_decoder_callee(&expression.callee) {
             self.add_global(name);
             if !self.is_builtin_text_decoder_call(expression) {
                 self.select_encoding();

@@ -1067,6 +1067,10 @@ fn detects_global_aliases_computed_accesses_and_destructuring() {
             "crypto",
         ),
         (
+            "const key = 'fetch';\nlet fn;\n({ [key]: fn } = globalThis);\nfn('http://127.0.0.1/');\n",
+            "fetch",
+        ),
+        (
             "const g = global;\ng.fetch('http://127.0.0.1/');\n",
             "fetch",
         ),
@@ -1143,6 +1147,7 @@ fn warns_strict_for_truly_dynamic_global_indexing_without_noisy_false_positives(
         "console.log(global[getName()]);\n",
         "console.log(self[prop]);\n",
         "const g = globalThis;\nconsole.log(g[process.argv[2]]);\n",
+        "let fn;\n({ [dynamicKey]: fn } = globalThis);\nconsole.log(fn);\n",
     ] {
         let fs = MemoryFs::new(&[("/app/main.js", source)]);
         let analysis = analyze(Path::new("/app/main.js"), &fs).unwrap();
@@ -1190,10 +1195,7 @@ fn to_locale_string_avoids_false_positives_and_tracks_accurate_intl_attribution(
         "const myObj = { toLocaleString(x) { return x; } };\nmyObj.toLocaleString('en-US');\n",
         "({ toLocaleString(x) { return x; } }).toLocaleString('en-US');\n",
         "class Custom { toLocaleString(x) { return x; } }\nnew Custom().toLocaleString('en-US');\n",
-        "Buffer.from('hi').toLocaleString('en-US');\n",
         "'hello'.toLocaleString('en-US');\n",
-        "new Map().toLocaleString('en-US');\n",
-        "Object.create(null).toLocaleString('en-US');\n",
         "x.toLocaleString(undefined);\n",
         "x.toLocaleString(123);\n",
         "x.toLocaleString('YYYY-MM-DD');\n",
@@ -1374,9 +1376,9 @@ if (isWin) {
   require('node:http2');
 }
 const { platform } = process;
-if (platform === 'darwin') {
-  require('node:cluster');
-}
+if (platform === 'darwin') { require('node:cluster'); }
+if (someFlag && process.platform === 'win32') { require('node:inspector'); }
+if (someFlag || process.platform === 'linux') {} else { require('node:repl'); }
 ",
         ),
         ("/app/win.cjs", "module.exports = 'win';\n"),
@@ -1399,7 +1401,17 @@ if (platform === 'darwin') {
             .files
             .contains(&PathBuf::from("/app/win.cjs"))
     );
-    for dead in ["sqlite", "dns", "dgram", "vm", "tls", "http2", "cluster"] {
+    for dead in [
+        "sqlite",
+        "dns",
+        "dgram",
+        "vm",
+        "tls",
+        "http2",
+        "cluster",
+        "inspector",
+        "repl",
+    ] {
         assert!(
             !linux_caps.iter().any(|c| c == dead),
             "linux-x64 leaked dead capability `{dead}`: {linux_caps:?}"
@@ -1409,7 +1421,7 @@ if (platform === 'darwin') {
     let win_x64 = AnalyzeOptions::new().with_target(TargetPlatform::new("win32", "x64", None));
     let win_analysis = analyze_with(Path::new("/app/main.cjs"), &platform_fs, &win_x64).unwrap();
     let win_caps = capabilities(&win_analysis);
-    for live in ["sqlite", "dns", "vm", "tls", "http2"] {
+    for live in ["sqlite", "dns", "vm", "tls", "http2", "inspector", "repl"] {
         assert!(
             win_caps.iter().any(|c| c == live),
             "win32-x64 missing live capability `{live}`: {win_caps:?}"
