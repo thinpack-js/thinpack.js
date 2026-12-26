@@ -1,6 +1,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::env;
 use std::fs;
+use std::io::{self, Write};
 use std::path::Path;
 use std::process::{Command, ExitCode};
 
@@ -45,27 +46,37 @@ pub(crate) fn python_executable() -> String {
 /// `<python> -B -u <driver> capture <args...>` with `THINPACK_KIT_CAPTURE` cleared from the child
 /// environment so driver callbacks into `xtask` (`link-selection`, `macho-imports`, `pe-imports`,
 /// `napi-exports`) execute normal subcommands instead of recursing into capture mode.
+///
+/// The driver's stdout and stderr are buffered and forwarded to stderr only on failure: `rustc`'s
+/// `#[warn(linker_messages)]` lint turns any linker output into a warning, which fails builds
+/// running under `CARGO_BUILD_WARNINGS=deny` (such as GitHub Actions Darwin release jobs).
 pub(crate) fn capture() -> Option<ExitCode> {
     let driver = env::var_os(ENV_CAPTURE)?;
     let python = python_executable();
-    let status = Command::new(python)
+    let mut command = Command::new(python);
+    command
         .args(["-B", "-u"])
         .arg(driver)
         .arg("capture")
         .args(env::args_os().skip(1))
-        .env_remove(ENV_CAPTURE)
-        .status();
-    Some(match status {
-        Ok(status) if status.success() => ExitCode::SUCCESS,
-        Ok(status) => {
-            eprintln!("link kit capture failed ({status})");
+        .env_remove(ENV_CAPTURE);
+    Some(run_capture(&mut command, &mut io::stderr()))
+}
+
+fn run_capture(command: &mut Command, err: &mut impl Write) -> ExitCode {
+    match command.output() {
+        Ok(output) if output.status.success() => ExitCode::SUCCESS,
+        Ok(output) => {
+            let _ = err.write_all(&output.stdout);
+            let _ = err.write_all(&output.stderr);
+            let _ = writeln!(err, "link kit capture failed ({})", output.status);
             ExitCode::FAILURE
         }
         Err(error) => {
-            eprintln!("cannot run link kit capture: {error}");
+            let _ = writeln!(err, "cannot run link kit capture: {error}");
             ExitCode::FAILURE
         }
-    })
+    }
 }
 
 pub(crate) fn macho_imports(path: &Path) -> Result<()> {
@@ -227,7 +238,50 @@ pub(crate) fn napi_exports_command(path: &Path) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::expected_napi_exports;
+    use std::process::{Command, ExitCode};
+
+    use super::{expected_napi_exports, run_capture};
+
+    fn shell_command(unix_script: &str, windows_script: &str) -> Command {
+        if cfg!(windows) {
+            let mut command = Command::new("cmd");
+            command.args(["/C", windows_script]);
+            command
+        } else {
+            let mut command = Command::new("sh");
+            command.args(["-c", unix_script]);
+            command
+        }
+    }
+
+    #[test]
+    fn capture_suppresses_output_on_success_and_forwards_on_failure() {
+        let mut ok_cmd = shell_command(
+            "printf 'out-ok\\n'; printf 'err-ok\\n' >&2",
+            "echo out-ok& echo err-ok 1>&2",
+        );
+        let mut err_buf = Vec::new();
+        assert_eq!(run_capture(&mut ok_cmd, &mut err_buf), ExitCode::SUCCESS);
+        assert!(
+            err_buf.is_empty(),
+            "successful capture must emit no output: {}",
+            String::from_utf8_lossy(&err_buf)
+        );
+
+        let mut fail_cmd = shell_command(
+            "printf 'out-fail\\n'; printf 'err-fail\\n' >&2; exit 1",
+            "echo out-fail& echo err-fail 1>&2& exit /b 1",
+        );
+        err_buf.clear();
+        assert_eq!(run_capture(&mut fail_cmd, &mut err_buf), ExitCode::FAILURE);
+        let text = String::from_utf8_lossy(&err_buf);
+        assert!(text.contains("out-fail"), "missing stdout in:\n{text}");
+        assert!(text.contains("err-fail"), "missing stderr in:\n{text}");
+        assert!(
+            text.contains("link kit capture failed"),
+            "missing failure banner in:\n{text}"
+        );
+    }
 
     #[test]
     fn canonical_napi_exports_include_new_families() {
