@@ -1573,15 +1573,23 @@ mod tests {
             Self { _lock: lock, dir }
         }
 
-        fn qbc_files(&self) -> Vec<PathBuf> {
-            let mut files: Vec<_> = fs::read_dir(&self.dir)
-                .expect("read cache dir")
-                .filter_map(Result::ok)
-                .map(|entry| entry.path())
-                .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("qbc"))
-                .collect();
-            files.sort();
-            files
+        /// Computes the expected `.qbc` path inside this scoped cache directory
+        /// for an ES module `(specifier, source)` pair. Scoping assertions to
+        /// test-owned paths keeps tests immune to sibling test threads writing
+        /// unrelated bytecode files while the process-global cache dir is set.
+        fn module_qbc_path(&self, specifier: &str, source: &str) -> PathBuf {
+            let runtime = rquickjs::Runtime::new().expect("runtime");
+            let context = rquickjs::Context::full(&runtime).expect("context");
+            let path = context.with(|ctx| {
+                super::bytecode_cache_path(&ctx, super::BytecodeKind::Module, specifier, source)
+                    .expect("module bytecode cache path")
+            });
+            assert_eq!(
+                path.parent(),
+                Some(self.dir.as_path()),
+                "expected bytecode cache path under scoped cache dir"
+            );
+            path
         }
     }
 
@@ -1835,19 +1843,26 @@ mod tests {
             ]
         };
 
+        let entries = make_entries();
+        let a_qbc = cache.module_qbc_path(entries[0].0, &entries[0].1.code);
+        let b_qbc = cache.module_qbc_path(entries[1].0, &entries[1].1.code);
+        let c_qbc = cache.module_qbc_path(entries[2].0, &entries[2].1.code);
+
         // Run 1: populate `.qbc` files for A, B, and C.
-        let (first, _, _) = eval_module_and_read_global(
-            make_entries(),
-            "file:///cycle/a.mjs",
-            "globalThis.__cycleResult",
-        );
+        let (first, _, _) =
+            eval_module_and_read_global(entries, "file:///cycle/a.mjs", "globalThis.__cycleResult");
         assert_eq!(first, "B:A:false|C|true|file:///cycle/a.mjs");
-        let all_qbc = cache.qbc_files();
-        assert!(
-            all_qbc.len() >= 3,
-            "expected at least 3 .qbc files (A, B, C), got {}",
-            all_qbc.len()
-        );
+        for (specifier, path) in [
+            ("file:///cycle/a.mjs", &a_qbc),
+            ("file:///cycle/b.mjs", &b_qbc),
+            ("file:///cycle/c.mjs", &c_qbc),
+        ] {
+            assert!(
+                path.exists(),
+                "expected .qbc file for {specifier} at {}",
+                path.display()
+            );
+        }
 
         // Run 2: full cache hit across the circular graph.
         let (second, _, _) = eval_module_and_read_global(
@@ -1861,18 +1876,6 @@ mod tests {
         // B must compile via `JS_Eval` and cycles back to half-decoded `m_A`.
         // Without the `active_read_modules` cycle guard, QuickJS-NG crashes with
         // SIGSEGV on `JS_ATOM_NULL` in `js_resolve_module(m_A)`.
-        let runtime = rquickjs::Runtime::new().expect("runtime");
-        let context = rquickjs::Context::full(&runtime).expect("context");
-        let b_source = &make_entries()[1].1.code;
-        let b_qbc = context.with(|ctx| {
-            super::bytecode_cache_path(
-                &ctx,
-                super::BytecodeKind::Module,
-                "file:///cycle/b.mjs",
-                b_source,
-            )
-            .expect("b cache path")
-        });
         assert!(
             b_qbc.exists(),
             "expected B's .qbc file at {}",
@@ -1951,33 +1954,36 @@ mod tests {
     #[test]
     fn cached_esm_missing_dependency_propagates_without_redundant_resolve() {
         let cache = ScopedBytecodeCache::new("missing-dep");
-        let make_present = || {
-            vec![
-                (
-                    "file:///miss/a.mjs",
-                    ModuleSource::javascript(
-                        "import { x } from './dep.mjs'; export const y = x;\n",
-                    ),
-                ),
-                (
-                    "file:///miss/dep.mjs",
-                    ModuleSource::javascript("export const x = 7;\n"),
-                ),
-            ]
-        };
+        let present = vec![
+            (
+                "file:///miss/a.mjs",
+                ModuleSource::javascript("import { x } from './dep.mjs'; export const y = x;\n"),
+            ),
+            (
+                "file:///miss/dep.mjs",
+                ModuleSource::javascript("export const x = 7;\n"),
+            ),
+        ];
+        let expected_qbc = present
+            .iter()
+            .map(|(specifier, source)| (*specifier, cache.module_qbc_path(specifier, &source.code)))
+            .collect::<Vec<_>>();
         // Populate A's `.qbc` while `./dep.mjs` exists.
         let mut warm_core = RuntimeCore::new().expect("runtime");
-        let (warm_loader, _, _) = MapModuleLoader::new(make_present());
+        let (warm_loader, _, _) = MapModuleLoader::new(present);
         warm_core
             .set_module_loader(Rc::new(warm_loader))
             .expect("loader");
         warm_core
             .precompile_host_module("file:///miss/a.mjs")
             .expect("precompile A");
-        assert!(
-            cache.qbc_files().len() >= 2,
-            "expected at least 2 .qbc files for A and dep.mjs"
-        );
+        for (specifier, path) in &expected_qbc {
+            assert!(
+                path.exists(),
+                "expected .qbc file for {specifier} at {}",
+                path.display()
+            );
+        }
 
         // Now load cached A when `./dep.mjs` is missing: must fail once without
         // falling back and resolving `./dep.mjs` a second time.
@@ -2127,9 +2133,11 @@ mod tests {
         let bc_b = compile_test_module_bytecode("file:///mem/b.mjs", src_b);
 
         // Even with a disk cache directory configured, in-memory precompiled
-        // bytecode must satisfy both modules without writing any `.qbc` files.
+        // bytecode must satisfy both modules without writing `.qbc` files for them.
         {
             let cache = ScopedBytecodeCache::new("in-memory-hit");
+            let a_qbc = cache.module_qbc_path("file:///mem/a.mjs", src_a);
+            let b_qbc = cache.module_qbc_path("file:///mem/b.mjs", src_b);
             let lookups = Rc::new(Cell::new(0));
             let loader = InMemoryBytecodeLoader {
                 modules: HashMap::from([
@@ -2150,12 +2158,30 @@ mod tests {
             };
             let mut core = RuntimeCore::new().expect("runtime");
             core.set_module_loader(Rc::new(loader)).expect("loader");
-            let before_eval = cache.qbc_files();
+            assert!(
+                !a_qbc.exists(),
+                "unexpected pre-existing .qbc for file:///mem/a.mjs at {}",
+                a_qbc.display()
+            );
+            assert!(
+                !b_qbc.exists(),
+                "unexpected pre-existing .qbc for file:///mem/b.mjs at {}",
+                b_qbc.display()
+            );
             let id = core
                 .evaluate_host_module("file:///mem/a.mjs")
                 .expect("eval entry");
             assert_eq!(core.module_status(id).unwrap(), ModuleStatus::Evaluated);
-            assert_eq!(cache.qbc_files(), before_eval);
+            assert!(
+                !a_qbc.exists(),
+                "expected no disk .qbc file for file:///mem/a.mjs at {}",
+                a_qbc.display()
+            );
+            assert!(
+                !b_qbc.exists(),
+                "expected no disk .qbc file for file:///mem/b.mjs at {}",
+                b_qbc.display()
+            );
             assert_eq!(
                 core.evaluate("globalThis.__memRes").unwrap(),
                 OpValue::Text("a:42".to_owned())
@@ -2209,6 +2235,8 @@ mod tests {
         let bc_b = compile_test_module_bytecode("file:///warm/b.mjs", src_b);
 
         let cache = ScopedBytecodeCache::new("warm-bypass-embedded");
+        let a_qbc = cache.module_qbc_path("file:///warm/a.mjs", src_a);
+        let b_qbc = cache.module_qbc_path("file:///warm/b.mjs", src_b);
         let lookups = Rc::new(Cell::new(0));
         let loader = InMemoryBytecodeLoader {
             modules: HashMap::from([
@@ -2231,15 +2259,27 @@ mod tests {
         core.set_module_loader(Rc::new(loader))
             .expect("warm loader");
         core.set_prefer_embedded_bytecode(false);
-        let before = cache.qbc_files();
+        assert!(
+            !a_qbc.exists(),
+            "unexpected pre-existing .qbc for file:///warm/a.mjs at {}",
+            a_qbc.display()
+        );
+        assert!(
+            !b_qbc.exists(),
+            "unexpected pre-existing .qbc for file:///warm/b.mjs at {}",
+            b_qbc.display()
+        );
         core.precompile_host_module("file:///warm/a.mjs")
             .expect("warm precompile");
-        let after = cache.qbc_files();
         assert!(
-            after.len() >= before.len() + 2,
-            "expected at least 2 new .qbc files during warm-cache, before={}, after={}",
-            before.len(),
-            after.len()
+            a_qbc.exists(),
+            "expected disk .qbc file for file:///warm/a.mjs at {}",
+            a_qbc.display()
+        );
+        assert!(
+            b_qbc.exists(),
+            "expected disk .qbc file for file:///warm/b.mjs at {}",
+            b_qbc.display()
         );
         assert_eq!(lookups.get(), 0);
     }
