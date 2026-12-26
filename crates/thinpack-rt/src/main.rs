@@ -111,8 +111,8 @@ fn main() -> ExitCode {
                 Main::Eval(source) => Main::Eval(source),
                 Main::WorkerEval(source) => Main::WorkerEval(source),
             };
-            match runtime::run(main, ModuleFs::Host, Assets::host(), None) {
-                Ok(()) => ExitCode::SUCCESS,
+            match runtime::run_exit(main, ModuleFs::Host, Assets::host(), None) {
+                Ok(code) => code,
                 Err(error) => {
                     eprintln!("{error}");
                     ExitCode::FAILURE

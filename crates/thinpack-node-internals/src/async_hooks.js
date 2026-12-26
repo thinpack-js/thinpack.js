@@ -25,15 +25,30 @@
   let activeHookCount = 0;
   let activeAlsCount = 0;
   let promiseHooksInstalled = false;
+  Object.defineProperty(globalThis, "__thinpack_async_hooks_active", {
+    value: globalThis.__thinpack_async_hooks_active | 0,
+    writable: true,
+    enumerable: false,
+    configurable: true,
+  });
   const bumpActive = (delta) => {
     globalThis.__thinpack_async_hooks_active =
       (globalThis.__thinpack_async_hooks_active | 0) + delta;
   };
-  const promiseSettleCallbacks = new WeakMap();
   let executionId = ROOT_ASYNC_ID;
   let executionTriggerId = ROOT_TRIGGER_ASYNC_ID;
   let executionResource = ROOT_ASYNC_RESOURCE;
   const executionStack = [];
+  const contextStack = [];
+  const thenableScopeStack = [];
+  let activeThenableScope;
+
+  const IntrinsicPromise = Promise;
+  let promisePatched = false;
+  let userPromiseDepth = 0;
+  const bracketSavedContexts = [];
+  let openSyncBracket = false;
+  let openSyncBracketContext;
 
   const promiseScopes = new WeakMap();
   let promiseDepth = 0;
@@ -186,18 +201,195 @@
     return hook;
   }
 
+  function openSyncAwaitBracket(context) {
+    if (openSyncBracket) {
+      if (openSyncBracketContext === context) return false;
+      flushSyncAwaitBracket();
+    }
+    openSyncBracket = true;
+    openSyncBracketContext = context;
+    core.rawQueueMicrotask(() => {
+      bracketSavedContexts.push(core.getAsyncContext());
+      core.setAsyncContext(context);
+    });
+    return true;
+  }
+
+  function flushSyncAwaitBracket() {
+    if (!openSyncBracket) return;
+    openSyncBracket = false;
+    openSyncBracketContext = undefined;
+    core.rawQueueMicrotask(() => {
+      core.setAsyncContext(bracketSavedContexts.pop());
+    });
+  }
+
+  // QuickJS-NG implements `await` by calling intrinsic `js_promise_resolve`
+  // with `ctx->promise_ctor` and attaching async-function resumptions directly
+  // via C `perform_promise_then` (bypassing `Promise.prototype.then` and
+  // emitting no BEFORE/AFTER promise hooks on reaction jobs). Installing a
+  // spec-preserving `Promise` wrapper once an AsyncLocalStorage is enabled
+  // makes `await <promise>` route through `js_promise_resolve_thenable_job`
+  // (which fires BEFORE/AFTER and invokes `Promise.prototype.then`), allowing
+  // us to bracket each `async` resumption with its captured ALS context while
+  // keeping `p instanceof Promise`, `p.constructor === Promise`, and
+  // `Promise.resolve(p) === p` intact and keeping zero overhead when ALS is
+  // unused.
+  function installAlsPromiseSupport() {
+    if (promisePatched) return;
+    promisePatched = true;
+
+    const wrapThenHandler = (handler, context) => function () {
+      const previous = core.getAsyncContext();
+      flushSyncAwaitBracket();
+      core.setAsyncContext(context);
+      try {
+        return Reflect.apply(handler, this, arguments);
+      } finally {
+        flushSyncAwaitBracket();
+        core.setAsyncContext(previous);
+      }
+    };
+
+    const wrapAwaitSettle = (settleFn, capturedCtx) => function (arg) {
+      let saved;
+      core.rawQueueMicrotask(() => {
+        saved = core.getAsyncContext();
+        core.setAsyncContext(capturedCtx);
+      });
+      try {
+        return settleFn(arg);
+      } finally {
+        core.rawQueueMicrotask(() => {
+          core.setAsyncContext(saved);
+        });
+      }
+    };
+
+    const alsPromiseThen = function then(onFulfilled, onRejected) {
+      if (activeThenableScope !== undefined) {
+        const scope = activeThenableScope;
+        activeThenableScope = undefined;
+        if (scope.isInternal) {
+          scope.handledByThenable = true;
+          const capturedCtx = scope.context;
+          const resolve = typeof onFulfilled === "function"
+            ? wrapAwaitSettle(onFulfilled, capturedCtx)
+            : onFulfilled;
+          const reject = typeof onRejected === "function"
+            ? wrapAwaitSettle(onRejected, capturedCtx)
+            : onRejected;
+          userPromiseDepth++;
+          try {
+            return core.rawPromiseThen(this, resolve, reject);
+          } finally {
+            userPromiseDepth--;
+          }
+        }
+      }
+      const context = core.getAsyncContext();
+      if (context === undefined && activeAlsCount === 0) {
+        userPromiseDepth++;
+        try {
+          return core.rawPromiseThen(this, onFulfilled, onRejected);
+        } finally {
+          userPromiseDepth--;
+        }
+      }
+      const wrappedFulfilled = typeof onFulfilled === "function"
+        ? wrapThenHandler(onFulfilled, context)
+        : onFulfilled;
+      const wrappedRejected = typeof onRejected === "function"
+        ? wrapThenHandler(onRejected, context)
+        : onRejected;
+      userPromiseDepth++;
+      try {
+        return core.rawPromiseThen(this, wrappedFulfilled, wrappedRejected);
+      } finally {
+        userPromiseDepth--;
+      }
+    };
+
+    function ThinpackPromise(executor) {
+      if (new.target === undefined) {
+        throw new TypeError("Promise constructor cannot be invoked without 'new'");
+      }
+      if (typeof executor !== "function") {
+        return new IntrinsicPromise(executor);
+      }
+      const wrappedExecutor = (resolve, reject) => {
+        userPromiseDepth--;
+        try {
+          return executor(resolve, reject);
+        } finally {
+          userPromiseDepth++;
+        }
+      };
+      userPromiseDepth++;
+      try {
+        return new.target === ThinpackPromise
+          ? new IntrinsicPromise(wrappedExecutor)
+          : Reflect.construct(IntrinsicPromise, [wrappedExecutor], new.target);
+      } finally {
+        userPromiseDepth--;
+      }
+    }
+    Object.defineProperty(ThinpackPromise, "name", {
+      value: "Promise",
+      writable: false,
+      enumerable: false,
+      configurable: true,
+    });
+    Object.defineProperty(ThinpackPromise, "prototype", {
+      value: IntrinsicPromise.prototype,
+      writable: false,
+      enumerable: false,
+      configurable: false,
+    });
+    for (const key of Reflect.ownKeys(IntrinsicPromise)) {
+      if (key === "length" || key === "name" || key === "prototype") continue;
+      const desc = Object.getOwnPropertyDescriptor(IntrinsicPromise, key);
+      if (desc !== undefined) {
+        Object.defineProperty(ThinpackPromise, key, desc);
+      }
+    }
+    Object.defineProperty(IntrinsicPromise.prototype, "constructor", {
+      value: ThinpackPromise,
+      writable: true,
+      enumerable: false,
+      configurable: true,
+    });
+    Object.defineProperty(IntrinsicPromise.prototype, "then", {
+      value: alsPromiseThen,
+      writable: true,
+      enumerable: false,
+      configurable: true,
+    });
+    Object.defineProperty(globalThis, "Promise", {
+      value: ThinpackPromise,
+      writable: true,
+      enumerable: false,
+      configurable: true,
+    });
+  }
+
   function installPromiseHooks() {
     if (promiseHooksInstalled) return;
     promiseHooksInstalled = true;
-    core.setPromiseHooks(promiseInit, promiseBefore, promiseAfter, promiseResolve);
+    core.setPromiseHooks(
+      promiseInit,
+      promiseBefore,
+      promiseAfter,
+      promiseResolve,
+      flushSyncAwaitBracket,
+    );
   }
 
   function uninstallPromiseHooks() {
     if (!promiseHooksInstalled) return;
     promiseHooksInstalled = false;
-    // The hidden core binding's setPromiseHooks accumulates callbacks. Its op
-    // replaces them.
-    core.setPromiseHooks(undefined, undefined, undefined, undefined);
+    flushSyncAwaitBracket();
+    core.setPromiseHooks(undefined, undefined, undefined, undefined, undefined);
   }
 
   function syncPromiseHooks() {
@@ -209,28 +401,16 @@
     }
   }
 
-  // QuickJS has no V8-style continuation embedder data. AsyncLocalStorage and
-  // domain keep their store visible across a returned thenable by restoring the
-  // previous context when the promise settles; using the promiseResolve hook
-  // avoids attaching a handler that would swallow an unhandled rejection.
-  function whenPromiseSettles(promise, callback) {
-    const details = core.getPromiseDetails(promise);
-    if (details[0] !== 0) {
-      queueMicrotask(callback);
-      return;
-    }
-    const existing = promiseSettleCallbacks.get(promise);
-    if (existing !== undefined) existing.push(callback);
-    else promiseSettleCallbacks.set(promise, [callback]);
-    syncPromiseHooks();
-  }
   function promiseInit(promise, parent) {
     const parentScope = promiseScopes.get(parent);
     const scope = {
       type: "PROMISE",
       asyncId: newAsyncId(),
       triggerAsyncId: parentScope === undefined ? executionId : parentScope.asyncId,
+      context: core.getAsyncContext(),
       resource: promise,
+      isInternal: userPromiseDepth === 0,
+      handledByThenable: false,
     };
     promiseScopes.set(promise, scope);
     if (destroyHooks.length !== 0) {
@@ -245,9 +425,17 @@
 
   function promiseBefore(promise) {
     promiseDepth++;
+    const previousContext = core.getAsyncContext();
+    flushSyncAwaitBracket();
     executionStack.push(executionId, executionTriggerId, executionResource);
+    contextStack.push(previousContext);
+    thenableScopeStack.push(activeThenableScope);
     const scope = promiseScopes.get(promise);
+    activeThenableScope = scope;
     if (scope === undefined) return;
+    if (scope.context !== previousContext) {
+      core.setAsyncContext(scope.context);
+    }
     executionId = scope.asyncId;
     executionTriggerId = scope.triggerAsyncId;
     executionResource = promise;
@@ -267,7 +455,13 @@
         }
       }
     } finally {
+      flushSyncAwaitBracket();
       if (scope !== undefined) bumpActive(-1);
+      activeThenableScope = thenableScopeStack.pop();
+      const previousContext = contextStack.pop();
+      if (core.getAsyncContext() !== previousContext) {
+        core.setAsyncContext(previousContext);
+      }
       executionResource = executionStack.pop();
       executionTriggerId = executionStack.pop();
       executionId = executionStack.pop();
@@ -276,17 +470,23 @@
   }
 
   function promiseResolve(promise) {
-    const callbacks = promiseSettleCallbacks.get(promise);
-    if (callbacks !== undefined) {
-      promiseSettleCallbacks.delete(promise);
-      for (let i = 0; i < callbacks.length; i++) callbacks[i]();
-    }
-    if (promiseResolveHooks.length === 0) return;
     const scope = promiseScopes.get(promise);
-    if (scope === undefined) return;
-    for (let i = 0; i < promiseResolveHooks.length; i++) {
-      promiseResolveHooks[i].callback(scope.asyncId);
+    let openedBracket = false;
+    if (activeAlsCount !== 0) {
+      if (scope !== undefined && scope.isInternal && !scope.handledByThenable) {
+        if (scope.context !== undefined || openSyncBracket) {
+          openedBracket = openSyncAwaitBracket(scope.context);
+        }
+      } else if (openSyncBracket) {
+        flushSyncAwaitBracket();
+      }
     }
+    if (promiseResolveHooks.length !== 0 && scope !== undefined) {
+      for (let i = 0; i < promiseResolveHooks.length; i++) {
+        promiseResolveHooks[i].callback(scope.asyncId);
+      }
+    }
+    return openedBracket;
   }
   function createResourceScope(type, force = false) {
     if (!force && activeHookCount === 0 && !hasActiveAsyncContext()) return undefined;
@@ -311,6 +511,7 @@
   function runInScope(scope, callback, thisArg, args) {
     if (scope === undefined) return Reflect.apply(callback, thisArg, args);
     const previousContext = core.getAsyncContext();
+    flushSyncAwaitBracket();
     if (previousContext !== scope.context) core.setAsyncContext(scope.context);
     executionStack.push(executionId, executionTriggerId, executionResource);
     executionId = scope.asyncId;
@@ -336,11 +537,14 @@
         }
       }
     } finally {
+      flushSyncAwaitBracket();
       bumpActive(-1);
       executionResource = executionStack.pop();
       executionTriggerId = executionStack.pop();
       executionId = executionStack.pop();
-      if (previousContext !== scope.context) core.setAsyncContext(previousContext);
+      if (core.getAsyncContext() !== previousContext) {
+        core.setAsyncContext(previousContext);
+      }
     }
   }
 
@@ -426,33 +630,21 @@
       this.#id = lastStorageId++;
       activeAlsCount++;
       bumpActive(1);
+      installAlsPromiseSupport();
       syncPromiseHooks();
     }
 
     run(store, callback, ...args) {
-      if (Object.is(this.getStore(), store)) {
-        return Reflect.apply(callback, undefined, args);
-      }
       this.#enable();
       const previousContext = core.getAsyncContext();
+      flushSyncAwaitBracket();
       core.setAsyncContext(enterStore(previousContext, this.#id, store));
-      let result;
       try {
-        result = Reflect.apply(callback, undefined, args);
-      } catch (error) {
-        core.setAsyncContext(previousContext);
-        throw error;
-      }
-      const isThenable = result !== null &&
-        (typeof result === "object" || typeof result === "function") &&
-        typeof result.then === "function";
-      if (isThenable) {
-        const restore = () => core.setAsyncContext(previousContext);
-        whenPromiseSettles(Promise.resolve(result), restore);
-      } else {
+        return Reflect.apply(callback, undefined, args);
+      } finally {
+        flushSyncAwaitBracket();
         core.setAsyncContext(previousContext);
       }
-      return result;
     }
 
     exit(callback, ...args) {
@@ -461,6 +653,7 @@
 
     enterWith(store) {
       this.#enable();
+      flushSyncAwaitBracket();
       core.setAsyncContext(enterStore(core.getAsyncContext(), this.#id, store));
     }
 
@@ -479,6 +672,7 @@
       this.#id = undefined;
       activeAlsCount--;
       bumpActive(-1);
+      flushSyncAwaitBracket();
       const context = core.getAsyncContext();
       if (context != null && id in context) {
         const mapping = { __proto__: null, ...context };

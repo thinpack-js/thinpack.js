@@ -124,8 +124,9 @@
 //!   rejection handled and removes it from [`crate::RuntimeCore::unhandled_rejections`].
 //!   `setReportExceptionCallback` receives callback exceptions from timers, immediates,
 //!   `queueMicrotask` and `nextTick` (when unset, those exceptions propagate to the host as
-//!   before). `setNextTickCallback`/`scheduleNextTick` register and arm a dedicated
-//!   `process.nextTick` drain callback that runs to completion before each pending JS job.
+//!   `setNextTickCallback`/`scheduleNextTick` register and arm a dedicated
+//!   `process.nextTick` drain callback that runs before microtasks and again after the
+//!   microtask checkpoint drains.
 //!   `reportUnhandledException` throws its argument into the engine exception path.
 //! - `serialize(value, options)` and `deserialize(bytes, options)` implement structured
 //!   clone with a leading `TPSC` magic/version/length header around the `QuickJS` object
@@ -196,7 +197,7 @@ use std::sync::LazyLock;
 use std::time::Instant;
 
 use rquickjs::{Ctx, Function, Object, Persistent, Runtime, Value, qjs};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::dispatch::{InstalledOp, OpDispatcher};
 use crate::error::JsError;
@@ -609,6 +610,7 @@ pub(crate) struct RQuickJsRuntime {
     pub(crate) unhandled_rejections: Rc<RefCell<RejectionState>>,
     pub(crate) pending_rejections: Rc<RefCell<PendingRejections>>,
     registered: RegisteredModules,
+    evaluated_modules: Rc<RefCell<FxHashSet<String>>>,
     pub(crate) timers: Rc<RefCell<TimerStore>>,
     dispatcher: Rc<RefCell<Option<OpDispatcher>>>,
     callbacks: Rc<RefCell<host::CallbackTable>>,
@@ -621,6 +623,7 @@ pub(crate) struct RQuickJsRuntime {
     #[cfg(feature = "napi")]
     napi: Rc<RefCell<core::NativeAddonSlot>>,
     pub(crate) bridge: Rc<RefCell<BridgeHelpers>>,
+    sab_waiters: Rc<RefCell<sab::SabWaiterTable>>,
     next_tick: Rc<NextTickState>,
     pub(crate) last_formatted_exception: RefCell<Option<String>>,
     /// Owns the `RegisteredModules` value pointed to by the runtime's dynamic
@@ -649,6 +652,7 @@ impl Drop for RQuickJsRuntime {
             core::remove_native_addon_registrar(&ctx);
         });
         self.bridge.borrow_mut().clear();
+        self.sab_waiters.borrow_mut().clear();
         self.next_tick.clear();
         self.regexp_legacy.clear();
         self.ab_tracker.clear_values();
@@ -722,8 +726,7 @@ impl RQuickJsRuntime {
         let promise_hook = context.with(|ctx| {
             // SAFETY: `ctx` is live and belongs to a single `JSRuntime`.
             let rt_ptr = unsafe { qjs::JS_GetRuntime(ctx.as_raw().as_ptr()) };
-            #[cfg(windows)]
-            configure_windows_stack_size(rt_ptr);
+            configure_stack_size(rt_ptr);
             core::PromiseHookController::new(
                 rt_ptr,
                 Rc::clone(&modules),
@@ -741,6 +744,7 @@ impl RQuickJsRuntime {
             unhandled_rejections,
             pending_rejections,
             registered,
+            evaluated_modules: Rc::new(RefCell::new(FxHashSet::default())),
             timers,
             dispatcher,
             callbacks,
@@ -753,6 +757,7 @@ impl RQuickJsRuntime {
             #[cfg(feature = "napi")]
             napi: napi_state,
             bridge,
+            sab_waiters: Rc::new(RefCell::new(sab::SabWaiterTable::default())),
             next_tick: Rc::new(NextTickState::default()),
             last_formatted_exception: RefCell::new(None),
             dynamic_import_state,
@@ -785,7 +790,12 @@ impl RQuickJsRuntime {
                         dynamic_import_opaque,
                     );
                 }
-                sab::install_shared_array_buffer_hooks(&ctx, &self.ab_tracker);
+                sab::install_shared_array_buffer_hooks(
+                    &ctx,
+                    &self.ab_tracker,
+                    &self.dispatcher,
+                    &self.sab_waiters,
+                )?;
                 ab_tracker::install_array_buffer_tracker(&ctx, &self.ab_tracker)?;
                 install_view_getters(&ctx)?;
                 core::eval_script_with_name(&ctx, BOOTSTRAP.specifier, bootstrap_source())?;
@@ -793,6 +803,20 @@ impl RQuickJsRuntime {
                 regexp_legacy::install_regexp_legacy_hook(&ctx, &helpers, &self.regexp_legacy)?;
                 install_promise_bridge(&ctx, &self.dispatcher)?;
                 install_module_hooks(&ctx, &self.registered.modules)?;
+                let pending_modules = Rc::clone(&self.registered.modules);
+                let evaluated_modules = Rc::clone(&self.evaluated_modules);
+                let has_pending_flag = pending_modules.borrow().has_pending_promises_flag();
+                helpers.set(
+                    "isModulePending",
+                    Function::new(ctx.clone(), move |specifier: String| -> bool {
+                        has_pending_flag.get()
+                            && evaluated_modules.borrow().contains(&specifier)
+                            && matches!(
+                                pending_modules.borrow().status(&specifier),
+                                ModuleStatus::Pending
+                            )
+                    })?,
+                )?;
                 install_timer_bridge(&ctx, &self.timers)?;
                 install_next_tick_bridge(&ctx, &helpers, &self.next_tick)?;
                 #[cfg(feature = "wasm")]
@@ -920,6 +944,9 @@ impl RQuickJsRuntime {
 
     pub(crate) fn precompile_module(&self, specifier: &str) -> Result<(), RQuickJsError> {
         *self.last_formatted_exception.borrow_mut() = None;
+        self.evaluated_modules
+            .borrow_mut()
+            .insert(specifier.to_owned());
         let registered = self.registered.clone();
         self.context.with(|ctx| {
             precompile_module_in_ctx(&ctx, &registered, specifier, &self.last_formatted_exception)
@@ -938,6 +965,9 @@ impl RQuickJsRuntime {
     }
 
     pub(crate) fn evaluate_module(&self, specifier: &str) -> Result<(), RQuickJsError> {
+        self.evaluated_modules
+            .borrow_mut()
+            .insert(specifier.to_owned());
         let registered = self.registered.clone();
         self.context
             .with(|ctx| evaluate_module_in_ctx(&ctx, &registered, specifier))
@@ -952,6 +982,9 @@ impl RQuickJsRuntime {
     }
 
     pub(crate) fn set_main_module(&self, specifier: &str) {
+        self.evaluated_modules
+            .borrow_mut()
+            .insert(specifier.to_owned());
         self.registered
             .modules
             .borrow_mut()
@@ -979,8 +1012,15 @@ impl RQuickJsRuntime {
                     let result = resolve_direct_host_output_in_ctx(&ctx, value);
                     state.borrow_mut().host_results.insert(promise_id, result);
                 } else {
-                    resolve_direct_promise_in_ctx(&ctx, &self.bridge, promise_id, value)
-                        .map_err(|error| map_engine_error(&ctx, error))?;
+                    match sab::try_settle_wait_async(&ctx, &self.sab_waiters, promise_id, value) {
+                        sab::WaitAsyncSettle::Settled(result) => {
+                            result.map_err(|error| map_engine_error(&ctx, error))?;
+                        }
+                        sab::WaitAsyncSettle::NotOwned(value) => {
+                            resolve_direct_promise_in_ctx(&ctx, &self.bridge, promise_id, value)
+                                .map_err(|error| map_engine_error(&ctx, error))?;
+                        }
+                    }
                 }
             }
             Ok(())
@@ -1010,44 +1050,52 @@ impl RQuickJsRuntime {
         let mut ran = false;
         // SAFETY: `ctx` is live and belongs to a single `JSRuntime`.
         let rt_ptr = unsafe { qjs::JS_GetRuntime(ctx.as_raw().as_ptr()) };
+        self.promise_hook.flush_sync_await_bracket(ctx);
         loop {
             if self.next_tick.pending.get() {
                 ran |= self.drain_next_ticks(ctx)?;
+                self.promise_hook.flush_sync_await_bracket(ctx);
             }
-            let mut job_ctx: *mut qjs::JSContext = std::ptr::null_mut();
-            // SAFETY: `rt_ptr` is the live runtime whose lock is held by `ctx`.
-            let status = unsafe { qjs::JS_ExecutePendingJob(rt_ptr, &raw mut job_ctx) };
-            match status.cmp(&0) {
-                std::cmp::Ordering::Equal => {
-                    if !self.next_tick.pending.get() {
-                        return Ok(ran);
-                    }
-                }
-                std::cmp::Ordering::Greater => {
-                    ran = true;
-                }
-                std::cmp::Ordering::Less => {
-                    if job_ctx.is_null() {
+            // Drain the entire pending microtask checkpoint atomically before
+            // re-checking `process.nextTick`, matching Node.js semantics.
+            loop {
+                let mut job_ctx: *mut qjs::JSContext = std::ptr::null_mut();
+                // SAFETY: `rt_ptr` is the live runtime whose lock is held by `ctx`.
+                let status = unsafe { qjs::JS_ExecutePendingJob(rt_ptr, &raw mut job_ctx) };
+                match status.cmp(&0) {
+                    std::cmp::Ordering::Equal => break,
+                    std::cmp::Ordering::Greater => {
                         ran = true;
-                        continue;
+                        self.promise_hook.flush_sync_await_bracket(ctx);
                     }
-                    // SAFETY: `JS_ExecutePendingJob` returned `< 0` and reported the live
-                    // context `job_ctx` in `rt_ptr` holding the pending exception;
-                    // `JS_GetException` takes ownership of the thrown value and clears it.
-                    let raw_exception = unsafe { qjs::JS_GetException(job_ctx) };
-                    // SAFETY: `JS_VALUE_GET_NORM_TAG` only reads the value tag.
-                    if unsafe { qjs::JS_VALUE_GET_NORM_TAG(raw_exception) } == qjs::JS_TAG_EXCEPTION
-                    {
-                        return Err(RQuickJsError::Engine(rquickjs::Error::Unknown));
+                    std::cmp::Ordering::Less => {
+                        self.promise_hook.flush_sync_await_bracket(ctx);
+                        if job_ctx.is_null() {
+                            ran = true;
+                            continue;
+                        }
+                        // SAFETY: `JS_ExecutePendingJob` returned `< 0` and reported the live
+                        // context `job_ctx` in `rt_ptr` holding the pending exception;
+                        // `JS_GetException` takes ownership of the thrown value and clears it.
+                        let raw_exception = unsafe { qjs::JS_GetException(job_ctx) };
+                        // SAFETY: `JS_VALUE_GET_NORM_TAG` only reads the value tag.
+                        if unsafe { qjs::JS_VALUE_GET_NORM_TAG(raw_exception) }
+                            == qjs::JS_TAG_EXCEPTION
+                        {
+                            return Err(RQuickJsError::Engine(rquickjs::Error::Unknown));
+                        }
+                        // SAFETY: `raw_exception` is an owned non-exception `JSValue` in the
+                        // same `JSRuntime` as `ctx`; binding it to `ctx` lets `formatThrown`
+                        // resolve `__engineCore` even when the job threw inside a `vm` realm.
+                        let value = unsafe { Value::from_raw(ctx.clone(), raw_exception) };
+                        let (exception, formatted) = exception_details_with_formatted(&value);
+                        *self.last_formatted_exception.borrow_mut() = formatted;
+                        return Err(RQuickJsError::JsException(exception));
                     }
-                    // SAFETY: `raw_exception` is an owned non-exception `JSValue` in the
-                    // same `JSRuntime` as `ctx`; binding it to `ctx` lets `formatThrown`
-                    // resolve `__engineCore` even when the job threw inside a `vm` realm.
-                    let value = unsafe { Value::from_raw(ctx.clone(), raw_exception) };
-                    let (exception, formatted) = exception_details_with_formatted(&value);
-                    *self.last_formatted_exception.borrow_mut() = formatted;
-                    return Err(RQuickJsError::JsException(exception));
                 }
+            }
+            if !self.next_tick.pending.get() {
+                return Ok(ran);
             }
         }
     }
@@ -1086,11 +1134,18 @@ impl RQuickJsRuntime {
     }
 
     pub(crate) fn next_timer_deadline(&self) -> Option<Instant> {
-        self.timers.borrow().next_deadline()
+        let timer = self.timers.borrow().next_deadline();
+        let sab = self.sab_waiters.borrow().next_local_deadline();
+        match (timer, sab) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
     }
 
     pub(crate) fn has_refed_timers_or_immediates(&self) -> bool {
-        self.timers.borrow().has_refed()
+        self.timers.borrow().has_refed() || self.sab_waiters.borrow().has_local_waiters()
     }
 
     pub(crate) fn has_queued_immediates(&self) -> bool {
@@ -1102,10 +1157,17 @@ impl RQuickJsRuntime {
     }
 
     pub(crate) fn run_due_timer(&self, now: Instant) -> Result<bool, RQuickJsError> {
-        let Some((id, repeating)) = self.timers.borrow_mut().take_due_timer(now) else {
-            return Ok(false);
-        };
-        fire_timer(self, id, repeating)
+        let due = self.timers.borrow_mut().take_due_timer(now);
+        if let Some((id, repeating)) = due {
+            return fire_timer(self, id, repeating);
+        }
+        if self.sab_waiters.borrow().has_local_waiters() {
+            return self.context.with(|ctx| {
+                sab::run_due_local_waiter(&ctx, &self.sab_waiters, now)
+                    .map_err(|error| map_engine_error(&ctx, error))
+            });
+        }
+        Ok(false)
     }
 
     pub(crate) fn run_immediate_before(&self, cutoff_id: u32) -> Result<bool, RQuickJsError> {
@@ -1127,34 +1189,32 @@ impl RQuickJsRuntime {
     }
 }
 
-/// Upper bound on `QuickJS`'s software stack guard on Windows.
+/// Upper bound on `QuickJS`'s software stack guard across all platforms.
 ///
-/// `QuickJS-NG` defaults to 1 MiB (`JS_DEFAULT_STACK_SIZE`), which is too tight
-/// in Windows MSVC debug builds where unoptimized `JS_CallInternal` frames take
-/// ~10-12 KiB each and nested builtin `require()` chains (such as `node:cluster`
-/// loading `node:stream` and `node:buffer`) exceed 1 MiB even though
-/// `thinpack-rt` reserves an 8 MiB main-thread stack.
-#[cfg(any(windows, test))]
-const MAX_WINDOWS_JS_STACK_SIZE: usize = 4 * 1024 * 1024;
+/// `QuickJS-NG` defaults to 1 MiB (`JS_DEFAULT_STACK_SIZE`), which limits
+/// non-tail JS recursion to ~1,767 frames on Linux/macOS (vs ~12.5k in Node)
+/// and overflows in Windows MSVC debug builds on deep builtin `require()` chains.
+/// Raising the cap to 6 MiB safely within the actual OS thread stack reservation
+/// (8 MiB default on Linux/macOS/Windows `thinpack-rt` main threads) reaches
+/// ~10k+ JS frames while preserving ample headroom for Rust unwinding, exception
+/// formatting, and stack guard pages.
+const MAX_JS_STACK_SIZE: usize = 6 * 1024 * 1024;
 /// Minimum OS stack headroom kept below `QuickJS`'s software stack guard for
-/// Rust unwinding, exception formatting, and Windows's stack guard page.
-#[cfg(any(windows, test))]
-const WINDOWS_JS_STACK_SAFETY_MARGIN: usize = 512 * 1024;
+/// Rust unwinding, exception formatting, and OS stack guard pages.
+const JS_STACK_SAFETY_MARGIN: usize = 512 * 1024;
 
-#[cfg(any(windows, test))]
-fn compute_windows_max_stack_size(sp: usize, low: usize, high: usize) -> Option<usize> {
+fn compute_max_stack_size(sp: usize, low: usize, high: usize) -> Option<usize> {
     if sp <= low || sp > high {
         return None;
     }
     let available = sp - low;
-    let reserve = WINDOWS_JS_STACK_SAFETY_MARGIN.min(available / 2);
+    let reserve = JS_STACK_SAFETY_MARGIN.min(available / 2);
     let usable = available.saturating_sub(reserve);
-    (usable > 0).then(|| usable.min(MAX_WINDOWS_JS_STACK_SIZE))
+    (usable > 0).then(|| usable.min(MAX_JS_STACK_SIZE))
 }
 
 #[cfg(windows)]
-#[inline(never)]
-fn configure_windows_stack_size(rt_ptr: *mut qjs::JSRuntime) {
+fn current_thread_stack_bounds(_sp: usize) -> Option<(usize, usize)> {
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn GetCurrentThreadStackLimits(low_limit: *mut usize, high_limit: *mut usize);
@@ -1166,8 +1226,92 @@ fn configure_windows_stack_size(rt_ptr: *mut qjs::JSRuntime) {
     // reservation bounds (`DeallocationStack` and `StackBase`) into the two
     // out pointers.
     unsafe { GetCurrentThreadStackLimits(&raw mut low, &raw mut high) };
-    let sp = (&raw const low).addr();
-    let Some(limit) = compute_windows_max_stack_size(sp, low, high) else {
+    Some((low, high))
+}
+
+#[cfg(target_os = "linux")]
+fn current_thread_stack_bounds(sp: usize) -> Option<(usize, usize)> {
+    let mut attr = std::mem::MaybeUninit::<libc::pthread_attr_t>::zeroed();
+    // SAFETY: `pthread_getattr_np` initializes `attr` for the calling thread.
+    if unsafe { libc::pthread_getattr_np(libc::pthread_self(), attr.as_mut_ptr()) } != 0 {
+        return None;
+    }
+    // SAFETY: `pthread_getattr_np` returned 0, so `attr` is initialized.
+    let mut attr = unsafe { attr.assume_init() };
+    let mut addr: *mut std::ffi::c_void = std::ptr::null_mut();
+    let mut size: usize = 0;
+    let mut guard: usize = 0;
+    // SAFETY: `attr` is an initialized `pthread_attr_t` destroyed unconditionally below.
+    let rc = unsafe {
+        let rc = libc::pthread_attr_getstack(&raw const attr, &raw mut addr, &raw mut size);
+        let _ = libc::pthread_attr_getguardsize(&raw const attr, &raw mut guard);
+        libc::pthread_attr_destroy(&raw mut attr);
+        rc
+    };
+    if rc != 0 || addr.is_null() || size == 0 {
+        return None;
+    }
+    let raw_low = addr.addr();
+    let high = raw_low.checked_add(size)?;
+    // On musl and older glibc, `addr` can include the guard area below usable stack.
+    let low = if guard < size / 4 {
+        raw_low.saturating_add(guard)
+    } else {
+        raw_low
+    };
+    // When `ulimit -s unlimited` is active on Linux, `pthread_getattr_np` on the
+    // main thread reports only the currently mapped VMA (often 132 KiB) even though
+    // the kernel grows the main thread stack on demand.
+    let wanted = MAX_JS_STACK_SIZE + JS_STACK_SAFETY_MARGIN;
+    if sp.saturating_sub(low) < wanted {
+        let mut rlim = std::mem::MaybeUninit::<libc::rlimit>::zeroed();
+        // SAFETY: `getrlimit` initializes `rlim`; `gettid`/`getpid` are thread-safe syscalls.
+        let main_unlimited = unsafe {
+            let is_main = libc::syscall(libc::SYS_gettid) == libc::c_long::from(libc::getpid());
+            is_main
+                && libc::getrlimit(libc::RLIMIT_STACK, rlim.as_mut_ptr()) == 0
+                && rlim.assume_init().rlim_cur == libc::RLIM_INFINITY
+        };
+        if main_unlimited {
+            return Some((sp.saturating_sub(wanted), high.max(sp)));
+        }
+    }
+    Some((low, high))
+}
+
+#[cfg(target_os = "macos")]
+fn current_thread_stack_bounds(_sp: usize) -> Option<(usize, usize)> {
+    unsafe extern "C" {
+        fn pthread_get_stackaddr_np(thread: libc::pthread_t) -> *mut std::ffi::c_void;
+        fn pthread_get_stacksize_np(thread: libc::pthread_t) -> usize;
+    }
+
+    // SAFETY: `pthread_self` returns the current thread; the Apple `_np` functions
+    // return the top (`high`) address and usable byte size of that thread's stack.
+    let (high, size) = unsafe {
+        let thread = libc::pthread_self();
+        (
+            pthread_get_stackaddr_np(thread).addr(),
+            pthread_get_stacksize_np(thread),
+        )
+    };
+    let low = high.checked_sub(size)?;
+    Some((low, high))
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+fn current_thread_stack_bounds(_sp: usize) -> Option<(usize, usize)> {
+    None
+}
+
+#[inline(never)]
+fn configure_stack_size(rt_ptr: *mut qjs::JSRuntime) {
+    let anchor: usize = 0;
+    let sp = (&raw const anchor).addr();
+    let Some((low, high)) = current_thread_stack_bounds(sp) else {
+        return;
+    };
+    let Some(limit) = compute_max_stack_size(sp, low, high) else {
         return;
     };
     let Ok(limit) = qjs::size_t::try_from(limit) else {
@@ -1175,7 +1319,7 @@ fn configure_windows_stack_size(rt_ptr: *mut qjs::JSRuntime) {
     };
     // SAFETY: `rt_ptr` is the live runtime whose lock is held by the caller;
     // updating `stack_top` here anchors `stack_limit = stack_top - limit` to
-    // this stack frame so at least `WINDOWS_JS_STACK_SAFETY_MARGIN` bytes stay
+    // this stack frame so at least `JS_STACK_SAFETY_MARGIN` bytes stay
     // reserved above `low`.
     unsafe {
         qjs::JS_UpdateStackTop(rt_ptr);
@@ -1242,7 +1386,7 @@ mod next_tick_tests {
     }
 
     #[tokio::test]
-    async fn next_tick_interleaves_before_every_microtask_and_timer_callback() {
+    async fn next_tick_preserves_microtask_checkpoint_atomicity() {
         let mut core = RuntimeCore::new().expect("start runtime");
         core.evaluate(
             r#"
@@ -1305,7 +1449,7 @@ mod next_tick_tests {
         assert_eq!(run_idle(&mut core).await, LoopExit::Idle);
         assert_eq!(
             eval_text(&mut core, "order.join(',')"),
-            "nt0,nt0-nested,p1,nt-from-p1,nt-from-p1-nested,qm1,p1-chained,imm-nt,imm-p,imm-qm,timer-nt,timer-p,timer-qm"
+            "nt0,nt0-nested,p1,qm1,p1-chained,nt-from-p1,nt-from-p1-nested,imm-nt,imm-p,imm-qm,timer-nt,timer-p,timer-qm"
         );
     }
 
@@ -1507,39 +1651,173 @@ mod next_tick_tests {
         assert_eq!(run_idle(&mut core).await, LoopExit::Idle);
         assert_eq!(
             eval_text(&mut core, "events.join(',')"),
-            "realm-p1,realm-nt,realm-p2"
+            "realm-p1,realm-p2,realm-nt"
         );
     }
 
     #[test]
-    fn computes_windows_js_stack_limit_within_thread_bounds() {
+    fn computes_js_stack_limit_within_thread_bounds() {
         const MIB: usize = 1024 * 1024;
         const KIB: usize = 1024;
         let low = 0x0010_0000_usize;
 
-        // 8 MiB `thinpack-rt` main thread caps at 4 MiB, leaving ~3.9 MiB reserve.
+        // 8 MiB main thread caps at 6 MiB, leaving ~1.9 MiB reserve.
         assert_eq!(
-            super::compute_windows_max_stack_size(low + 8 * MIB - 64 * KIB, low, low + 8 * MIB),
-            Some(4 * MIB)
+            super::compute_max_stack_size(low + 8 * MIB - 64 * KIB, low, low + 8 * MIB),
+            Some(6 * MIB)
         );
         // 2 MiB worker / cargo-test thread keeps 512 KiB reserve (~1.44 MiB JS stack).
         assert_eq!(
-            super::compute_windows_max_stack_size(low + 2 * MIB - 64 * KIB, low, low + 2 * MIB),
+            super::compute_max_stack_size(low + 2 * MIB - 64 * KIB, low, low + 2 * MIB),
             Some(2 * MIB - 64 * KIB - 512 * KIB)
         );
         // Small stacks reserve half of available space instead of underflowing.
         assert_eq!(
-            super::compute_windows_max_stack_size(low + 512 * KIB, low, low + 512 * KIB),
+            super::compute_max_stack_size(low + 512 * KIB, low, low + 512 * KIB),
             Some(256 * KIB)
         );
         // Invalid or out-of-range stack pointers fall back to QuickJS's default.
+        assert_eq!(super::compute_max_stack_size(low, low, low + MIB), None);
         assert_eq!(
-            super::compute_windows_max_stack_size(low, low, low + MIB),
+            super::compute_max_stack_size(low + MIB + 1, low, low + MIB),
             None
         );
+    }
+
+    #[tokio::test]
+    async fn next_tick_matches_node_microtask_checkpoint_ordering() {
+        let mut core = RuntimeCore::new().expect("start runtime");
+        core.evaluate(
+            r#"
+            (() => {
+              const core = __thinpack.core;
+              const queue = [];
+              let scheduled = false;
+              const nextTick = (fn) => {
+                queue.push(fn);
+                if (!scheduled) {
+                  scheduled = true;
+                  core.scheduleNextTick();
+                }
+              };
+              core.setNextTickCallback(() => {
+                try {
+                  while (queue.length > 0) queue.shift()();
+                } finally {
+                  if (queue.length > 0) core.scheduleNextTick();
+                  else scheduled = false;
+                }
+              });
+
+              globalThis.order = [];
+              setTimeout(() => globalThis.order.push("timeout0"), 0);
+              setImmediate(() => globalThis.order.push("immediate"));
+              Promise.resolve().then(() => {
+                globalThis.order.push("promise1");
+                nextTick(() => globalThis.order.push("nextTick-in-promise"));
+              });
+              queueMicrotask(() => globalThis.order.push("microtask"));
+              Promise.resolve().then(() => globalThis.order.push("promise2"));
+              nextTick(() => globalThis.order.push("nextTick1"));
+              nextTick(() => globalThis.order.push("nextTick2"));
+            })();
+            0;
+            "#,
+        )
+        .expect("schedule ordering repro");
+
+        assert_eq!(run_idle(&mut core).await, LoopExit::Idle);
         assert_eq!(
-            super::compute_windows_max_stack_size(low + MIB + 1, low, low + MIB),
-            None
+            eval_text(&mut core, "order.join(',')"),
+            "nextTick1,nextTick2,promise1,microtask,promise2,nextTick-in-promise,immediate,timeout0"
+        );
+    }
+
+    #[test]
+    fn cross_platform_stack_depth_exceeds_default_without_overflow_ub() {
+        fn measure_on_thread(stack_bytes: usize) -> (i64, String) {
+            std::thread::Builder::new()
+                .stack_size(stack_bytes)
+                .spawn(|| {
+                    let mut core = RuntimeCore::new().expect("start runtime");
+                    let result = core
+                        .evaluate(
+                            r"
+                            let depth = 0;
+                            function recurse() {
+                              depth++;
+                              return recurse();
+                            }
+                            try {
+                              recurse();
+                            } catch (error) {
+                              JSON.stringify([depth, error.name]);
+                            }
+                            ",
+                        )
+                        .expect("stack overflow caught cleanly in JS");
+                    let OpValue::Text(json) = result else {
+                        panic!("expected JSON text, got {result:?}");
+                    };
+                    let (depth_str, rest) = json
+                        .trim_start_matches('[')
+                        .trim_end_matches(']')
+                        .split_once(',')
+                        .expect("two-element JSON array");
+                    let depth = depth_str.parse::<i64>().expect("numeric depth");
+                    let name = rest.trim_matches('"').to_owned();
+                    (depth, name)
+                })
+                .expect("spawn stack test thread")
+                .join()
+                .expect("stack test thread must not abort with stack overflow")
+        }
+
+        // Measure the smaller stack first so glibc's pthread stack cache cannot
+        // hand it a previously freed 8 MiB stack.
+        let (depth_2m, err_2m) = measure_on_thread(2 * 1024 * 1024);
+        assert_eq!(err_2m, "RangeError");
+
+        let (depth_8m, err_8m) = measure_on_thread(8 * 1024 * 1024);
+        assert_eq!(err_8m, "RangeError");
+        assert!(
+            depth_8m >= 8_000,
+            "expected deep JS recursion on 8 MiB stack, got only {depth_8m} frames"
+        );
+        assert!(
+            depth_2m >= 1_500 && depth_2m < depth_8m,
+            "expected safe bounded recursion on 2 MiB stack, got {depth_2m} (vs {depth_8m} on 8 MiB)"
+        );
+    }
+
+    #[tokio::test]
+    async fn is_module_pending_tracks_unsettled_and_settled_tla() {
+        let mut core = RuntimeCore::new().expect("start runtime");
+        core.register_module("test:unsettled", "await new Promise(() => {});")
+            .expect("register unsettled module");
+        core.register_module("test:settled", "await Promise.resolve(42);")
+            .expect("register settled module");
+
+        core.evaluate_module("test:unsettled")
+            .expect("start unsettled module");
+        core.evaluate_module("test:settled")
+            .expect("start settled module");
+        assert_eq!(run_idle(&mut core).await, LoopExit::Idle);
+
+        assert_eq!(
+            core.evaluate("__engineCore.isModulePending('test:unsettled')")
+                .expect("check unsettled"),
+            OpValue::Bool(true)
+        );
+        assert_eq!(
+            core.evaluate("__engineCore.isModulePending('test:settled')")
+                .expect("check settled"),
+            OpValue::Bool(false)
+        );
+        assert_eq!(
+            core.evaluate("__engineCore.isModulePending('test:unknown')")
+                .expect("check unknown"),
+            OpValue::Bool(false)
         );
     }
 }

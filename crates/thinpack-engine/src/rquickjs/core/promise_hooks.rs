@@ -5,6 +5,7 @@ use std::ffi::c_void;
 use std::ptr::NonNull;
 use std::rc::{Rc, Weak};
 
+use rquickjs::function::Opt;
 use rquickjs::{Ctx, Exception, Function, Persistent, Value, qjs};
 
 use super::super::modules::ModuleStore;
@@ -15,6 +16,7 @@ pub(crate) struct PromiseHooksState {
     before: Option<Persistent<Function<'static>>>,
     after: Option<Persistent<Function<'static>>>,
     resolve: Option<Persistent<Function<'static>>>,
+    flush: Option<Persistent<Function<'static>>>,
 }
 
 impl PromiseHooksState {
@@ -23,6 +25,7 @@ impl PromiseHooksState {
         self.before = None;
         self.after = None;
         self.resolve = None;
+        self.flush = None;
     }
 }
 
@@ -33,6 +36,7 @@ struct PromiseHookData {
     state: Rc<RefCell<PromiseHooksState>>,
     user_hooks_active: Rc<Cell<bool>>,
     attached: Cell<bool>,
+    sync_await_bracket_open: Cell<bool>,
 }
 
 impl PromiseHookData {
@@ -59,6 +63,7 @@ impl PromiseHookData {
     }
 
     fn detach(&self) {
+        self.sync_await_bracket_open.set(false);
         if !self.attached.replace(false) {
             return;
         }
@@ -89,6 +94,7 @@ impl PromiseHookController {
                 state,
                 user_hooks_active,
                 attached: Cell::new(false),
+                sync_await_bracket_open: Cell::new(false),
             }),
         }
     }
@@ -102,6 +108,29 @@ impl PromiseHookController {
     pub(crate) fn detach(&self) {
         self.data.detach();
     }
+
+    /// Flushes any open synchronous-`await` async-context bracket enqueued by
+    /// the JS `resolve` promise hook. Single `Cell<bool>` read on the hot path.
+    pub(crate) fn flush_sync_await_bracket(&self, ctx: &Ctx<'_>) {
+        if !self.data.sync_await_bracket_open.replace(false) {
+            return;
+        }
+        let persistent = self
+            .data
+            .state
+            .try_borrow()
+            .ok()
+            .and_then(|hooks| hooks.flush.clone());
+        let Some(persistent) = persistent else {
+            return;
+        };
+        let Ok(function) = persistent.restore(ctx) else {
+            return;
+        };
+        if matches!(function.call::<_, ()>(()), Err(rquickjs::Error::Exception)) {
+            let _ = ctx.catch();
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -113,6 +142,12 @@ impl WeakPromiseHookController {
     pub(crate) fn sync(&self) {
         if let Some(data) = self.data.upgrade() {
             data.sync();
+        }
+    }
+
+    fn clear_sync_await_bracket(&self) {
+        if let Some(data) = self.data.upgrade() {
+            data.sync_await_bracket_open.set(false);
         }
     }
 }
@@ -181,8 +216,18 @@ unsafe extern "C" fn raw_promise_hook(
     } else {
         function.call((promise_val,))
     };
-    if matches!(result, Err(rquickjs::Error::Exception)) {
-        let _ = ctx.catch();
+    match result {
+        Ok(value) => {
+            if kind == qjs::JSPromiseHookType_JS_PROMISE_HOOK_RESOLVE
+                && value.as_bool() == Some(true)
+            {
+                data.sync_await_bracket_open.set(true);
+            }
+        }
+        Err(rquickjs::Error::Exception) => {
+            let _ = ctx.catch();
+        }
+        Err(_) => {}
     }
 }
 
@@ -198,17 +243,24 @@ pub(super) fn set_promise_hooks_function<'js>(
               init: Value<'js>,
               before: Value<'js>,
               after: Value<'js>,
-              resolve: Value<'js>|
+              resolve: Value<'js>,
+              flush: Opt<Value<'js>>|
               -> rquickjs::Result<()> {
             let init = save_hook(&call_ctx, &init)?;
             let before = save_hook(&call_ctx, &before)?;
             let after = save_hook(&call_ctx, &after)?;
             let resolve = save_hook(&call_ctx, &resolve)?;
+            let flush = match flush.0 {
+                Some(value) => save_hook(&call_ctx, &value)?,
+                None => None,
+            };
             let mut hooks = state.borrow_mut();
             hooks.init = init;
             hooks.before = before;
             hooks.after = after;
             hooks.resolve = resolve;
+            hooks.flush = flush;
+            let has_flush = hooks.flush.is_some();
             active.set(
                 hooks.init.is_some()
                     || hooks.before.is_some()
@@ -216,6 +268,9 @@ pub(super) fn set_promise_hooks_function<'js>(
                     || hooks.resolve.is_some(),
             );
             drop(hooks);
+            if !has_flush {
+                promise_hook.clear_sync_await_bracket();
+            }
             promise_hook.sync();
             Ok(())
         },

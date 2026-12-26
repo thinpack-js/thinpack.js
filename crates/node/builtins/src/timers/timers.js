@@ -1,6 +1,11 @@
 (() => {
   const core = globalThis.__thinpack.core;
-  globalThis.__thinpack_async_hooks_active ??= 0;
+  Object.defineProperty(globalThis, "__thinpack_async_hooks_active", {
+    value: globalThis.__thinpack_async_hooks_active | 0,
+    writable: true,
+    enumerable: false,
+    configurable: true,
+  });
   let asyncHooks;
   const hooks = () =>
     asyncHooks ?? (asyncHooks = globalThis.__thinpack_require__(
@@ -197,5 +202,10 @@
   };
 
   Object.assign(globalThis, timers);
-  globalThis.__thinpack_timers = timers;
+  Object.defineProperty(globalThis, "__thinpack_timers", {
+    value: timers,
+    writable: false,
+    enumerable: false,
+    configurable: false,
+  });
 })();

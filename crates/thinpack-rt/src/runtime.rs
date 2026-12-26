@@ -271,8 +271,8 @@ pub(crate) fn run_packed(pack: &Arc<Pack>) -> ExitCode {
     }
 
     let (input, invocation) = resolve_packed_entry(pack, &fs, startup, script_offset);
-    match run(input, fs, assets, Some(invocation)) {
-        Ok(()) => ExitCode::SUCCESS,
+    match run_exit(input, fs, assets, Some(invocation)) {
+        Ok(code) => code,
         Err(error) => {
             eprintln!("{error}");
             ExitCode::FAILURE
@@ -381,12 +381,29 @@ fn prepare_run(fs: &ModuleFs, assets: &Assets) {
     let _ = (fs, assets);
 }
 
+/// Node.js exit code when an entry ES module has an unsettled top-level `await`
+/// and no explicit `process.exitCode` was set.
+const UNSETTLED_TOP_LEVEL_AWAIT_EXIT_CODE: u8 = 13;
+
 pub(crate) fn run(
     input: Main,
     fs: ModuleFs,
     assets: Assets,
     invocation: Option<Invocation>,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let code = run_exit(input, fs, assets, invocation)?;
+    if code != ExitCode::SUCCESS {
+        std::process::exit(i32::from(UNSETTLED_TOP_LEVEL_AWAIT_EXIT_CODE));
+    }
+    Ok(())
+}
+
+pub(crate) fn run_exit(
+    input: Main,
+    fs: ModuleFs,
+    assets: Assets,
+    invocation: Option<Invocation>,
+) -> Result<ExitCode, Box<dyn std::error::Error>> {
     let eval_source = match &input {
         Main::Eval(source) | Main::WorkerEval(source) => Some(source.clone()),
         Main::File(_) => None,
@@ -400,7 +417,8 @@ pub(crate) fn run_print_eval(
     assets: Assets,
     invocation: Option<Invocation>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    run_with_eval_source(Main::Eval(source), fs, assets, invocation, None)
+    let _ = run_with_eval_source(Main::Eval(source), fs, assets, invocation, None)?;
+    Ok(())
 }
 
 fn run_with_eval_source(
@@ -409,7 +427,7 @@ fn run_with_eval_source(
     assets: Assets,
     invocation: Option<Invocation>,
     eval_source: Option<&str>,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<ExitCode, Box<dyn std::error::Error>> {
     prepare_run(&fs, &assets);
     let entry = match &input {
         Main::File(path) => Some((path.clone(), thinpack_loader::is_esm(path, &fs))),
@@ -420,7 +438,7 @@ fn run_with_eval_source(
         .block_on(async move {
             let mut runtime = isolate_runtime(input, &fs, assets, true, true, invocation, None)
                 .map_err(|error| error.to_string())?;
-            execute(&mut runtime, entry).await.map_err(|error| {
+            execute(&mut runtime, entry, true).await.map_err(|error| {
                 let rendered = runtime
                     .core()
                     .take_formatted_exception()
@@ -441,7 +459,7 @@ pub(crate) fn run_eval_module(
     let source = source.to_owned();
     let eval_source = source.clone();
     let error_fs = fs.clone();
-    event_loop(registry::needs_io())?
+    let exit_code = event_loop(registry::needs_io())?
         .block_on(async move {
             let mut runtime = isolate_runtime(
                 Main::Eval(source.clone()),
@@ -456,8 +474,7 @@ pub(crate) fn run_eval_module(
             let specifier = eval_module_specifier();
             let outcome = async {
                 runtime.run_esm_source(&specifier, &source).await?;
-                runtime.execute_script("<finish>", "__thinpack_finish()")?;
-                Ok::<(), Error>(())
+                finish_esm(&mut runtime, Some(specifier.as_str()), true)
             }
             .await;
             outcome.map_err(|error| {
@@ -468,7 +485,11 @@ pub(crate) fn run_eval_module(
                 crate::error_format::format_rendered_error(&rendered, &error_fs, Some(&eval_source))
             })
         })
-        .map_err(Into::into)
+        .map_err(Box::<dyn std::error::Error>::from)?;
+    if exit_code != ExitCode::SUCCESS {
+        std::process::exit(i32::from(UNSETTLED_TOP_LEVEL_AWAIT_EXIT_CODE));
+    }
+    Ok(())
 }
 
 fn event_loop(enable_io: bool) -> Result<tokio::runtime::Runtime, std::io::Error> {
@@ -528,18 +549,60 @@ fn isolate_runtime(
     })
 }
 
+fn check_unsettled_top_level_await(
+    runtime: &mut Runtime,
+    specifier: Option<&str>,
+    is_main: bool,
+) -> Result<ExitCode, thinpack_core::Error> {
+    if is_main && let Some(specifier) = specifier {
+        let check = format!(
+            "(() => {{\n  \
+             if (!globalThis.__engineCore?.isModulePending?.({})) return false;\n  \
+             if (globalThis.process !== undefined && globalThis.process !== null) {{\n    \
+               if (globalThis.process.exitCode !== undefined) return false;\n    \
+               globalThis.process.exitCode = {};\n  \
+             }}\n  \
+             return true;\n\
+             }})()",
+            thinpack_core::js_string_literal(specifier),
+            UNSETTLED_TOP_LEVEL_AWAIT_EXIT_CODE,
+        );
+        if matches!(
+            runtime.core_mut().evaluate_named("<tla-check>", &check)?,
+            thinpack_engine::OpValue::Bool(true)
+        ) {
+            eprintln!("Warning: Detected unsettled top-level await at {specifier}");
+            return Ok(ExitCode::from(UNSETTLED_TOP_LEVEL_AWAIT_EXIT_CODE));
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn finish_esm(
+    runtime: &mut Runtime,
+    specifier: Option<&str>,
+    is_main: bool,
+) -> Result<ExitCode, thinpack_core::Error> {
+    let exit_code = check_unsettled_top_level_await(runtime, specifier, is_main)?;
+    runtime.execute_script("<finish>", "__thinpack_finish()")?;
+    Ok(exit_code)
+}
+
 async fn execute(
     runtime: &mut Runtime,
     entry: Option<(PathBuf, bool)>,
-) -> Result<(), thinpack_core::Error> {
+    is_main: bool,
+) -> Result<ExitCode, thinpack_core::Error> {
     if let Some((path, true)) = entry {
+        let specifier = thinpack_core::file_url(&path).map(String::from);
         runtime.run_esm_file(&path).await?;
+        finish_esm(runtime, specifier.as_deref(), is_main)
     } else {
         thinpack_loader::run(runtime)?;
         runtime.run_event_loop().await?;
+        runtime.execute_script("<finish>", "__thinpack_finish()")?;
+        Ok(ExitCode::SUCCESS)
     }
-    runtime.execute_script("<finish>", "__thinpack_finish()")?;
-    Ok(())
 }
 
 type RuntimeParts = (
@@ -644,10 +707,10 @@ fn run_worker(
             let specifier = eval_module_specifier();
             runtime.run_esm_source(&specifier, &source).await?;
             runtime.execute_script("<finish>", "__thinpack_finish()")?;
-            Ok(())
         } else {
-            execute(&mut runtime, entry).await
+            let _ = execute(&mut runtime, entry, false).await?;
         }
+        Ok(())
     })
 }
 
@@ -697,6 +760,340 @@ mod tests {
             use std::os::unix::ffi::OsStrExt as _;
 
             assert!(is_env_flag_enabled(Some(OsStr::from_bytes(b"\xff"))));
+        }
+    }
+
+    #[cfg(all(
+        feature = "node-async-hooks",
+        feature = "node-timers",
+        feature = "node-events",
+        feature = "node-process",
+        feature = "node-worker-threads"
+    ))]
+    mod runtime_core_regressions {
+        use std::process::ExitCode;
+        use std::sync::Once;
+
+        use thinpack_core::Assets;
+        use thinpack_engine::OpValue;
+        use thinpack_loader::{Main, ModuleFs};
+
+        use super::super::{
+            UNSETTLED_TOP_LEVEL_AWAIT_EXIT_CODE, check_unsettled_top_level_await,
+            eval_module_specifier, event_loop, execute, isolate_runtime, prepare_run,
+        };
+
+        fn init_host_runtime() {
+            static INIT: Once = Once::new();
+            INIT.call_once(|| {
+                prepare_run(&ModuleFs::Host, &Assets::host());
+            });
+        }
+
+        fn run_host_eval(source: &str) -> ExitCode {
+            init_host_runtime();
+            let fs = ModuleFs::Host;
+            let assets = Assets::host();
+            event_loop(false)
+                .expect("build event loop")
+                .block_on(async move {
+                    let mut runtime = isolate_runtime(
+                        Main::Eval(source.to_owned()),
+                        &fs,
+                        assets,
+                        true,
+                        false,
+                        None,
+                        None,
+                    )
+                    .expect("create runtime");
+                    execute(&mut runtime, None, true)
+                        .await
+                        .expect("eval script failed")
+                })
+        }
+
+        fn eval_esm_and_check_tla(source: &str, is_main: bool) -> (ExitCode, String) {
+            init_host_runtime();
+            let fs = ModuleFs::Host;
+            let assets = Assets::host();
+            event_loop(false)
+                .expect("build event loop")
+                .block_on(async move {
+                    let mut runtime = isolate_runtime(
+                        Main::Eval(source.to_owned()),
+                        &fs,
+                        assets,
+                        is_main,
+                        false,
+                        None,
+                        None,
+                    )
+                    .expect("create runtime");
+                    let specifier = eval_module_specifier();
+                    runtime
+                        .run_esm_source(&specifier, source)
+                        .await
+                        .expect("run esm source");
+                    let exit_code =
+                        check_unsettled_top_level_await(&mut runtime, Some(&specifier), is_main)
+                            .expect("check tla");
+                    let js_exit_code = match runtime
+                        .core_mut()
+                        .evaluate("String(process.exitCode)")
+                        .expect("read process.exitCode")
+                    {
+                        OpValue::Text(text) => text,
+                        other => panic!("expected text, got {other:?}"),
+                    };
+                    (exit_code, js_exit_code)
+                })
+        }
+
+        #[test]
+        fn als_does_not_leak_and_isolates_concurrent_async_flows() {
+            let source = r"
+                const { AsyncLocalStorage, AsyncResource } = require('node:async_hooks');
+                const { EventEmitter } = require('node:events');
+                const assert = (cond, msg) => {
+                  if (!cond) throw new Error('assertion failed: ' + msg);
+                };
+
+                (async () => {
+                  const als = new AsyncLocalStorage();
+
+                  // Repro 1: als.run() must restore context synchronously before returning.
+                  const p = als.run('SECRET-TENANT-A', async () => {
+                    await new Promise((r) => setTimeout(r, 15));
+                    return als.getStore();
+                  });
+                  assert(
+                    als.getStore() === undefined,
+                    'als.run leaked synchronously: ' + String(als.getStore()),
+                  );
+                  assert((await p) === 'SECRET-TENANT-A', 'repro1 store lost across setTimeout');
+                  assert(als.getStore() === undefined, 'repro1 store leaked after await');
+
+                  // Promise spec invariants remain intact after ALS activation.
+                  const resolved = Promise.resolve(1);
+                  assert(resolved instanceof Promise, 'instanceof Promise');
+                  assert(resolved.constructor === Promise, 'constructor === Promise');
+                  assert(Promise.resolve(resolved) === resolved, 'Promise.resolve identity');
+
+                  // Repro 2: concurrent flows stay isolated across await/timers/immediates/nextTick/microtasks.
+                  let resolveShared;
+                  const sharedPromise = new Promise((r) => { resolveShared = r; });
+                  const syncThenable = { then(res) { res('ok'); } };
+
+                  async function check(expected) {
+                    const seen = [];
+                    seen.push(als.getStore()?.id);
+                    await null;
+                    seen.push(als.getStore()?.id);
+                    await syncThenable;
+                    seen.push(als.getStore()?.id);
+                    await new Promise((r) => setTimeout(r, expected === 'A' ? 15 : 5));
+                    seen.push(als.getStore()?.id);
+                    await new Promise((r) => setImmediate(r));
+                    seen.push(als.getStore()?.id);
+                    await new Promise((r) => process.nextTick(r));
+                    seen.push(als.getStore()?.id);
+                    await new Promise((r) => queueMicrotask(r));
+                    seen.push(als.getStore()?.id);
+                    await sharedPromise;
+                    seen.push(als.getStore()?.id);
+                    await Promise.resolve().then(() => {
+                      seen.push(als.getStore()?.id);
+                    });
+                    for (let i = 0; i < seen.length; i++) {
+                      assert(
+                        seen[i] === expected,
+                        `tenant ${expected} step ${i} saw ${String(seen[i])}`,
+                      );
+                    }
+                  }
+
+                  setTimeout(() => resolveShared('go'), 25);
+                  await Promise.all([
+                    als.run({ id: 'A' }, () => check('A')),
+                    als.run({ id: 'B' }, () => check('B')),
+                  ]);
+
+                  // Unrelated EventEmitter listener must not observe stale ALS context.
+                  const ee = new EventEmitter();
+                  let listenerStore = 'NOT_CALLED';
+                  ee.on('ping', () => { listenerStore = als.getStore(); });
+                  ee.emit('ping');
+                  assert(
+                    listenerStore === undefined,
+                    'unrelated EventEmitter saw stale store: ' + JSON.stringify(listenerStore),
+                  );
+
+                  // enterWith inside als.run() must not leak outside als.run().
+                  await als.run('START', async () => {
+                    als.enterWith('MUTATED');
+                    await null;
+                    assert(als.getStore() === 'MUTATED', 'enterWith lost across await');
+                  });
+                  assert(als.getStore() === undefined, 'enterWith leaked outside als.run');
+
+                  // AsyncResource.bind preserves capture-time context.
+                  const bound = als.run('BOUND', () => AsyncResource.bind(() => als.getStore()));
+                  assert(als.run('CALLER', () => bound()) === 'BOUND', 'AsyncResource.bind');
+                })().catch((error) => {
+                  throw error;
+                });
+            ";
+
+            let code = run_host_eval(source);
+            assert_eq!(code, ExitCode::SUCCESS);
+        }
+
+        #[test]
+        fn next_tick_preserves_microtask_atomicity_in_cjs_and_esm() {
+            let cjs = r"
+                const order = [];
+                setTimeout(() => order.push('timeout0'), 0);
+                setImmediate(() => order.push('immediate'));
+                Promise.resolve().then(() => {
+                  order.push('promise1');
+                  process.nextTick(() => order.push('nextTick-in-promise'));
+                });
+                queueMicrotask(() => order.push('microtask'));
+                Promise.resolve().then(() => order.push('promise2'));
+                process.nextTick(() => order.push('nextTick1'));
+                process.nextTick(() => order.push('nextTick2'));
+                setTimeout(() => {
+                  const expected = 'nextTick1,nextTick2,promise1,microtask,promise2,nextTick-in-promise,immediate,timeout0';
+                  const actual = order.join(',');
+                  if (actual !== expected) {
+                    throw new Error(`order mismatch:\nexpected: ${expected}\nactual:   ${actual}`);
+                  }
+                }, 20);
+            ";
+            let code = run_host_eval(cjs);
+            assert_eq!(code, ExitCode::SUCCESS);
+
+            // ESM top-level runs inside a microtask job, matching Node.js ordering.
+            let esm = r"
+                const top = [];
+                process.nextTick(() => top.push('nextTick'));
+                Promise.resolve().then(() => {
+                  top.push('promise');
+                  process.nextTick(() => top.push('nextTick-from-promise'));
+                });
+                queueMicrotask(() => top.push('microtask'));
+                await new Promise((r) => setTimeout(r, 10));
+                const afterAwait = [];
+                process.nextTick(() => afterAwait.push('nextTick'));
+                Promise.resolve().then(() => afterAwait.push('promise'));
+                queueMicrotask(() => afterAwait.push('microtask'));
+                await new Promise((r) => setTimeout(r, 10));
+                if (top.join(',') !== 'promise,microtask,nextTick,nextTick-from-promise') {
+                  throw new Error('ESM top mismatch: ' + top.join(','));
+                }
+                if (afterAwait.join(',') !== 'promise,microtask,nextTick') {
+                  throw new Error('ESM afterAwait mismatch: ' + afterAwait.join(','));
+                }
+            ";
+            let (esm_code, js_exit) = eval_esm_and_check_tla(esm, true);
+            assert_eq!(esm_code, ExitCode::SUCCESS);
+            assert_eq!(js_exit, "undefined");
+        }
+
+        #[test]
+        fn unsettled_top_level_await_sets_exit_code_13_and_respects_overrides() {
+            let (code, js_exit) = eval_esm_and_check_tla(
+                "await new Promise(() => {}); globalThis.unreachable = true;",
+                true,
+            );
+            assert_eq!(code, ExitCode::from(UNSETTLED_TOP_LEVEL_AWAIT_EXIT_CODE));
+            assert_eq!(js_exit, "13");
+
+            let (code, js_exit) =
+                eval_esm_and_check_tla("process.exitCode = 42; await new Promise(() => {});", true);
+            assert_eq!(code, ExitCode::SUCCESS);
+            assert_eq!(js_exit, "42");
+
+            let (code, js_exit) =
+                eval_esm_and_check_tla("process.exitCode = 0; await new Promise(() => {});", true);
+            assert_eq!(code, ExitCode::SUCCESS);
+            assert_eq!(js_exit, "0");
+
+            let (code, js_exit) = eval_esm_and_check_tla("await Promise.resolve(1);", true);
+            assert_eq!(code, ExitCode::SUCCESS);
+            assert_eq!(js_exit, "undefined");
+
+            // Worker isolate (`is_main == false`) must not trigger exit 13.
+            let (code, js_exit) = eval_esm_and_check_tla("await new Promise(() => {});", false);
+            assert_eq!(code, ExitCode::SUCCESS);
+            assert_eq!(js_exit, "undefined");
+        }
+
+        #[test]
+        fn atomics_wait_async_worker_notify_keeps_event_loop_alive() {
+            let source = r"
+                const { Worker } = require('node:worker_threads');
+                const sab = new SharedArrayBuffer(4);
+                const view = new Int32Array(sab);
+                let resolved = null;
+                const w = Atomics.waitAsync(view, 0, 0);
+                if (!w.async) throw new Error('expected async waitAsync');
+                w.value.then((status) => {
+                  resolved = [status, Atomics.load(view, 0)];
+                });
+                const worker = new Worker(
+                  `const { workerData } = require('node:worker_threads');
+                   const v = new Int32Array(workerData);
+                   setTimeout(() => {
+                     Atomics.store(v, 0, 99);
+                     Atomics.notify(v, 0, 1);
+                   }, 25);`,
+                  { eval: true, workerData: sab },
+                );
+                worker.unref();
+                process.on('exit', () => {
+                  if (!resolved || resolved[0] !== 'ok' || resolved[1] !== 99) {
+                    throw new Error('waitAsync lost wakeup: ' + JSON.stringify(resolved));
+                  }
+                });
+            ";
+            let code = run_host_eval(source);
+            assert_eq!(code, ExitCode::SUCCESS);
+        }
+
+        #[test]
+        fn global_this_hides_internal_thinpack_properties() {
+            let source = r"
+                const { AsyncLocalStorage } = require('node:async_hooks');
+                const als = new AsyncLocalStorage();
+                als.run('x', () => {
+                  const t = setTimeout(() => {}, 10);
+                  clearTimeout(t);
+                });
+                const leaked = Object.keys(globalThis).filter(
+                  (key) => key === '__thinpack_async_hooks_active' || key === '__thinpack_timers',
+                );
+                if (leaked.length !== 0) {
+                  throw new Error('enumerable internal globals leaked: ' + leaked.join(','));
+                }
+                const hooksDesc = Object.getOwnPropertyDescriptor(
+                  globalThis,
+                  '__thinpack_async_hooks_active',
+                );
+                const timersDesc = Object.getOwnPropertyDescriptor(
+                  globalThis,
+                  '__thinpack_timers',
+                );
+                if (!hooksDesc || hooksDesc.enumerable !== false) {
+                  throw new Error('__thinpack_async_hooks_active must be non-enumerable');
+                }
+                if (!timersDesc || timersDesc.enumerable !== false) {
+                  throw new Error('__thinpack_timers must be non-enumerable');
+                }
+            ";
+            let code = run_host_eval(source);
+            assert_eq!(code, ExitCode::SUCCESS);
         }
     }
 }
