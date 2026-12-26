@@ -1,11 +1,13 @@
+use std::collections::BTreeMap;
 use std::io::Write as _;
+use std::path::Path;
 
 use clap::Parser;
 use tempfile::NamedTempFile;
 
-use super::baseline::{Baseline, Record, compare};
+use super::baseline::{AppMeasurement, Baseline, Record, compare, read_baseline, write_baseline};
 use super::report::report;
-use super::{APPS, App, Args, Config, PackSummary, measure_artifact};
+use super::{APPS, App, Args, Config, PackMode, PackSummary, measure_artifact, pack_command};
 
 const HOST: &str = "x86_64-unknown-linux-gnu";
 
@@ -32,39 +34,108 @@ fn record(version: &str, bytes: u64, gzip_bytes: u64) -> Record {
     }
 }
 
-fn baseline(app: &App, record: Record) -> Baseline {
+fn measurement(default: Record, max: Record) -> AppMeasurement {
+    AppMeasurement { default, max }
+}
+
+fn baseline(app: &App, max: Record, default: Option<Record>) -> Baseline {
     Baseline {
         target: HOST.to_owned(),
         backend: "quickjs".to_owned(),
         profile: "small".to_owned(),
-        apps: [(app.name.to_owned(), record)].into(),
+        apps: [(app.name.to_owned(), max)].into(),
+        default_apps: default
+            .into_iter()
+            .map(|r| (app.name.to_owned(), r))
+            .collect::<BTreeMap<_, _>>(),
     }
 }
 
 #[test]
-fn hello_shares_the_app_table_without_a_baseline_delta() {
+fn report_separates_default_and_max_compression_tables() {
     let config = parse(&[]).unwrap();
     let app = &APPS[0];
-    let measurements = [(app, record("1.0.0", 100, 50))];
-    let hello = record("—", 90, 40);
-    let baseline = baseline(app, record("1.0.0", 100, 50));
-    let output = report(
-        &config,
-        HOST,
-        &measurements,
-        Some(&hello),
-        Some(&baseline),
-        &[],
+    let measurements = [(
+        app,
+        measurement(record("1.0.0", 200, 120), record("1.0.0", 100, 50)),
+    )];
+    let hello = measurement(record("—", 90, 40), record("—", 88, 39));
+    let base = baseline(
+        app,
+        record("1.0.0", 100, 50),
+        Some(record("1.0.0", 200, 120)),
     );
+    let output = report(&config, HOST, &measurements, Some(&hello), Some(&base), &[]);
+    assert!(output.contains("Default (`thinpack pack`: `balanced` compression + `--precompile`)"));
+    assert!(output.contains("Size-optimized (`thinpack pack --compression max`"));
     let rows: Vec<_> = output
         .lines()
         .filter(|line| line.starts_with("| `"))
         .collect();
-    assert_eq!(rows.len(), 2);
+    assert_eq!(rows.len(), 4);
     assert!(rows[0].starts_with("| `console.log('hello')` | — |"));
     assert!(rows[0].ends_with("| — |"));
     assert!(rows[1].starts_with("| `tsc` | 1.0.0 |"));
     assert!(rows[1].ends_with("| +0.0% |"));
+    assert!(rows[2].starts_with("| `console.log('hello')` | — |"));
+    assert!(rows[2].ends_with("| — |"));
+    assert!(rows[3].starts_with("| `tsc` | 1.0.0 |"));
+    assert!(rows[3].ends_with("| +0.0% |"));
+}
+
+#[test]
+fn pack_command_omits_compression_flag_for_default_and_sets_max_for_max_mode() {
+    let default_cmd = pack_command(
+        Path::new("thinpack"),
+        Path::new("."),
+        Path::new("entry.js"),
+        Path::new("out"),
+        &[],
+        PackMode::Default,
+    );
+    let default_args: Vec<_> = default_cmd
+        .get_args()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(default_args, ["pack", "entry.js", "-o", "out"]);
+
+    let max_cmd = pack_command(
+        Path::new("thinpack"),
+        Path::new("."),
+        Path::new("entry.js"),
+        Path::new("out-max"),
+        &[],
+        PackMode::MaxCompression,
+    );
+    let max_args: Vec<_> = max_cmd
+        .get_args()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(
+        max_args,
+        ["pack", "entry.js", "-o", "out-max", "--compression", "max"]
+    );
+}
+
+#[test]
+fn reads_committed_baseline_and_round_trips_both_modes() {
+    let committed = read_baseline(&crate::repo_root().join("tests/apps/baseline.toml"))
+        .expect("committed tests/apps/baseline.toml parses cleanly");
+    assert!(!committed.apps.is_empty());
+
+    let temp = NamedTempFile::new().expect("create temp baseline");
+    let app = &APPS[0];
+    let measurements = [(
+        app,
+        measurement(
+            record("5.9.3", 9_689_108, 6_000_000),
+            record("5.9.3", 5_235_252, 3_369_736),
+        ),
+    )];
+    write_baseline(temp.path(), HOST, &measurements).expect("write baseline");
+    let reloaded = read_baseline(temp.path()).expect("read back baseline");
+    assert_eq!(reloaded.apps["tsc"].bytes, 5_235_252);
+    assert_eq!(reloaded.default_apps["tsc"].bytes, 9_689_108);
 }
 
 #[test]
@@ -134,24 +205,73 @@ fn cli_rejects_write_baseline_with_only_and_unknown_app() {
 #[test]
 fn gate_allows_exactly_one_percent_growth() {
     let app = &APPS[0];
-    let baseline = baseline(app, record("1.0.0", 1_000, 1_000));
+    let base = baseline(
+        app,
+        record("1.0.0", 1_000, 1_000),
+        Some(record("1.0.0", 2_000, 2_000)),
+    );
 
     assert_eq!(
-        compare(&baseline, HOST, &[(app, record("1.0.0", 1_010, 1_010))]),
+        compare(
+            &base,
+            HOST,
+            &[(
+                app,
+                measurement(record("1.0.0", 2_020, 2_020), record("1.0.0", 1_010, 1_010))
+            )]
+        ),
         Vec::<String>::new()
     );
+    let max_reg = compare(
+        &base,
+        HOST,
+        &[(
+            app,
+            measurement(record("1.0.0", 2_000, 2_000), record("1.0.0", 1_011, 1_010)),
+        )],
+    );
+    assert_eq!(max_reg.len(), 1);
+    assert!(max_reg[0].contains("--compression max"));
+
+    let default_reg = compare(
+        &base,
+        HOST,
+        &[(
+            app,
+            measurement(record("1.0.0", 2_021, 2_000), record("1.0.0", 1_000, 1_000)),
+        )],
+    );
+    assert_eq!(default_reg.len(), 1);
+    assert!(default_reg[0].contains("default"));
+
+    // Legacy baseline without `default_apps` still gates `--compression max` cleanly.
+    let legacy = baseline(app, record("1.0.0", 1_000, 1_000), None);
     assert_eq!(
-        compare(&baseline, HOST, &[(app, record("1.0.0", 1_011, 1_010))]).len(),
-        1
+        compare(
+            &legacy,
+            HOST,
+            &[(
+                app,
+                measurement(record("1.0.0", 9_999, 9_999), record("1.0.0", 1_000, 1_000))
+            )]
+        ),
+        Vec::<String>::new()
     );
 }
 
 #[test]
 fn gate_rejects_a_moved_fixture() {
     let app = &APPS[0];
-    let baseline = baseline(app, record("1.0.0", 1_000, 1_000));
+    let base = baseline(app, record("1.0.0", 1_000, 1_000), None);
 
-    let regressions = compare(&baseline, HOST, &[(app, record("1.1.0", 1_000, 1_000))]);
+    let regressions = compare(
+        &base,
+        HOST,
+        &[(
+            app,
+            measurement(record("1.1.0", 2_000, 2_000), record("1.1.0", 1_000, 1_000)),
+        )],
+    );
     assert_eq!(regressions.len(), 1);
     assert!(regressions[0].contains("fixture moved"));
 }
@@ -159,12 +279,15 @@ fn gate_rejects_a_moved_fixture() {
 #[test]
 fn gate_rejects_another_environment() {
     let app = &APPS[0];
-    let baseline = baseline(app, record("1.0.0", 1_000, 1_000));
+    let base = baseline(app, record("1.0.0", 1_000, 1_000), None);
 
     let regressions = compare(
-        &baseline,
+        &base,
         "aarch64-apple-darwin",
-        &[(app, record("1.0.0", 1_000, 1_000))],
+        &[(
+            app,
+            measurement(record("1.0.0", 2_000, 2_000), record("1.0.0", 1_000, 1_000)),
+        )],
     );
     assert_eq!(regressions.len(), 1);
     assert!(regressions[0].contains("aarch64-apple-darwin"));

@@ -21,8 +21,8 @@ usage are documented in the [runtime reference](reference.md).
   JIT**, no native backtrace/source-text capture, and a backtracking regex
   engine. Sustained CPU-bound JavaScript and regex/parser-heavy hot loops run
   substantially slower than V8 (Node.js) or JavaScriptCore (Bun) — for example,
-  the `tsc` benchmark takes `3.27 s` vs `0.45 s` in Node.js `26.12.0` (**7.3×
-  slower**) and `0.43 s` in Bun `1.4.4` (**7.5× slower**), and tight
+  the `tsc` benchmark takes `4.08 s` vs `0.45 s` in Node.js `26.12.0` (**9.0×
+  slower**) and `0.44 s` in Bun `1.4.4` (**9.3× slower**), and tight
   regex/parser workloads can show even larger gaps (see
   [Benchmarks](benchmarks.md)). QuickJS also stores lexical scope
   ids in 16 bits. For functions that exceed that limit, the loader rewrites safe
@@ -33,10 +33,9 @@ usage are documented in the [runtime reference](reference.md).
   takes several seconds to compile in a debug build.
 - Upstream QuickJS has `Atomics.wait`/`notify` but no `Atomics.waitAsync`. The
   runtime bootstrap supplies a compatibility implementation with Node's result
-  shape (`not-equal`/`timed-out`/`{ async: true, value: Promise }`) and unrefed
-  timers. Same-isolate `Atomics.notify` wakes waiting `Atomics.waitAsync`
-  promises directly even without a memory value change, while cross-thread
-  wakes are observed via shared-memory value changes
+  shape (`not-equal`/`timed-out`/`{ async: true, value: Promise }`) and ref'd
+  waiters that keep the event loop alive until notified or timed out, rather
+  than V8's native futex integration
   (`crates/thinpack-engine/src/rquickjs/bootstrap.js`).
 - `WebAssembly` is backed by `crates/thinpack-wasm` and WAMR 2.4.6 built from
   pinned upstream sources with Thinpack's three minimal host-side patches
@@ -202,18 +201,32 @@ usage are documented in the [runtime reference](reference.md).
 
 ## TypeScript
 
-- **TypeScript is not supported directly.** Thinpack targets JavaScript
-  (`.js`, `.mjs`, `.cjs`). Compile TypeScript projects to JavaScript with
-  `tsc`, `esbuild`, or `tsdown` before running `thinpack pack` on the emitted
-  JavaScript entry point. Features such as `tsconfig.json` resolution/paths,
-  `NodeNext` `.js` → `.ts` remapping, `.tsx`/`.jsx`, `enum`, `namespace`,
-  parameter properties, decorators, and TypeScript packages under `node_modules`
-  are not supported.
-- For Node.js 26 API parity, `node:module` exposes `stripTypeScriptTypes`
-  backed by an optional OXC strip-only capability (`ts_strip`, linked only when
-  statically referenced or requested with `--with ts_strip`), accepting only
-  Node's erasable syntax subset and rejecting transform-only constructs. It is a
-  runtime API compatibility feature, not direct TypeScript CLI packing support.
+- **Strip-only TypeScript (not a full TypeScript compiler).** Both
+  `thinpack run` and `thinpack pack` support Node.js-style strip-only
+  TypeScript for `.ts`, `.mts`, and `.cts` modules via OXC
+  (`crates/thinpack-ts-strip`, `crates/thinpack-analyze/src/typescript.rs`,
+  `crates/thinpack-loader/src/esm.rs`), erasing type annotations in place while
+  preserving line numbers. `thinpack pack` strips `.ts`/`.mts`/`.cts` modules
+  into JavaScript at pack time before writing the payload, so packed
+  executables do not need the `ts_strip` runtime capability unless user code
+  calls `node:module.stripTypeScriptTypes` or dynamically loads unstripped host
+  `.ts` files.
+- Matching Node.js strip-only semantics, only erasable TypeScript syntax is
+  accepted:
+  - Transform-only constructs (`enum`, runtime `namespace`, constructor
+    parameter properties, legacy decorators) and `.tsx`/`.jsx` files are
+    rejected with actionable diagnostics.
+  - Imports must use explicit on-disk `.ts`/`.mts`/`.cts` extensions:
+    `tsconfig.json` `paths`/`baseUrl`, `NodeNext` `.js` → `.ts` extension
+    remapping, and extensionless `.ts` imports are not resolved.
+  - TypeScript files under `node_modules` are refused
+    (`ERR_UNSUPPORTED_NODE_MODULES_TYPE_STRIPPING`).
+  - For projects relying on any of the above, pre-compile to JavaScript with
+    `tsc`, `esbuild`, or `tsdown` and pack the emitted JavaScript entry point.
+- `.d.ts` declaration files are treated as plain payload data when referenced
+  or included, not parsed as modules. `node:module.stripTypeScriptTypes` is
+  available when the optional `ts_strip` capability is linked (static reference,
+  `thinpack run` / `--full`, or `--with ts_strip`).
 
 ## TLS
 
@@ -440,15 +453,15 @@ usage are documented in the [runtime reference](reference.md).
   absent subsystems are genuinely omitted from `Object.keys`, `in`,
   `Object.hasOwn`, spread, and `process.report.getReport().header.componentVersions`
   (`crates/node/process/src/process.js`):
-  - Always present (5 identity / N-API compatibility markers): `node`
-    (`26.13.1`), `thinpack` (current Thinpack release version), `modules`
-    (`147`), `napi` (`10`), `uv` (`1.52.1`).
-  - Capability-gated (13 fields — present only when the matching capability is
+  - Always present (3 identity markers): `node` (`26.13.1`), `thinpack`
+    (current Thinpack release version), `modules` (`147`).
+  - Capability-gated (14 fields — present only when the matching capability is
     linked): `amaro` (`ts_strip`), `ares` (`dns`), `brotli` / `zlib` / `zstd`
     (`zlib`), `libffi` (`ffi`), `llhttp` (`http` compatibility marker),
-    `ncrypto` / `openssl` (`crypto`), `nghttp2` (`http2`), `sqlite` (`sqlite`),
-    `undici` (`fetch` compatibility marker), `v8` (`v8`).
-  - Omitted absent or Node-internal subsystems (14): `icu`, `cldr`, `tz`,
+    `napi` (`napi`), `ncrypto` / `openssl` (`crypto`), `nghttp2` (`http2`),
+    `sqlite` (`sqlite`), `undici` (`fetch` compatibility marker), `v8` (`v8`).
+  - Omitted absent or Node-internal subsystems (15): `uv` (Thinpack uses Tokio,
+    not libuv; `process.features.uv` is `false`), `icu`, `cldr`, `tz`,
     `unicode`, `uvwasi`, `nghttp3`, `ngtcp2`, `acorn`, `ada`, `lief`, `merve`,
     `nbytes`, `simdjson`, `simdutf`.
 - `process.execPath` (and `process.argv[0]`) resolves via
@@ -557,9 +570,10 @@ usage are documented in the [runtime reference](reference.md).
   normalized to `/__thinpack__/...`, and staged files keep the payload filename
   and extension (such as `.exe`). Native binaries keep the payload path as
   `argv[0]` on Unix; script interpreters see the staged path. Payload mode bits
-  are not preserved: virtual regular files report `0755` so launchers that probe
-  `stat` mode skip `chmod` on `/__thinpack__`, while `chmod` on payload paths
-  still fails with `EROFS`. Shell command lines (`options.shell`, `exec` and
+  are not preserved: ordinary virtual regular files report `0644`, while bundled
+  executables detected by magic header (`#!`, ELF, or Mach-O) report `0755` so
+  launchers that probe `stat` mode skip `chmod` on `/__thinpack__`, while
+  `chmod` on payload paths still fails with `EROFS`. Shell command lines (`options.shell`, `exec` and
   `execSync`) are not rewritten and still resolve `/__thinpack__` on the host
   (`crates/thinpack-child/src/payload.rs`).
 - Packed executables are isolated from host `NODE_OPTIONS` and external script

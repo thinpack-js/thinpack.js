@@ -128,7 +128,7 @@ impl Target {
             (Platform::Musl, Architecture::Aarch64) => &["linux-arm64-musl"],
             (Platform::Darwin, Architecture::X86_64) => &["darwin-x64", "macos-x64"],
             (Platform::Darwin, Architecture::Aarch64) => &["darwin-arm64", "macos-arm64"],
-            (Platform::GnuPe, Architecture::X86_64) => &["windows-x64", "x86_64-pc-windows-msvc"],
+            (Platform::GnuPe, Architecture::X86_64) => &["windows-x64"],
             _ => &[],
         }
     }
@@ -141,6 +141,26 @@ impl Target {
             .map(|target| format!("{} ({})", target.triple, target.aliases().join(", ")))
             .collect::<Vec<_>>()
             .join(", ");
+        let normalized = value.trim();
+        if normalized.eq_ignore_ascii_case("x86_64-pc-windows-msvc") {
+            return format!(
+                "unsupported target `{value}`: Thinpack does not ship an MSVC Windows target; \
+                 Windows x64 builds target LLVM-MinGW + UCRT (`x86_64-pc-windows-gnullvm`, \
+                 alias `windows-x64`), which has a different C++ ABI from MSVC. \
+                 Pass `x86_64-pc-windows-gnullvm` or `windows-x64` if GNU-PE/UCRT meets your needs; \
+                 expected one of: {supported}"
+            );
+        }
+        if normalized.eq_ignore_ascii_case("windows-arm64")
+            || normalized.eq_ignore_ascii_case("aarch64-pc-windows-msvc")
+            || normalized.eq_ignore_ascii_case("aarch64-pc-windows-gnullvm")
+        {
+            return format!(
+                "unsupported target `{value}`: Windows ARM64 is not supported yet \
+                 (only Windows x64 is available via `x86_64-pc-windows-gnullvm` / `windows-x64`); \
+                 expected one of: {supported}"
+            );
+        }
         format!("unsupported target `{value}`; expected one of: {supported}")
     }
 
@@ -399,7 +419,6 @@ mod tests {
             ("macos-arm64", "aarch64-apple-darwin"),
             ("AARCH64-APPLE-DARWIN", "aarch64-apple-darwin"),
             ("x86_64-pc-windows-gnullvm", "x86_64-pc-windows-gnullvm"),
-            ("x86_64-pc-windows-msvc", "x86_64-pc-windows-gnullvm"),
             ("windows-x64", "x86_64-pc-windows-gnullvm"),
             ("  Windows-X64\n", "x86_64-pc-windows-gnullvm"),
         ];
@@ -444,7 +463,10 @@ mod tests {
             "",
             "   ",
             "unknown-target",
+            "x86_64-pc-windows-msvc",
             "windows-arm64",
+            "aarch64-pc-windows-msvc",
+            "aarch64-pc-windows-gnullvm",
             "linux",
             "darwin",
             "x86_64-linux-gnu",
@@ -456,6 +478,22 @@ mod tests {
                 "unexpectedly parsed `{invalid}`"
             );
         }
+
+        let msvc_msg = Target::unsupported_target_message("x86_64-pc-windows-msvc");
+        assert!(
+            msvc_msg.contains("unsupported target `x86_64-pc-windows-msvc`")
+                && msvc_msg.contains("x86_64-pc-windows-gnullvm")
+                && msvc_msg.contains("windows-x64")
+                && msvc_msg.contains("ABI"),
+            "{msvc_msg}"
+        );
+
+        let arm64_msg = Target::unsupported_target_message("windows-arm64");
+        assert!(
+            arm64_msg.contains("Windows ARM64 is not supported yet")
+                && arm64_msg.contains("x86_64-pc-windows-gnullvm"),
+            "{arm64_msg}"
+        );
 
         let message = Target::unsupported_target_message("win64");
         assert!(message.contains("unsupported target `win64`"), "{message}");

@@ -28,6 +28,7 @@ struct RawConfig {
     allow_missing: Option<Vec<String>>,
     include: Option<Vec<PathBuf>>,
     assets: Option<BTreeMap<String, String>>,
+    full: Option<bool>,
     bytecode_cache: Option<bool>,
     precompile: Option<bool>,
 }
@@ -238,6 +239,7 @@ pub(crate) fn apply_pack_config(options: &mut PackOptions, config: &LoadedConfig
         options.output = raw.output.as_deref().map(|p| config.resolve(p));
     }
     options.compression = options.compression.or(raw.compression);
+    options.full |= raw.full.unwrap_or(false);
     if let Some(bc) = raw.bytecode_cache
         && !options.bytecode_cache_explicit
     {
@@ -470,7 +472,7 @@ mod tests {
         let valid = r#"{"entry":"src/cli.js","output":"dist/cfg","root":".","compression":"max",
             "strict":true,"conditions":["workerd"],"with":["fs","os"],"without":["http2"],
             "allowMissing":["optional-pkg"],"include":["assets/*.json"],
-            "assets":{"a":"a.txt","b":"b.txt"},"bytecodeCache":false,"precompile":true}"#;
+            "assets":{"a":"a.txt","b":"b.txt"},"full":true,"bytecodeCache":false,"precompile":true}"#;
         put(&cfg, valid);
         let dirs = discovery_directories(Some(&r.join("src/cli.js")), None, &r).unwrap();
         let pos = |p: &Path| dirs.iter().position(|d| *d == normalize(p));
@@ -510,6 +512,7 @@ mod tests {
         assert_eq!(pack.compression, Some(CompressionLevel::Fast));
         assert!(
             pack.common.strict
+                && pack.full
                 && !pack.bytecode_cache
                 && pack.precompile == Some(true)
                 && pack.include.len() == 2

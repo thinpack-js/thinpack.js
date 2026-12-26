@@ -530,7 +530,7 @@ fn analysis_invocation(args: &[&str]) -> Option<AnalysisInvocation> {
                 }
             }
             "--asset" | "--with" | "--without" | "--allow-missing" | "--conditions"
-            | "--include" | "--backend" | "--root" | "--target" | "--link-kit" | "--config" => {
+            | "--include" | "--root" | "--target" | "--link-kit" | "--config" => {
                 arguments.push(arg.to_owned());
                 arguments.push((*args.next()?).to_owned());
             }

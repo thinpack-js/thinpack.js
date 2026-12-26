@@ -1,7 +1,6 @@
 use std::path::PathBuf;
 
 use object::{Architecture, BinaryFormat};
-use thinpack_pack::Backend;
 use thiserror::Error;
 
 /// Version and template API mismatch reported when validating a link kit.
@@ -61,8 +60,6 @@ pub enum Error {
         backend: String,
         target: &'static str,
     },
-    #[error("link kit uses {kit}, but --backend {requested} was requested")]
-    BackendMismatch { kit: Backend, requested: Backend },
     #[error(
         "link kit is Thinpack {} / template API {}; expected {} / {}",
         .0.found_version,

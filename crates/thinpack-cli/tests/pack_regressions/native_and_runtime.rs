@@ -226,7 +226,7 @@ fn write_parallel_host_asset_project(root: &Path, asset_count: usize) -> (PathBu
             "const fs = require(\"node:fs\");\n\
                  const path = require(\"node:path\");\n\
                  const r = require;\n\
-                 if (false) {{\n{builtin_loads}\n{global_references}\n    new TextDecoder(\"shift_jis\");\n    process.dlopen(module, \"./unused.node\");\n                 }}\n\
+                 if (process.env.THINPACK_PULL_ALL) {{\n{builtin_loads}\n{global_references}\n    new TextDecoder(\"shift_jis\");\n    process.dlopen(module, \"./unused.node\");\n                 }}\n\
                  (async () => {{\n\
                    const {{ marker }} = await import(\"./tier0.mjs\");\n\
                    const bridge = r(\"./bridge.ts\");\n\

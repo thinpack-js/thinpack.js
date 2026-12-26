@@ -277,7 +277,7 @@ module = "events"
 
 [tests."parallel/test-event-emitter-no-error-provided-to-error-event.js"]
 module = "events"
-ignore = "requires the domain module, which thinpack does not implement"
+ignore = "emitting 'error' with no argument inside a domain passes undefined instead of creating an Error"
 
 [tests."parallel/test-event-emitter-num-args.js"]
 module = "events"
@@ -315,7 +315,6 @@ ignore = "asserts V8's private-field error message; QuickJS reports a different 
 
 [tests."parallel/test-events-add-abort-listener.mjs"]
 module = "events"
-ignore = "the ESM harness imports named exports from node:assert, which the runtime does not provide"
 
 [tests."parallel/test-node-test.mjs"]
 module = "test"
@@ -355,7 +354,7 @@ module = "events"
 
 [tests."parallel/test-eventsource.js"]
 module = "events"
-ignore = "the EventSource SSE client is not implemented; the experimental flag only installs an ERR_NOT_IMPLEMENTED placeholder"
+env = { NODE_OPTIONS = "--experimental-eventsource" }
 
 [tests."parallel/test-eventtarget-brandcheck.js"]
 module = "events"
@@ -404,17 +403,15 @@ ignore = "os.userInfo ignores its options, so the getter-error path is unreachab
 
 [tests."parallel/test-os.js"]
 module = "os"
-ignore = "os.constants.priority is not implemented"
+ignore = "os.hostname and other os helpers do not expose custom Symbol.toPrimitive returning their value"
 
 # --- string_decoder ---
 
 [tests."parallel/test-string-decoder-end.js"]
 module = "string_decoder"
-ignore = "base64 and base64url decoding does not carry incomplete groups between write() calls"
 
 [tests."parallel/test-string-decoder-fuzz.js"]
 module = "string_decoder"
-ignore = "base64 and base64url fuzz inputs decode to empty strings"
 
 [tests."parallel/test-string-decoder-utf8-large.js"]
 module = "string_decoder"
@@ -444,7 +441,6 @@ ignore = "QuickJS reports an invalid typed array length differently from V8"
 
 [tests."parallel/test-buffer-arraybuffer.js"]
 module = "buffer"
-ignore = "Buffer.from(ArrayBuffer subclass) throws the engine error instead of ERR_INVALID_ARG_TYPE"
 
 [tests."parallel/test-buffer-ascii.js"]
 module = "buffer"
@@ -480,23 +476,22 @@ module = "buffer"
 
 [tests."parallel/test-buffer-constructor-node-modules-paths.js"]
 module = "buffer"
-ignore = "spawns the runtime with Node command-line flags (-p) that thinpack does not parse"
+ignore = "spawns thinpack-rt with standalone Node -p flag that it does not parse"
 
 [tests."parallel/test-buffer-constructor-node-modules.js"]
 module = "buffer"
-ignore = "spawns the runtime with Node command-line flags (-p) that thinpack does not parse"
+ignore = "depends on missing warning_node_modules fixtures and --pending-deprecation CLI flag"
 
 [tests."parallel/test-buffer-constructor-outside-node-modules.js"]
 module = "buffer"
-ignore = "requires vm.runInNewContext, which is not implemented"
+ignore = "DEP0005 Buffer() deprecation warning is not suppressed when called from node_modules stack frames"
 
 [tests."parallel/test-buffer-copy-immutable.js"]
 module = "buffer"
-ignore = "Buffer.copy writes into an immutable backing store instead of treating the copy as a no-op"
+ignore = "Buffer.copy throws TypeError on immutable ArrayBuffer instead of treating the copy as a no-op"
 
 [tests."parallel/test-buffer-copy.js"]
 module = "buffer"
-ignore = "Buffer.copy mishandles overlapping ranges with non-zero target offsets"
 
 [tests."parallel/test-buffer-equals.js"]
 module = "buffer"
@@ -513,7 +508,6 @@ ignore = "requires Node's internal errors module"
 
 [tests."parallel/test-buffer-from.js"]
 module = "buffer"
-ignore = "requires vm.runInNewContext, which is not implemented"
 
 [tests."parallel/test-buffer-generic-methods.js"]
 module = "buffer"
@@ -523,7 +517,7 @@ module = "buffer"
 
 [tests."parallel/test-buffer-indexof.js"]
 module = "buffer"
-ignore = "Buffer.indexOf with a UTF-16 needle and a start offset returns -1 instead of 4"
+ignore = "new Buffer.prototype.lastIndexOf(1, 'str') throws TypeError instead of ERR_INVALID_ARG_TYPE"
 
 [tests."parallel/test-buffer-inheritance.js"]
 module = "buffer"
@@ -533,22 +527,21 @@ module = "buffer"
 
 [tests."parallel/test-buffer-isascii.js"]
 module = "buffer"
-ignore = "requires structuredClone with a transfer list"
+ignore = "Buffer.isAscii throws TypeError on a detached ArrayBuffer instead of returning true"
 
 [tests."parallel/test-buffer-isencoding.js"]
 module = "buffer"
 
 [tests."parallel/test-buffer-islatin1.js"]
 module = "buffer"
-ignore = "the buffer binding does not implement bindingIsLatin1"
 
 [tests."parallel/test-buffer-isutf8-isascii-fast.js"]
 module = "buffer"
-ignore = "the buffer binding does not implement bindingIsLatin1"
+ignore = "uses V8 natives syntax (%PrepareFunctionForOptimization) to test fast API optimization"
 
 [tests."parallel/test-buffer-isutf8.js"]
 module = "buffer"
-ignore = "requires structuredClone with a transfer list"
+ignore = "Buffer.isUtf8 throws TypeError on a detached ArrayBuffer instead of returning true"
 
 [tests."parallel/test-buffer-iterator.js"]
 module = "buffer"
@@ -616,7 +609,7 @@ module = "buffer"
 
 [tests."parallel/test-buffer-stringlength.js"]
 module = "buffer"
-ignore = "the buffer binding does not implement bindingStringLengthUtf8"
+ignore = "Buffer.stringLength returns 0 for SharedArrayBuffer inputs"
 
 [tests."parallel/test-buffer-swap-fast.js"]
 module = "buffer"
@@ -637,7 +630,7 @@ module = "buffer"
 
 [tests."parallel/test-buffer-tostring-rangeerror.js"]
 module = "buffer"
-ignore = "times out while allocating and stringifying kStringMaxLength"
+ignore = "Buffer.prototype.toString('utf8') does not throw ERR_STRING_TOO_LONG for kStringMaxLength + 1"
 
 [tests."parallel/test-buffer-tostring.js"]
 module = "buffer"
@@ -690,7 +683,7 @@ module = "url"
 
 [tests."parallel/test-url-format-whatwg.js"]
 module = "url"
-ignore = "url.format drops the fragment option and ignores unicode: true"
+ignore = "url.format does not treat falsy non-undefined option values as false"
 
 [tests."parallel/test-url-format.js"]
 module = "url"
@@ -782,7 +775,7 @@ ignore = "util.getCallSites does not honor prepareStackTrace the way Node does"
 
 [tests."parallel/test-util-getcallsites-sourcemap.js"]
 module = "util"
-ignore = "requires Node's internal source map cache"
+ignore = "spawns thinpack-rt with --enable-source-maps CLI flag that it does not parse"
 
 [tests."parallel/test-util-getcallsites.js"]
 module = "util"
@@ -817,7 +810,7 @@ ignore = "requires Node's internal test binding"
 
 [tests."parallel/test-util-isDeepStrictEqual.js"]
 module = "util"
-ignore = "util.isDeepStrictEqual throws TypeError: not a string on boxed primitives"
+ignore = "util.isDeepStrictEqual TypedArray fast path ignores own enumerable symbol properties"
 
 [tests."parallel/test-util-isPartialDeepStrictEqual.js"]
 module = "util"
@@ -843,7 +836,6 @@ ignore = "requires Node's internal util module"
 
 [tests."parallel/test-util-stripvtcontrolcharacters.js"]
 module = "util"
-ignore = "needs t.assert, which the test runner does not provide"
 
 [tests."parallel/test-util-styletext-hex.js"]
 module = "util"
@@ -853,11 +845,10 @@ module = "util"
 
 [tests."parallel/test-util-text-decoder.js"]
 module = "util"
-ignore = "TextDecoder decodes windows-1252 0x80 as 128 instead of 8364; the label's code page is ignored"
 
 [tests."parallel/test-util-throttle-timing.js"]
 module = "util"
-ignore = "needs mock.timers.enable and internal/test/binding, neither of which is implemented"
+ignore = "requires Node's internal test binding"
 
 [tests."parallel/test-util-throttle.js"]
 module = "util"
@@ -882,39 +873,36 @@ ignore = "only serialization: 'json' is supported"
 
 [tests."parallel/test-cluster-bind-twice.js"]
 module = "cluster"
-ignore = "requires child_process.fork, which is not implemented"
+ignore = "second worker listening on the same port succeeds via SO_REUSEPORT instead of failing with EADDRINUSE"
 
 [tests."parallel/test-cluster-child-index-dgram.js"]
 module = "cluster"
-ignore = "dgram is not implemented"
 
 [tests."parallel/test-cluster-dgram-1.js"]
 module = "cluster"
-ignore = "dgram is not implemented"
+ignore = "cluster UDP handle sharing across workers is not supported"
 
 [tests."parallel/test-cluster-dgram-2.js"]
 module = "cluster"
-ignore = "dgram is not implemented"
+ignore = "cluster UDP handle sharing across workers is not supported"
 
 [tests."parallel/test-cluster-dgram-bind-fd.js"]
 module = "cluster"
-ignore = "dgram is not implemented"
+ignore = "requires Node's internal test binding"
 
 [tests."parallel/test-cluster-dgram-ipv6only.js"]
 module = "cluster"
-ignore = "dgram is not implemented"
 
 [tests."parallel/test-cluster-dgram-reuse.js"]
 module = "cluster"
-ignore = "dgram is not implemented"
 
 [tests."parallel/test-cluster-dgram-reuseport.js"]
 module = "cluster"
-ignore = "dgram is not implemented"
+ignore = "requires Node's test/common/udp helper (not ported) and cluster UDP reusePort support"
 
 [tests."parallel/test-cluster-disconnect-unshared-udp.js"]
 module = "cluster"
-ignore = "dgram is not implemented"
+ignore = "cluster UDP handle sharing across workers is not supported"
 
 [tests."parallel/test-cluster-eaccess.js"]
 module = "cluster"
@@ -922,7 +910,6 @@ ignore = "UNIX-domain socket sharing is not supported"
 
 [tests."parallel/test-cluster-eaddrinuse.js"]
 module = "cluster"
-ignore = "requires child_process.fork, which is not implemented"
 
 [tests."parallel/test-cluster-fork-stdio.js"]
 module = "cluster"
@@ -930,7 +917,6 @@ ignore = "custom fork stdio is not supported"
 
 [tests."parallel/test-cluster-fork-windowsHide.js"]
 module = "cluster"
-ignore = "requires child_process.fork, which is not implemented"
 
 [tests."parallel/test-cluster-http-pipe.js"]
 module = "cluster"
@@ -962,31 +948,24 @@ ignore = "UNIX-domain socket sharing is not supported"
 
 [tests."parallel/test-cluster-primary-error.js"]
 module = "cluster"
-ignore = "requires child_process.fork, which is not implemented"
 
 [tests."parallel/test-cluster-primary-kill.js"]
 module = "cluster"
-ignore = "requires child_process.fork, which is not implemented"
 
 [tests."parallel/test-cluster-rr-domain-listen.js"]
 module = "cluster"
-ignore = "round-robin scheduling and primary-side handle distribution are not supported"
 
 [tests."parallel/test-cluster-rr-handle-close.js"]
 module = "cluster"
-ignore = "round-robin scheduling and primary-side handle distribution are not supported"
 
 [tests."parallel/test-cluster-rr-handle-keep-loop-alive.js"]
 module = "cluster"
-ignore = "round-robin scheduling and primary-side handle distribution are not supported"
 
 [tests."parallel/test-cluster-rr-handle-ref-unref.js"]
 module = "cluster"
-ignore = "round-robin scheduling and primary-side handle distribution are not supported"
 
 [tests."parallel/test-cluster-rr-ref.js"]
 module = "cluster"
-ignore = "round-robin scheduling and primary-side handle distribution are not supported"
 
 [tests."parallel/test-cluster-send-deadlock.js"]
 module = "cluster"
@@ -1002,19 +981,16 @@ ignore = "handle passing and shared server handles are not supported"
 
 [tests."parallel/test-cluster-server-restart-rr.js"]
 module = "cluster"
-ignore = "round-robin scheduling and primary-side handle distribution are not supported"
 
 [tests."parallel/test-cluster-shared-handle-bind-error.js"]
 module = "cluster"
-ignore = "handle passing and shared server handles are not supported"
 
 [tests."parallel/test-cluster-shared-leak.js"]
 module = "cluster"
-ignore = "handle passing and shared server handles are not supported"
 
 [tests."parallel/test-cluster-uncaught-exception.js"]
 module = "cluster"
-ignore = "requires child_process.fork, which is not implemented"
+ignore = "worker hits EPIPE on cluster IPC channel when primary exits on uncaught exception"
 
 [tests."parallel/test-cluster-worker-handle-close.js"]
 module = "cluster"
@@ -1041,14 +1017,12 @@ module = "timers"
 
 [tests."parallel/test-timers-clear-object-does-not-throw-error.js"]
 module = "timers"
-ignore = "clearTimeout throws on a non-timer object instead of ignoring it"
 
 [tests."parallel/test-timers-clear-timeout-interval-equivalent.js"]
 module = "timers"
 
 [tests."parallel/test-timers-clearImmediate-als.js"]
 module = "timers"
-ignore = "clearImmediate does not preserve the AsyncLocalStorage store"
 
 [tests."parallel/test-timers-clearImmediate.js"]
 module = "timers"
@@ -1070,7 +1044,7 @@ ignore = "requires Node's internal event_target module"
 
 [tests."parallel/test-timers-immediate-queue-throw.js"]
 module = "timers"
-ignore = "requires the domain module, which thinpack does not implement"
+ignore = "nextTick callback ordering after a throwing setImmediate inside a domain differs from Node"
 
 [tests."parallel/test-timers-immediate-queue.js"]
 module = "timers"
@@ -1149,11 +1123,11 @@ module = "timers"
 
 [tests."parallel/test-timers-promises-scheduler.js"]
 module = "timers"
-ignore = "scheduler ordering differs from Node"
+ignore = "new scheduler.constructor() does not throw ERR_ILLEGAL_CONSTRUCTOR"
 
 [tests."parallel/test-timers-promises.js"]
 module = "timers"
-ignore = "require('node:timers').promises is undefined"
+ignore = "require('node:timers/promises') does not deepStrictEqual require('node:timers').promises"
 
 [tests."parallel/test-timers-refresh-in-callback.js"]
 module = "timers"
@@ -1164,7 +1138,7 @@ ignore = "requires Node's internal timers module"
 
 [tests."parallel/test-timers-reset-process-domain-on-throw.js"]
 module = "timers"
-ignore = "requires the domain module, which thinpack does not implement"
+ignore = "process.domain is null instead of undefined inside a domain error handler"
 
 [tests."parallel/test-timers-same-timeout-wrong-list-deleted.js"]
 module = "timers"
@@ -1178,7 +1152,6 @@ ignore = "times out on the socket timeout and unref timer interaction"
 
 [tests."parallel/test-timers-this.js"]
 module = "timers"
-ignore = "the callback this value is not the Timeout object"
 
 [tests."parallel/test-timers-throw-when-cb-not-function.js"]
 module = "timers"
@@ -1206,11 +1179,9 @@ ignore = "interval objects do not implement close()"
 
 [tests."parallel/test-timers-unref-throw-then-ref.js"]
 module = "timers"
-ignore = "unref and ref around a throwing callback differ from Node"
 
 [tests."parallel/test-timers-unref.js"]
 module = "timers"
-ignore = "timer objects do not implement hasRef()"
 
 [tests."parallel/test-timers-unrefd-interval-still-fires.js"]
 module = "timers"
@@ -1229,7 +1200,7 @@ module = "timers"
 
 [tests."parallel/test-timers.js"]
 module = "timers"
-ignore = "times out after 30 seconds while exercising timer ordering"
+ignore = "setTimeout(..., 2) fires before all 1ms-clamped timers have run"
 
 # --- console ---
 
@@ -1241,7 +1212,7 @@ module = "console"
 
 [tests."parallel/test-console-clear.js"]
 module = "console"
-ignore = "console.clear output differs from Node"
+ignore = "console.clear emits \\x1b[2J\\x1b[H instead of Node's \\x1b[1;1H\\x1b[0J when TERM !== 'dumb'"
 
 [tests."parallel/test-console-count.js"]
 module = "console"
@@ -1271,7 +1242,6 @@ module = "console"
 
 [tests."parallel/test-console-log-throw-primitive.js"]
 module = "console"
-ignore = "throwing a primitive from console.log terminates the process"
 
 [tests."parallel/test-console-methods.js"]
 module = "console"
@@ -1279,7 +1249,6 @@ ignore = "console formatting differs from Node"
 
 [tests."parallel/test-console-no-swallow-stack-overflow.js"]
 module = "console"
-ignore = "a stack overflow inside console is not surfaced as RangeError"
 
 [tests."parallel/test-console-not-call-toString.js"]
 module = "console"

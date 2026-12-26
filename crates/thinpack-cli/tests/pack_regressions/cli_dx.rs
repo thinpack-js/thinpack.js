@@ -512,3 +512,103 @@ fn templates_command_displays_human_readable_sizes_and_capabilities() {
         "raw 64-char kit hash should not clutter template rows:\n{out}"
     );
 }
+
+#[test]
+fn pack_full_includes_all_capabilities_and_shares_dev_runtime_template() {
+    let h = Harness::new("pack-full-mode");
+    let r = h.root();
+    let entry = r.join("main.js");
+    let log = r.join("link-kit/link.log");
+    fake_link_kit(&r.join("link-kit"), VER);
+    put(&entry, "console.log('hello-full');\n");
+
+    let listed = h.ok(r, "pack main.js --full --list-capabilities");
+    let caps = listed_capabilities(listed.as_bytes());
+    let mut expected_all: Vec<String> = all_capability_names()
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    expected_all
+        .sort_unstable_by_key(|name| thinpack_caps::module(name).unwrap().registration_order);
+    assert_eq!(caps, expected_all);
+    assert!(listed.contains("(--full)"), "{listed}");
+
+    // `thinpack run` links and caches the full dev runtime once; `pack --full` reuses it.
+    h.ok(r, "run main.js");
+    assert_eq!(fs::read_to_string(&log).unwrap(), "bare\n");
+
+    h.ok(r, "pack main.js --full -o full-app");
+    assert_eq!(
+        fs::read_to_string(&log).unwrap(),
+        "bare\n",
+        "pack --full should reuse the cached dev runtime without relinking"
+    );
+    let pack = read_pack(&r.join("full-app"));
+    let mut packed_caps = pack.manifest.capabilities;
+    packed_caps.sort_unstable();
+    let mut sorted_all = expected_all;
+    sorted_all.sort_unstable();
+    assert_eq!(packed_caps, sorted_all);
+
+    // `--full --without sqlite` removes `sqlite` while keeping the rest.
+    let without_sqlite = h.ok(
+        r,
+        "pack main.js --full --without sqlite --list-capabilities",
+    );
+    let reduced = listed_capabilities(without_sqlite.as_bytes());
+    assert!(!reduced.iter().any(|c| c == "sqlite"));
+    assert_eq!(reduced.len(), sorted_all.len() - 1);
+}
+
+#[test]
+fn cache_prune_and_post_link_evict_templates_by_lru() {
+    let h = Harness::new("template-cache-lru");
+    let r = h.root();
+    let kit = "a".repeat(64);
+    let api = thinpack_pack::TEMPLATE_API;
+    fake_link_kit(&r.join("link-kit"), VER);
+
+    let now = SystemTime::now();
+    let seed_tpl = |hash: &str, age_secs: u64| {
+        let dir = h.cache.join(format!("link-kits/{kit}/{hash}"));
+        let bin = dir.join("thinpack-rt");
+        let meta = dir.join("meta.json");
+        put(&bin, vec![7u8; 4096]);
+        put(
+            &meta,
+            format!(r#"{{"version":"{VER}","template_api":"{api}"}}"#),
+        );
+        let stamp = now - Duration::from_secs(age_secs);
+        for p in [&bin, &meta] {
+            fs::File::options()
+                .write(true)
+                .open(p)
+                .unwrap()
+                .set_modified(stamp)
+                .unwrap();
+        }
+        dir
+    };
+
+    let t1 = seed_tpl("0000000000000001", 900);
+    let t2 = seed_tpl("0000000000000002", 600);
+    let t3 = seed_tpl("0000000000000003", 300);
+
+    // `cache prune --max-templates 2` evicts the oldest template (`t1`) and keeps `t2`, `t3`.
+    let out = h.ok(r, "cache prune --max-templates 2");
+    assert!(out.contains("pruned 1 template"), "{out}");
+    assert!(!t1.exists() && t2.exists() && t3.exists());
+
+    // Automatic post-link pruning enforces `THINPACK_TEMPLATE_CACHE_MAX_ENTRIES` while keeping
+    // the freshly linked template.
+    let entry = r.join("app.js");
+    put(&entry, "console.log('lru');\n");
+    let env = Some(("THINPACK_TEMPLATE_CACHE_MAX_ENTRIES", OsStr::new("2")));
+    assert_ok(&h.run_env(r, env, "pack app.js --full -o out-lru"));
+    let remaining: Vec<_> = fs::read_dir(h.cache.join(format!("link-kits/{kit}")))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    assert_eq!(remaining.len(), 2, "remaining={remaining:?}");
+    assert!(!t2.exists() && t3.exists());
+}

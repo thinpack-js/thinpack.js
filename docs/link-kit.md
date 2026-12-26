@@ -40,7 +40,9 @@ The host tool supports the GNU, Darwin, and COFF link flavors, so a Linux GNU ho
 with `host/bin/lld` can link any target kit. `--target` accepts both canonical Rust target
 triples and ergonomic short aliases (`linux-x64`, `linux-arm64`, `linux-x64-musl`,
 `linux-arm64-musl`, `darwin-x64` / `macos-x64`, `darwin-arm64` / `macos-arm64`,
-`windows-x64` / `x86_64-pc-windows-msvc`).
+`windows-x64`). `x86_64-pc-windows-msvc` is rejected with an ABI diagnostic rather than aliased
+(Windows kits use LLVM-MinGW + UCRT under `x86_64-pc-windows-gnullvm`), and Windows ARM64 is not
+supported yet.
 
 ```sh
 # Downloads and SHA-256 verifies thinpack-link-kit-<version>-<triple>.tar.gz into the cache:
@@ -68,7 +70,12 @@ uses relative paths and target inputs (and intentionally omits Node-API export f
 non-addon apps export zero dynamic `napi_*` / `node_api_*` symbols; `thinpack-link` passes
 platform export flags only when `[modules.napi]` is selected); `host/bin/lld` (or the static
 `host/bin/ld` in a native musl distribution) is supplied separately by the CLI installation.
-Host runtime libraries live in `host/lib` (or beside `lld.exe` on Windows).
+Host runtime libraries live in `host/lib` (or beside `lld.exe` on Windows). On non-musl targets,
+`host/` currently bundles Rust's `rust-lld` / LLVM-MinGW `ld.lld` together with its shared LLVM
+library (~199 MiB `libLLVM.so` on Linux x64) because Rust links `rust-lld` with LLVM LTO/codegen
+support enabled even though Thinpack no longer runs pack-time LTO. Replacing it with a standalone
+LTO-disabled `lld` build (or defaulting native ELF links to GNU `ld` with optional cross-pack
+`lld`) is a known packaging size opportunity.
 
 ## Build and verify the release archive
 

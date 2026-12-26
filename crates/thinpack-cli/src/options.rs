@@ -58,10 +58,23 @@ pub(crate) enum CacheCommand {
     /// Show disk usage breakdown across cache buckets.
     #[command(alias = "status")]
     Info,
-    /// Remove stale runtime templates, unused kits, and trim the bytecode cache.
-    Prune,
+    /// Remove stale runtime templates, unused kits, and LRU-trim templates and bytecode caches.
+    Prune(CachePruneArgs),
     /// Clear selected or all cache buckets.
     Clean(CacheCleanArgs),
+}
+
+#[derive(Debug, Default, Args)]
+pub(crate) struct CachePruneArgs {
+    /// Maximum number of current-version runtime templates to retain (default: `THINPACK_TEMPLATE_CACHE_MAX_ENTRIES` or 16).
+    #[arg(long = "max-templates", value_name = "count")]
+    pub templates: Option<usize>,
+    /// Maximum total size in MiB for cached runtime templates (default: `THINPACK_TEMPLATE_CACHE_MAX_MB` or 128).
+    #[arg(long = "max-template-mb", value_name = "mib")]
+    pub template_mb: Option<u64>,
+    /// Maximum total size in MiB for `.qbc` bytecode files (default: `THINPACK_BC_CACHE_MAX_MB` or 64).
+    #[arg(long = "max-bytecode-mb", value_name = "mib")]
+    pub bytecode_mb: Option<u64>,
 }
 
 #[derive(Debug, Default, Args)]
@@ -137,9 +150,6 @@ pub(crate) struct CommonArgs {
     /// Custom package exports and imports conditions (comma-delimited, repeatable).
     #[arg(short = 'C', long, value_name = "name[,name...]", value_parser = parse_module_list)]
     pub conditions: Vec<ModuleList>,
-    /// JavaScript runtime backend.
-    #[arg(long, value_name = "quickjs", value_parser = parse_backend)]
-    pub backend: Option<Backend>,
     /// Turn analyzer warnings about dynamic or unverified imports into errors.
     #[arg(long)]
     pub strict: bool,
@@ -190,6 +200,9 @@ pub(crate) struct PackArgs {
     /// Refuse automatic network downloads of missing cross-compilation link kits.
     #[arg(long)]
     pub offline: bool,
+    /// Include all built-in capabilities (skip static capability pruning) for zero run/pack divergence.
+    #[arg(long)]
+    pub full: bool,
     /// Print the derived capability set and exit.
     #[arg(long)]
     pub list_capabilities: bool,
@@ -234,6 +247,8 @@ pub(crate) struct CommonOptions {
     pub without: Vec<String>,
     pub allow_missing: Vec<String>,
     pub conditions: Vec<String>,
+    /// Always `None` (the `--backend` CLI flag was removed); retained only while
+    /// `bundle::Runtime::resolve` passes it to `Selection::open`.
     pub backend: Option<Backend>,
     pub strict: bool,
     pub root: Option<PathBuf>,
@@ -255,6 +270,7 @@ pub(crate) struct PackOptions {
     pub target: Option<Target>,
     pub link_kit: Option<PathBuf>,
     pub offline: bool,
+    pub full: bool,
     pub list_capabilities: bool,
     pub bytecode_cache: bool,
     pub bytecode_cache_explicit: bool,
@@ -308,7 +324,7 @@ impl CommonArgs {
             without: flatten_lists(self.without),
             allow_missing: flatten_lists(self.allow_missing),
             conditions,
-            backend: self.backend,
+            backend: None,
             strict: self.strict,
             root: self.root,
             config: self.config,
@@ -328,6 +344,7 @@ impl PackArgs {
             target: self.target,
             link_kit: self.link_kit,
             offline: self.offline,
+            full: self.full,
             list_capabilities: self.list_capabilities,
             bytecode_cache: self.bytecode_cache,
             bytecode_cache_explicit: self.bytecode_cache || self.no_bytecode_cache,
@@ -386,10 +403,6 @@ fn parse_asset(value: &str) -> Result<AssetInput, String> {
     })
 }
 
-fn parse_backend(value: &str) -> Result<Backend, String> {
-    Backend::parse(value).ok_or_else(|| format!("unknown backend `{value}`; expected quickjs"))
-}
-
 fn parse_target(value: &str) -> Result<Target, String> {
     Target::parse(value).ok_or_else(|| Target::unsupported_target_message(value))
 }
@@ -437,7 +450,7 @@ mod tests {
     fn pack_normalizes_conditions_and_parses_equals_flags() {
         let o = parse_pack(
             "pack app.js --output=out.bin --asset=cfg=config.json --with=fs,path --with os \
-             --conditions=workerd,browser,workerd --compression=max --backend=quickjs \
+             --conditions=workerd,browser,workerd --compression=max --full \
              --root=packages/app --strict",
         );
         assert_eq!(o.common.entry, Some(PathBuf::from("app.js")));
@@ -454,9 +467,10 @@ mod tests {
         assert_eq!(o.common.with, vec!["fs", "path", "os"]);
         assert_eq!(o.common.conditions, vec!["browser", "workerd"]);
         assert_eq!(o.compression(), CompressionLevel::Max);
-        assert_eq!(o.common.backend, Some(Backend::QuickJs));
+        assert_eq!(o.common.backend, None);
         assert!(
             o.common.strict
+                && o.full
                 && !o.bytecode_cache
                 && !o.bytecode_cache_explicit
                 && !o.should_precompile()
@@ -552,12 +566,19 @@ mod tests {
             ("darwin-arm64", "aarch64-apple-darwin"),
             ("macos-x64", "x86_64-apple-darwin"),
             ("windows-x64", "x86_64-pc-windows-gnullvm"),
-            ("x86_64-pc-windows-msvc", "x86_64-pc-windows-gnullvm"),
         ] {
             let o = parse_pack(&format!("pack app.js --target {alias} --offline"));
             assert_eq!(o.target.map(|t| t.triple), Some(expected));
             assert!(o.offline);
         }
+
+        let msvc_err = parse("pack app.js --target x86_64-pc-windows-msvc")
+            .expect_err("msvc target must not silently alias gnullvm")
+            .to_string();
+        assert!(
+            msvc_err.contains("x86_64-pc-windows-gnullvm") && msvc_err.contains("windows-x64"),
+            "{msvc_err}"
+        );
 
         assert!(matches!(
             parse("target list").unwrap().command,
@@ -655,11 +676,23 @@ mod tests {
             let got = match command {
                 CacheCommand::Dir => "dir",
                 CacheCommand::Info => "info",
-                CacheCommand::Prune => "prune",
+                CacheCommand::Prune(_) => "prune",
                 CacheCommand::Clean(_) => "clean",
             };
             assert_eq!(got, want);
         }
+        let Command::Cache(CacheArgs {
+            command: CacheCommand::Prune(prune),
+        }) = parse("cache prune --max-templates 8 --max-template-mb 64 --max-bytecode-mb 32")
+            .unwrap()
+            .command
+        else {
+            panic!("cache prune with limits");
+        };
+        assert_eq!(
+            (prune.templates, prune.template_mb, prune.bytecode_mb),
+            (Some(8), Some(64), Some(32))
+        );
         let Command::Cache(CacheArgs {
             command: CacheCommand::Clean(c),
         }) = parse("cache clean --templates --bytecode").unwrap().command
@@ -698,10 +731,6 @@ mod tests {
                 "pack app.js --without ,dns",
                 &["--without", "empty module name", ",dns"],
             ),
-            (
-                "pack app.js --backend jsc",
-                &["unknown backend `jsc`; expected quickjs"],
-            ),
             ("pack app.js --asset missing-equals", &["<key>=<path>"]),
             (
                 "pack app.js --asset =file.txt",
@@ -722,6 +751,15 @@ mod tests {
                 "pack main.js --template thinpack-rt",
                 "unexpected argument '--template'",
             ),
+            (
+                "pack main.js --backend quickjs",
+                "unexpected argument '--backend'",
+            ),
+            (
+                "run --backend quickjs main.js",
+                "unexpected argument '--backend'",
+            ),
+            ("run --full main.js", "unexpected argument '--full'"),
             ("run --link-kit unused main.js", "unexpected argument"),
             (
                 "warm-cache main.js --link-kit unused",

@@ -11,12 +11,55 @@ use serde::Deserialize;
 use walkdir::WalkDir;
 
 use crate::link_kit;
-use crate::options::{CacheArgs, CacheCleanArgs, CacheCommand};
+use crate::options::{CacheArgs, CacheCleanArgs, CacheCommand, CachePruneArgs};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const DEFAULT_BC_CACHE_MAX_MB: u64 = 64;
+const DEFAULT_TEMPLATE_CACHE_MAX_MB: u64 = 128;
+const DEFAULT_TEMPLATE_CACHE_MAX_ENTRIES: usize = 16;
+const ENV_BC_CACHE_MAX_MB: &str = "THINPACK_BC_CACHE_MAX_MB";
+const ENV_TEMPLATE_CACHE_MAX_MB: &str = "THINPACK_TEMPLATE_CACHE_MAX_MB";
+const ENV_TEMPLATE_CACHE_MAX_ENTRIES: &str = "THINPACK_TEMPLATE_CACHE_MAX_ENTRIES";
 const BYTES_PER_MIB: u64 = 1024 * 1024;
 const STALE_TMP_AGE: Duration = Duration::from_secs(600);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct TemplatePruneLimits {
+    pub max_entries: usize,
+    pub max_bytes: u64,
+}
+
+impl TemplatePruneLimits {
+    pub(crate) fn from_env() -> Self {
+        let max_entries =
+            env_usize(ENV_TEMPLATE_CACHE_MAX_ENTRIES).unwrap_or(DEFAULT_TEMPLATE_CACHE_MAX_ENTRIES);
+        let max_bytes = env_u64(ENV_TEMPLATE_CACHE_MAX_MB)
+            .unwrap_or(DEFAULT_TEMPLATE_CACHE_MAX_MB)
+            .saturating_mul(BYTES_PER_MIB);
+        Self {
+            max_entries,
+            max_bytes,
+        }
+    }
+
+    fn from_args(args: &CachePruneArgs) -> Self {
+        let defaults = Self::from_env();
+        Self {
+            max_entries: args.templates.unwrap_or(defaults.max_entries),
+            max_bytes: args
+                .template_mb
+                .map_or(defaults.max_bytes, |mb| mb.saturating_mul(BYTES_PER_MIB)),
+        }
+    }
+}
+
+fn env_u64(name: &str) -> Option<u64> {
+    std::env::var_os(name).and_then(|v| v.to_str()?.trim().parse::<u64>().ok())
+}
+
+fn env_usize(name: &str) -> Option<usize> {
+    std::env::var_os(name).and_then(|v| v.to_str()?.trim().parse::<usize>().ok())
+}
 
 #[derive(Clone, Copy)]
 enum BucketKind {
@@ -38,13 +81,19 @@ pub(crate) fn cache_command(args: CacheArgs) -> Result<()> {
     match args.command {
         CacheCommand::Dir => println!("{}", root.display()),
         CacheCommand::Info => print!("{}", format_cache_info(&root)),
-        CacheCommand::Prune => {
-            let max_bc = std::env::var_os("THINPACK_BC_CACHE_MAX_MB")
-                .and_then(|v| v.to_str()?.trim().parse::<u64>().ok())
-                .map_or(DEFAULT_BC_CACHE_MAX_MB * BYTES_PER_MIB, |mb| {
-                    mb.saturating_mul(BYTES_PER_MIB)
-                });
-            let (t, k, b, freed) = prune_cache(&root, &link_kit::installed_kit_ids(&root), max_bc)?;
+        CacheCommand::Prune(prune) => {
+            let template_limits = TemplatePruneLimits::from_args(&prune);
+            let max_bc = prune
+                .bytecode_mb
+                .or_else(|| env_u64(ENV_BC_CACHE_MAX_MB))
+                .unwrap_or(DEFAULT_BC_CACHE_MAX_MB)
+                .saturating_mul(BYTES_PER_MIB);
+            let (t, k, b, freed) = prune_cache(
+                &root,
+                &link_kit::installed_kit_ids(&root),
+                template_limits,
+                max_bc,
+            )?;
             let parts: Vec<_> = [(t, "template"), (k, "kit"), (b, "bytecode file")]
                 .into_iter()
                 .filter(|&(n, _)| n > 0)
@@ -226,9 +275,132 @@ fn is_stale_template_dir(dir: &Path) -> bool {
             })
 }
 
+/// Refresh the LRU timestamp for a cached runtime template without modifying the
+/// runtime binary's own mtime (which `TemplateMetadata` uses as its freshness stamp).
+pub(crate) fn touch_template_access(runtime: &Path) {
+    let meta_path = runtime.with_file_name("meta.json");
+    if !crate::secure_cache::is_private_cache_file(&meta_path) {
+        return;
+    }
+    let mut options = fs::File::options();
+    options.write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    }
+    if let Ok(file) = options.open(&meta_path) {
+        let _ = file.set_modified(SystemTime::now());
+    }
+}
+
+/// Automatically enforce LRU limits on cached runtime templates after linking a new one,
+/// keeping the just-linked template pinned even under tight limits.
+pub(crate) fn prune_templates_after_link(root: &Path, keep: &Path) -> Result<(usize, u64)> {
+    let exe = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.canonicalize().ok());
+    prune_templates_lru(
+        &root.join("link-kits"),
+        Some(keep),
+        TemplatePruneLimits::from_env(),
+        exe.as_deref(),
+    )
+}
+
+fn template_last_used(dir: &Path) -> SystemTime {
+    let meta_path = dir.join("meta.json");
+    if let Ok(meta) = fs::symlink_metadata(&meta_path)
+        && is_real_file(&meta)
+        && let Ok(modified) = meta.modified()
+    {
+        return modified;
+    }
+    walk_real_files(dir)
+        .filter_map(|(_, meta)| meta.modified().ok())
+        .max()
+        .or_else(|| {
+            fs::symlink_metadata(dir)
+                .ok()
+                .and_then(|m| m.modified().ok())
+        })
+        .unwrap_or(UNIX_EPOCH)
+}
+
+fn is_template_locked(dir: &Path) -> bool {
+    let lock_path = dir.join("runtime.lock");
+    let Ok(meta) = fs::symlink_metadata(&lock_path) else {
+        return false;
+    };
+    if !is_real_file(&meta) {
+        return false;
+    }
+    let mut options = fs::File::options();
+    options.read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    }
+    let Ok(file) = options.open(&lock_path) else {
+        return true;
+    };
+    matches!(file.try_lock(), Err(fs::TryLockError::WouldBlock))
+}
+
+fn prune_templates_lru(
+    link_kits_dir: &Path,
+    keep: Option<&Path>,
+    limits: TemplatePruneLimits,
+    exe: Option<&Path>,
+) -> Result<(usize, u64)> {
+    let keep_canon = keep.and_then(|p| p.canonicalize().ok());
+    let mut entries = Vec::new();
+    let mut total_bytes = 0u64;
+    for kit in read_real_dirs(link_kits_dir, exe)? {
+        for hash in read_real_dirs(&kit, exe)? {
+            let bytes =
+                walk_real_files(&hash).fold(0u64, |acc, (_, m)| acc.saturating_add(m.len()));
+            let last_used = template_last_used(&hash);
+            total_bytes = total_bytes.saturating_add(bytes);
+            entries.push((hash, kit.clone(), bytes, last_used));
+        }
+    }
+    let mut live_count = entries.len();
+    if live_count <= limits.max_entries && total_bytes <= limits.max_bytes {
+        return Ok((0, 0));
+    }
+
+    entries.sort_by(|l, r| l.3.cmp(&r.3).then_with(|| l.0.cmp(&r.0)));
+    let (mut removed, mut freed) = (0usize, 0u64);
+    for (path, kit_dir, bytes, _) in entries {
+        if live_count <= limits.max_entries && total_bytes <= limits.max_bytes {
+            break;
+        }
+        let pinned = keep.is_some_and(|k| k == path)
+            || keep_canon
+                .as_deref()
+                .is_some_and(|kc| path.canonicalize().ok().as_deref() == Some(kc));
+        if pinned || is_template_locked(&path) {
+            continue;
+        }
+        if let Some(dir_bytes) = remove_real_dir_all_if_exists(&path)? {
+            removed += 1;
+            freed = freed.saturating_add(dir_bytes);
+        }
+        live_count = live_count.saturating_sub(1);
+        total_bytes = total_bytes.saturating_sub(bytes);
+        let _ = fs::remove_dir(&kit_dir);
+    }
+    Ok((removed, freed))
+}
+
 fn prune_cache(
     root: &Path,
     active_kit_ids: &BTreeSet<String>,
+    template_limits: TemplatePruneLimits,
     max_bytecode_bytes: u64,
 ) -> Result<(usize, usize, usize, u64)> {
     let (mut templates, mut kits, mut bytecode, mut freed) = (0usize, 0usize, 0usize, 0u64);
@@ -240,8 +412,10 @@ fn prune_cache(
         Ok(())
     };
 
-    // 1. Prune stale runtime templates in `<cache>/link-kits/<kit_id>/<cap_hash>/`.
-    for kit in read_real_dirs(&root.join("link-kits"), exe.as_deref())? {
+    // 1. Prune stale runtime templates in `<cache>/link-kits/<kit_id>/<cap_hash>/`,
+    //    then enforce LRU entry/byte limits on remaining current-version templates.
+    let link_kits_dir = root.join("link-kits");
+    for kit in read_real_dirs(&link_kits_dir, exe.as_deref())? {
         let id = kit.file_name().unwrap_or_default().to_string_lossy();
         if !active_kit_ids.is_empty() && !active_kit_ids.contains(id.as_ref()) {
             templates += real_child_dirs(&kit).count().max(1);
@@ -256,6 +430,9 @@ fn prune_cache(
         }
         let _ = fs::remove_dir(&kit);
     }
+    let (evicted, lru_freed) =
+        prune_templates_lru(&link_kits_dir, None, template_limits, exe.as_deref())?;
+    templates += evicted;
 
     // 2. Prune fetched cross-pack kits for older Thinpack versions in `<cache>/kits/<version>/`.
     for ver in read_real_dirs(&root.join("kits"), exe.as_deref())? {
@@ -264,6 +441,7 @@ fn prune_cache(
             rm(&ver)?;
         }
     }
+    freed = freed.saturating_add(lru_freed);
 
     // 3. Trim `.qbc` bytecode cache by mtime (LRU) and remove stale tmp files.
     let bc = root.join("bytecode");
@@ -373,6 +551,23 @@ fn remove_real_dir_all(dir: &Path) -> Result<u64> {
     let bytes = walk_real_files(dir).fold(0u64, |acc, (_, m)| acc.saturating_add(m.len()));
     fs::remove_dir_all(dir).with_context(|| format!("cannot remove {p}"))?;
     Ok(bytes)
+}
+
+fn remove_real_dir_all_if_exists(dir: &Path) -> Result<Option<u64>> {
+    let meta = match fs::symlink_metadata(dir) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e).with_context(|| format!("cannot inspect {}", dir.display())),
+    };
+    if is_symlink_or_reparse_point(&meta) || !meta.file_type().is_dir() {
+        bail!("refusing to remove non-directory {}", dir.display());
+    }
+    let bytes = walk_real_files(dir).fold(0u64, |acc, (_, m)| acc.saturating_add(m.len()));
+    match fs::remove_dir_all(dir) {
+        Ok(()) => Ok(Some(bytes)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("cannot remove {}", dir.display())),
+    }
 }
 
 #[expect(
@@ -523,11 +718,98 @@ mod tests {
             .unwrap();
         put(&new, &[5; 400]);
 
-        let (t, k, b, _) = prune_cache(r, &BTreeSet::from([active]), 500).unwrap();
+        let limits = TemplatePruneLimits {
+            max_entries: 16,
+            max_bytes: 128 * BYTES_PER_MIB,
+        };
+        let (t, k, b, _) = prune_cache(r, &BTreeSet::from([active]), limits, 500).unwrap();
         assert_eq!((t, k, b), (2, 1, 1));
         assert!(keep.exists() && !stale.exists() && !dead.exists());
         assert!(!r.join("kits/0.0.1").exists() && r.join(format!("kits/{VERSION}")).exists());
         assert!(!old.exists() && new.exists());
+    }
+
+    #[test]
+    fn prune_templates_enforces_lru_entry_and_byte_caps_and_preserves_touched_or_pinned() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        let kit = "a".repeat(64);
+        let api = thinpack_pack::TEMPLATE_API;
+        let meta_json = format!(r#"{{"version":"{VERSION}","template_api":"{api}"}}"#);
+        let now = SystemTime::now();
+
+        let mk = |hash: &str, size: usize, age_secs: u64| {
+            let tpl = r.join(format!("link-kits/{kit}/{hash}"));
+            let bin = tpl.join("thinpack-rt");
+            let meta = tpl.join("meta.json");
+            put(&bin, &vec![1u8; size]);
+            put(&meta, meta_json.as_bytes());
+            let stamp = now - Duration::from_secs(age_secs);
+            for path in [&bin, &meta] {
+                fs::File::options()
+                    .write(true)
+                    .open(path)
+                    .unwrap()
+                    .set_modified(stamp)
+                    .unwrap();
+            }
+            tpl
+        };
+
+        let oldest = mk("0000000000000001", 400, 600);
+        let touched = mk("0000000000000002", 400, 500);
+        let mid = mk("0000000000000003", 400, 300);
+        let newest = mk("0000000000000004", 400, 100);
+
+        // Touching updates `meta.json` mtime without altering the binary's own mtime.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+
+            fs::set_permissions(touched.join("meta.json"), fs::Permissions::from_mode(0o600))
+                .unwrap();
+        }
+        let bin_mtime_before = fs::metadata(touched.join("thinpack-rt"))
+            .unwrap()
+            .modified()
+            .unwrap();
+        touch_template_access(&touched.join("thinpack-rt"));
+        assert_eq!(
+            fs::metadata(touched.join("thinpack-rt"))
+                .unwrap()
+                .modified()
+                .unwrap(),
+            bin_mtime_before
+        );
+
+        // Evict down to 2 entries: `oldest` and `mid` are evicted; `newest` and `touched` survive.
+        let (t, k, b, freed) = prune_cache(
+            r,
+            &BTreeSet::from([kit.clone()]),
+            TemplatePruneLimits {
+                max_entries: 2,
+                max_bytes: 1024 * 1024,
+            },
+            1024,
+        )
+        .unwrap();
+        assert_eq!((t, k, b), (2, 0, 0));
+        assert!(freed >= 800);
+        assert!(!oldest.exists() && !mid.exists() && touched.exists() && newest.exists());
+
+        // Enforce byte cap while pinning `newest`: only `touched` is evicted, `newest` stays.
+        let (evicted, _) = prune_templates_lru(
+            &r.join("link-kits"),
+            Some(&newest),
+            TemplatePruneLimits {
+                max_entries: 16,
+                max_bytes: 100,
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(evicted, 1);
+        assert!(!touched.exists() && newest.exists());
     }
 
     #[cfg(unix)]

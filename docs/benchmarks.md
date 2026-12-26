@@ -22,14 +22,25 @@ runtime or packed app.
 
 The Linux x86_64 GNU release archive (`thinpack-0.8.13-x86_64-unknown-linux-gnu.tar.gz`,
 built at `933657d5`) is **78.40 MiB** (`82,205,323 B`) compressed and **245.52 MiB**
-(`257,446,662 B`) extracted (CLI `7.92 MiB`, bundled `lld` in `host/` `209.97 MiB`, and
-`link-kit/` `27.62 MiB`). The standalone cross-packing link kit
+(`257,446,662 B`) extracted (CLI `7.92 MiB`, bundled `lld` + `libLLVM.so` in `host/` `209.97 MiB`, and
+`link-kit/` `27.62 MiB`). The `host/` size is dominated by Rust's `rust-lld` dynamically linking
+against its 199 MiB shared `libLLVM.so` (carrying LLVM LTO/codegen symbols even though Thinpack
+no longer runs pack-time LTO; static musl archives ship GNU `ld` instead and are ~6× smaller).
+The standalone cross-packing link kit
 (`thinpack-link-kit-0.8.13-x86_64-unknown-linux-gnu.tar.gz`) is **8.12 MiB** (`8,515,426 B`).
 
-The pinned app fixtures live in `tests/apps/`. The Size workflow
-builds and checksums the same Debian 12 release archive as Release, unpacks it and measures
-the executables written by plain `thinpack pack`. It compares both raw and gzip bytes to
-`tests/apps/baseline.toml` and fails growth beyond 1%. To run it locally:
+The pinned app fixtures live in `tests/apps/`. The Size workflow (`cargo xtask apps`)
+builds and checksums the same Debian 12 release archive as Release, unpacks it, and measures
+each fixture in **both** modes:
+
+- **Default (`thinpack pack`):** `balanced` compression with embedded pack-time `--precompile`
+  QuickJS-NG bytecode (zero disk writes on startup; recorded under `[default_apps.*]` when
+  writing a baseline).
+- **Size-optimized (`thinpack pack --compression max`):** solid Brotli payload with pack-time
+  `--precompile` disabled (recorded under `[apps.*]` in `tests/apps/baseline.toml`).
+
+It compares raw and gzip bytes against `tests/apps/baseline.toml` and fails growth beyond 1%.
+To run it locally:
 
 ```sh
 scripts/link-kit/dist.sh dist
@@ -41,13 +52,15 @@ extracted archive. [Fixture and baseline instructions](../tests/apps/README.md)
 
 ## 0.8.13 app sizes
 
-The current Size workflow baseline (`933657d5`, CI run `51860898374`) for Linux x86_64 with
-the GNU QuickJS release kit (Debian 12) and the pinned fixtures in `tests/apps/`. Sizes are
-MiB; full byte counts live in [`tests/apps/baseline.toml`](../tests/apps/baseline.toml). Bun
-and Node.js SEA single-file sizes were not re-measured in `v0.8.13` — see the matched
-`v0.5.0` cross-runtime snapshot below for side-by-side executable sizes from a single run.
+The committed `v0.8.13` Size workflow baseline (`933657d5`, CI run `51860898374`) for Linux
+x86_64 with the GNU QuickJS release kit (Debian 12) and the pinned fixtures in `tests/apps/`
+was measured with **`thinpack pack --compression max`** (solid Brotli, pack-time `--precompile`
+off). Sizes are MiB; full byte counts live in
+[`tests/apps/baseline.toml`](../tests/apps/baseline.toml). Bun and Node.js SEA single-file sizes
+were not re-measured in `v0.8.13` — see the matched `v0.5.0` cross-runtime snapshot below for
+side-by-side executable sizes from a single run.
 
-| App | Thinpack `0.8.13` (MiB) | gzip (MiB) |
+| App | Thinpack `0.8.13` (`--compression max`, MiB) | gzip (MiB) |
 | --- | ---: | ---: |
 | Hello World | 2.21 | 1.20 |
 | `js-yaml@5.5.0` | 2.59 | 1.46 |
@@ -57,10 +70,21 @@ and Node.js SEA single-file sizes were not re-measured in `v0.8.13` — see the 
 | `tsc` (`typescript@5.9.3`) | 4.99 | 3.21 |
 | `pi-coding-agent@1.8.0` | 11.18 | 7.56 |
 
-Compared against the `v0.5.0` Bun/Node SEA reference sizes below, Thinpack `0.8.13` packs the
-pinned apps **14–65× smaller than Node.js `26.12.0` SEA** and **10–47× smaller than Bun
-`1.4.4` `--compile`** (`tsc` is **30×** smaller than Node.js SEA and **22×** smaller than Bun
-`--compile`).
+**Default `thinpack pack` (`balanced` + `--precompile`) vs `--compression max`:** Embedding
+precompiled QuickJS-NG bytecode trades payload size for zero-disk-write cold startup. On the
+same `933657d5` link kit (see the [Pack latency](#precompiled-link-kit-pack-latency-0813-933657d5)
+table below), small CLIs are essentially identical (`hello`: **2.21 MiB** / `2,318,290 B` default
+vs **2.21 MiB** with `--compression max`), whereas large JS bundles grow substantially (`tsc`:
+**9.24 MiB** / `9,689,108 B` with default `balanced` + `--precompile` vs **4.99 MiB** /
+`5,235,252 B` with `--compression max`). `cargo xtask apps` now reports both default and
+`--compression max` tables on every CI run (the other 5 fixtures' default-mode baselines will be
+populated in `[default_apps.*]` on the next Debian 12 baseline refresh).
+
+With `--compression max`, compared against the `v0.5.0` Bun/Node SEA reference sizes below,
+Thinpack `0.8.13` packs the pinned apps **14–65× smaller than Node.js `26.12.0` SEA** and
+**10–47× smaller than Bun `1.4.4` `--compile`** (`tsc` is **30×** smaller than Node.js SEA and
+**22×** smaller than Bun `--compile`; with default `balanced` + `--precompile`, `tsc` at
+9.24 MiB is **16×** smaller than Node.js SEA and **12×** smaller than Bun `--compile`).
 
 ## v0.5.0 cross-runtime size reference
 
@@ -85,7 +109,8 @@ In this matched `v0.5.0` run, Thinpack `0.5.0` artifacts were **15–65× smalle
 `26.12.0` SEA** and **11–47× smaller than Bun `1.4.4` `--compile`** (`tsc` was **33×** smaller
 than Node.js SEA and **24×** smaller than Bun `--compile`).
 
-Thinpack artifacts were produced by `cargo xtask apps --dist <unpacked-release>` from the
+Thinpack `v0.5.0` artifacts were produced by `cargo xtask apps --dist <unpacked-release>`
+(which ran `thinpack pack --compression max`) from the
 same fixtures; the packed hello executable is 2,306,865 bytes. The other two tools need
 small entry adaptations to produce comparable single-file artifacts: `tsc` and `terser`
 have extensionless `bin` files copied to `.js` for Bun and esbuild, `prettier` needs a
@@ -103,7 +128,9 @@ asset, and `pi` prints `0.0.0`.
 `tests/benchmarks/run.py --bun <path>` runs the same 15 workloads against Node.js, Bun and
 Thinpack: fresh processes, 9 samples and 2 warmups per runtime in rotating order, compile
 and on-disk bytecode caches disabled (`THINPACK_NO_BC_CACHE=1`,
-`NODE_DISABLE_COMPILE_CACHE=1`), and validated results. Node.js (`v26.12.0`) and TypeScript
+`NODE_DISABLE_COMPILE_CACHE=1`), and validated results. `run.py` invokes **default**
+`thinpack pack <entry> -o <out>` (`--compression balanced` + embedded `--precompile` bytecode,
+on-disk `--bytecode-cache` off) — not `--compression max`. Node.js (`v26.12.0`) and TypeScript
 (`5.9.3`) are the pinned versions in `tests/benchmarks/baselines.json`; Bun is `1.4.4`.
 The table below shows median wall time and peak resident set size (`wait4` `ru_maxrss`)
 recorded at commit `933657d5` on Linux x86_64 (Intel Core i5-13600KF, 20 logical CPUs,
@@ -127,14 +154,19 @@ glibc 2.44) with the Debian 12 GNU QuickJS release link kit.
 | bun-response-stream | 42.95 | 15.74 | 51.06 | 79.6 | 50.8 | 12.0 |
 | tsc | 451.98 | 438.99 | 4075.60 | 223.1 | 260.6 | 194.4 |
 
-- **Startup is faster than Node.js (and faster than Bun with opt-in warm `.qbc` cache).**
-  With on-disk caches disabled, the `startup` fixture takes **8.14 ms** for Thinpack versus
-  15.14 ms for Node.js `26.12.0` (**1.9× faster**) and 3.91 ms for Bun `1.4.4`. Packed
-  executables embed precompiled QuickJS-NG bytecode by default (`--precompile`) and write
-  zero `.qbc` files to disk. Separate from the caches-disabled table above, opting into the
-  on-disk `.qbc` bytecode cache (`--bytecode-cache`) reduces packed `startup` to
-  **3.45 ms** (`console.log('hello')`: **3.44 ms** — **4.4× faster** than Node.js and
-  faster than Bun's cold 3.91 ms).
+- **Startup across the three pack modes (do not conflate them):**
+  - **Default `thinpack pack` (`balanced` + `--precompile`, zero disk writes — table above):**
+    With on-disk caches disabled (`THINPACK_NO_BC_CACHE=1`), `startup` takes **8.14 ms** for
+    Thinpack versus 15.14 ms for Node.js `26.12.0` (**1.9× faster**) and 3.91 ms for Bun `1.4.4`.
+    Packed executables embed precompiled QuickJS-NG bytecode by default (`--precompile`) and write
+    zero `.qbc` files to disk.
+  - **Opt-in `--bytecode-cache` (separate build, warm on-disk `.qbc` cache):** Opting into the
+    on-disk `.qbc` bytecode cache (`thinpack pack --bytecode-cache`) reduces warm packed `startup`
+    to **3.45 ms** (`console.log('hello')`: **3.44 ms** — **4.4× faster** than Node.js and faster
+    than Bun's cold 3.91 ms), at the cost of writing `.qbc` cache files to disk.
+  - **Size-optimized `--compression max` (solid Brotli, `--precompile` off — Size CI table above):**
+    Produces the smallest binaries (`tsc`: **4.99 MiB** vs 9.24 MiB default), but parses JS from
+    source on cold start unless paired with `--bytecode-cache` (or explicit `--precompile`).
 - **Peak resident memory dropped further.** Thinpack's median peak RSS is **7.43 MiB**
   versus **52.27 MiB** for Node.js `26.12.0` and **31.77 MiB** for Bun `1.4.4` across the
   15 workloads: **7.0× lower than Node.js** and **4.3× lower than Bun** (`startup` is

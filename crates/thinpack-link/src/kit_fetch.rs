@@ -377,7 +377,7 @@ fn is_matching_kit_dir(dir: &Path, target: Target, bare: &str) -> bool {
     fs::symlink_metadata(dir).is_ok_and(|m| is_regular_dir(&m))
         && dir.join("link.args").is_file()
         && KitManifest::load(&dir.join("kit.json"))
-            .is_ok_and(|m| m.validate(target, None, bare, TEMPLATE_API).is_ok())
+            .is_ok_and(|m| m.validate(target, bare, TEMPLATE_API).is_ok())
 }
 
 #[cfg(unix)]
@@ -654,7 +654,7 @@ fn validate_entry_path(s: &str, is_dir: bool) -> Result<Option<PathBuf>, &'stati
 fn verify_kit_dir(dir: &Path, target: Target, bare: &str) -> Result<(), String> {
     let manifest = KitManifest::load(&dir.join("kit.json")).map_err(|e| e.to_string())?;
     manifest
-        .validate(target, None, bare, TEMPLATE_API)
+        .validate(target, bare, TEMPLATE_API)
         .map_err(|e| e.to_string())?;
     if !dir.join("link.args").is_file() {
         return Err("missing link.args".into());

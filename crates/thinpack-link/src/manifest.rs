@@ -190,7 +190,6 @@ impl KitManifest {
     pub fn validate(
         &self,
         target: Target,
-        requested: Option<Backend>,
         cli_version: &str,
         expected_template_api: &str,
     ) -> Result<Backend, Error> {
@@ -245,14 +244,6 @@ impl KitManifest {
                 backend: self.backend.clone(),
                 target: target.triple,
             })?;
-        if let Some(wanted) = requested
-            && wanted != backend
-        {
-            return Err(Error::BackendMismatch {
-                kit: backend,
-                requested: wanted,
-            });
-        }
         if self.version != cli_version || self.template_api != expected_template_api {
             return Err(Error::VersionMismatch(Box::new(VersionMismatch {
                 found_version: self.version.clone(),
@@ -386,7 +377,7 @@ mod tests {
         let mut manifest = sample_manifest();
         manifest.format = KIT_FORMAT + 1;
         let error = manifest
-            .validate(darwin, None, "0.8.10", "2")
+            .validate(darwin, "0.8.10", "2")
             .expect_err("format mismatch");
         assert_eq!(
             error,
@@ -406,7 +397,7 @@ mod tests {
         let mut manifest = sample_manifest();
         manifest.version = "0.8.9".to_owned();
         let error = manifest
-            .validate(darwin, None, "0.8.10", "2")
+            .validate(darwin, "0.8.10", "2")
             .expect_err("version mismatch");
         assert_eq!(
             error,
@@ -425,7 +416,7 @@ mod tests {
         let mut manifest = sample_manifest();
         manifest.id = "short".to_owned();
         let error = manifest
-            .validate(darwin, None, "0.8.10", "2")
+            .validate(darwin, "0.8.10", "2")
             .expect_err("invalid kit id");
         assert_eq!(error, Error::InvalidKitId);
         assert_eq!(

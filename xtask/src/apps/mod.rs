@@ -2,8 +2,11 @@
 //! committed baseline.
 //!
 //! Pinned app fixtures are installed with npm and packed with the distributed Linux x64
-//! GNU `QuickJS` CLI and its sibling link kit. Both raw and gzip sizes are compared with the
-//! app baseline.
+//! GNU `QuickJS` CLI and its sibling link kit in two modes:
+//! - default `thinpack pack` (`balanced` compression + pack-time `--precompile`), and
+//! - `thinpack pack --compression max` (solid Brotli, pack-time `--precompile` disabled).
+//!
+//! Both raw and gzip sizes are reported for both modes and compared with the app baseline.
 
 mod baseline;
 mod report;
@@ -23,8 +26,32 @@ use serde::Deserialize;
 use crate::build;
 use crate::measure::gzip_size_reader;
 
-use self::baseline::{Record, compare, read_baseline, write_baseline};
+use self::baseline::{AppMeasurement, Record, compare, read_baseline, write_baseline};
 use self::report::{append_summary, report};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum PackMode {
+    /// Plain `thinpack pack` (`balanced` compression + pack-time `--precompile`).
+    Default,
+    /// `thinpack pack --compression max` (solid Brotli, pack-time `--precompile` off).
+    MaxCompression,
+}
+
+impl PackMode {
+    fn artifact_name(self, app_name: &str) -> String {
+        match self {
+            Self::Default => app_name.to_owned(),
+            Self::MaxCompression => format!("{app_name}-max"),
+        }
+    }
+
+    fn compile_dir_name(self, app_name: &str) -> String {
+        match self {
+            Self::Default => format!("{app_name}-default-compile"),
+            Self::MaxCompression => format!("{app_name}-max-compile"),
+        }
+    }
+}
 
 const DEFAULT_BASELINE: &str = "tests/apps/baseline.toml";
 const FIXTURES: &str = "tests/apps";
@@ -228,27 +255,53 @@ fn artifact_root() -> PathBuf {
     build::target_root().join("apps")
 }
 
-fn measure(cli: &Path, app: &'static App) -> Result<Record> {
+fn measure(cli: &Path, app: &'static App) -> Result<AppMeasurement> {
     let fixture = crate::repo_root().join(FIXTURES).join(app.name);
     install(&fixture)?;
     let package = installed(app, &fixture)?;
-
-    let artifact = artifact_root().join(app.name);
     let includes = include_paths(app, &fixture);
-    pack(cli, &fixture, &package.entry, &artifact, &includes)?;
-    verify(&artifact, &package.version)?;
-    if let Some(source) = app.compile {
-        verify_compile(&fixture, &artifact, app.name, source)?;
-    }
-    measure_artifact(&artifact, app.package.to_owned(), package.version)
+
+    let default = measure_app_mode(cli, app, &fixture, &package, &includes, PackMode::Default)?;
+    let max = measure_app_mode(
+        cli,
+        app,
+        &fixture,
+        &package,
+        &includes,
+        PackMode::MaxCompression,
+    )?;
+    Ok(AppMeasurement { default, max })
 }
 
-fn measure_hello(cli: &Path) -> Result<Record> {
+fn measure_app_mode(
+    cli: &Path,
+    app: &'static App,
+    fixture: &Path,
+    package: &Package,
+    includes: &[PathBuf],
+    mode: PackMode,
+) -> Result<Record> {
+    let artifact = artifact_root().join(mode.artifact_name(app.name));
+    pack(cli, fixture, &package.entry, &artifact, includes, mode)?;
+    verify(&artifact, &package.version)?;
+    if let Some(source) = app.compile {
+        verify_compile(fixture, &artifact, &mode.compile_dir_name(app.name), source)?;
+    }
+    measure_artifact(&artifact, app.package.to_owned(), package.version.clone())
+}
+
+fn measure_hello(cli: &Path) -> Result<AppMeasurement> {
     eprintln!("measuring hello");
+    let default = measure_hello_mode(cli, PackMode::Default)?;
+    let max = measure_hello_mode(cli, PackMode::MaxCompression)?;
+    Ok(AppMeasurement { default, max })
+}
+
+fn measure_hello_mode(cli: &Path, mode: PackMode) -> Result<Record> {
     let root = crate::repo_root();
-    let artifact = artifact_root().join("hello");
+    let artifact = artifact_root().join(mode.artifact_name("hello"));
     let entry = Path::new(FIXTURES).join("hello/main.js");
-    pack(cli, &root, &entry, &artifact, &[])?;
+    pack(cli, &root, &entry, &artifact, &[], mode)?;
     let stdout = build::run_output(
         &mut Command::new(&artifact),
         &artifact.display().to_string(),
@@ -350,16 +403,14 @@ fn include_paths(app: &App, fixture: &Path) -> Vec<PathBuf> {
     app.includes.iter().map(|path| fixture.join(path)).collect()
 }
 
-fn pack(
+fn pack_command(
     cli: &Path,
     fixture: &Path,
     entry: &Path,
     artifact: &Path,
     includes: &[PathBuf],
-) -> Result<String> {
-    if let Some(directory) = artifact.parent() {
-        fs::create_dir_all(directory).with_context(|| directory.display().to_string())?;
-    }
+    mode: PackMode,
+) -> Command {
     let mut command = Command::new(cli);
     command
         .current_dir(fixture)
@@ -367,12 +418,28 @@ fn pack(
         .arg(entry)
         .arg("-o")
         .arg(artifact)
-        .args(["--compression", "max"])
         .env("THINPACK_CACHE", artifact_root().join("cache"));
+    if mode == PackMode::MaxCompression {
+        command.args(["--compression", "max"]);
+    }
     for include in includes {
         command.arg("--include").arg(include);
     }
+    command
+}
 
+fn pack(
+    cli: &Path,
+    fixture: &Path,
+    entry: &Path,
+    artifact: &Path,
+    includes: &[PathBuf],
+    mode: PackMode,
+) -> Result<String> {
+    if let Some(directory) = artifact.parent() {
+        fs::create_dir_all(directory).with_context(|| directory.display().to_string())?;
+    }
+    let mut command = pack_command(cli, fixture, entry, artifact, includes, mode);
     build::run_output(&mut command, &format!("packing {}", entry.display()))
 }
 
@@ -407,10 +474,10 @@ impl PackSummary {
     }
 }
 
-fn verify_compile(fixture: &Path, artifact: &Path, name: &str, source: &str) -> Result<()> {
+fn verify_compile(fixture: &Path, artifact: &Path, dir_name: &str, source: &str) -> Result<()> {
     let source = fixture.join(source);
     let expected = source.with_extension("js");
-    let output_dir = artifact_root().join(format!("{name}-compile"));
+    let output_dir = artifact_root().join(dir_name);
     if output_dir.exists() {
         fs::remove_dir_all(&output_dir).with_context(|| output_dir.display().to_string())?;
     }

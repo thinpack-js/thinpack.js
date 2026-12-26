@@ -195,19 +195,14 @@ fn locate_kit(target: Target, explicit: Option<&Path>, offline: bool) -> Result<
 }
 
 impl Kit {
-    fn load(
-        target: Target,
-        backend: Option<Backend>,
-        explicit: Option<&Path>,
-        offline: bool,
-    ) -> Result<Self> {
+    fn load(target: Target, explicit: Option<&Path>, offline: bool) -> Result<Self> {
         let root = locate_kit(target, explicit, offline)?;
         let path = root.join("kit.json");
         let manifest = KitManifest::load(&path)
             .map_err(anyhow::Error::msg)
             .map_err(install_hint)?;
         let backend = manifest
-            .validate(target, backend, VERSION, TEMPLATE_API)
+            .validate(target, VERSION, TEMPLATE_API)
             .map_err(anyhow::Error::msg)
             .with_context(|| path.display().to_string())
             .map_err(install_hint)?;
@@ -403,30 +398,24 @@ impl Selection {
 
     pub(crate) fn open(
         target: Target,
-        backend: Option<Backend>,
+        _backend: Option<Backend>,
         explicit_kit: Option<&Path>,
         offline: bool,
         required: &[&'static Module],
     ) -> Result<Self> {
-        let kit = Kit::load(target, backend, explicit_kit, offline)?;
+        let kit = Kit::load(target, explicit_kit, offline)?;
         kit.select(required)
     }
 
-    pub(crate) fn open_host(
-        backend: Option<Backend>,
-        required: &[&'static Module],
-    ) -> Result<Self> {
-        Self::open(host_target()?, backend, None, false, required)
+    pub(crate) fn open_host(required: &[&'static Module]) -> Result<Self> {
+        Self::open(host_target()?, None, None, false, required)
     }
 
     /// Open the host link kit selecting all capabilities supported by that kit
     /// (while still verifying `required` are supported), so iterative `thinpack run`
     /// sessions share a single cached dev runtime without relinking on import edits.
-    pub(crate) fn open_host_dev(
-        backend: Option<Backend>,
-        required: &[&'static Module],
-    ) -> Result<Self> {
-        let kit = Kit::load(host_target()?, backend, None, false)?;
+    pub(crate) fn open_host_dev(required: &[&'static Module]) -> Result<Self> {
+        let kit = Kit::load(host_target()?, None, false)?;
         kit.select_dev(required)
     }
 
@@ -471,9 +460,12 @@ impl Selection {
             return None;
         }
         let cached = inspect_cached(runtime, Some(&self.info), Some(&self.target)).ok()?;
-        (cached.info == self.info).then(|| ResolvedTemplate {
-            path: runtime.to_owned(),
-            info: cached.info,
+        (cached.info == self.info).then(|| {
+            crate::cache::touch_template_access(runtime);
+            ResolvedTemplate {
+                path: runtime.to_owned(),
+                info: cached.info,
+            }
         })
     }
 
@@ -557,6 +549,8 @@ impl Selection {
         }
         fs::rename(&metadata_path, &runtime_metadata)?;
         fs::rename(&output, &runtime)?;
+        drop(lock);
+        let _ = crate::cache::prune_templates_after_link(root, &cache);
         Ok(ResolvedTemplate {
             path: runtime,
             info,
@@ -576,10 +570,7 @@ pub(crate) fn has_host_link_kit() -> bool {
 
 /// Dev-build fallback for `thinpack run` when no host `link-kit` directory is
 /// installed next to the CLI (for example `cargo run` with a sibling `thinpack-rt`).
-pub(crate) fn find_sibling_dev_runtime(
-    backend: Option<Backend>,
-    required: &[&'static Module],
-) -> Option<ResolvedTemplate> {
+pub(crate) fn find_sibling_dev_runtime(required: &[&'static Module]) -> Option<ResolvedTemplate> {
     let host = Target::current()?;
     let path = executable_dir().ok()?.join(runtime_binary(host));
     if !path.is_file() {
@@ -587,9 +578,6 @@ pub(crate) fn find_sibling_dev_runtime(
     }
     let info = inspect(&path).ok()?;
     if info.version != VERSION {
-        return None;
-    }
-    if backend.is_some_and(|wanted| info.backend != wanted) {
         return None;
     }
     if !required
@@ -682,6 +670,7 @@ pub(crate) fn resolve_artifact(
                 .iter()
                 .all(|name| info.capabilities.contains(name))
         {
+            crate::cache::touch_template_access(&path);
             return Ok(ResolvedTemplate { path, info });
         }
     }

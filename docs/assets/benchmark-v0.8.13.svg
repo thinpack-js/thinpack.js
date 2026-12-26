@@ -18,7 +18,7 @@
   <rect x="270.4" y="99.0" width="11.0" height="9.0" rx="2.5" fill="#94a3b8"/>
   <text x="287.4" y="107.5" fill="#cbd5e1" font-family="Inter, system-ui, -apple-system, Segoe UI, sans-serif" font-size="11" font-weight="500" text-anchor="start">Node.js 26.12.0</text>
   <text x="32.0" y="142.0" fill="#f8fafc" font-family="Inter, system-ui, -apple-system, Segoe UI, sans-serif" font-size="17" font-weight="750" text-anchor="start">Executable size</text>
-  <text x="868.0" y="142.0" fill="#94a3b8" font-family="Inter, system-ui, -apple-system, Segoe UI, sans-serif" font-size="10.5" font-weight="500" text-anchor="end">MiB · smaller is better</text>
+  <text x="868.0" y="142.0" fill="#94a3b8" font-family="Inter, system-ui, -apple-system, Segoe UI, sans-serif" font-size="10.5" font-weight="500" text-anchor="end">MiB · --compression max · smaller is better</text>
   <line x1="176.0" y1="162.0" x2="176.0" y2="412.0" stroke="#22314a" stroke-width="1" opacity="0.75"/>
   <text x="176.0" y="158.0" fill="#64748b" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.3" font-weight="500" text-anchor="middle">0</text>
   <line x1="335.5" y1="162.0" x2="335.5" y2="412.0" stroke="#22314a" stroke-width="1" opacity="0.75"/>
@@ -78,10 +78,10 @@
   <text x="644.2" y="395.4" fill="#fbbf24" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.2" font-weight="500" text-anchor="start">115.9</text>
   <rect x="176.0" y="398.8" width="631.2" height="6.3" rx="2.5" fill="#94a3b8"/>
   <text x="813.2" y="404.8" fill="#cbd5e1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.2" font-weight="500" text-anchor="start">158.3</text>
-  <text x="32.0" y="434.0" fill="#94a3b8" font-family="Inter, system-ui, -apple-system, Segoe UI, sans-serif" font-size="10.8" font-weight="500" text-anchor="start">Thinpack packs the pinned apps 14–65× smaller than Node.js SEA and 10–47× smaller than Bun --compile.</text>
+  <text x="32.0" y="434.0" fill="#94a3b8" font-family="Inter, system-ui, -apple-system, Segoe UI, sans-serif" font-size="10.8" font-weight="500" text-anchor="start">With --compression max, Thinpack packs the pinned apps 14–65× smaller than Node.js SEA and 10–47× smaller than Bun --compile.</text>
   <line x1="32.0" y1="448.0" x2="868.0" y2="448.0" stroke="#22314a" stroke-width="1" opacity="1"/>
   <text x="32.0" y="478.0" fill="#f8fafc" font-family="Inter, system-ui, -apple-system, Segoe UI, sans-serif" font-size="17" font-weight="750" text-anchor="start">Runtime performance</text>
-  <text x="868.0" y="478.0" fill="#94a3b8" font-family="Inter, system-ui, -apple-system, Segoe UI, sans-serif" font-size="10.5" font-weight="500" text-anchor="end">medians · 9 samples, 2 warmups · caches disabled</text>
+  <text x="868.0" y="478.0" fill="#94a3b8" font-family="Inter, system-ui, -apple-system, Segoe UI, sans-serif" font-size="10.5" font-weight="500" text-anchor="end">medians · default pack (--precompile) · caches disabled</text>
   <rect x="32.0" y="494.0" width="269.0" height="220.0" rx="12" fill="#101b2f" stroke="#22314a" stroke-width="1"/>
   <text x="48.0" y="521.0" fill="#f8fafc" font-family="Inter, system-ui, -apple-system, Segoe UI, sans-serif" font-size="13.5" font-weight="750" text-anchor="start">Startup time</text>
   <text x="48.0" y="539.0" fill="#94a3b8" font-family="Inter, system-ui, -apple-system, Segoe UI, sans-serif" font-size="9.8" font-weight="400" text-anchor="start">startup fixture · milliseconds</text>
@@ -96,7 +96,7 @@
   <text x="285.0" y="634.3" fill="#cbd5e1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.4" font-weight="600" text-anchor="end">15.14 ms</text>
   <rect x="48.0" y="661.0" width="237.0" height="28.0" rx="8" fill="#063a2c" stroke="#10b981" stroke-opacity="0.55"/>
   <text x="60.0" y="679.5" fill="#a7f3d0" font-family="Inter, system-ui, -apple-system, Segoe UI, sans-serif" font-size="11.2" font-weight="700" text-anchor="start">1.9× faster than Node.js</text>
-  <text x="48.0" y="709.0" fill="#94a3b8" font-family="Inter, system-ui, -apple-system, Segoe UI, sans-serif" font-size="9.5" font-weight="400" text-anchor="start">Warm .qbc cache: 3.45 ms (faster than Bun).</text>
+  <text x="48.0" y="709.0" fill="#94a3b8" font-family="Inter, system-ui, -apple-system, Segoe UI, sans-serif" font-size="9.5" font-weight="400" text-anchor="start">Opt-in --bytecode-cache (warm .qbc): 3.45 ms.</text>
   <rect x="315.0" y="494.0" width="269.0" height="220.0" rx="12" fill="#101b2f" stroke="#22314a" stroke-width="1"/>
   <text x="331.0" y="521.0" fill="#f8fafc" font-family="Inter, system-ui, -apple-system, Segoe UI, sans-serif" font-size="13.5" font-weight="750" text-anchor="start">Peak resident memory</text>
   <text x="331.0" y="539.0" fill="#94a3b8" font-family="Inter, system-ui, -apple-system, Segoe UI, sans-serif" font-size="9.8" font-weight="400" text-anchor="start">median of 15 workloads · MiB</text>
@@ -130,5 +130,5 @@
   <text x="614.0" y="709.0" fill="#94a3b8" font-family="Inter, system-ui, -apple-system, Segoe UI, sans-serif" font-size="9.5" font-weight="400" text-anchor="start">In-process work: 0.82× Node.js geomean.</text>
   <line x1="32.0" y1="730.0" x2="868.0" y2="730.0" stroke="#22314a" stroke-width="1" opacity="1"/>
   <text x="32.0" y="749.0" fill="#64748b" font-family="Inter, system-ui, -apple-system, Segoe UI, sans-serif" font-size="9.2" font-weight="500" text-anchor="start">Suite note: 15-workload wall geomean 1.10× Node.js (0.82× in-process work); total wall time is 5.5× Node.js.</text>
-  <text x="32.0" y="765.0" fill="#64748b" font-family="Inter, system-ui, -apple-system, Segoe UI, sans-serif" font-size="9.2" font-weight="400" text-anchor="start">Sizes: Thinpack v0.8.13 Debian 12 CI (933657d5; Bun/Node SEA: v0.5.0 ref); runtime: Node 26.12.0, Bun 1.4.4 (933657d5, i5-13600KF) · docs/benchmarks.md</text>
+  <text x="32.0" y="765.0" fill="#64748b" font-family="Inter, system-ui, -apple-system, Segoe UI, sans-serif" font-size="9.2" font-weight="400" text-anchor="start">Sizes: v0.8.13 --compression max (933657d5; default tsc: 9.24 MiB; Bun/Node SEA: v0.5.0 ref); runtime: default pack (i5-13600KF) · docs/benchmarks.md</text>
 </svg>
