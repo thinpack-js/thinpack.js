@@ -73,6 +73,13 @@ jobs:
         with:
           python-version: '3.12'
 
+      - name: Cache standalone slim LLD host binary
+        if: "!endsWith(matrix.target, '-linux-musl')"
+        uses: actions/cache@v6
+        with:
+          path: ${{ runner.temp }}/thinpack-lld-cache
+          key: slim-lld-${{ matrix.target }}-${{ hashFiles('scripts/link-kit/lld.py', 'scripts/link-kit/lld/**', 'scripts/link-kit/Dockerfile') }}
+
       # The asset name carries the crate version while the installer reads the tag: a tag that
       # disagrees with `Cargo.toml` publishes archives nobody can download.
       - name: Assert the tag matches the crate version
@@ -115,6 +122,7 @@ jobs:
         if: endsWith(matrix.target, '-linux-gnu')
         env:
           CARGO_TARGET_DIR: ${{ github.workspace }}/target/debian
+          THINPACK_LLD_CACHE: ${{ runner.temp }}/thinpack-lld-cache
         run: scripts/link-kit/dist.sh dist ${{ matrix.target }} ${{ matrix.backend }} --skip-verify
 
       - name: Build and archive (static musl)
@@ -125,11 +133,15 @@ jobs:
 
       - name: Build and archive (Darwin)
         if: runner.os == 'macOS'
+        env:
+          THINPACK_LLD_CACHE: ${{ runner.temp }}/thinpack-lld-cache
         run: cargo xtask dist --target ${{ matrix.target }} --backend ${{ matrix.backend }} --out dist --skip-verify
 
       - name: Build the Windows GNU PE archive
         if: runner.os == 'Windows'
         shell: pwsh
+        env:
+          THINPACK_LLD_CACHE: ${{ runner.temp }}\thinpack-lld-cache
         run: "& './scripts/link-kit/dist-windows.ps1' -Out dist -SkipVerify"
 
       - name: Smoke test the native archive (Unix)
@@ -142,6 +154,7 @@ jobs:
           test "${#archives[@]}" -eq 1
           tar -xzf "${archives[0]}" -C "$scratch"
           bundle=$(find "$scratch" -mindepth 1 -maxdepth 1 -type d)
+          test ! -e "$bundle/host/lib"
           export THINPACK_CACHE="$scratch/cache"
           "$bundle/thinpack" --version
           "$bundle/thinpack" pack examples/hello.js -o "$scratch/hello"
@@ -168,6 +181,13 @@ jobs:
           $archive = $archives[0]
           tar -xzf $archive.FullName -C $scratch
           $bundle = Get-ChildItem -Path $scratch -Directory | Select-Object -First 1
+          $hostBins = @(Get-ChildItem -Path (Join-Path $bundle.FullName 'host/bin') -File | ForEach-Object { $_.Name.ToLowerInvariant() })
+          if ($hostBins.Count -ne 1 -or $hostBins[0] -ne 'lld.exe') {
+            throw "expected only standalone host/bin/lld.exe, found: $($hostBins -join ', ')"
+          }
+          if (Test-Path (Join-Path $bundle.FullName 'host/lib')) {
+            throw 'standalone Windows archive must not include host/lib'
+          }
           $thinpack = Join-Path $bundle.FullName 'thinpack.exe'
           & $thinpack --version
           if ($LASTEXITCODE -ne 0) { throw 'thinpack --version failed' }

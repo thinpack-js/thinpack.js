@@ -122,9 +122,25 @@ jobs:
           restore-keys: |
             windows-gnullvm-
 
+      - name: Restore standalone slim LLD cache
+        id: windows-lld-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ runner.temp }}\thinpack-lld-cache
+          key: slim-lld-x86_64-pc-windows-gnullvm-${{ hashFiles('scripts/link-kit/lld.py', 'scripts/link-kit/lld/**', 'scripts/link-kit/Dockerfile') }}
+
       - name: Build and verify the Windows x64 release kit
         shell: pwsh
+        env:
+          THINPACK_LLD_CACHE: ${{ runner.temp }}\thinpack-lld-cache
         run: "& './scripts/link-kit/dist-windows.ps1' -Out dist"
+
+      - name: Save standalone slim LLD cache
+        if: success() && github.ref == 'refs/heads/main' && steps.windows-lld-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ runner.temp }}\thinpack-lld-cache
+          key: slim-lld-x86_64-pc-windows-gnullvm-${{ hashFiles('scripts/link-kit/lld.py', 'scripts/link-kit/lld/**', 'scripts/link-kit/Dockerfile') }}
 
       - name: Save Windows kit build cache
         if: success() && github.ref == 'refs/heads/main' && steps.windows-kit-cache.outputs.cache-hit != 'true'

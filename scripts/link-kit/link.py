@@ -8,6 +8,7 @@ import subprocess as sp
 import sys
 import tomllib
 
+from lld import build_host as build_host_lld
 from manifest import finish
 from symbols import check_napi_exports, napi_symbols
 from wamr import build_static as build_static_wamr
@@ -103,8 +104,9 @@ def strip_eh_frame(path):
     if not (magic.startswith(b"\x7fELF") or magic == b"!<arch>\n"):
         return
     # Rust panic=abort and the exception-free C++ lexer need no unwind metadata.
-    # Dropping std's FDEs also lets --gc-sections discard their LSDA tables.
-    sp.run(["objcopy", "--remove-section=.eh_frame", path], check=True)
+    # Dropping std's FDEs also lets --gc-sections discard their LSDA tables, and
+    # stripping debug info removes compressed `.debug_*` sections from musl kits.
+    sp.run(["objcopy", "--remove-section=.eh_frame", "--strip-debug", path], check=True)
 
 
 def extract_archive_objects(path, directory, index, stage, archive_members):
@@ -172,8 +174,7 @@ def collect_native(inputs, stage, kit):
 
 def host_dirs(stage):
     host = stage / "host"
-    for directory in ("bin", "lib"):
-        (host / directory).mkdir(parents=True, exist_ok=True)
+    (host / "bin").mkdir(parents=True, exist_ok=True)
     return host
 
 
@@ -270,16 +271,11 @@ def build_musl(args, stage, kit, seed, modules, target):
 def build_gnu(args, stage, kit, seed, modules, target):
     x64 = target.startswith("x86_64-")
     flags = gnu_flags(x64)
-    rust = Path(os.environ["THINPACK_KIT_SYSROOT"])
-    lld = rust / f"lib/rustlib/{target}/bin/rust-lld"
-    llvm = next((rust / "lib").glob("libLLVM.so.*"))
     inputs, libraries, output = rust_inputs(args)
     for directory in ("inputs", "sysroot"):
         (kit / directory).mkdir(parents=True, exist_ok=True)
     host = host_dirs(stage)
-    shutil.copy2(lld, host / "bin/lld")
-    shutil.copyfile(llvm, host / "lib" / llvm.name)
-    shutil.copyfile(compiler_file("libz.so.1"), host / "lib/libz.so.1")
+    lld_bin = build_host_lld(host, target)
 
     crt_start = ["Scrt1.o", "crti.o", "crtbeginS.o"]
     crt_end = ["crtendS.o", "crtn.o"]
@@ -302,9 +298,9 @@ def build_gnu(args, stage, kit, seed, modules, target):
 
     probe = stage / "seed"
     sp.run(
-        [host / "bin/lld", "-flavor", "gnu", seed, *link_args, *napi_export_flags(), "-o", probe],
+        [lld_bin, "-flavor", "gnu", seed, *link_args, *napi_export_flags(), "-o", probe],
         cwd=kit,
-        env={"LD_LIBRARY_PATH": str(host / "lib")},
+        env={},
         check=True,
     )
 

@@ -11,6 +11,7 @@ import subprocess as sp
 import sys
 import tomllib
 
+from lld import build_host as build_host_lld
 from manifest import finish
 from symbols import check_napi_exports, napi_symbols
 from wamr import build_static as build_static_wamr
@@ -44,17 +45,12 @@ def capture(args):
         (kit / directory).mkdir()
     host = stage / "host"
     (host / "bin").mkdir(parents=True)
-    (host / "lib").mkdir()
     rust_docs = sysroot / "share/doc/rust"
     shutil.copytree(rust_docs / "licenses", kit / "licenses/rust")
     for notice in rust_docs.glob("COPYRIGHT*"):
         shutil.copyfile(notice, kit / "licenses" / notice.name)
 
-    lld = sysroot / "lib/rustlib" / target / "bin/rust-lld"
-    shutil.copy2(lld, host / "bin/lld")
-    for library in (sysroot / "lib").glob("*LLVM*.dylib"):
-        if library.is_file():
-            shutil.copyfile(library, host / "lib" / library.name)
+    build_host_lld(host, target)
 
     selection = stage / "seed.o"
     run(xtask, "link-selection", target, selection, env=without_capture())
@@ -139,8 +135,7 @@ def darwin_kit(argv, stage, kit, host, selection, target, xtask):
         if path.exists() or (path.is_absolute() and (sdk / path.relative_to(path.anchor)).is_dir()):
             continue
         del seed_args[start:end]
-    run(host / "bin/lld", "-flavor", "darwin", selection, *seed_args, str(wamr_archive),
-        env={"DYLD_LIBRARY_PATH": str(host / "lib")})
+    run(host / "bin/lld", "-flavor", "darwin", selection, *seed_args, str(wamr_archive), env={})
     interfaces = json.loads(sp.check_output(
         [xtask, "macho-imports", probe], env=without_capture(), text=True,
     ))
@@ -152,8 +147,7 @@ def darwin_kit(argv, stage, kit, host, selection, target, xtask):
         napi_export_args.extend(["-exported_symbol", f"_{symbol}"])
     detached = stage / "detached"
     run(host / "bin/lld", "-flavor", "darwin", selection, *portable, *napi_export_args,
-        "-adhoc_codesign", "-o", detached, cwd=kit,
-        env={"DYLD_LIBRARY_PATH": str(host / "lib")})
+        "-adhoc_codesign", "-o", detached, cwd=kit, env={})
     run("/usr/bin/codesign", "--verify", "--strict", detached)
     check_napi_exports(xtask, detached)
     return [*portable, "-S", "-x"], detached, output, [library[0] for library in interfaces[0]]

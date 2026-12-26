@@ -8,8 +8,8 @@ the executable when moving an unpacked archive. The Unix installer places them t
 `${XDG_DATA_HOME:-~/.local/share}/thinpack/dist-<sha256>` (override with
 `THINPACK_DATA_DIR`) and exposes only the `thinpack` command through a symlink in
 `~/.local/bin` (override with `THINPACK_INSTALL_DIR`). The target kit is relocatable data; the host tool is
-the `lld` driver plus its host runtime libraries, or the static GNU `ld` in a native musl
-distribution.
+a standalone static, LTO-disabled `lld` binary (with zero bundled `libLLVM` or C++ runtime shared libraries),
+or the static GNU `ld` in a native musl distribution.
 
 ```sh
 thinpack run app.mjs
@@ -68,7 +68,13 @@ uses relative paths and target inputs (and intentionally omits Node-API export f
 non-addon apps export zero dynamic `napi_*` / `node_api_*` symbols; `thinpack-link` passes
 platform export flags only when `[modules.napi]` is selected); `host/bin/lld` (or the static
 `host/bin/ld` in a native musl distribution) is supplied separately by the CLI installation.
-Host runtime libraries live in `host/lib` (or beside `lld.exe` on Windows).
+On non-musl targets, `scripts/link-kit/lld.py` builds a standalone static LLD 23.1.8 binary
+with LLVM targets, LTO/CodeGen, PGO section ordering, and the WebAssembly driver stripped out
+(`scripts/link-kit/lld/`), statically linking the C++ runtime and `zlib` on Linux GNU and Windows
+(and using macOS's system `libc++.1.dylib`/`libz.1.dylib`), so `host/` ships only the ~9–10 MiB
+stripped `lld`/`lld.exe` binary plus upstream notices in `host/licenses/` — eliminating the
+former 74–199 MiB `libLLVM.{so,dylib,dll}` shared libraries completely. Built host binaries are
+cached by content hash under `THINPACK_LLD_CACHE` (default `~/.cache/thinpack-lld`).
 
 ## Build and verify the release archive
 

@@ -53,10 +53,25 @@ jobs:
           # Debian targets stay separate from host xtask builds.
           cache-directories: target/debian
 
+      - name: Restore standalone slim LLD cache
+        id: lld-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ runner.temp }}/thinpack-lld-cache
+          key: slim-lld-x86_64-unknown-linux-gnu-${{ hashFiles('scripts/link-kit/lld.py', 'scripts/link-kit/lld/**', 'scripts/link-kit/Dockerfile') }}
+
       - name: Build the release distribution
         env:
           CARGO_TARGET_DIR: ${{ github.workspace }}/target/debian
+          THINPACK_LLD_CACHE: ${{ runner.temp }}/thinpack-lld-cache
         run: scripts/link-kit/dist.sh dist
+
+      - name: Save standalone slim LLD cache
+        if: success() && github.ref == 'refs/heads/main' && steps.lld-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ runner.temp }}/thinpack-lld-cache
+          key: slim-lld-x86_64-unknown-linux-gnu-${{ hashFiles('scripts/link-kit/lld.py', 'scripts/link-kit/lld/**', 'scripts/link-kit/Dockerfile') }}
 
       - uses: actions/setup-node@v7
         with:
