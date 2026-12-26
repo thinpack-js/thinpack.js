@@ -3208,7 +3208,7 @@ dependencies = [
 
 [[package]]
 name = "thinpack-analyze"
-version = "0.8.13"
+version = "0.8.14"
 dependencies = [
  "aho-corasick",
  "encoding_rs",
@@ -3233,7 +3233,7 @@ dependencies = [
 
 [[package]]
 name = "thinpack-blocklist"
-version = "0.8.13"
+version = "0.8.14"
 dependencies = [
  "ipnet",
  "thinpack-engine",
@@ -3243,11 +3243,11 @@ dependencies = [
 
 [[package]]
 name = "thinpack-caps"
-version = "0.8.13"
+version = "0.8.14"
 
 [[package]]
 name = "thinpack-child"
-version = "0.8.13"
+version = "0.8.14"
 dependencies = [
  "libc",
  "memchr",
@@ -3265,14 +3265,14 @@ dependencies = [
 
 [[package]]
 name = "thinpack-cjs-lexer"
-version = "0.8.13"
+version = "0.8.14"
 dependencies = [
  "cc",
 ]
 
 [[package]]
 name = "thinpack-cli"
-version = "0.8.13"
+version = "0.8.14"
 dependencies = [
  "anyhow",
  "clap",
@@ -3299,7 +3299,7 @@ dependencies = [
 
 [[package]]
 name = "thinpack-core"
-version = "0.8.13"
+version = "0.8.14"
 dependencies = [
  "libc",
  "rustc-hash",
@@ -3315,7 +3315,7 @@ dependencies = [
 
 [[package]]
 name = "thinpack-engine"
-version = "0.8.13"
+version = "0.8.14"
 dependencies = [
  "brotli-decompressor",
  "getrandom 0.4.4",
@@ -3336,7 +3336,7 @@ dependencies = [
 
 [[package]]
 name = "thinpack-glob"
-version = "0.8.13"
+version = "0.8.14"
 dependencies = [
  "thinpack-engine",
  "thinpack-js",
@@ -3344,7 +3344,7 @@ dependencies = [
 
 [[package]]
 name = "thinpack-js"
-version = "0.8.13"
+version = "0.8.14"
 dependencies = [
  "brotli",
  "oxc_allocator",
@@ -3357,7 +3357,7 @@ dependencies = [
 
 [[package]]
 name = "thinpack-link"
-version = "0.8.13"
+version = "0.8.14"
 dependencies = [
  "flate2",
  "object",
@@ -3374,7 +3374,7 @@ dependencies = [
 
 [[package]]
 name = "thinpack-loader"
-version = "0.8.13"
+version = "0.8.14"
 dependencies = [
  "memchr",
  "rustc-hash",
@@ -3392,7 +3392,7 @@ dependencies = [
 
 [[package]]
 name = "thinpack-napi"
-version = "0.8.13"
+version = "0.8.14"
 dependencies = [
  "libloading 0.9.1",
  "rquickjs",
@@ -3404,7 +3404,7 @@ dependencies = [
 
 [[package]]
 name = "thinpack-node-builtins"
-version = "0.8.13"
+version = "0.8.14"
 dependencies = [
  "encoding_rs",
  "httparse",
@@ -3417,7 +3417,7 @@ dependencies = [
 
 [[package]]
 name = "thinpack-node-child-process"
-version = "0.8.13"
+version = "0.8.14"
 dependencies = [
  "thinpack-child",
  "thinpack-engine",
@@ -3428,7 +3428,7 @@ dependencies = [
 
 [[package]]
 name = "thinpack-node-cluster"
-version = "0.8.13"
+version = "0.8.14"
 dependencies = [
  "thinpack-child",
  "thinpack-core",
@@ -3439,7 +3439,7 @@ dependencies = [
 
 [[package]]
 name = "thinpack-node-crypto"
-version = "0.8.13"
+version = "0.8.14"
 dependencies = [
  "aes",
  "base64ct",
@@ -3477,7 +3477,7 @@ dependencies = [
 
 [[package]]
 name = "thinpack-node-dgram"
-version = "0.8.13"
+version = "0.8.14"
 dependencies = [
  "libc",
  "rustc-hash",
@@ -3492,7 +3492,7 @@ dependencies = [
 
 [[package]]
 name = "thinpack-node-dns"
-version = "0.8.13"
+version = "0.8.14"
 dependencies = [
  "hickory-resolver",
  "libc",
@@ -3505,7 +3505,7 @@ dependencies = [
 
 [[package]]
 name = "thinpack-node-fetch"
-version = "0.8.13"
+version = "0.8.14"
 dependencies = [
  "brotli-decompressor",
  "flate2",
@@ -3524,7 +3524,7 @@ dependencies = [
 
 [[package]]
 name = "thinpack-node-ffi"
-version = "0.8.13"
+version = "0.8.14"
 dependencies = [
  "libffi",
  "libloading 0.9.1",
@@ -3537,7 +3537,7 @@ dependencies = [
 
 [[package]]
 name = "thinpack-node-fs"
-version = "0.8.13"
+version = "0.8.14"
 dependencies = [
  "getrandom 0.4.4",
  "libc",
@@ -3554,7 +3554,7 @@ dependencies = [
 
 [[package]]
 name = "thinpack-node-http2"
-version = "0.8.13"
+version = "0.8.14"
 dependencies = [
  "bytes",
  "h2",
@@ -3571,7 +3571,7 @@ dependencies = [
 
 [[package]]
 name = "thinpack-node-internals"
-version = "0.8.13"
+version = "0.8.14"
 dependencies = [
  "libc",
  "memchr",
@@ -3583,7 +3583,7 @@ dependencies = [
 
 [[package]]
 name = "thinpack-node-intl"
-version = "0.8.13"
+version = "0.8.14"
 dependencies = [
  "jiff",
  "thinpack-engine",
@@ -3593,7 +3593,7 @@ dependencies = [
 
 [[package]]
 name = "thinpack-node-net"
-version = "0.8.13"
+version = "0.8.14"
 dependencies = [
  "libc",
  "rustc-hash",
@@ -3607,7 +3607,7 @@ dependencies = [
 
 [[package]]
 name = "thinpack-node-os"
-version = "0.8.13"
+version = "0.8.14"
 dependencies = [
  "errno",
  "libc",
@@ -3622,7 +3622,7 @@ dependencies = [
 
 [[package]]
 name = "thinpack-node-perf-hooks"
-version = "0.8.13"
+version = "0.8.14"
 dependencies = [
  "thinpack-engine",
  "thinpack-js",
@@ -3630,7 +3630,7 @@ dependencies = [
 
 [[package]]
 name = "thinpack-node-process"
-version = "0.8.13"
+version = "0.8.14"
 dependencies = [
  "errno",
  "libc",
@@ -3645,7 +3645,7 @@ dependencies = [
 
 [[package]]
 name = "thinpack-node-sea"
-version = "0.8.13"
+version = "0.8.14"
 dependencies = [
  "thinpack-core",
  "thinpack-engine",
@@ -3655,7 +3655,7 @@ dependencies = [
 
 [[package]]
 name = "thinpack-node-sqlite"
-version = "0.8.13"
+version = "0.8.14"
 dependencies = [
  "rusqlite",
  "rustc-hash",
@@ -3666,7 +3666,7 @@ dependencies = [
 
 [[package]]
 name = "thinpack-node-tls"
-version = "0.8.13"
+version = "0.8.14"
 dependencies = [
  "rustc-hash",
  "rustls",
@@ -3683,7 +3683,7 @@ dependencies = [
 
 [[package]]
 name = "thinpack-node-url"
-version = "0.8.13"
+version = "0.8.14"
 dependencies = [
  "thinpack-engine",
  "thinpack-js",
@@ -3693,7 +3693,7 @@ dependencies = [
 
 [[package]]
 name = "thinpack-node-vm"
-version = "0.8.13"
+version = "0.8.14"
 dependencies = [
  "thinpack-engine",
  "thinpack-js",
@@ -3701,7 +3701,7 @@ dependencies = [
 
 [[package]]
 name = "thinpack-node-worker-threads"
-version = "0.8.13"
+version = "0.8.14"
 dependencies = [
  "thinpack-core",
  "thinpack-engine",
@@ -3711,7 +3711,7 @@ dependencies = [
 
 [[package]]
 name = "thinpack-node-x509"
-version = "0.8.13"
+version = "0.8.14"
 dependencies = [
  "der",
  "ring",
@@ -3721,7 +3721,7 @@ dependencies = [
 
 [[package]]
 name = "thinpack-node-zlib"
-version = "0.8.13"
+version = "0.8.14"
 dependencies = [
  "brotli",
  "crc32fast",
@@ -3735,7 +3735,7 @@ dependencies = [
 
 [[package]]
 name = "thinpack-ops"
-version = "0.8.13"
+version = "0.8.14"
 dependencies = [
  "rustc-hash",
  "serde",
@@ -3746,7 +3746,7 @@ dependencies = [
 
 [[package]]
 name = "thinpack-ops-macros"
-version = "0.8.13"
+version = "0.8.14"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -3755,7 +3755,7 @@ dependencies = [
 
 [[package]]
 name = "thinpack-pack"
-version = "0.8.13"
+version = "0.8.14"
 dependencies = [
  "brotli",
  "brotli-decompressor",
@@ -3767,7 +3767,7 @@ dependencies = [
 
 [[package]]
 name = "thinpack-resolve"
-version = "0.8.13"
+version = "0.8.14"
 dependencies = [
  "rustc-hash",
  "serde",
@@ -3777,7 +3777,7 @@ dependencies = [
 
 [[package]]
 name = "thinpack-rt"
-version = "0.8.13"
+version = "0.8.14"
 dependencies = [
  "libc",
  "serde",
@@ -3823,14 +3823,14 @@ dependencies = [
 
 [[package]]
 name = "thinpack-secure-fs"
-version = "0.8.13"
+version = "0.8.14"
 dependencies = [
  "libc",
 ]
 
 [[package]]
 name = "thinpack-ts-strip"
-version = "0.8.13"
+version = "0.8.14"
 dependencies = [
  "oxc_allocator",
  "oxc_ast",
@@ -3842,7 +3842,7 @@ dependencies = [
 
 [[package]]
 name = "thinpack-vfs"
-version = "0.8.13"
+version = "0.8.14"
 dependencies = [
  "rustc-hash",
  "thinpack-core",
@@ -3852,7 +3852,7 @@ dependencies = [
 
 [[package]]
 name = "thinpack-wasm"
-version = "0.8.13"
+version = "0.8.14"
 dependencies = [
  "libc",
  "libloading 0.9.1",
@@ -4528,7 +4528,7 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "0.8.13"
+version = "0.8.14"
 dependencies = [
  "anyhow",
  "clap",

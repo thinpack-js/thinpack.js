@@ -1628,7 +1628,7 @@ const expected = {
   node: '26.13.1',
   openssl: '3.5.9',
   sqlite: '3.54.1',
-  thinpack: '0.8.13',
+  thinpack: '0.8.14',
   undici: '8.12.4',
   v8: '14.6.202.34-node.40',
   zlib: '1.3.2.1-motley-456ae73',
@@ -1743,7 +1743,7 @@ for (const name of [
 }
 assert.deepEqual({ ...process.versions }, {
   node: '26.13.1',
-  thinpack: '0.8.13',
+  thinpack: '0.8.14',
   modules: '147',
 });
 assert.equal(Object.keys(globalThis).includes('__thinpack_async_hooks_active'), false);
