@@ -107,7 +107,7 @@ Missing standalone link kits download and SHA-256 verify into your local cache a
 **Release all platforms on every tag with GitHub Actions** (native runners or single-runner cross-packing via `target:`):
 
 ```yaml
-- uses: thinpack-js/thinpack.js@933657d597cda9775d764d02c72e08ad5b642240 # v0.8.13
+- uses: thinpack-js/thinpack.js@98f2a2cbc2fe260c0b9353b896106413a2123192 # v0.8.13
   id: pack
   with:
     version: v0.8.13
