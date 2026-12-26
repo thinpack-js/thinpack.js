@@ -143,8 +143,8 @@ impl RuntimeCore {
         let scripts = js_files
             .iter()
             .map(|file| {
-                file.load()
-                    .map(|source| (file.specifier, source))
+                file.load_script_code()
+                    .map(|code| (file.specifier, code))
                     .map_err(CoreError::Source)
             })
             .collect::<Result<Vec<_>, _>>()?;
@@ -173,7 +173,7 @@ impl RuntimeCore {
         for (name, script) in scripts {
             let result = self
                 .runtime
-                .execute_script_named(name, &script)
+                .execute_extension_code(name, &script)
                 .map_err(CoreError::Backend);
             self.finish_backend_call(result)?;
         }

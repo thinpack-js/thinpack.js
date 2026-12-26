@@ -78,12 +78,17 @@ fn read_frame_source(filename: &str, fs: &ModuleFs, eval_source: Option<&str>) -
         return eval_source.map(str::to_owned);
     }
     let path = if filename.starts_with("file:") {
-        thinpack_engine::path_from_file_url_str(filename)?
+        thinpack_engine::path_from_file_url_str(filename)
     } else {
-        PathBuf::from(filename)
+        Some(PathBuf::from(filename))
     };
-    let bytes = fs.read(&path).ok()?;
-    String::from_utf8(bytes).ok()
+    if let Some(path) = path
+        && let Ok(bytes) = fs.read(&path)
+        && let Ok(text) = String::from_utf8(bytes)
+    {
+        return Some(text);
+    }
+    thinpack_loader::lookup_source_map_content(filename)
 }
 
 fn is_eval_filename(filename: &str) -> bool {

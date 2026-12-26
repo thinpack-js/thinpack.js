@@ -3352,6 +3352,7 @@ dependencies = [
  "oxc_minifier",
  "oxc_parser",
  "oxc_span",
+ "rquickjs",
 ]
 
 [[package]]

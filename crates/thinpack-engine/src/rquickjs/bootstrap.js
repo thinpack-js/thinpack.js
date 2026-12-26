@@ -33,6 +33,51 @@
     "(function (exports, require, module, __filename, __dirname) {";
   const CJS_WRAPPER_OFFSET = CJS_WRAPPER_PREFIX.length;
   const cjsWrappedFiles = new Set();
+  let mapStackFrameHook = null;
+  let sourceMapsSupportEnabledHook = null;
+  let inSourceMapRemap = false;
+  const isSourceMapsActive = () =>
+    globalThis.process !== undefined
+      ? globalThis.process.sourceMapsEnabled === true
+      : sourceMapsSupportEnabledHook !== null && sourceMapsSupportEnabledHook();
+  const remapFormattedFrame = (line) => {
+    if (!line.startsWith("    at ")) return line;
+    let funcName = "";
+    let loc;
+    if (line.endsWith(")")) {
+      const open = line.indexOf(" (", 7);
+      if (open === -1) return line;
+      funcName = line.slice(7, open);
+      loc = line.slice(open + 2, -1);
+    } else {
+      loc = line.slice(7);
+    }
+    if (loc === "native") return line;
+    const lastColon = loc.lastIndexOf(":");
+    if (lastColon <= 0) return line;
+    const prevColon = loc.lastIndexOf(":", lastColon - 1);
+    if (prevColon <= 0) return line;
+    const file = loc.slice(0, prevColon);
+    if (file.startsWith("node:") || file.startsWith("thinpack:")) return line;
+    const lineNum = NumberCtor(loc.slice(prevColon + 1, lastColon));
+    const colNum = NumberCtor(loc.slice(lastColon + 1));
+    if (!numberIsFinite(lineNum) || !numberIsFinite(colNum) || lineNum < 1 || colNum < 1) {
+      return line;
+    }
+    let mapped;
+    inSourceMapRemap = true;
+    try {
+      mapped = mapStackFrameHook(file, lineNum, colNum, funcName);
+    } catch {
+      return line;
+    } finally {
+      inSourceMapRemap = false;
+    }
+    if (mapped === null || mapped === undefined) return line;
+    const outFunc = mapped.funcName;
+    const location = mapped.file + ":" + mapped.line + ":" + mapped.col;
+    return outFunc ? "    at " + outFunc + " (" + location + ")" : "    at " + location;
+  };
   const extractFrameFile = (line) => {
     if (!line.startsWith("    at ")) return null;
     if (line.endsWith(")")) {
@@ -92,6 +137,8 @@
   const formatStackFrames = (frames) => {
     const lines = frames.split("\n");
     const kept = [];
+    const shouldMap =
+      mapStackFrameHook !== null && !inSourceMapRemap && isSourceMapsActive();
     for (let index = 0; index < lines.length; index++) {
       const line = lines[index];
       if ((line === "    at call (native)" || line === "    at apply (native)") &&
@@ -116,6 +163,9 @@
         } else {
           formatted = "    at Object.<anonymous> (" + formatted.slice(20);
         }
+      }
+      if (shouldMap) {
+        formatted = remapFormattedFrame(formatted);
       }
       kept.push(formatted);
     }
@@ -586,6 +636,16 @@
       cjsWrappedFiles.add(specifier);
     }
   });
+  hidden(core, "recordCjsFile", (specifier) => {
+    if (typeof specifier === "string") {
+      cjsWrappedFiles.add(specifier);
+    }
+  });
+  hidden(core, "setSourceMapHooks", (mapFrame, isSupportEnabled) => {
+    mapStackFrameHook = typeof mapFrame === "function" ? mapFrame : null;
+    sourceMapsSupportEnabledHook =
+      typeof isSupportEnabled === "function" ? isSupportEnabled : null;
+  });
   hidden(core, "registerTimerCallback", (id, callback, args, handle) => {
     timerCallbacks.set(id, { callback, args, handle });
   });
@@ -907,7 +967,11 @@
       defineCallSite("getThis", function() { return undefined; });
       defineCallSite("getTypeName", function() { return undefined; });
       defineCallSite("getMethodName", function() { return null; });
-      defineCallSite("isToplevel", function() { return false; });
+      defineCallSite("isToplevel", function() {
+        if (this.isNative() || this.isConstructor()) return false;
+        const typeName = this.getTypeName();
+        return typeName === null || typeName === undefined;
+      });
       defineCallSite("isEval", function() {
         const file = this.getFileName();
         return file === "<input>" || file === "<eval>";

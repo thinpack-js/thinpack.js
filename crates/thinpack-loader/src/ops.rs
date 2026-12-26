@@ -32,6 +32,8 @@ pub(crate) const OPS: &[OpDecl] = &[
     op_thinpack_is_main_isolate(),
     op_loader_is_packed(),
     op_loader_virtual_root(),
+    op_loader_read_text_file(),
+    op_loader_record_source_map_content(),
     op_require_target(),
     op_require_bytecode(),
     op_require_source(),
@@ -109,6 +111,73 @@ fn op_loader_is_packed(state: &OpState) -> bool {
 #[string]
 fn op_loader_virtual_root() -> String {
     thinpack_vfs::ROOT.to_owned()
+}
+
+thread_local! {
+    static SOURCE_MAP_CONTENTS: RefCell<rustc_hash::FxHashMap<String, String>> =
+        RefCell::new(rustc_hash::FxHashMap::default());
+}
+
+/// Returns cached `sourcesContent` recorded for `filename` by the source-map
+/// loader on the current thread, if any.
+#[must_use]
+pub fn lookup_source_map_content(filename: &str) -> Option<String> {
+    SOURCE_MAP_CONTENTS.with(|cache| cache.borrow().get(filename).cloned())
+}
+
+const fn op_loader_read_text_file() -> OpDecl {
+    OpDecl::direct_sync_with_shared_state_ref(
+        "op_loader_read_text_file",
+        op_loader_read_text_file_impl,
+    )
+}
+
+fn op_loader_read_text_file_impl(
+    ctx: &rquickjs::Ctx<'_>,
+    state: &SharedOpState,
+    args: &[rquickjs::qjs::JSValue],
+) -> Result<rquickjs::qjs::JSValue, JsError> {
+    let raw = JsStrGuard::from_qjs(ctx, qjs_arg(args, 0))?;
+    let spec = raw.as_str();
+    if spec.is_empty()
+        || spec.starts_with("node:")
+        || spec.starts_with("thinpack:")
+        || (spec.starts_with('<') && spec.ends_with('>'))
+    {
+        return Ok(rquickjs::qjs::JS_UNDEFINED);
+    }
+    let state = state.borrow();
+    let fs = state.borrow::<ModuleFs>();
+    let path_buf: PathBuf = if spec.starts_with("file:") {
+        let Some(path) = Url::parse(spec).ok().and_then(|url| path_from_url(&url)) else {
+            return Ok(rquickjs::qjs::JS_UNDEFINED);
+        };
+        path
+    } else {
+        PathBuf::from(normalize_packed_specifier(fs, spec).as_ref())
+    };
+    let Ok(bytes) = fs.read_cow(&path_buf) else {
+        return Ok(rquickjs::qjs::JS_UNDEFINED);
+    };
+    let Ok(text) = std::str::from_utf8(&bytes) else {
+        return Ok(rquickjs::qjs::JS_UNDEFINED);
+    };
+    str_into_qjs(ctx, text)
+}
+
+#[op2]
+fn op_loader_record_source_map_content(#[string] filename: &str, #[string] content: &str) {
+    const MAX_ENTRIES: usize = 256;
+    if filename.is_empty() {
+        return;
+    }
+    SOURCE_MAP_CONTENTS.with(|cache| {
+        let mut map = cache.borrow_mut();
+        if map.len() >= MAX_ENTRIES && !map.contains_key(filename) {
+            map.clear();
+        }
+        map.insert(filename.to_owned(), content.to_owned());
+    });
 }
 
 #[op2]
@@ -756,6 +825,20 @@ fn op_require_bytecode_impl(
 ) -> Result<rquickjs::qjs::JSValue, JsError> {
     let url = JsStrGuard::from_qjs(ctx, qjs_arg(args, 0))?;
     let url = url.as_str();
+    if url.starts_with("node:") {
+        let builtins = state.borrow().borrow::<BuiltinSources>().clone();
+        let Some(bytes) = builtins.get_bytecode(url) else {
+            return Ok(rquickjs::qjs::JS_UNDEFINED);
+        };
+        let factory = thinpack_engine::eval_bytecode_script(ctx, bytes).map_err(|error| {
+            if matches!(error, rquickjs::Error::Exception) {
+                thinpack_engine::exception_details(&ctx.catch())
+            } else {
+                JsError::generic(error.to_string())
+            }
+        })?;
+        return Ok(factory.unwrap_or(rquickjs::qjs::JS_UNDEFINED));
+    }
     let Some(path) = Url::parse(url)
         .ok()
         .and_then(|parsed| path_from_url(&parsed))

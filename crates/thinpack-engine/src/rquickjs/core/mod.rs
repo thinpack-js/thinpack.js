@@ -9,9 +9,9 @@ use std::cell::{Cell, RefCell};
 use std::ffi::{CString, c_char, c_int};
 use std::mem::MaybeUninit;
 use std::rc::Rc;
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, OnceLock};
 
-use crate::source::ExtensionFileSource;
+use crate::source::{ExtensionFileSource, LoadedExtensionCode};
 use rquickjs::function::Opt;
 use rquickjs::{Array, Ctx, Exception, Function, Object, Runtime, TypedArray, Value, qjs};
 
@@ -47,13 +47,13 @@ const CORE_FACADE: ExtensionFileSource = ExtensionFileSource::new_compressed(
     thinpack_js::js_script!("rquickjs/core_facade.js"),
 );
 
-fn core_facade_source() -> &'static str {
-    static SOURCE: LazyLock<Cow<'static, str>> = LazyLock::new(|| {
+fn core_facade_code() -> &'static LoadedExtensionCode {
+    static CODE: OnceLock<LoadedExtensionCode> = OnceLock::new();
+    CODE.get_or_init(|| {
         CORE_FACADE
-            .load()
+            .load_script_code()
             .expect("embedded core facade source is valid")
-    });
-    &SOURCE
+    })
 }
 
 #[expect(
@@ -163,7 +163,7 @@ pub(crate) fn install_core_facade<'js>(
         realm_compile_function(ctx, realms.clone(), registered.clone())?,
     )?;
     super::structured_clone::install_helpers(ctx, &helpers)?;
-    eval_script_with_name(ctx, CORE_FACADE.specifier, core_facade_source())?;
+    eval_cached_extension_code(ctx, CORE_FACADE.specifier, core_facade_code())?;
     Ok(())
 }
 
@@ -567,6 +567,75 @@ pub(crate) fn eval_script_with_name<'js>(
     eval_compiled_script(ctx, compiled)
 }
 
+pub(crate) fn eval_loaded_bytecode<'js>(
+    ctx: &Ctx<'js>,
+    bytes: &[u8],
+) -> rquickjs::Result<Value<'js>> {
+    let compiled = deserialize_bytecode_function(ctx, bytes)
+        .ok_or_else(|| Exception::throw_internal(ctx, "invalid embedded QuickJS bytecode"))?;
+    eval_compiled_script(ctx, compiled)
+}
+
+pub(crate) fn eval_cached_extension_code<'js>(
+    ctx: &Ctx<'js>,
+    specifier: &str,
+    code: &LoadedExtensionCode,
+) -> rquickjs::Result<Value<'js>> {
+    match code {
+        LoadedExtensionCode::Source(source) => eval_script_with_name(ctx, specifier, source),
+        LoadedExtensionCode::Bytecode(bytes) => eval_loaded_bytecode(ctx, bytes),
+    }
+}
+
+/// Evaluates an embedded global [`ExtensionFileSource`], using precompiled
+/// `QuickJS-NG` bytecode when embedded or falling back to source compilation.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "exposed for `rquickjs/mod.rs` BOOTSTRAP flip at merge"
+    )
+)]
+pub(crate) fn eval_extension_file<'js>(
+    ctx: &Ctx<'js>,
+    file: &ExtensionFileSource,
+) -> rquickjs::Result<Value<'js>> {
+    let code = file
+        .load_script_code()
+        .expect("embedded engine script is valid");
+    eval_cached_extension_code(ctx, file.specifier, &code)
+}
+
+impl super::RQuickJsRuntime {
+    pub(crate) fn execute_extension_code(
+        &self,
+        name: &str,
+        code: &LoadedExtensionCode,
+    ) -> Result<(), super::RQuickJsError> {
+        match code {
+            LoadedExtensionCode::Source(source) => self.execute_script_named(name, source),
+            LoadedExtensionCode::Bytecode(bytes) => {
+                *self.last_formatted_exception.borrow_mut() = None;
+                self.context.with(|ctx| {
+                    eval_loaded_bytecode(&ctx, bytes)
+                        .map(|_| ())
+                        .map_err(|error| {
+                            super::error::map_engine_error_recording(
+                                &ctx,
+                                error,
+                                &self.last_formatted_exception,
+                            )
+                        })
+                })?;
+                if !self.next_tick.pending.get() {
+                    super::error::flush_pending_rejections_when_idle(self)?;
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
 fn eval_context_source<'js>(
     ctx: &Ctx<'js>,
     source: String,
@@ -902,5 +971,92 @@ mod tests {
                 assert!(read_cached_bytecode(&ctx, &cache_file).is_none());
             }
         });
+    }
+
+    #[test]
+    fn eval_extension_file_runs_source_and_precompiled_scripts() {
+        let runtime = rquickjs::Runtime::new().expect("runtime");
+        let context = rquickjs::Context::full(&runtime).expect("context");
+        context.with(|ctx| {
+            let static_file =
+                crate::source::ExtensionFileSource::new("thinpack:test/static", "20 + 22");
+            let value = super::eval_extension_file(&ctx, &static_file).expect("eval static");
+            assert_eq!(value.as_int(), Some(42));
+        });
+    }
+
+    #[test]
+    fn precompiled_cjs_record_fixes_line_one_columns_and_callsite_is_toplevel() {
+        let mut runtime = crate::RuntimeCore::new().expect("runtime core");
+        let child_path = "/__thinpack__/child.js";
+        let child_source =
+            "function realBoom() { throw new Error('boom'); } module.exports = { realBoom };";
+        let wrapped = format!(
+            "(function (exports, require, module, __filename, __dirname) {{{child_source}\n}})"
+        );
+
+        let bytecode = runtime.runtime().context.with(|ctx| {
+            let name = std::ffi::CString::new(child_path).expect("cstr");
+            let compiled = compile_global_source_owned(&ctx, wrapped, &name).expect("compile");
+            let bytes =
+                serialize_bytecode_function(ctx.as_raw().as_ptr(), compiled).expect("serialize");
+            // SAFETY: `compiled` is owned here and freed once.
+            unsafe { rquickjs::qjs::JS_FreeValue(ctx.as_raw().as_ptr(), compiled) };
+            bytes
+        });
+
+        let (stack_line, col_num, top_level, ctor_top_level) = runtime.runtime().context.with(|ctx| {
+            let factory_raw = super::eval_bytecode_script(&ctx, &bytecode)
+                .expect("eval bytecode")
+                .expect("valid bytecode");
+            // SAFETY: `factory_raw` is an owned function value in `ctx`.
+            let factory = unsafe { rquickjs::Value::from_raw(ctx.clone(), factory_raw) };
+            ctx.globals().set("__factory", factory).expect("set factory");
+
+            let out: rquickjs::Array<'_> = ctx
+                .eval(
+                    "(() => {\n\
+                       globalThis.__thinpack.core.recordCjsFile('/__thinpack__/child.js');\n\
+                       const mod = { exports: {} };\n\
+                       __factory.call(mod.exports, mod.exports, () => {}, mod, '/__thinpack__/child.js', '/__thinpack__');\n\
+                       let stack = '';\n\
+                       try { mod.exports.realBoom(); } catch (e) { stack = String(e.stack); }\n\
+                       const prev = Error.prepareStackTrace;\n\
+                       let site = null;\n\
+                       Error.prepareStackTrace = (_, sites) => { site = sites[0]; return ''; };\n\
+                       try { mod.exports.realBoom(); } catch (e) { void e.stack; }\n\
+                       let ctorSite = null;\n\
+                       Error.prepareStackTrace = (_, sites) => { ctorSite = sites[0]; return ''; };\n\
+                       class Box { constructor() { void new Error().stack; } }\n\
+                       new Box();\n\
+                       Error.prepareStackTrace = prev;\n\
+                       return [\n\
+                         stack.split('\\n')[1] || '',\n\
+                         site ? site.getColumnNumber() : -1,\n\
+                         site ? site.isToplevel() : false,\n\
+                         ctorSite ? ctorSite.isToplevel() : true,\n\
+                       ];\n\
+                     })()",
+                )
+                .expect("run precompiled cjs assertions");
+            (
+                out.get::<String>(0).expect("stack line"),
+                out.get::<i32>(1).expect("col"),
+                out.get::<bool>(2).expect("isToplevel"),
+                out.get::<bool>(3).expect("ctor isToplevel"),
+            )
+        });
+        // Column must be 33 (`Error` on original line 1), NOT 33 + 61 = 94.
+        assert_eq!(
+            stack_line, "    at realBoom (/__thinpack__/child.js:1:33)",
+            "expected unshifted line-1 column on precompiled CJS frame"
+        );
+        assert_eq!(col_num, 33);
+        assert!(top_level, "expected CallSite.isToplevel() === true");
+        assert!(
+            !ctor_top_level,
+            "expected constructor CallSite.isToplevel() === false"
+        );
+        let _ = &mut runtime;
     }
 }

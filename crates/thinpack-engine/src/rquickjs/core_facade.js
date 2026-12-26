@@ -760,6 +760,7 @@
     recordEvalSource(source, specifier);
     return nativeEvalContext(source, specifier);
   });
+  hidden(core, "recordCjsFile", engineCore.recordCjsFile);
   hidden(core, "requireEsm", (specifier) =>
     engineCore.coreRequireEsm(String(specifier)));
   hidden(core, "loadNativeAddon", (filename, bytes) =>

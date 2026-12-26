@@ -14,9 +14,9 @@ use std::borrow::Cow;
 use std::cell::RefCell;
 use std::ptr;
 use std::rc::Rc;
-use std::sync::LazyLock;
+use std::sync::OnceLock;
 
-use crate::source::ExtensionFileSource;
+use crate::source::{ExtensionFileSource, LoadedExtensionCode};
 use rquickjs::{
     Array, ArrayBuffer, Ctx, Exception, Function, Object, Persistent, TypedArray, Value, qjs,
 };
@@ -44,13 +44,13 @@ const WASM_SCRIPT: ExtensionFileSource = ExtensionFileSource::new_compressed(
     thinpack_js::js_script!("rquickjs/wasm.js"),
 );
 
-fn wasm_script_source() -> &'static str {
-    static SOURCE: LazyLock<Cow<'static, str>> = LazyLock::new(|| {
+fn wasm_script_code() -> &'static LoadedExtensionCode {
+    static CODE: OnceLock<LoadedExtensionCode> = OnceLock::new();
+    CODE.get_or_init(|| {
         WASM_SCRIPT
-            .load()
+            .load_script_code()
             .expect("embedded WebAssembly binding source is valid")
-    });
-    &SOURCE
+    })
 }
 
 struct RuntimeState {
@@ -299,7 +299,8 @@ fn install_eager(ctx: &Ctx<'_>, state: &Rc<RefCell<WasmState>>) -> rquickjs::Res
     install_table_native(ctx, &native, state)?;
     install_global_native(ctx, &native, state)?;
     ctx.globals().set("__thinpack_wasm_native", native)?;
-    super::core::eval_script_with_name(ctx, WASM_SCRIPT.specifier, wasm_script_source()).map(|_| ())
+    super::core::eval_cached_extension_code(ctx, WASM_SCRIPT.specifier, wasm_script_code())
+        .map(|_| ())
 }
 
 fn set_native<'js, P, F>(

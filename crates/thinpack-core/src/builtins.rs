@@ -9,11 +9,13 @@ use thinpack_engine::{Extension, ExtensionFileSource, ExtensionFileSourceCode};
 pub struct BuiltinSources(Arc<FxHashMap<&'static str, BuiltinEntry>>);
 
 type SharedSource = Arc<OnceLock<Arc<str>>>;
+type SharedBytecode = Arc<OnceLock<Arc<[u8]>>>;
 
 enum BuiltinEntry {
     Static(&'static str),
     Computed(Arc<str>),
     Compressed(ExtensionFileSource, SharedSource),
+    Precompiled(ExtensionFileSource, SharedBytecode),
 }
 
 fn shared_source(bytes: &[u8]) -> SharedSource {
@@ -23,6 +25,21 @@ fn shared_source(bytes: &[u8]) -> SharedSource {
         .lock()
         .expect("builtin source cache")
         .entry((bytes.as_ptr() as usize, bytes.len()))
+        .or_default()
+        .clone()
+}
+
+fn shared_bytecode(specifier: &'static str, bytes: &[u8]) -> SharedBytecode {
+    type Bytecode = FxHashMap<(usize, usize, usize), SharedBytecode>;
+    static BYTECODE: LazyLock<Mutex<Bytecode>> = LazyLock::new(Mutex::default);
+    BYTECODE
+        .lock()
+        .expect("builtin bytecode cache")
+        .entry((
+            specifier.as_ptr() as usize,
+            bytes.as_ptr() as usize,
+            bytes.len(),
+        ))
         .or_default()
         .clone()
 }
@@ -54,7 +71,37 @@ impl BuiltinSources {
                     ),
                 })
                 .as_ref(),
+            BuiltinEntry::Precompiled(_, _) => "",
         })
+    }
+
+    /// Returns precompiled `CommonJS`-wrapper `QuickJS-NG` bytecode for a built-in
+    /// module, decoding and patching its filename atom lazily on first use.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the embedded precompiled bytecode is invalid.
+    #[must_use]
+    pub fn get_bytecode(&self, specifier: &str) -> Option<&[u8]> {
+        match self.0.get(specifier)? {
+            BuiltinEntry::Precompiled(file, cache) => Some(
+                cache
+                    .get_or_init(|| match file.load_builtin_bytecode() {
+                        Ok(Some(decoded)) => Arc::from(decoded.into_boxed_slice()),
+                        Ok(None) => {
+                            panic!("{}: expected precompiled builtin bytecode", file.specifier)
+                        }
+                        Err(error) => panic!(
+                            "{}: invalid embedded builtin bytecode: {error}",
+                            file.specifier
+                        ),
+                    })
+                    .as_ref(),
+            ),
+            BuiltinEntry::Static(_)
+            | BuiltinEntry::Computed(_)
+            | BuiltinEntry::Compressed(_, _) => None,
+        }
     }
 
     #[must_use]
@@ -76,7 +123,8 @@ impl BuiltinSources {
 
     /// Collects every builtin module source declared by the extensions.
     ///
-    /// Compressed entries are decoded on first use and shared across isolates.
+    /// Compressed and precompiled entries are decoded on first use and shared
+    /// across isolates.
     #[must_use]
     pub fn collect(extensions: &mut [Extension]) -> Self {
         let count: usize = extensions
@@ -88,6 +136,14 @@ impl BuiltinSources {
         for extension in extensions {
             for file in extension.lazy_loaded_js_files.iter() {
                 let entry = match &file.code {
+                    ExtensionFileSourceCode::Compressed(bytes)
+                        if file.is_precompiled_bytecode() =>
+                    {
+                        BuiltinEntry::Precompiled(
+                            file.clone(),
+                            shared_bytecode(file.specifier, bytes),
+                        )
+                    }
                     ExtensionFileSourceCode::Compressed(bytes) => {
                         BuiltinEntry::Compressed(file.clone(), shared_source(bytes))
                     }
@@ -146,6 +202,58 @@ mod tests {
         assert!(std::ptr::eq(
             decoded,
             second.get(SPECIFIER).expect("reuse the decoded builtin"),
+        ));
+    }
+
+    #[test]
+    fn precompiled_builtin_stays_lazy_patches_specifier_and_shares_bytecode() {
+        const SPECIFIER: &str = "node:thinpack/test-precompiled-builtin";
+        // Construct a minimal valid `\0TPQBC01` container with an uncompressed
+        // fake payload carrying the sentinel filename atom to exercise lazy
+        // decoding, filename patching, and cross-isolate sharing.
+        const CONTAINER: &[u8] = &[
+            b'\0', b'T', b'P', b'Q', b'B', b'C', b'0', b'1', // magic
+            0x02, // FLAG_CJS_WRAPPER (uncompressed)
+            29,   // BC_VERSION
+            7, 0, 0, 0, // fn_offset = 7
+            28, 0, // fn_len = 1 + 27 = 28
+            29, 0, 0, 0, 0, 1, 1, 54, // QuickJS prefix
+            0x1f, b'_', b'_', b't', b'h', b'i', b'n', b'p', b'a', b'c', b'k', b'_', b'b', b'c',
+            b'_', b'f', b'i', b'l', b'e', b'n', b'a', b'm', b'e', b'_', b'_', 0x1f, b'!',
+        ];
+        const FILES: &[ExtensionFileSource] =
+            &[ExtensionFileSource::new_compressed(SPECIFIER, CONTAINER)];
+        assert!(FILES[0].is_precompiled_bytecode());
+
+        let collect = || {
+            let mut extensions = [Extension {
+                lazy_loaded_js_files: Cow::Borrowed(FILES),
+                ..Default::default()
+            }];
+            BuiltinSources::collect(&mut extensions)
+        };
+        let first = collect();
+        let second = collect();
+        let Some(BuiltinEntry::Precompiled(_, shared)) = first.0.get(SPECIFIER) else {
+            panic!("missing precompiled entry");
+        };
+        assert!(shared.get().is_none());
+        assert_eq!(first.get(SPECIFIER), Some(""));
+        assert!(shared.get().is_none(), "get() must not decode bytecode");
+
+        let decoded = first.get_bytecode(SPECIFIER).expect("decode bytecode");
+        assert!(
+            decoded
+                .windows(SPECIFIER.len())
+                .any(|w| w == SPECIFIER.as_bytes()),
+            "decoded bytecode must contain patched specifier"
+        );
+        assert!(std::ptr::eq(
+            decoded.as_ptr(),
+            second
+                .get_bytecode(SPECIFIER)
+                .expect("reuse decoded bytecode")
+                .as_ptr(),
         ));
     }
 }

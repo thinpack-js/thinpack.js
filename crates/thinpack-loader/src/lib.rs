@@ -23,6 +23,7 @@ use crate::ops::OPS;
 pub use crate::esm::{EsmLoader, is_esm};
 #[cfg(feature = "esm-hooks")]
 pub use crate::hook::{HookRuntimeFactory, HookRuntimeParts};
+pub use crate::ops::lookup_source_map_content;
 
 fn missing_builtin_message(specifier: &str) -> String {
     let message = format!("No such built-in module: {specifier}");

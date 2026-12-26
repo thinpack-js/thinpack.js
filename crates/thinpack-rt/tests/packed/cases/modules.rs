@@ -1945,4 +1945,250 @@ console.log('uncaught exception formatting ok');
         capabilities: &["assert", "buffer", "child_process"],
         error: None,
     },
+    PackedTest {
+        name: "packed::callsite-is-toplevel-and-global-hygiene",
+        directory: "callsite-is-toplevel-and-global-hygiene",
+        entry: "/__thinpack__/main.js",
+        files: &[(
+            "/__thinpack__/main.js",
+            r"
+const assert = require('node:assert/strict');
+
+// 1. CallSite.isToplevel() reports true for top-level script/function frames and false for constructors.
+const prev = Error.prepareStackTrace;
+let topSite = null;
+let fnSite = null;
+let ctorSite = null;
+try {
+  Error.prepareStackTrace = (_, sites) => { topSite = sites[0]; return ''; };
+  void new Error().stack;
+
+  function plainFn() {
+    Error.prepareStackTrace = (_, sites) => { fnSite = sites[0]; return ''; };
+    void new Error().stack;
+  }
+  plainFn();
+
+  class Sample {
+    constructor() {
+      Error.prepareStackTrace = (_, sites) => { ctorSite = sites[0]; return ''; };
+      void new Error().stack;
+    }
+  }
+  new Sample();
+} finally {
+  Error.prepareStackTrace = prev;
+}
+
+assert.equal(topSite.isToplevel(), true);
+assert.equal(fnSite.isToplevel(), true);
+assert.equal(ctorSite.isToplevel(), false);
+assert.equal(ctorSite.isConstructor(), true);
+
+// 2. Engine/loader internal globals must not be enumerable in Object.keys(globalThis).
+const enumerable = new Set(Object.keys(globalThis));
+for (const hidden of [
+  '__engineCore',
+  '__thinpack',
+  '__thinpack_run_main',
+  '__thinpack_builtin_modules',
+  '__thinpack_create_require__',
+  '__thinpack_require__',
+  '__thinpack_declare_builtin_exports__',
+  '__thinpack_builtin_exports__',
+  '__thinpack_on_finish',
+  '__thinpack_finish',
+  '__thinpack_require_resolved__',
+  '__thinpack_require_source__',
+  '__thinpack_has_ts_strip__',
+  '__thinpack_strip_typescript__',
+  '__thinpack_esm_hooks__',
+  '__thinpack_esm_resolve__',
+  '__thinpack_hook_runtime__',
+]) {
+  assert.equal(enumerable.has(hidden), false, `${hidden} must not be enumerable on globalThis`);
+}
+
+// 3. The 7 node:module-only internals were consolidated behind a Symbol and removed from globalThis string keys.
+const ownNames = new Set(Object.getOwnPropertyNames(globalThis));
+for (const removed of [
+  '__thinpack_module_extensions',
+  '__thinpack_run_main_file',
+  '__thinpack_require_cache',
+  '__thinpack_module_lookup_paths__',
+  '__thinpack_module_global_paths__',
+  '__thinpack_module_init_paths__',
+  '__thinpack_module_compile__',
+]) {
+  assert.equal(ownNames.has(removed), false, `${removed} should be removed from globalThis`);
+}
+
+console.log('callsite and global hygiene ok');
+",
+        )],
+        capabilities: &["assert", "module"],
+        error: None,
+    },
+    PackedTest {
+        name: "packed::source-maps-v3",
+        directory: "source-maps-v3",
+        entry: "/__thinpack__/main.js",
+        files: &[
+            (
+                "/__thinpack__/main.js",
+                r#"
+const assert = require('node:assert/strict');
+const moduleApi = require('node:module');
+const { spawnSync } = require('node:child_process');
+
+// 1. SourceMap constructor: VLQ decoding, findEntry (0-based), findOrigin (1-based), unmapped segments.
+const manual = new moduleApi.SourceMap({
+  version: 3,
+  file: 'out.js',
+  sources: ['src/orig.ts'],
+  names: ['origBoom'],
+  mappings: 'AAAA,SAASA,QAAQ;AACjB,MAAM,IAAI,KAAK,CAAC,MAAM,CAAC;AACvB',
+});
+assert.equal(manual.payload.version, 3);
+assert.deepEqual(manual.findEntry(0, 0), {
+  generatedLine: 0,
+  generatedColumn: 0,
+  originalSource: 'src/orig.ts',
+  originalLine: 0,
+  originalColumn: 0,
+  name: undefined,
+});
+assert.deepEqual(manual.findOrigin(1, 10), {
+  name: 'origBoom',
+  fileName: 'src/orig.ts',
+  lineNumber: 1,
+  columnNumber: 10,
+});
+assert.deepEqual(manual.findOrigin(2, 1), {
+  name: undefined,
+  fileName: 'src/orig.ts',
+  lineNumber: 2,
+  columnNumber: 1,
+});
+
+// Indexed sections source map.
+const indexed = new moduleApi.SourceMap({
+  version: 3,
+  sections: [
+    {
+      offset: { line: 0, column: 0 },
+      map: { version: 3, sources: ['a.ts'], names: [], mappings: 'AAAA' },
+    },
+    {
+      offset: { line: 5, column: 0 },
+      map: { version: 3, sources: ['b.ts'], names: ['inB'], mappings: 'AAECA' },
+    },
+  ],
+});
+assert.equal(indexed.findOrigin(1, 1).fileName, 'a.ts');
+assert.deepEqual(indexed.findOrigin(6, 1), {
+  name: 'inB',
+  fileName: 'b.ts',
+  lineNumber: 3,
+  columnNumber: 2,
+});
+
+// 2. findSourceMap() parses both inline base64 data URLs and external relative `.map` files in VFS.
+const inlineMod = require('./inline-mapped.js');
+const externalMod = require('./dist/external-mapped.js');
+
+const inlineMap = moduleApi.findSourceMap('/__thinpack__/inline-mapped.js');
+assert.ok(inlineMap instanceof moduleApi.SourceMap, 'inline source map must load');
+assert.equal(inlineMap.payload.sources[0], 'file:///__thinpack__/inline-orig.ts');
+
+const extMap = moduleApi.findSourceMap('/__thinpack__/dist/external-mapped.js');
+assert.ok(extMap instanceof moduleApi.SourceMap, 'external .map must load from VFS');
+assert.equal(extMap.payload.sourceRoot, '');
+assert.equal(extMap.payload.sources[0], 'file:///__thinpack__/src/real.ts');
+
+// 3. Disabled by default: stacks stay unmapped.
+assert.equal(process.sourceMapsEnabled, false);
+assert.deepEqual(moduleApi.getSourceMapsSupport(), {
+  __proto__: null,
+  enabled: false,
+  nodeModules: false,
+  generatedCode: false,
+});
+let unmappedStack = '';
+try { inlineMod.failInline(); } catch (e) { unmappedStack = String(e.stack); }
+assert.ok(unmappedStack.includes('/__thinpack__/inline-mapped.js:1:'), unmappedStack);
+assert.equal(unmappedStack.includes('inline-orig.ts'), false, unmappedStack);
+
+// 4. Enabled via process.setSourceMapsEnabled(true): remaps both inline & external maps.
+process.setSourceMapsEnabled(true);
+assert.equal(process.sourceMapsEnabled, true);
+assert.deepEqual(moduleApi.getSourceMapsSupport(), {
+  __proto__: null,
+  enabled: true,
+  nodeModules: true,
+  generatedCode: true,
+});
+
+let mappedInlineStack = '';
+try { inlineMod.failInline(); } catch (e) { mappedInlineStack = String(e.stack); }
+assert.ok(
+  mappedInlineStack.includes('at originalInlineBoom (/__thinpack__/inline-orig.ts:10:5)'),
+  mappedInlineStack,
+);
+
+let mappedExtStack = '';
+try { externalMod.failExternal(); } catch (e) { mappedExtStack = String(e.stack); }
+assert.ok(
+  mappedExtStack.includes('at originalExternalBoom (/__thinpack__/src/real.ts:20:3)'),
+  mappedExtStack,
+);
+
+// 5. Re-disabling via process.setSourceMapsEnabled(false) stops remapping immediately.
+moduleApi.setSourceMapsSupport(true);
+process.setSourceMapsEnabled(false);
+assert.equal(process.sourceMapsEnabled, false);
+let disabledAgain = '';
+try { inlineMod.failInline(); } catch (e) { disabledAgain = String(e.stack); }
+assert.ok(disabledAgain.includes('/__thinpack__/inline-mapped.js:1:'), disabledAgain);
+
+// 6. Uncaught error with source maps enabled renders original sourcesContent snippet.
+const child = spawnSync(process.execPath, ['/__thinpack__/uncaught-mapped.js'], {
+  encoding: 'utf8',
+});
+assert.notEqual(child.status, 0);
+assert.ok(
+  child.stderr.includes('/__thinpack__/src/real.ts:20\n  throw new Error("from real.ts");\n  ^\n'),
+  child.stderr,
+);
+assert.ok(
+  child.stderr.includes('at originalExternalBoom (/__thinpack__/src/real.ts:20:3)'),
+  child.stderr,
+);
+
+console.log('source maps v3 ok');
+"#,
+            ),
+            (
+                // Line 1 col 34 (0-based 0,33) = `Error` mapped to inline-orig.ts line 10 col 5 (0-based 9,4) name `originalInlineBoom`.
+                // JSON: {"version":3,"sources":["inline-orig.ts"],"names":["originalInlineBoom"],"mappings":"iCASIA"}
+                "/__thinpack__/inline-mapped.js",
+                "function failInline(){ throw new Error('inline'); }\nmodule.exports = { failInline };\n//# sourceMappingURL=data:application/json;charset=utf-8;base64,eyJ2ZXJzaW9uIjozLCJzb3VyY2VzIjpbImlubGluZS1vcmlnLnRzIl0sIm5hbWVzIjpbIm9yaWdpbmFsSW5saW5lQm9vbSJdLCJtYXBwaW5ncyI6ImlDQVNJQSJ9\n",
+            ),
+            (
+                // Line 2 col 13 (0-based 1,12) = `Error` mapped to src/real.ts line 20 col 3 (0-based 19,2) name `originalExternalBoom`.
+                "/__thinpack__/dist/external-mapped.js",
+                "function failExternal() {\n  throw new Error('external');\n}\nmodule.exports = { failExternal };\n//# sourceMappingURL=external-mapped.js.map\n",
+            ),
+            (
+                "/__thinpack__/dist/external-mapped.js.map",
+                r#"{"version":3,"sourceRoot":"../src","sources":["real.ts"],"sourcesContent":["\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n  throw new Error(\"from real.ts\");\n"],"names":["originalExternalBoom"],"mappings":";YAmBEA"}"#,
+            ),
+            (
+                "/__thinpack__/uncaught-mapped.js",
+                "process.setSourceMapsEnabled(true);\nrequire('./dist/external-mapped.js').failExternal();\n",
+            ),
+        ],
+        capabilities: &["assert", "child_process", "module"],
+        error: None,
+    },
 ];
