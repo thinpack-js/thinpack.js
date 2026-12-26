@@ -25,11 +25,22 @@ const STALE_TMP_AGE: Duration = Duration::from_secs(600);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct TemplatePruneLimits {
+    /// Maximum cached templates to retain (`0` disables the entry-count cap).
     pub max_entries: usize,
+    /// Maximum total bytes of cached templates to retain (`0` disables the byte cap).
     pub max_bytes: u64,
 }
 
 impl TemplatePruneLimits {
+    const fn is_unbounded(self) -> bool {
+        self.max_entries == 0 && self.max_bytes == 0
+    }
+
+    const fn within(self, count: usize, bytes: u64) -> bool {
+        (self.max_entries == 0 || count <= self.max_entries)
+            && (self.max_bytes == 0 || bytes <= self.max_bytes)
+    }
+
     pub(crate) fn from_env() -> Self {
         let max_entries =
             env_usize(ENV_TEMPLATE_CACHE_MAX_ENTRIES).unwrap_or(DEFAULT_TEMPLATE_CACHE_MAX_ENTRIES);
@@ -356,6 +367,9 @@ fn prune_templates_lru(
     limits: TemplatePruneLimits,
     exe: Option<&Path>,
 ) -> Result<(usize, u64)> {
+    if limits.is_unbounded() {
+        return Ok((0, 0));
+    }
     let keep_canon = keep.and_then(|p| p.canonicalize().ok());
     let mut entries = Vec::new();
     let mut total_bytes = 0u64;
@@ -369,14 +383,14 @@ fn prune_templates_lru(
         }
     }
     let mut live_count = entries.len();
-    if live_count <= limits.max_entries && total_bytes <= limits.max_bytes {
+    if limits.within(live_count, total_bytes) {
         return Ok((0, 0));
     }
 
     entries.sort_by(|l, r| l.3.cmp(&r.3).then_with(|| l.0.cmp(&r.0)));
     let (mut removed, mut freed) = (0usize, 0u64);
     for (path, kit_dir, bytes, _) in entries {
-        if live_count <= limits.max_entries && total_bytes <= limits.max_bytes {
+        if limits.within(live_count, total_bytes) {
             break;
         }
         let pinned = keep.is_some_and(|k| k == path)
@@ -810,6 +824,75 @@ mod tests {
         .unwrap();
         assert_eq!(evicted, 1);
         assert!(!touched.exists() && newest.exists());
+    }
+
+    #[test]
+    fn zero_template_limits_disable_their_respective_caps() {
+        let dir = tempfile::tempdir().unwrap();
+        let link_kits = dir.path().join("link-kits");
+        let kit = "a".repeat(64);
+        let mk = |hash: &str, bytes: usize, age_secs: u64| {
+            let tpl = link_kits.join(&kit).join(hash);
+            put(&tpl.join("thinpack-rt"), &vec![b'x'; bytes]);
+            let meta = tpl.join("meta.json");
+            put(&meta, b"{}");
+            let ts = SystemTime::now()
+                .checked_sub(Duration::from_secs(age_secs))
+                .unwrap();
+            fs::OpenOptions::new()
+                .write(true)
+                .open(&meta)
+                .unwrap()
+                .set_modified(ts)
+                .unwrap();
+            tpl
+        };
+
+        let a = mk("0000000000000001", 400, 300);
+        let b = mk("0000000000000002", 400, 200);
+        let c = mk("0000000000000003", 400, 100);
+
+        // `(0, 0)` disables both caps: nothing is evicted.
+        let (removed, freed) = prune_templates_lru(
+            &link_kits,
+            None,
+            TemplatePruneLimits {
+                max_entries: 0,
+                max_bytes: 0,
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!((removed, freed), (0, 0));
+        assert!(a.exists() && b.exists() && c.exists());
+
+        // `max_entries: 0` disables the entry cap while still enforcing `max_bytes`.
+        let (removed, _) = prune_templates_lru(
+            &link_kits,
+            None,
+            TemplatePruneLimits {
+                max_entries: 0,
+                max_bytes: 900,
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(removed, 1);
+        assert!(!a.exists() && b.exists() && c.exists());
+
+        // `max_bytes: 0` disables the byte cap while still enforcing `max_entries`.
+        let (removed, _) = prune_templates_lru(
+            &link_kits,
+            None,
+            TemplatePruneLimits {
+                max_entries: 1,
+                max_bytes: 0,
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(removed, 1);
+        assert!(!b.exists() && c.exists());
     }
 
     #[cfg(unix)]

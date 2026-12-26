@@ -66,10 +66,10 @@ pub(crate) enum CacheCommand {
 
 #[derive(Debug, Default, Args)]
 pub(crate) struct CachePruneArgs {
-    /// Maximum number of current-version runtime templates to retain (default: `THINPACK_TEMPLATE_CACHE_MAX_ENTRIES` or 16).
+    /// Maximum number of current-version runtime templates to retain (0 = unlimited; default: `THINPACK_TEMPLATE_CACHE_MAX_ENTRIES` or 16).
     #[arg(long = "max-templates", value_name = "count")]
     pub templates: Option<usize>,
-    /// Maximum total size in MiB for cached runtime templates (default: `THINPACK_TEMPLATE_CACHE_MAX_MB` or 128).
+    /// Maximum total size in MiB for cached runtime templates (0 = unlimited; default: `THINPACK_TEMPLATE_CACHE_MAX_MB` or 128).
     #[arg(long = "max-template-mb", value_name = "mib")]
     pub template_mb: Option<u64>,
     /// Maximum total size in MiB for `.qbc` bytecode files (default: `THINPACK_BC_CACHE_MAX_MB` or 64).
