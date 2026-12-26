@@ -7,12 +7,12 @@ class Thinpack < Formula
   on_macos do
     on_arm do
       url "https://github.com/thinpack-js/thinpack.js/releases/download/v0.8.14/thinpack-0.8.14-aarch64-apple-darwin.tar.gz"
-      sha256 "5f424e26d2538637ce826f3ff54136fc82e1d2563bc15d896cd81c0213b10c8d"
+      sha256 "8ccca01211bf6ca9c512527dac147ecb2db2fbb38ee384bb575f4059ffeffe76"
     end
 
     on_intel do
       url "https://github.com/thinpack-js/thinpack.js/releases/download/v0.8.14/thinpack-0.8.14-x86_64-apple-darwin.tar.gz"
-      sha256 "4553a404122c5611d8f0f11e5d5fe0849d2c2b6f694906433dc7a849839f3b59"
+      sha256 "2ec3c8a4dfc6b08a52af6ba6e02af6ad5a32e76e848295c5c7df7577e2948224"
     end
   end
 
@@ -29,22 +29,22 @@ class Thinpack < Formula
     if use_gnu
       on_arm do
         url "https://github.com/thinpack-js/thinpack.js/releases/download/v0.8.14/thinpack-0.8.14-aarch64-unknown-linux-gnu.tar.gz"
-        sha256 "574c23ac66176adec36cfdd846e8b35fdc31b03875fe19535a56034980dff518"
+        sha256 "686765c8408b4ac40cd8416b728d555a599f5bb6dfb562d3ed3487ed8b91d0f8"
       end
 
       on_intel do
         url "https://github.com/thinpack-js/thinpack.js/releases/download/v0.8.14/thinpack-0.8.14-x86_64-unknown-linux-gnu.tar.gz"
-        sha256 "4dfcd64be585ed6599cb92cc1cdaedae1a393a46b519c784191594bb2a3a6a5e"
+        sha256 "7332996311bebf33cce99817cce019a836493a58191ec357a4614c8d124b24f4"
       end
     else
       on_arm do
         url "https://github.com/thinpack-js/thinpack.js/releases/download/v0.8.14/thinpack-0.8.14-aarch64-unknown-linux-musl.tar.gz"
-        sha256 "576f28b30e255e90e4f37ddb51abea01bc8d965da6170b2498422d872202ad06"
+        sha256 "6aec5645a3814edb779b47f7ac89a842b86adab52f4df35aa4f1be70b2afb0cf"
       end
 
       on_intel do
         url "https://github.com/thinpack-js/thinpack.js/releases/download/v0.8.14/thinpack-0.8.14-x86_64-unknown-linux-musl.tar.gz"
-        sha256 "2bf2ba0b5b3bb077a3e663732e62a1b42e001ce18daaba782b5ea3b3b0a17054"
+        sha256 "cacb84fa3fedc61591bb8fb92a05f3022208d62a32bb06d646d595914b5047c8"
       end
     end
   end
