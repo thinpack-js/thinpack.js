@@ -473,7 +473,7 @@ async function expectReject(promise, expectedName, expectedMsg) {{
   if (vLstat[1] !== 0o120777 || vLstat[7] !== 3) throw new Error(`bad vlstat: mode=${vLstat[1]} ino=${vLstat[7]}`);
   const vFollowRaw = await ops.op_fs_stat_async("/__thinpack__/chain.txt", false);
   const vFollow = new Float64Array(vFollowRaw.buffer, vFollowRaw.byteOffset, 18);
-  if (vFollow[1] !== 0o100755 || vFollow[8] !== 12) throw new Error(`bad vfollow stat: mode=${vFollow[1]} len=${vFollow[8]}`);
+  if (vFollow[1] !== 0o100644 || vFollow[8] !== 12) throw new Error(`bad vfollow stat: mode=${vFollow[1]} len=${vFollow[8]}`);
   const vEntries = await ops.op_fs_readdir_async("/__thinpack__", true);
   if (vEntries !== "chain.txt\x003\x00hello.txt\x001\x00link.txt\x003") throw new Error(`bad vdir: ${vEntries}`);
   const vBytes = await ops.op_fs_read_file_async("/__thinpack__/hello.txt", 0);

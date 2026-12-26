@@ -63,28 +63,54 @@
     if (state.closing && state.pending === 0) finish(state);
   };
 
+  const completeWrite = (state, callback) => {
+    state.pending -= 1;
+    try {
+      callback?.(null);
+    } finally {
+      drain(state);
+    }
+  };
+
+  const failWrite = (state, error, callback) => {
+    state.pending -= 1;
+    const failure = opError(error);
+    failure.syscall = "write";
+    try {
+      if (callback !== undefined) callback(failure);
+      else queueMicrotask(() => state.target.emit("error", failure));
+    } finally {
+      drain(state);
+    }
+  };
+
+  const enqueueWrite = (state, payload, callback) => {
+    let ticket;
+    try {
+      ticket = state.advanced
+        ? ops.op_child_channel_try_write_bytes(state.id, payload)
+        : ops.op_child_channel_try_write(state.id, payload);
+    } catch (error) {
+      queueMicrotask(() => failWrite(state, error, callback));
+      return;
+    }
+    if (ticket === 0) {
+      queueMicrotask(() => completeWrite(state, callback));
+      return;
+    }
+    ops.op_child_channel_flush(state.id, ticket).then(
+      () => completeWrite(state, callback),
+      (error) => failWrite(state, error, callback),
+    );
+  };
+
   const write = (state, payload, callback) => {
     state.pending += 1;
-    return state.connect
-      .then(() =>
-        state.advanced
-          ? ops.op_child_channel_write_bytes(state.id, payload)
-          : ops.op_child_channel_write(state.id, payload))
-      .then(
-        () => {
-          state.pending -= 1;
-          callback?.(null);
-          drain(state);
-        },
-        (error) => {
-          state.pending -= 1;
-          const failure = opError(error);
-          failure.syscall = "write";
-          if (callback !== undefined) callback(failure);
-          else queueMicrotask(() => state.target.emit("error", failure));
-          drain(state);
-        },
-      );
+    if (!state.ready) {
+      state.preConnectQueue.push({ payload, callback });
+      return;
+    }
+    enqueueWrite(state, payload, callback);
   };
 
   const serializeMessage = (state, message) => {
@@ -211,9 +237,18 @@
     } catch (error) {
       // The parent never connected its side (the Windows handshake failed); report it
       // instead of leaving a channel that can never read.
+      for (const item of state.preConnectQueue.splice(0)) {
+        failWrite(state, error, item.callback);
+      }
       state.target.emit("error", opError(error));
       finish(state);
       return;
+    }
+    if (!state.ready) {
+      state.ready = true;
+      for (const item of state.preConnectQueue.splice(0)) {
+        enqueueWrite(state, item.payload, item.callback);
+      }
     }
     while (!state.finished) {
       let frame;
@@ -237,12 +272,19 @@
   };
 
   const stateOf = (kind, target, id, options = {}) => {
+    // Only the Windows parent waits for an asynchronous TCP accept before the
+    // channel enters the table; Unix channels and the Windows child are already
+    // connected synchronously before user code runs.
+    const needsHandshake =
+      kind === "parent" && process.platform === "win32" && options.connect !== undefined;
     const state = {
       kind,
       target,
       id,
       fd: options.fd ?? -1,
       advanced: options.advanced === true,
+      ready: !needsHandshake,
+      preConnectQueue: [],
       connected: true,
       closed: false,
       closing: false,

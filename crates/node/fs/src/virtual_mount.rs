@@ -23,6 +23,7 @@ struct Handle {
     path: String,
     len: u64,
     ino: u64,
+    executable: bool,
     cached: Option<Vec<u8>>,
     position: usize,
 }
@@ -48,6 +49,10 @@ impl VirtualMount {
         self.files.stat(path)
     }
 
+    pub fn is_executable(&self, path: &str) -> bool {
+        self.files.is_executable(path)
+    }
+
     pub fn lstat(&self, path: &str) -> Option<VirtualStat> {
         self.files.lstat(path)
     }
@@ -69,6 +74,7 @@ impl VirtualMount {
         if !stat.is_file {
             return None;
         }
+        let executable = self.files.is_executable(path);
         let fd = self.next.get();
         self.next.set(fd + 1);
         self.handles.borrow_mut().insert(
@@ -77,6 +83,7 @@ impl VirtualMount {
                 path: path.to_owned(),
                 len: stat.len,
                 ino: stat.ino,
+                executable,
                 cached: None,
                 position: 0,
             },
@@ -97,13 +104,18 @@ impl VirtualMount {
         self.handles.borrow().get(&fd).map(|handle| handle.len)
     }
 
-    pub fn fd_stat(&self, fd: i32) -> Option<VirtualStat> {
-        self.handles.borrow().get(&fd).map(|handle| VirtualStat {
-            len: handle.len,
-            is_file: true,
-            is_dir: false,
-            is_symlink: false,
-            ino: handle.ino,
+    pub fn fd_stat(&self, fd: i32) -> Option<(VirtualStat, bool)> {
+        self.handles.borrow().get(&fd).map(|handle| {
+            (
+                VirtualStat {
+                    len: handle.len,
+                    is_file: true,
+                    is_dir: false,
+                    is_symlink: false,
+                    ino: handle.ino,
+                },
+                handle.executable,
+            )
         })
     }
 

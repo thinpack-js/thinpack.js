@@ -1630,7 +1630,6 @@ const expected = {
   sqlite: '3.54.1',
   thinpack: '0.8.13',
   undici: '8.12.4',
-  uv: '1.52.1',
   v8: '14.6.202.34-node.40',
   zlib: '1.3.2.1-motley-456ae73',
   zstd: '1.5.7',
@@ -1639,6 +1638,7 @@ assert.deepEqual(Object.keys(process.versions).sort(), Object.keys(expected).sor
 for (const [name, value] of Object.entries(expected)) {
   assert.equal(process.versions[name], value, name);
 }
+assert.equal(process.features.uv, false);
 for (const absent of [
   'acorn',
   'ada',
@@ -1653,6 +1653,7 @@ for (const absent of [
   'simdutf',
   'tz',
   'unicode',
+  'uv',
   'uvwasi',
 ]) {
   assert.equal(process.versions[absent], undefined, absent);
@@ -1665,8 +1666,8 @@ console.log('linked capability versions present ok');
 ",
         )],
         capabilities: &[
-            "assert", "crypto", "dns", "fetch", "ffi", "http", "http2", "sqlite", "ts_strip", "v8",
-            "zlib",
+            "assert", "crypto", "dns", "fetch", "ffi", "http", "http2", "napi", "sqlite",
+            "ts_strip", "v8", "zlib",
         ],
         error: None,
     },
@@ -1696,25 +1697,28 @@ for (const builtin of [
 }
 assert.equal(typeof globalThis.__thinpack.core.ops.op_module_strip_typescript_types, 'function');
 delete globalThis.__thinpack.core.ops.op_module_strip_typescript_types;
+assert.equal(typeof globalThis.__thinpack.core.ops.op_napi_available, 'function');
+delete globalThis.__thinpack.core.ops.op_napi_available;
 
 assert.deepEqual(Object.keys(process.versions).sort(), [
   'modules',
-  'napi',
   'node',
   'thinpack',
-  'uv',
 ]);
+assert.equal(process.features.uv, false);
 for (const name of [
   'amaro',
   'ares',
   'brotli',
   'libffi',
   'llhttp',
+  'napi',
   'ncrypto',
   'nghttp2',
   'openssl',
   'sqlite',
   'undici',
+  'uv',
   'v8',
   'zlib',
   'zstd',
@@ -1741,9 +1745,12 @@ assert.deepEqual({ ...process.versions }, {
   node: '26.13.1',
   thinpack: '0.8.13',
   modules: '147',
-  napi: '10',
-  uv: '1.52.1',
 });
+assert.equal(Object.keys(globalThis).includes('__thinpack_async_hooks_active'), false);
+assert.equal(
+  Object.getOwnPropertyDescriptor(globalThis, '__thinpack_async_hooks_active')?.enumerable,
+  false,
+);
 console.log('optional library versions omitted ok');
 ",
         )],
@@ -1771,6 +1778,7 @@ for (const builtin of [
   assert.notEqual(index, -1, builtin);
   modules.splice(index, 1);
 }
+delete globalThis.__thinpack.core.ops.op_napi_available;
 
 const { versions } = await import('node:process');
 assert.equal(versions, process.versions);
@@ -1780,11 +1788,9 @@ assert.deepEqual(Object.keys(versions).sort(), [
   'brotli',
   'llhttp',
   'modules',
-  'napi',
   'nghttp2',
   'node',
   'thinpack',
-  'uv',
   'zlib',
   'zstd',
 ]);
@@ -1795,7 +1801,7 @@ assert.equal(versions.llhttp, '9.4.4');
 assert.equal(versions.nghttp2, '1.70.0');
 assert.equal(versions.zlib, '1.3.2.1-motley-456ae73');
 assert.equal(versions.zstd, '1.5.7');
-for (const absent of ['openssl', 'ncrypto', 'libffi', 'sqlite', 'undici', 'v8', 'icu', 'uvwasi']) {
+for (const absent of ['napi', 'openssl', 'ncrypto', 'libffi', 'sqlite', 'undici', 'uv', 'v8', 'icu', 'uvwasi']) {
   assert.equal(Object.hasOwn(versions, absent), false, absent);
   assert.equal(versions[absent], undefined, absent);
 }
@@ -1819,6 +1825,9 @@ const assert = require('node:assert/strict');
 // select the matching N-API prebuild filename for usb@2.19.2.
 const abi = process.versions.modules;
 const uv = (process.versions.uv || '').split('.')[0];
+assert.equal(process.versions.uv, undefined);
+assert.equal(uv, '');
+assert.equal(process.features.uv, false);
 const platform = process.platform;
 const arch = process.arch;
 const libc = process.env.LIBC || 'glibc';
@@ -1832,7 +1841,6 @@ const target = [
   'node=' + process.versions.node,
 ].join(' ');
 assert.match(target, /(?:^| )abi=147(?: |$)/);
-assert.match(target, /(?:^| )uv=1(?: |$)/);
 assert.doesNotMatch(target, /undefined/);
 const parseTags = (file) => {
   const parts = file.split('.');
@@ -2798,5 +2806,193 @@ process.nextTick(() => {
         )],
         capabilities: &[],
         error: Some(&["fatal-tick-boom"]),
+    },
+    PackedTest {
+        name: "packed::child-process-fork-send-then-exit",
+        directory: "child-process-fork-send-then-exit",
+        entry: "/__thinpack__/main.cjs",
+        files: &[
+            (
+                "/__thinpack__/main.cjs",
+                r"
+const assert = require('node:assert/strict');
+const { fork } = require('node:child_process');
+
+const runChild = (script, options, onSpawn) =>
+  new Promise((resolve, reject) => {
+    const child = fork(script, [], { silent: true, ...options });
+    const messages = [];
+    let stderr = '';
+    child.stderr.on('data', (chunk) => { stderr += chunk; });
+    child.on('message', (msg) => messages.push(msg));
+    child.on('error', reject);
+    child.on('close', (code, signal) => resolve({ code, signal, messages, stderr }));
+    onSpawn?.(child);
+  });
+
+(async () => {
+  // 1. Classic repro: child receives message, calls process.send(reply); process.exit(0);
+  const classic = await runChild('/__thinpack__/reply-exit.cjs', {}, (child) => {
+    child.send({ ping: 'hello-ipc' });
+  });
+  assert.equal(classic.code, 0, classic.stderr);
+  assert.deepEqual(classic.messages, [{ pong: 'hello-ipc' }]);
+
+  // 2. Burst of rapid messages immediately followed by process.exit(0) preserves FIFO order.
+  const burst = await runChild('/__thinpack__/burst-exit.cjs', {});
+  assert.equal(burst.code, 0, burst.stderr);
+  assert.equal(burst.messages.length, 25);
+  for (let i = 0; i < 25; i += 1) {
+    assert.deepEqual(burst.messages[i], { seq: i });
+  }
+
+  // 3. Large payload exceeding OS socket send buffer immediately followed by process.exit(0).
+  const size = 1024 * 1024;
+  const large = await runChild('/__thinpack__/large-exit.cjs', {}, (child) => {
+    child.send({ size });
+  });
+  assert.equal(large.code, 0, large.stderr);
+  assert.equal(large.messages.length, 1);
+  assert.equal(large.messages[0].len, size);
+  assert.equal(large.messages[0].payload.length, size);
+  assert.equal(large.messages[0].payload[0], 'Z');
+  assert.equal(large.messages[0].payload[size - 1], 'Z');
+
+  // 4. Advanced serialization mode with process.send(); process.exit(0).
+  const advanced = await runChild(
+    '/__thinpack__/advanced-exit.cjs',
+    { serialization: 'advanced' },
+    (child) => {
+      child.send(new Map([['ping', 'binary']]));
+    },
+  );
+  assert.equal(advanced.code, 0, advanced.stderr);
+  assert.equal(advanced.messages.length, 1);
+  assert.ok(advanced.messages[0] instanceof Map);
+  assert.equal(advanced.messages[0].get('echo'), 'binary');
+  assert.deepEqual(Array.from(advanced.messages[0].get('bytes')), [1, 2, 3]);
+
+  // 5. Message sent inside process 'exit' listener still reaches parent.
+  const fromExit = await runChild('/__thinpack__/exit-listener-send.cjs', {});
+  assert.equal(fromExit.code, 0, fromExit.stderr);
+  assert.deepEqual(fromExit.messages, [{ fromExit: true }]);
+
+  console.log('child_process fork send+exit ok');
+})().catch((error) => {
+  console.error(error);
+  process.exit(1);
+});
+",
+            ),
+            (
+                "/__thinpack__/reply-exit.cjs",
+                r"
+process.on('message', (msg) => {
+  process.send({ pong: msg.ping });
+  process.exit(0);
+});
+",
+            ),
+            (
+                "/__thinpack__/burst-exit.cjs",
+                r"
+for (let i = 0; i < 25; i += 1) {
+  process.send({ seq: i });
+}
+process.exit(0);
+",
+            ),
+            (
+                "/__thinpack__/large-exit.cjs",
+                r"
+process.on('message', (msg) => {
+  process.send({ len: msg.size, payload: 'Z'.repeat(msg.size) });
+  process.exit(0);
+});
+",
+            ),
+            (
+                "/__thinpack__/advanced-exit.cjs",
+                r"
+process.on('message', (msg) => {
+  process.send(new Map([['echo', msg.get('ping')], ['bytes', new Uint8Array([1, 2, 3])]]));
+  process.exit(0);
+});
+",
+            ),
+            (
+                "/__thinpack__/exit-listener-send.cjs",
+                r"
+process.on('exit', () => {
+  process.send({ fromExit: true });
+});
+process.exit(0);
+",
+            ),
+        ],
+        capabilities: &["assert", "child_process"],
+        error: None,
+    },
+    PackedTest {
+        name: "packed::util-parse-env",
+        directory: "util-parse-env",
+        entry: "/__thinpack__/main.cjs",
+        files: &[(
+            "/__thinpack__/main.cjs",
+            r#"
+const assert = require('node:assert/strict');
+const util = require('node:util');
+
+const parsed = util.parseEnv([
+  '# leading comment',
+  'BASIC=basic',
+  '  SPACED_KEY = trimmed value  ',
+  'export EXPORTED=yes',
+  'export=literal',
+  "SINGLE='a # b\\nc'",
+  'DOUBLE="expand\\nlines"',
+  'BACKTICK=`a "b" \'c\'`',
+  'INLINE=foo # trailing comment',
+  'INLINE_TIGHT=foo#bar',
+  'EMPTY=',
+  'EQ=a=b=c',
+  'MULTI="line1\r\nline2"',
+  'UNCLOSED="',
+  'AFTER_UNCLOSED=ok',
+  'DUP=first',
+  'DUP=second',
+  '__proto__=safe',
+].join('\r\n'));
+
+assert.equal(Object.getPrototypeOf(parsed), null);
+assert.deepEqual(parsed, {
+  __proto__: null,
+  BASIC: 'basic',
+  SPACED_KEY: 'trimmed value',
+  EXPORTED: 'yes',
+  export: 'literal',
+  SINGLE: 'a # b\\nc',
+  DOUBLE: 'expand\nlines',
+  BACKTICK: 'a "b" \'c\'',
+  INLINE: 'foo',
+  INLINE_TIGHT: 'foo',
+  EMPTY: '',
+  EQ: 'a=b=c',
+  MULTI: 'line1\nline2',
+  UNCLOSED: '"',
+  AFTER_UNCLOSED: 'ok',
+  DUP: 'second',
+  ['__proto__']: 'safe',
+});
+
+assert.deepEqual(util.parseEnv(''), { __proto__: null });
+for (const bad of [null, undefined, 123, {}, []]) {
+  assert.throws(() => util.parseEnv(bad), { code: 'ERR_INVALID_ARG_TYPE' });
+}
+console.log('util.parseEnv ok');
+"#,
+        )],
+        capabilities: &["assert", "util"],
+        error: None,
     },
 ];

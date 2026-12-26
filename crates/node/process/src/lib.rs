@@ -88,17 +88,31 @@ mod tests {
         code.to_owned()
     }
 
+    #[op2]
+    fn op_napi_available() -> bool {
+        true
+    }
+
     fn loader_stub() -> Extension {
         const OPS: &[OpDecl] = &[op_builtin_modules()];
         const STARTUP: &[ExtensionFileSource] = &[ExtensionFileSource::new(
             "thinpack:test/loader-stub",
             r#"
-globalThis.__thinpack_on_finish = () => {};
+Object.defineProperty(globalThis, "__thinpack_on_finish", {
+  value: () => {},
+  writable: true,
+  enumerable: false,
+  configurable: true,
+});
 Object.defineProperty(globalThis, "__thinpack_builtin_modules", {
   configurable: true,
+  enumerable: false,
   get() {
     const value = globalThis.__thinpack.core.ops.op_builtin_modules().split("\0").filter(Boolean);
-    Object.defineProperty(globalThis, "__thinpack_builtin_modules", { value });
+    Object.defineProperty(globalThis, "__thinpack_builtin_modules", {
+      value,
+      enumerable: false,
+    });
     return value;
   },
 });
@@ -133,14 +147,30 @@ Object.defineProperty(globalThis, "__thinpack_builtin_modules", {
         }
     }
 
-    fn process_runtime(extra_builtins: &[&'static str], with_ts_strip: bool) -> Runtime {
+    fn stub_napi_extension() -> Extension {
+        const OPS: &[OpDecl] = &[op_napi_available()];
+        Extension {
+            name: "thinpack_test_napi",
+            ops: Cow::Borrowed(OPS),
+            ..Default::default()
+        }
+    }
+
+    fn process_runtime(
+        extra_builtins: &[&'static str],
+        with_ts_strip: bool,
+        with_napi: bool,
+    ) -> Runtime {
         let mut extensions = vec![loader_stub(), io::init(), init()];
         if !extra_builtins.is_empty() {
             extensions.push(stub_builtins_extension(extra_builtins));
         }
-        // Register `ts_strip` after `process`, mirroring `registry_entries.rs`.
+        // Register `ts_strip` and `napi` alongside `process`, mirroring `registry_entries.rs`.
         if with_ts_strip {
             extensions.push(stub_ts_strip_extension());
+        }
+        if with_napi {
+            extensions.push(stub_napi_extension());
         }
         let builtins = BuiltinSources::collect(&mut extensions);
         Runtime::new(extensions, builtins, Rc::new(NoopModuleLoader)).expect("start runtime")
@@ -148,28 +178,29 @@ Object.defineProperty(globalThis, "__thinpack_builtin_modules", {
 
     #[test]
     fn minimal_closure_exposes_only_baseline_process_versions() {
-        let mut runtime = process_runtime(&[], false);
+        let mut runtime = process_runtime(&[], false, false);
         runtime
             .execute_script(
                 "<check-minimal-versions>",
                 r#"
 const keys = Object.keys(process.versions).sort();
-const expected = ["modules", "napi", "node", "thinpack", "uv"];
+const expected = ["modules", "node", "thinpack"];
 if (keys.join(",") !== expected.join(",")) {
   throw new Error(`unexpected minimal versions keys: ${keys.join(",")}`);
 }
 if (
   process.versions.node !== "26.13.1" ||
   process.versions.thinpack !== "0.8.13" ||
-  process.versions.modules !== "147" ||
-  process.versions.napi !== "10" ||
-  process.versions.uv !== "1.52.1"
+  process.versions.modules !== "147"
 ) {
   throw new Error(`unexpected baseline values: ${JSON.stringify(process.versions)}`);
 }
+if (process.features.uv !== false) {
+  throw new Error(`expected process.features.uv === false, got ${process.features.uv}`);
+}
 for (const omitted of [
-  "amaro", "ares", "brotli", "libffi", "llhttp", "ncrypto", "nghttp2",
-  "openssl", "sqlite", "undici", "v8", "zlib", "zstd",
+  "amaro", "ares", "brotli", "libffi", "llhttp", "napi", "ncrypto", "nghttp2",
+  "openssl", "sqlite", "undici", "uv", "v8", "zlib", "zstd",
   "acorn", "ada", "cldr", "icu", "lief", "merve", "nbytes",
   "nghttp3", "ngtcp2", "simdjson", "simdutf", "tz", "unicode", "uvwasi",
 ]) {
@@ -188,8 +219,11 @@ if (spreadKeys.join(",") !== expected.join(",")) {
 
     #[test]
     fn linked_capabilities_expose_only_matching_process_versions() {
-        let mut runtime =
-            process_runtime(&["node:zlib", "node:http2", "node:http", "node:dns"], true);
+        let mut runtime = process_runtime(
+            &["node:zlib", "node:http2", "node:http", "node:dns"],
+            true,
+            true,
+        );
         runtime
             .execute_script(
                 "<check-selective-versions>",
@@ -204,7 +238,6 @@ const expected = {
   nghttp2: "1.70.0",
   node: "26.13.1",
   thinpack: "0.8.13",
-  uv: "1.52.1",
   zlib: "1.3.2.1-motley-456ae73",
   zstd: "1.5.7",
 };
@@ -218,7 +251,7 @@ for (const [name, value] of Object.entries(expected)) {
     throw new Error(`value mismatch for ${name}: ${process.versions[name]} !== ${value}`);
   }
 }
-for (const absent of ["openssl", "ncrypto", "undici", "libffi", "sqlite", "v8", "icu", "uvwasi"]) {
+for (const absent of ["openssl", "ncrypto", "undici", "uv", "libffi", "sqlite", "v8", "icu", "uvwasi"]) {
   if (absent in process.versions || process.versions[absent] !== undefined) {
     throw new Error(`expected ${absent} to stay absent`);
   }
@@ -239,6 +272,7 @@ for (const absent of ["openssl", "ncrypto", "undici", "libffi", "sqlite", "v8", 
                 "node:v8",
             ],
             false,
+            false,
         );
         runtime
             .execute_script(
@@ -247,14 +281,12 @@ for (const absent of ["openssl", "ncrypto", "undici", "libffi", "sqlite", "v8", 
 const expected = {
   libffi: "3.8.0",
   modules: "147",
-  napi: "10",
   ncrypto: "0.0.1",
   node: "26.13.1",
   openssl: "3.5.9",
   sqlite: "3.54.1",
   thinpack: "0.8.13",
   undici: "8.12.4",
-  uv: "1.52.1",
   v8: "14.6.202.34-node.40",
 };
 const keys = Object.keys(process.versions).sort();
@@ -267,12 +299,41 @@ for (const [name, value] of Object.entries(expected)) {
     throw new Error(`value mismatch for ${name}: ${process.versions[name]} !== ${value}`);
   }
 }
-if ("amaro" in process.versions || "zlib" in process.versions) {
-  throw new Error("unlinked ts_strip/zlib must stay absent");
+for (const absent of ["amaro", "napi", "uv", "zlib"]) {
+  if (absent in process.versions || process.versions[absent] !== undefined) {
+    throw new Error(`unlinked ${absent} must stay absent`);
+  }
 }
 "#,
             )
             .expect("v8/crypto/fetch/ffi/sqlite gates");
+    }
+
+    #[test]
+    fn process_global_internal_markers_are_non_enumerable() {
+        let mut runtime = process_runtime(&[], false, false);
+        runtime
+            .execute_script(
+                "<check-global-this-leaks>",
+                r#"
+const leaked = Object.keys(globalThis).filter((key) => key.startsWith("__thinpack"));
+if (leaked.length !== 0) {
+  throw new Error(`unexpected enumerable globalThis keys: ${leaked.join(",")}`);
+}
+const desc = Object.getOwnPropertyDescriptor(globalThis, "__thinpack_async_hooks_active");
+if (!desc || desc.enumerable !== false || desc.writable !== true || desc.value !== 0) {
+  throw new Error(`bad __thinpack_async_hooks_active descriptor: ${JSON.stringify(desc)}`);
+}
+globalThis.__thinpack_async_hooks_active = 1;
+if (Object.keys(globalThis).includes("__thinpack_async_hooks_active")) {
+  throw new Error("__thinpack_async_hooks_active became enumerable after write");
+}
+if (!Object.keys(globalThis).includes("process")) {
+  throw new Error("globalThis.process must remain enumerable");
+}
+"#,
+            )
+            .expect("process globalThis hygiene");
     }
 
     #[op2]
@@ -309,7 +370,7 @@ if ("amaro" in process.versions || "zlib" in process.versions) {
             "current_exe should exist on disk: {expected_exec}"
         );
 
-        let mut runtime = process_runtime(&[], false);
+        let mut runtime = process_runtime(&[], false, false);
         runtime
             .execute_script(
                 "<check-exec-path>",
@@ -367,7 +428,7 @@ if (process.argv0 !== "custom-argv0-override") {{
 
     #[test]
     fn next_tick_validates_callback_and_bypasses_queue_microtask() {
-        let mut runtime = process_runtime(&[], false);
+        let mut runtime = process_runtime(&[], false, false);
         runtime
             .execute_script(
                 "<check-next-tick-queue>",

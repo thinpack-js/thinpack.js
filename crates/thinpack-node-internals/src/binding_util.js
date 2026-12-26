@@ -1,7 +1,6 @@
 (() => {
   const core = globalThis.__thinpack.core;
   const types = require("node:thinpack/internal/binding/types");
-  const { codes } = require("node:thinpack/internal/errors");
   const ALL_PROPERTIES = 0;
   const ONLY_ENUMERABLE = 2;
   const SKIP_SYMBOLS = 8;
@@ -76,8 +75,95 @@
     }));
   };
   const isInsideNodeModules = () => false;
-  const parseEnv = () => {
-    throw new codes.ERR_NOT_IMPLEMENTED("util.parseEnv");
+  const isHorizontalSpace = (code) => code === 32 || code === 9;
+  const trimHorizontal = (text, start, end) => {
+    while (start < end && isHorizontalSpace(text.charCodeAt(start))) start += 1;
+    while (end > start && isHorizontalSpace(text.charCodeAt(end - 1))) end -= 1;
+    return text.slice(start, end);
+  };
+  // Matches Node's `src/node_dotenv.cc` (`Dotenv::ParseContent`).
+  const parseEnv = (content) => {
+    const result = Object.create(null);
+    const lines = content.includes("\r") ? content.replace(/\r/g, "") : content;
+    let start = 0;
+    let end = lines.length;
+    while (
+      end > start &&
+      (isHorizontalSpace(lines.charCodeAt(end - 1)) || lines.charCodeAt(end - 1) === 10)
+    ) {
+      end -= 1;
+    }
+
+    while (start < end) {
+      while (
+        start < end &&
+        (isHorizontalSpace(lines.charCodeAt(start)) || lines.charCodeAt(start) === 10)
+      ) {
+        start += 1;
+      }
+      if (start >= end) break;
+
+      const nextNewline = lines.indexOf("\n", start);
+      const lineEnd = nextNewline === -1 || nextNewline > end ? end : nextNewline;
+      const afterLine = lineEnd < end ? lineEnd + 1 : end;
+
+      if (lines.charCodeAt(start) === 35 /* # */) {
+        start = afterLine;
+        continue;
+      }
+
+      const eq = lines.indexOf("=", start);
+      if (eq === -1 || eq >= lineEnd) {
+        start = afterLine;
+        continue;
+      }
+
+      let key = trimHorizontal(lines, start, eq);
+      if (key.startsWith("export ")) {
+        key = trimHorizontal(key, 7, key.length);
+      }
+      if (key.length === 0) {
+        start = afterLine;
+        continue;
+      }
+
+      let pos = eq + 1;
+      while (pos < lineEnd && isHorizontalSpace(lines.charCodeAt(pos))) pos += 1;
+
+      if (pos >= lineEnd) {
+        result[key] = "";
+        start = afterLine;
+        continue;
+      }
+
+      const first = lines.charCodeAt(pos);
+      if (first === 34 /* " */ || first === 39 /* ' */ || first === 96 /* ` */) {
+        const quote = lines[pos];
+        const close = lines.indexOf(quote, pos + 1);
+        if (close !== -1 && close < end) {
+          let value = lines.slice(pos + 1, close);
+          if (first === 34) {
+            value = value.replace(/\\n/g, "\n");
+          }
+          result[key] = value;
+          const postQuoteNewline = lines.indexOf("\n", close + 1);
+          start = postQuoteNewline === -1 || postQuoteNewline >= end
+            ? end
+            : postQuoteNewline + 1;
+          continue;
+        }
+        result[key] = lines.slice(pos, lineEnd);
+        start = afterLine;
+        continue;
+      }
+
+      const hash = lines.indexOf("#", pos);
+      const valueEnd = hash !== -1 && hash < lineEnd ? hash : lineEnd;
+      result[key] = trimHorizontal(lines, pos, valueEnd);
+      start = afterLine;
+    }
+
+    return result;
   };
   const getSharedArrayBufferGrowable = (buffer) =>
     Boolean(buffer && buffer.growable === true);

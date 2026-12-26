@@ -8,26 +8,41 @@ pub(super) const TESTS: &[PackedTest] = &[
         name: "packed::stat-mode-birthtime",
         directory: "stat-mode-birthtime",
         entry: "/__thinpack__/main.js",
-        files: &[(
-            "/__thinpack__/main.js",
-            r"
+        files: &[
+            (
+                "/__thinpack__/main.js",
+                r"
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 
 const directoryStats = fs.statSync('/__thinpack__');
 const fileStats = fs.statSync('/__thinpack__/main.js');
+const execStats = fs.statSync('/__thinpack__/bin/tool.sh');
+const fd = fs.openSync('/__thinpack__/main.js', 'r');
+const fstatMode = fs.fstatSync(fd).mode;
+fs.closeSync(fd);
 assert.deepEqual(
   {
     directoryMode: directoryStats.mode,
     fileMode: fileStats.mode,
+    fstatMode,
+    execMode: execStats.mode,
     birthtimeValid:
       fileStats.birthtime instanceof Date &&
       !Number.isNaN(fileStats.birthtime.getTime()),
   },
-  { directoryMode: 0o40755, fileMode: 0o100755, birthtimeValid: true },
+  {
+    directoryMode: 0o40755,
+    fileMode: 0o100644,
+    fstatMode: 0o100644,
+    execMode: 0o100755,
+    birthtimeValid: true,
+  },
 );
 ",
-        )],
+            ),
+            ("/__thinpack__/bin/tool.sh", "#!/bin/sh\necho ok\n"),
+        ],
         capabilities: &["assert", "fs"],
         error: None,
     },
@@ -712,7 +727,7 @@ const targetStat = fs.statSync(target);
 const chainStat = fs.statSync(chain);
 assert.equal(chainStat.isSymbolicLink(), false);
 assert.equal(chainStat.isFile(), true);
-assert.equal(chainStat.mode, 0o100755);
+assert.equal(chainStat.mode, 0o100644);
 assert.equal(chainStat.size, 21);
 assert.equal(chainStat.ino, targetStat.ino);
 

@@ -20,7 +20,12 @@
     : rawArgv0;
   const execArgvRaw = ops.op_thinpack_exec_argv?.();
   const execArgv = typeof execArgvRaw === "string" ? fields(execArgvRaw) : [];
-  globalThis.__thinpack_async_hooks_active ??= 0;
+  Object.defineProperty(globalThis, "__thinpack_async_hooks_active", {
+    value: globalThis.__thinpack_async_hooks_active ?? 0,
+    writable: true,
+    enumerable: false,
+    configurable: true,
+  });
 
   const loadEnv = () => {
     const snapshot = ops.op_worker_env?.();
@@ -609,15 +614,14 @@
       node: "26.13.1",
       thinpack: "0.8.13",
       modules: "147",
-      napi: "10",
-      uv: "1.52.1",
     };
     const defineGatedVersion = (name, available, value) => {
       if (available) versions[name] = value;
     };
     const hasBuiltin = (builtin) => availableBuiltins.includes(builtin);
     // Optional capability-backed versions: omitted unless the matching
-    // capability is linked into this runtime.
+    // capability is linked into this runtime. Thinpack runs on Tokio rather
+    // than libuv, so `uv` is intentionally omitted.
     defineGatedVersion(
       "amaro",
       typeof ops.op_module_strip_typescript_types === "function",
@@ -627,6 +631,11 @@
     defineGatedVersion("brotli", hasBuiltin("node:zlib"), "1.2.1");
     defineGatedVersion("libffi", hasBuiltin("node:ffi"), "3.8.0");
     defineGatedVersion("llhttp", hasBuiltin("node:http"), "9.4.4");
+    defineGatedVersion(
+      "napi",
+      typeof ops.op_napi_available === "function",
+      "10",
+    );
     // Compat markers only present when the build includes `node:crypto`: values
     // are the OpenSSL and ncrypto versions bundled with Node 26.13.1. This
     // runtime's crypto is Rust crates (ring/aes), not OpenSSL, but consumers
@@ -751,7 +760,7 @@
     features: {
       inspector: false,
       debug: false,
-      uv: true,
+      uv: false,
       ipv6: true,
       tls: true,
       tls_alpn: true,
@@ -1219,6 +1228,7 @@
       if (code !== undefined) exitCode = code | 0;
       const resolved = exitCode === undefined ? 0 : exitCode | 0;
       process.emit("exit", resolved);
+      ops.op_child_channel_flush_all_sync?.();
       ops.op_process_exit(exitCode === undefined ? resolved : exitCode | 0);
     },
   };
@@ -1363,6 +1373,7 @@
     if (exiting) return;
     exiting = true;
     process.emit("exit", exitCode === undefined ? 0 : exitCode | 0);
+    ops.op_child_channel_flush_all_sync?.();
     if (exitCode !== undefined) {
       ops.op_process_exit(exitCode | 0);
     }

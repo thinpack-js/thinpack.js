@@ -9,7 +9,7 @@ use thinpack_ops::{IntoOpError, JsError, JsErrorBox};
 /// libuv code when the failure came from the operating system, carried as an `errno`
 /// property on the resulting JavaScript error so both `node:child_process` and
 /// `node:cluster` can inspect it without re-encoding on the wire.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct ChildError {
     code: &'static str,
     errno: Option<i32>,

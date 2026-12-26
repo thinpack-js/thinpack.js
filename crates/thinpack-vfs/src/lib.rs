@@ -239,6 +239,38 @@ fn file_range(record: &thinpack_pack::FileRecord, blob_len: usize) -> Option<Ran
     blob_range(record.offset, record.length, blob_len)
 }
 
+/// Whether the leading bytes of a payload file identify an executable script
+/// (`#!`) or native executable binary (ELF or Mach-O).
+///
+/// The pack manifest stores no POSIX mode bits, so ordinary payload files report
+/// `0o644` while scripts and native executables keep `0o755` so platform
+/// launchers that check `(stat.mode & 0o111) === 0` before `chmod` do not fail
+/// with `EROFS` on the read-only virtual mount.
+fn is_executable_header(head: &[u8]) -> bool {
+    if head.starts_with(b"#!") || head.starts_with(b"\x7fELF") {
+        return true;
+    }
+    let Some(magic) = head.get(..4) else {
+        return false;
+    };
+    match magic {
+        // Mach-O 32/64-bit (native and byte-swapped) and universal fat 64-bit / swapped 32-bit.
+        [0xfe, 0xed, 0xfa, 0xce | 0xcf]
+        | [0xce | 0xcf, 0xfa, 0xed, 0xfe]
+        | [0xbe | 0xbf, 0xba, 0xfe, 0xca]
+        | [0xca, 0xfe, 0xba, 0xbf] => true,
+        // Mach-O universal 32-bit shares `0xCAFEBABE` with Java `.class` files;
+        // Mach-O encodes the slice count (`nfat_arch`, small integer >= 1) in
+        // bytes 4..8, whereas Java `.class` puts minor/major class version >= 45.
+        [0xca, 0xfe, 0xba, 0xbe] => head.get(4..8).is_some_and(|arch_count| {
+            let nfat =
+                u32::from_be_bytes([arch_count[0], arch_count[1], arch_count[2], arch_count[3]]);
+            (1..=20).contains(&nfat)
+        }),
+        _ => false,
+    }
+}
+
 fn bytecode_range(record: &thinpack_pack::BytecodeRecord, blob_len: usize) -> Option<Range<usize>> {
     blob_range(record.offset, record.length, blob_len)
 }
@@ -792,6 +824,22 @@ impl VirtualFiles for Vfs {
                 is_symlink: false,
                 ino: dir_ino(key.as_ref()),
             })
+    }
+
+    fn is_executable(&self, path: &str) -> bool {
+        let Some(key) = self.key(Path::new(path)) else {
+            return false;
+        };
+        let Some(record) = self.file_record(&key) else {
+            return false;
+        };
+        let Some(range) = file_range(record, self.payload.blob_len()) else {
+            return false;
+        };
+        let head_end = range.start + (range.end - range.start).min(8);
+        self.payload
+            .read_range(range.start..head_end)
+            .is_some_and(|head| is_executable_header(&head))
     }
 
     fn lstat(&self, path: &str) -> Option<VirtualStat> {
@@ -1382,5 +1430,65 @@ mod tests {
             ],
         );
         assert!(Vfs::from_shared(duplicate).is_err());
+    }
+
+    #[test]
+    fn classifies_executable_and_regular_virtual_files() {
+        let pack = build_pack_with_symlinks(
+            &[
+                ("/__thinpack__/main.js", b"console.log('hi');\n"),
+                ("/__thinpack__/empty.txt", b""),
+                ("/__thinpack__/bin/sh-tool", b"#!/bin/sh\necho ok\n"),
+                ("/__thinpack__/bin/elf-tool", b"\x7fELF\x02\x01\x01\x00"),
+                (
+                    "/__thinpack__/bin/macho-tool",
+                    b"\xcf\xfa\xed\xfe\x0c\x00\x00\x01",
+                ),
+                (
+                    "/__thinpack__/bin/fat-tool",
+                    b"\xca\xfe\xba\xbe\x00\x00\x00\x02",
+                ),
+                // Java `.class` has magic 0xCAFEBABE + minor=0, major=52 (0x00000034).
+                (
+                    "/__thinpack__/Foo.class",
+                    b"\xca\xfe\xba\xbe\x00\x00\x00\x34",
+                ),
+            ],
+            &[],
+            &[
+                ("/__thinpack__/link-tool", "/__thinpack__/bin/sh-tool"),
+                ("/__thinpack__/link-js", "/__thinpack__/main.js"),
+            ],
+        );
+        let vfs = Vfs::from_shared(pack).unwrap();
+        assert!(!VirtualFiles::is_executable(&vfs, "/__thinpack__/main.js"));
+        assert!(!VirtualFiles::is_executable(
+            &vfs,
+            "/__thinpack__/empty.txt"
+        ));
+        assert!(!VirtualFiles::is_executable(
+            &vfs,
+            "/__thinpack__/Foo.class"
+        ));
+        assert!(!VirtualFiles::is_executable(&vfs, "/__thinpack__/bin"));
+        assert!(!VirtualFiles::is_executable(&vfs, "/__thinpack__/missing"));
+        assert!(VirtualFiles::is_executable(
+            &vfs,
+            "/__thinpack__/bin/sh-tool"
+        ));
+        assert!(VirtualFiles::is_executable(
+            &vfs,
+            "/__thinpack__/bin/elf-tool"
+        ));
+        assert!(VirtualFiles::is_executable(
+            &vfs,
+            "/__thinpack__/bin/macho-tool"
+        ));
+        assert!(VirtualFiles::is_executable(
+            &vfs,
+            "/__thinpack__/bin/fat-tool"
+        ));
+        assert!(VirtualFiles::is_executable(&vfs, "/__thinpack__/link-tool"));
+        assert!(!VirtualFiles::is_executable(&vfs, "/__thinpack__/link-js"));
     }
 }

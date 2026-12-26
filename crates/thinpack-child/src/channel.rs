@@ -9,8 +9,10 @@
 //! time, and the two sides must not share an id namespace.
 
 use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::io;
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use rustc_hash::FxHashMap;
 use thinpack_ops::{OpDecl, OpState, op2};
@@ -18,6 +20,9 @@ use thinpack_ops::{OpDecl, OpState, op2};
 use crate::{ChildError, Spawned};
 
 const CHANNEL_CHUNK: usize = 4096;
+/// Bound synchronous IPC flushing on `process.exit()` so a busy peer receives
+/// large queued messages while an unreading peer cannot hang exit forever.
+const EXIT_FLUSH_TIMEOUT: Duration = Duration::from_secs(5);
 
 static ENTRIES: thinpack_core::IdCounter = thinpack_core::IdCounter::new();
 
@@ -143,6 +148,48 @@ impl FrameBuffer {
     }
 }
 
+/// Ordered per-channel write backlog used when a synchronous non-blocking
+/// `try_write` hits `WouldBlock` (e.g. a message larger than the OS socket
+/// send buffer). All ops execute on the isolate thread, so `RefCell<WriteQueue>`
+/// lets `send()`, async `flush`, and synchronous `process.exit()` flush share
+/// one strict FIFO byte stream without contending across threads.
+#[derive(Default)]
+struct WriteQueue {
+    chunks: VecDeque<(u32, Vec<u8>)>,
+    offset: usize,
+    next_ticket: u32,
+    flushed_ticket: u32,
+    error: Option<ChildError>,
+}
+
+impl WriteQueue {
+    fn is_empty(&self) -> bool {
+        self.chunks.is_empty()
+    }
+
+    const fn is_flushed(&self, target: u32) -> bool {
+        self.flushed_ticket.wrapping_sub(target).cast_signed() >= 0
+    }
+
+    fn push(&mut self, bytes: Vec<u8>) -> u32 {
+        let mut ticket = self.next_ticket.wrapping_add(1);
+        if ticket == 0 {
+            ticket = 1;
+        }
+        self.next_ticket = ticket;
+        self.chunks.push_back((ticket, bytes));
+        ticket
+    }
+
+    fn fail(&mut self, error: ChildError) {
+        self.chunks.clear();
+        self.offset = 0;
+        if self.error.is_none() {
+            self.error = Some(error);
+        }
+    }
+}
+
 #[cfg(unix)]
 mod unix {
     //! The unix half: a stream socketpair, one end inherited by the child across `exec`
@@ -152,24 +199,162 @@ mod unix {
         reason = "`op2(async(lazy))` rejects a non-async op fn"
     )]
 
+    use std::cell::RefCell;
     use std::io;
     use std::mem::size_of;
     use std::os::fd::{AsRawFd, FromRawFd};
     use std::rc::Rc;
+    use std::time::Instant;
 
     use thinpack_ops::{OpState, op2};
     use tokio::net::UnixStream;
 
     use super::{
-        CHANNEL_CHUNK, ChannelTable, ENTRIES, FrameBuffer, SpawnedChannel, advance_parts, io_error,
-        serialization_mode,
+        CHANNEL_CHUNK, ChannelTable, ENTRIES, FrameBuffer, SpawnedChannel, WriteQueue,
+        advance_parts, io_error, serialization_mode,
     };
     use crate::{ChildError, InheritedFd, Spawn, Spawned, Stdio};
 
     pub(super) struct ChannelEntry {
         stream: UnixStream,
         read: tokio::sync::Mutex<FrameBuffer>,
-        write: tokio::sync::Mutex<()>,
+        write_lock: tokio::sync::Mutex<()>,
+        write_queue: RefCell<WriteQueue>,
+    }
+
+    impl ChannelEntry {
+        pub(super) const fn write_queue(&self) -> &RefCell<WriteQueue> {
+            &self.write_queue
+        }
+
+        pub(super) const fn write_lock(&self) -> &tokio::sync::Mutex<()> {
+            &self.write_lock
+        }
+
+        /// Non-blocking OS write directly onto the descriptor, bypassing Tokio's
+        /// cached readiness flag so the very first `process.send()` writes to the
+        /// kernel buffer immediately even before the reactor has polled once.
+        pub(super) fn try_write_direct(&self, head: &[u8], tail: &[u8]) -> io::Result<usize> {
+            let iov = [
+                libc::iovec {
+                    iov_base: head.as_ptr().cast_mut().cast(),
+                    iov_len: head.len(),
+                },
+                libc::iovec {
+                    iov_base: tail.as_ptr().cast_mut().cast(),
+                    iov_len: tail.len(),
+                },
+            ];
+            let (ptr, iovcnt) = if head.is_empty() {
+                (&raw const iov[1], 1)
+            } else if tail.is_empty() {
+                (&raw const iov[0], 1)
+            } else {
+                (iov.as_ptr(), 2)
+            };
+            // SAFETY: `writev(2)` only reads from `iov`, and `self.stream` owns the non-blocking fd.
+            let count = unsafe { libc::writev(self.stream.as_raw_fd(), ptr, iovcnt) };
+            if count >= 0 {
+                Ok(count.unsigned_abs())
+            } else {
+                Err(io::Error::last_os_error())
+            }
+        }
+
+        /// Tokio-tracked non-blocking write paired with [`Self::wait_writable`].
+        pub(super) fn try_write_tokio(&self, bytes: &[u8]) -> io::Result<usize> {
+            self.stream.try_write(bytes)
+        }
+
+        pub(super) async fn wait_writable(&self) -> io::Result<()> {
+            self.stream.writable().await
+        }
+
+        pub(super) fn write_parts_blocking(
+            &self,
+            mut head: &[u8],
+            mut tail: &[u8],
+            deadline: Option<Instant>,
+        ) -> Result<(), ChildError> {
+            let fd = self.stream.as_raw_fd();
+            while !head.is_empty() || !tail.is_empty() {
+                let iov = [
+                    libc::iovec {
+                        iov_base: head.as_ptr().cast_mut().cast(),
+                        iov_len: head.len(),
+                    },
+                    libc::iovec {
+                        iov_base: tail.as_ptr().cast_mut().cast(),
+                        iov_len: tail.len(),
+                    },
+                ];
+                let (ptr, iovcnt) = if head.is_empty() {
+                    (&raw const iov[1], 1)
+                } else if tail.is_empty() {
+                    (&raw const iov[0], 1)
+                } else {
+                    (iov.as_ptr(), 2)
+                };
+                // SAFETY: `writev(2)` only reads from the slices described by `iov`, and
+                // `fd` is owned by `self.stream`.
+                let count = unsafe { libc::writev(fd, ptr, iovcnt) };
+                if count > 0 {
+                    advance_parts(&mut head, &mut tail, count.unsigned_abs());
+                    continue;
+                }
+                if count == 0 {
+                    return Err(ChildError::new("EPIPE", "channel closed"));
+                }
+                let error = io::Error::last_os_error();
+                if error.kind() == io::ErrorKind::WouldBlock {
+                    let timeout_ms = match deadline {
+                        None => -1,
+                        Some(end) => {
+                            let remaining = end.saturating_duration_since(Instant::now());
+                            if remaining.is_zero() {
+                                return Err(ChildError::new(
+                                    "ETIMEDOUT",
+                                    "timed out flushing IPC channel on exit",
+                                ));
+                            }
+                            i32::try_from(remaining.as_millis().max(1)).unwrap_or(i32::MAX)
+                        }
+                    };
+                    let mut descriptor = libc::pollfd {
+                        fd,
+                        events: libc::POLLOUT,
+                        revents: 0,
+                    };
+                    // SAFETY: `poll` reads and writes only the single `pollfd` supplied here.
+                    let ready = unsafe { libc::poll(&raw mut descriptor, 1, timeout_ms) };
+                    if ready == 0 {
+                        return Err(ChildError::new(
+                            "ETIMEDOUT",
+                            "timed out flushing IPC channel on exit",
+                        ));
+                    }
+                    if ready == -1 {
+                        let poll_error = io::Error::last_os_error();
+                        if poll_error.kind() == io::ErrorKind::Interrupted {
+                            continue;
+                        }
+                        return Err(io_error(poll_error));
+                    }
+                    continue;
+                }
+                if error.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(io_error(error));
+            }
+            Ok(())
+        }
+
+        pub(super) fn shutdown_write(&self) {
+            // SAFETY: `shutdown(SHUT_WR)` only signals write-side EOF on the descriptor
+            // owned by `self.stream`, leaving already-buffered bytes intact for the peer.
+            unsafe { libc::shutdown(self.stream.as_raw_fd(), libc::SHUT_WR) };
+        }
     }
 
     #[derive(Default)]
@@ -189,15 +374,24 @@ mod unix {
 
     fn insert(state: &OpState, stream: UnixStream) -> u32 {
         let id = ENTRIES.next();
-        channel_table(state).borrow_mut().insert(
-            id,
-            Rc::new(ChannelEntry {
-                stream,
-                read: tokio::sync::Mutex::new(FrameBuffer::default()),
-                write: tokio::sync::Mutex::new(()),
-            }),
-        );
+        channel_table(state)
+            .borrow_mut()
+            .insert(id, Rc::new(new_entry(stream)));
         id
+    }
+
+    fn new_entry(stream: UnixStream) -> ChannelEntry {
+        ChannelEntry {
+            stream,
+            read: tokio::sync::Mutex::new(FrameBuffer::default()),
+            write_lock: tokio::sync::Mutex::new(()),
+            write_queue: RefCell::new(WriteQueue::default()),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_entry(stream: UnixStream) -> ChannelEntry {
+        new_entry(stream)
     }
 
     /// Spawns a child with `target` connected to a new channel.
@@ -322,96 +516,6 @@ mod unix {
             .unwrap_or_default())
     }
 
-    pub(super) async fn write_frame_parts(
-        entry: &ChannelEntry,
-        mut head: &[u8],
-        mut tail: &[u8],
-    ) -> Result<(), ChildError> {
-        let _guard = entry.write.lock().await;
-        while !head.is_empty() || !tail.is_empty() {
-            entry.stream.writable().await.map_err(io_error)?;
-            let result = if head.is_empty() {
-                entry.stream.try_write(tail)
-            } else if tail.is_empty() {
-                entry.stream.try_write(head)
-            } else {
-                let slices = [io::IoSlice::new(head), io::IoSlice::new(tail)];
-                entry.stream.try_write_vectored(&slices)
-            };
-            match result {
-                Ok(0) => return Err(io_error(io::ErrorKind::BrokenPipe.into())),
-                Ok(count) => advance_parts(&mut head, &mut tail, count),
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
-                    ) => {}
-                Err(error) => return Err(io_error(error)),
-            }
-        }
-        Ok(())
-    }
-
-    /// Used once at startup for cluster's `online` message, before user code can write.
-    pub(super) fn write_frame_parts_sync(
-        entry: &ChannelEntry,
-        mut head: &[u8],
-        mut tail: &[u8],
-    ) -> Result<(), ChildError> {
-        let fd = entry.stream.as_raw_fd();
-        while !head.is_empty() || !tail.is_empty() {
-            let iov = [
-                libc::iovec {
-                    iov_base: head.as_ptr().cast_mut().cast(),
-                    iov_len: head.len(),
-                },
-                libc::iovec {
-                    iov_base: tail.as_ptr().cast_mut().cast(),
-                    iov_len: tail.len(),
-                },
-            ];
-            let (ptr, iovcnt) = if head.is_empty() {
-                (&raw const iov[1], 1)
-            } else if tail.is_empty() {
-                (&raw const iov[0], 1)
-            } else {
-                (iov.as_ptr(), 2)
-            };
-            // SAFETY: `writev(2)` only reads from the slices described by `iov`, and
-            // `fd` is owned by `entry.stream`.
-            let count = unsafe { libc::writev(fd, ptr, iovcnt) };
-            if count > 0 {
-                advance_parts(&mut head, &mut tail, count.unsigned_abs());
-                continue;
-            }
-            if count == 0 {
-                return Err(ChildError::new("EPIPE", "channel closed"));
-            }
-            let error = io::Error::last_os_error();
-            if error.kind() == io::ErrorKind::WouldBlock {
-                let mut descriptor = libc::pollfd {
-                    fd,
-                    events: libc::POLLOUT,
-                    revents: 0,
-                };
-                // SAFETY: `poll` reads and writes only the single `pollfd` supplied here.
-                if unsafe { libc::poll(&raw mut descriptor, 1, -1) } == -1 {
-                    let poll_error = io::Error::last_os_error();
-                    if poll_error.kind() == io::ErrorKind::Interrupted {
-                        continue;
-                    }
-                    return Err(io_error(poll_error));
-                }
-                continue;
-            }
-            if error.kind() == io::ErrorKind::Interrupted {
-                continue;
-            }
-            return Err(io_error(error));
-        }
-        Ok(())
-    }
-
     #[op2(async(lazy))]
     pub(super) async fn op_child_channel_accept(
         _channel: u32,
@@ -441,25 +545,111 @@ mod windows {
     use std::cell::RefCell;
     use std::io::{self, Write as _};
     use std::rc::Rc;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use rustc_hash::FxHashMap;
     use thinpack_ops::{OpState, op2};
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::sync::Mutex as AsyncMutex;
 
     use super::{
-        CHANNEL_CHUNK, ChannelTable, ENTRIES, FrameBuffer, SpawnedChannel, advance_parts, io_error,
-        serialization_mode,
+        CHANNEL_CHUNK, ChannelTable, ENTRIES, FrameBuffer, SpawnedChannel, WriteQueue,
+        advance_parts, io_error, serialization_mode,
     };
     use crate::{ChildError, Spawn, Stdio};
 
     const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
     pub(super) struct ChannelEntry {
-        read: AsyncMutex<(tokio::net::tcp::OwnedReadHalf, FrameBuffer)>,
-        write_stream: AsyncMutex<tokio::net::tcp::OwnedWriteHalf>,
+        stream: tokio::net::TcpStream,
+        read: AsyncMutex<FrameBuffer>,
+        write_lock: AsyncMutex<()>,
+        write_queue: RefCell<WriteQueue>,
         blocking: std::net::TcpStream,
+    }
+
+    impl ChannelEntry {
+        pub(super) const fn write_queue(&self) -> &RefCell<WriteQueue> {
+            &self.write_queue
+        }
+
+        pub(super) const fn write_lock(&self) -> &AsyncMutex<()> {
+            &self.write_lock
+        }
+
+        /// Non-blocking OS write directly onto the socket, bypassing Tokio's
+        /// cached readiness flag so `process.send()` hits the kernel TCP send
+        /// buffer synchronously even before the reactor has polled once.
+        pub(super) fn try_write_direct(&self, head: &[u8], tail: &[u8]) -> io::Result<usize> {
+            let mut stream = &self.blocking;
+            if head.is_empty() {
+                stream.write(tail)
+            } else if tail.is_empty() {
+                stream.write(head)
+            } else {
+                let slices = [io::IoSlice::new(head), io::IoSlice::new(tail)];
+                stream.write_vectored(&slices)
+            }
+        }
+
+        /// Tokio-tracked non-blocking write paired with [`Self::wait_writable`].
+        pub(super) fn try_write_tokio(&self, bytes: &[u8]) -> io::Result<usize> {
+            self.stream.try_write(bytes)
+        }
+
+        pub(super) async fn wait_writable(&self) -> io::Result<()> {
+            self.stream.writable().await
+        }
+
+        pub(super) fn write_parts_blocking(
+            &self,
+            mut head: &[u8],
+            mut tail: &[u8],
+            deadline: Option<Instant>,
+        ) -> Result<(), ChildError> {
+            // During process exit (`deadline.is_some()`), Tokio will not resume, so
+            // switching the handle to blocking mode with a write timeout safely flushes
+            // any remaining backlog before `ExitProcess`. At startup (`deadline.is_none()`),
+            // keep the socket non-blocking so the Tokio reactor stays intact.
+            if let Some(end) = deadline {
+                let _ = self.blocking.set_nonblocking(false);
+                while !head.is_empty() || !tail.is_empty() {
+                    let remaining = end.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        return Err(ChildError::new(
+                            "ETIMEDOUT",
+                            "timed out flushing IPC channel on exit",
+                        ));
+                    }
+                    let _ = self.blocking.set_write_timeout(Some(remaining));
+                    match self.try_write_direct(head, tail) {
+                        Ok(0) => return Err(io_error(io::ErrorKind::BrokenPipe.into())),
+                        Ok(count) => advance_parts(&mut head, &mut tail, count),
+                        Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                        Err(error) => return Err(io_error(error)),
+                    }
+                }
+                return Ok(());
+            }
+
+            while !head.is_empty() || !tail.is_empty() {
+                match self.try_write_direct(head, tail) {
+                    Ok(0) => return Err(io_error(io::ErrorKind::BrokenPipe.into())),
+                    Ok(count) => advance_parts(&mut head, &mut tail, count),
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    Err(error) => return Err(io_error(error)),
+                }
+            }
+            Ok(())
+        }
+
+        pub(super) fn shutdown_write(&self) {
+            // Send a clean TCP FIN before `std::process::exit` so Winsock does not
+            // reset the loopback connection and drop buffered frames.
+            let _ = self.blocking.shutdown(std::net::Shutdown::Write);
+        }
     }
 
     struct Listener {
@@ -486,13 +676,15 @@ mod windows {
     }
 
     fn channel_entry(stream: std::net::TcpStream) -> Result<Rc<ChannelEntry>, ChildError> {
-        let blocking = stream.try_clone().map_err(io_error)?;
+        let _ = stream.set_nodelay(true);
         stream.set_nonblocking(true).map_err(io_error)?;
+        let blocking = stream.try_clone().map_err(io_error)?;
         let stream = tokio::net::TcpStream::from_std(stream).map_err(io_error)?;
-        let (read, write_stream) = stream.into_split();
         Ok(Rc::new(ChannelEntry {
-            read: AsyncMutex::new((read, FrameBuffer::default())),
-            write_stream: AsyncMutex::new(write_stream),
+            stream,
+            read: AsyncMutex::new(FrameBuffer::default()),
+            write_lock: AsyncMutex::new(()),
+            write_queue: RefCell::new(WriteQueue::default()),
             blocking,
         }))
     }
@@ -599,22 +791,27 @@ mod windows {
         entry: &ChannelEntry,
         take: fn(&mut FrameBuffer) -> Option<Result<T, ChildError>>,
     ) -> Result<Option<T>, ChildError> {
-        let mut guard = entry.read.lock().await;
-        let (stream, pending) = &mut *guard;
+        let mut pending = entry.read.lock().await;
         loop {
-            if let Some(frame) = take(pending) {
+            if let Some(frame) = take(&mut pending) {
                 return frame.map(Some);
             }
+            entry.stream.readable().await.map_err(io_error)?;
             pending.bytes.reserve(CHANNEL_CHUNK);
-            let count = stream
-                .read_buf(&mut pending.bytes)
-                .await
-                .map_err(io_error)?;
-            if count == 0 {
-                if pending.is_empty() {
-                    return Ok(None);
+            match entry.stream.try_read_buf(&mut pending.bytes) {
+                Ok(0) => {
+                    if pending.is_empty() {
+                        return Ok(None);
+                    }
+                    return Err(io_error(io::ErrorKind::UnexpectedEof.into()));
                 }
-                return Err(io_error(io::ErrorKind::UnexpectedEof.into()));
+                Ok(_) => {}
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                    ) => {}
+                Err(error) => return Err(io_error(error)),
             }
         }
     }
@@ -629,55 +826,6 @@ mod windows {
         Ok(read_loop(entry, FrameBuffer::take_advanced)
             .await?
             .unwrap_or_default())
-    }
-
-    pub(super) async fn write_frame_parts(
-        entry: &ChannelEntry,
-        mut head: &[u8],
-        mut tail: &[u8],
-    ) -> Result<(), ChildError> {
-        let mut stream = entry.write_stream.lock().await;
-        while !head.is_empty() || !tail.is_empty() {
-            let written = if head.is_empty() {
-                stream.write(tail).await
-            } else if tail.is_empty() {
-                stream.write(head).await
-            } else {
-                let slices = [io::IoSlice::new(head), io::IoSlice::new(tail)];
-                stream.write_vectored(&slices).await
-            }
-            .map_err(io_error)?;
-            if written == 0 {
-                return Err(io_error(io::ErrorKind::BrokenPipe.into()));
-            }
-            advance_parts(&mut head, &mut tail, written);
-        }
-        Ok(())
-    }
-
-    pub(super) fn write_frame_parts_sync(
-        entry: &ChannelEntry,
-        mut head: &[u8],
-        mut tail: &[u8],
-    ) -> Result<(), ChildError> {
-        let mut stream = &entry.blocking;
-        while !head.is_empty() || !tail.is_empty() {
-            let written = if head.is_empty() {
-                stream.write(tail)
-            } else if tail.is_empty() {
-                stream.write(head)
-            } else {
-                let slices = [io::IoSlice::new(head), io::IoSlice::new(tail)];
-                stream.write_vectored(&slices)
-            };
-            match written {
-                Ok(0) => return Err(io_error(io::ErrorKind::BrokenPipe.into())),
-                Ok(count) => advance_parts(&mut head, &mut tail, count),
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-                Err(error) => return Err(io_error(error)),
-            }
-        }
-        Ok(())
     }
 
     #[op2(async(lazy))]
@@ -717,6 +865,118 @@ use windows as platform;
 pub(crate) use platform::Channels;
 pub use platform::spawn_with_channel;
 
+/// Attempts to write `(head, tail)` synchronously into the OS socket buffer.
+///
+/// Returns `0` when the entire frame reached the kernel buffer immediately (so a
+/// subsequent `process.exit()` cannot drop it), or a non-zero ticket when the
+/// socket buffer was full or earlier writes were already queued; callers await
+/// [`op_child_channel_flush`] for that ticket.
+fn try_write_parts(
+    entry: &platform::ChannelEntry,
+    mut head: &[u8],
+    mut tail: &[u8],
+) -> Result<u32, ChildError> {
+    let mut queue = entry.write_queue().borrow_mut();
+    if let Some(error) = queue.error.clone() {
+        return Err(error);
+    }
+    if queue.is_empty() {
+        while !head.is_empty() || !tail.is_empty() {
+            match entry.try_write_direct(head, tail) {
+                Ok(0) => {
+                    let error = io_error(io::ErrorKind::BrokenPipe.into());
+                    queue.fail(error.clone());
+                    return Err(error);
+                }
+                Ok(count) => advance_parts(&mut head, &mut tail, count),
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                Err(error) => {
+                    let error = io_error(error);
+                    queue.fail(error.clone());
+                    return Err(error);
+                }
+            }
+        }
+        if head.is_empty() && tail.is_empty() {
+            return Ok(0);
+        }
+    }
+    let mut remaining = Vec::with_capacity(head.len() + tail.len());
+    remaining.extend_from_slice(head);
+    remaining.extend_from_slice(tail);
+    Ok(queue.push(remaining))
+}
+
+async fn flush_until(entry: &platform::ChannelEntry, target_ticket: u32) -> Result<(), ChildError> {
+    let _guard = entry.write_lock().lock().await;
+    loop {
+        {
+            let mut queue = entry.write_queue().borrow_mut();
+            if queue.is_flushed(target_ticket) {
+                return Ok(());
+            }
+            if let Some(error) = queue.error.clone() {
+                return Err(error);
+            }
+            while let Some((ticket, bytes)) = queue.chunks.front() {
+                let done_ticket = *ticket;
+                let total_len = bytes.len();
+                let result = entry.try_write_tokio(&bytes[queue.offset..]);
+                match result {
+                    Ok(0) => {
+                        let error = io_error(io::ErrorKind::BrokenPipe.into());
+                        queue.fail(error.clone());
+                        return Err(error);
+                    }
+                    Ok(count) => {
+                        queue.offset += count;
+                        if queue.offset == total_len {
+                            queue.chunks.pop_front();
+                            queue.offset = 0;
+                            queue.flushed_ticket = done_ticket;
+                            if queue.is_flushed(target_ticket) {
+                                return Ok(());
+                            }
+                        }
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(error) => {
+                        let error = io_error(error);
+                        queue.fail(error.clone());
+                        return Err(error);
+                    }
+                }
+            }
+        }
+        if let Err(error) = entry.wait_writable().await {
+            let error = io_error(error);
+            entry.write_queue().borrow_mut().fail(error.clone());
+            return Err(error);
+        }
+    }
+}
+
+fn flush_queue_sync(
+    entry: &platform::ChannelEntry,
+    deadline: Option<Instant>,
+) -> Result<(), ChildError> {
+    let mut queue = entry.write_queue().borrow_mut();
+    while let Some((ticket, bytes)) = queue.chunks.front() {
+        let done_ticket = *ticket;
+        let result = entry.write_parts_blocking(&bytes[queue.offset..], &[], deadline);
+        if let Err(error) = result {
+            queue.fail(error.clone());
+            return Err(error);
+        }
+        queue.chunks.pop_front();
+        queue.offset = 0;
+        queue.flushed_ticket = done_ticket;
+    }
+    Ok(())
+}
+
 pub(crate) const OPS: &[OpDecl] = &[
     platform::op_child_channel_accept(),
     #[cfg(unix)]
@@ -725,8 +985,10 @@ pub(crate) const OPS: &[OpDecl] = &[
     windows::op_child_channel_adopt_port(),
     op_child_channel_read(),
     op_child_channel_read_bytes(),
-    op_child_channel_write(),
-    op_child_channel_write_bytes(),
+    op_child_channel_try_write(),
+    op_child_channel_try_write_bytes(),
+    op_child_channel_flush(),
+    op_child_channel_flush_all_sync(),
     op_child_channel_write_sync(),
     op_child_channel_close(),
 ];
@@ -748,27 +1010,56 @@ async fn op_child_channel_read_bytes(
     platform::read_advanced_frame(&entry).await
 }
 
-#[op2(async(lazy))]
-async fn op_child_channel_write(
-    state: Rc<RefCell<OpState>>,
+#[op2]
+fn op_child_channel_try_write(
+    state: &OpState,
     id: u32,
-    #[string] frame: String,
-) -> Result<(), ChildError> {
-    let entry = channel_of(platform::channel_table(&state.borrow()), id)?;
-    platform::write_frame_parts(&entry, frame.as_bytes(), b"\n").await
+    #[string] frame: &str,
+) -> Result<u32, ChildError> {
+    let entry = channel_of(platform::channel_table(state), id)?;
+    try_write_parts(&entry, frame.as_bytes(), b"\n")
 }
 
-#[op2(async(lazy))]
-async fn op_child_channel_write_bytes(
-    state: Rc<RefCell<OpState>>,
+#[op2]
+fn op_child_channel_try_write_bytes(
+    state: &OpState,
     id: u32,
-    #[buffer(copy)] payload: Vec<u8>,
-) -> Result<(), ChildError> {
-    let entry = channel_of(platform::channel_table(&state.borrow()), id)?;
+    #[buffer] payload: &[u8],
+) -> Result<u32, ChildError> {
+    let entry = channel_of(platform::channel_table(state), id)?;
     let length = u32::try_from(payload.len())
         .map_err(|_| ChildError::new("E2BIG", "the IPC message is larger than 4 GiB"))?;
     let header = length.to_be_bytes();
-    platform::write_frame_parts(&entry, &header, &payload).await
+    try_write_parts(&entry, &header, payload)
+}
+
+#[op2(async(lazy))]
+async fn op_child_channel_flush(
+    state: Rc<RefCell<OpState>>,
+    id: u32,
+    ticket: u32,
+) -> Result<(), ChildError> {
+    let entry = channel_of(platform::channel_table(&state.borrow()), id)?;
+    flush_until(&entry, ticket).await
+}
+
+/// Synchronously flushes any queued IPC frames across every open channel and
+/// half-closes their write sides right before `process.exit()`.
+#[op2]
+fn op_child_channel_flush_all_sync(state: &OpState) {
+    let entries: Vec<Rc<platform::ChannelEntry>> = platform::channel_table(state)
+        .borrow()
+        .values()
+        .cloned()
+        .collect();
+    if entries.is_empty() {
+        return;
+    }
+    let deadline = Instant::now() + EXIT_FLUSH_TIMEOUT;
+    for entry in entries {
+        let _ = flush_queue_sync(&entry, Some(deadline));
+        entry.shutdown_write();
+    }
 }
 
 #[op2]
@@ -778,7 +1069,8 @@ fn op_child_channel_write_sync(
     #[string] frame: &str,
 ) -> Result<(), ChildError> {
     let entry = channel_of(platform::channel_table(state), id)?;
-    platform::write_frame_parts_sync(&entry, frame.as_bytes(), b"\n")
+    flush_queue_sync(&entry, None)?;
+    entry.write_parts_blocking(frame.as_bytes(), b"\n", None)
 }
 
 #[op2]
@@ -791,7 +1083,8 @@ fn op_child_channel_close(state: &OpState, id: u32) {
 
 #[cfg(test)]
 mod tests {
-    use super::FrameBuffer;
+    use super::{FrameBuffer, WriteQueue};
+    use crate::ChildError;
 
     #[test]
     fn frame_buffer_extracts_multiple_and_split_frames() {
@@ -843,5 +1136,121 @@ mod tests {
         );
         assert!(buf.is_empty());
         assert_eq!(buf.bytes, b"");
+    }
+
+    #[test]
+    fn write_queue_tracks_tickets_wraparound_and_sticky_errors() {
+        let mut queue = WriteQueue::default();
+        assert!(queue.is_empty());
+
+        let t1 = queue.push(b"first\n".to_vec());
+        let t2 = queue.push(b"second\n".to_vec());
+        assert_eq!(t1, 1);
+        assert_eq!(t2, 2);
+        assert!(!queue.is_flushed(t1));
+        assert!(!queue.is_flushed(t2));
+
+        queue.flushed_ticket = t1;
+        assert!(queue.is_flushed(t1));
+        assert!(!queue.is_flushed(t2));
+
+        // Ticket allocation skips 0 on wrap-around while ordering remains valid.
+        queue.next_ticket = u32::MAX;
+        queue.flushed_ticket = u32::MAX;
+        let wrapped = queue.push(b"wrapped\n".to_vec());
+        assert_eq!(wrapped, 1);
+        assert!(!queue.is_flushed(wrapped));
+        queue.flushed_ticket = wrapped;
+        assert!(queue.is_flushed(wrapped));
+
+        queue.fail(ChildError::new("EPIPE", "broken"));
+        assert!(queue.is_empty());
+        assert!(queue.error.is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn try_write_parts_writes_synchronously_and_queues_overflow_for_sync_flush() {
+        use std::io::Read as _;
+        use std::time::{Duration, Instant};
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .build()
+            .expect("tokio runtime");
+        rt.block_on(async {
+            let (writer_std, mut reader_std) =
+                std::os::unix::net::UnixStream::pair().expect("socketpair");
+            writer_std.set_nonblocking(true).expect("nonblocking");
+            let writer = tokio::net::UnixStream::from_std(writer_std).expect("tokio unix stream");
+            let entry = super::unix::test_entry(writer);
+
+            // Small frame hits the kernel buffer synchronously with ticket 0.
+            let ticket = super::try_write_parts(&entry, b"{\"ok\":true}", b"\n").expect("small");
+            assert_eq!(ticket, 0);
+
+            // Large payload overflows the kernel send buffer and queues the tail.
+            let big = vec![b'x'; 2 * 1024 * 1024];
+            let queued_ticket = super::try_write_parts(&entry, &big, b"\n").expect("large");
+            assert_ne!(queued_ticket, 0);
+            assert!(!entry.write_queue().borrow().is_empty());
+
+            let reader_thread = std::thread::spawn(move || {
+                let mut buf = Vec::new();
+                reader_std.read_to_end(&mut buf).expect("read all");
+                buf
+            });
+
+            // Synchronous exit flush drains the queued tail and half-closes cleanly.
+            super::flush_queue_sync(&entry, Some(Instant::now() + Duration::from_secs(5)))
+                .expect("flush sync");
+            entry.shutdown_write();
+
+            let received = reader_thread.join().expect("reader thread");
+            assert_eq!(received.len(), b"{\"ok\":true}\n".len() + big.len() + 1);
+            assert!(received.starts_with(b"{\"ok\":true}\n"));
+            assert_eq!(received.last(), Some(&b'\n'));
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn flush_until_drains_queued_frames_asynchronously_in_fifo_order() {
+        use std::io::Read as _;
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .build()
+            .expect("tokio runtime");
+        rt.block_on(async {
+            let (writer_std, mut reader_std) =
+                std::os::unix::net::UnixStream::pair().expect("socketpair");
+            writer_std.set_nonblocking(true).expect("nonblocking");
+            let writer = tokio::net::UnixStream::from_std(writer_std).expect("tokio unix stream");
+            let entry = super::unix::test_entry(writer);
+
+            let first = vec![b'A'; 2 * 1024 * 1024];
+            let second = b"tail-frame";
+            let t1 = super::try_write_parts(&entry, &first, b"\n").expect("first");
+            let t2 = super::try_write_parts(&entry, second, b"\n").expect("second");
+            assert_ne!(t1, 0);
+            assert_ne!(t2, 0);
+
+            let reader_thread = std::thread::spawn(move || {
+                let mut buf = Vec::new();
+                reader_std.read_to_end(&mut buf).expect("read all");
+                buf
+            });
+
+            super::flush_until(&entry, t1).await.expect("flush t1");
+            super::flush_until(&entry, t2).await.expect("flush t2");
+            assert!(entry.write_queue().borrow().is_empty());
+            entry.shutdown_write();
+
+            let received = reader_thread.join().expect("reader thread");
+            assert_eq!(received.len(), first.len() + 1 + second.len() + 1);
+            assert!(received.starts_with(&first));
+            assert!(received.ends_with(b"\ntail-frame\n"));
+        });
     }
 }

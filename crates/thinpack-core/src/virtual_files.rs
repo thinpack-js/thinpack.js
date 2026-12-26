@@ -34,6 +34,13 @@ pub trait VirtualFiles: Send + Sync {
 
     fn stat(&self, path: &str) -> Option<VirtualStat>;
 
+    /// Whether the regular file at `path` carries an executable header
+    /// (shebang script or native executable binary) and should report `0o755`
+    /// rather than `0o644`.
+    fn is_executable(&self, _path: &str) -> bool {
+        false
+    }
+
     /// Returns metadata for `path` without following a final symbolic link.
     fn lstat(&self, path: &str) -> Option<VirtualStat> {
         self.stat(path)
