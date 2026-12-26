@@ -67,7 +67,8 @@
 //! # Limitations
 //!
 //! This crate wraps **WAMR 2.4.6** with Thinpack's minimal host-side patches
-//! (`table-grow.patch`, `memory-grow.patch`, and `memory-import.patch`):
+//! (`table-grow.patch`, `memory-grow.patch`, `memory-import.patch`,
+//! `size-slim.patch`, and `silent-trap.patch`):
 //!
 //! - The WAMR library is expected to be built interpreter-only with the fast
 //!   interpreter, SIMD, bulk memory and reference types enabled; this crate

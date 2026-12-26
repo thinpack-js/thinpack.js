@@ -114,7 +114,10 @@ impl ShaDigest {
 }
 
 fn invalid_digest(name: &str) -> JsErrorBox {
-    JsErrorBox::coded("ERR_CRYPTO_INVALID_DIGEST", name)
+    JsErrorBox::coded(
+        "ERR_CRYPTO_INVALID_DIGEST",
+        format!("Invalid digest: {name}"),
+    )
 }
 
 fn fill_random(buffer: &mut [u8]) -> Result<(), JsErrorBox> {
@@ -190,4 +193,128 @@ fn hex(bytes: &[u8]) -> String {
         write!(&mut output, "{byte:02x}").expect("write to String");
         output
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn invalid_digest_formats_clean_coded_message() {
+        let error = invalid_digest("sha3-256");
+        let message = error.get_message();
+        assert_eq!(
+            message,
+            "ERR_CRYPTO_INVALID_DIGEST\0Invalid digest: sha3-256"
+        );
+        let (code, detail) = message.split_once('\0').expect("coded wire delimiter");
+        assert_eq!(code, "ERR_CRYPTO_INVALID_DIGEST");
+        assert!(!detail.contains('\0'));
+        assert!(detail.contains("sha3-256"));
+    }
+
+    #[test]
+    fn crypto_js_exposes_subtle_and_formats_invalid_digest_without_nul() {
+        use thinpack_engine::rquickjs::{Context, Promise, Runtime};
+
+        let runtime = Runtime::new().expect("create QuickJS runtime");
+        let context = Context::full(&runtime).expect("create QuickJS context");
+        context.with(|ctx| {
+            let source = include_str!("../crypto.js");
+            let harness = format!(
+                r"
+                class DOMException extends Error {{
+                  constructor(message, name = 'Error') {{
+                    super(message);
+                    this.name = name;
+                  }}
+                }}
+                globalThis.DOMException = DOMException;
+                globalThis.__thinpack_dom_exception = DOMException;
+                globalThis.__thinpack = {{
+                  core: {{
+                    ops: {{
+                      op_crypto_hash_create(name) {{
+                        throw new Error('ERR_CRYPTO_INVALID_DIGEST\u0000Invalid digest: ' + name);
+                      }},
+                      op_crypto_hash(name) {{
+                        throw new Error('ERR_CRYPTO_INVALID_DIGEST\u0000Invalid digest: ' + name);
+                      }},
+                      op_crypto_hmac_create(name) {{
+                        throw new Error('ERR_CRYPTO_INVALID_DIGEST\u0000Invalid digest: ' + name);
+                      }},
+                      op_crypto_random_fill(buf) {{ buf.fill(7); }},
+                      op_crypto_hash_async(name) {{
+                        return Promise.reject(new Error('ERR_CRYPTO_INVALID_DIGEST\u0000Invalid digest: ' + name));
+                      }},
+                    }},
+                  }},
+                }};
+                const makeErr = (code) => class extends Error {{
+                  constructor(msg) {{ super(msg); this.code = code; }}
+                }};
+                const modules = {{
+                  'node:buffer': {{ Buffer: Uint8Array }},
+                  'node:stream': {{ Transform: class {{}} }},
+                  'node:thinpack/internal/streams/lazy_transform': class {{}},
+                  'node:thinpack/internal/errors': {{
+                    codes: {{
+                      ERR_NOT_IMPLEMENTED: makeErr('ERR_NOT_IMPLEMENTED'),
+                      ERR_INVALID_ARG_TYPE: makeErr('ERR_INVALID_ARG_TYPE'),
+                      ERR_INVALID_ARG_VALUE: makeErr('ERR_INVALID_ARG_VALUE'),
+                      ERR_OUT_OF_RANGE: makeErr('ERR_OUT_OF_RANGE'),
+                    }},
+                    opErrorParts(err) {{
+                      const msg = String(err?.message ?? err);
+                      const i = msg.indexOf('\u0000');
+                      return i === -1 ? [undefined, undefined] : [msg.slice(0, i), msg.slice(i + 1)];
+                    }},
+                    opError(err) {{ return err; }},
+                  }},
+                  'node:thinpack/internal/validators': {{
+                    validateBoolean() {{}}, validateInt32() {{}}, validateObject() {{}},
+                    validateString() {{}}, validateUint32() {{}},
+                  }},
+                  'node:thinpack/internal/crypto/keypair': {{
+                    KeyObject: class {{}}, createPrivateKey() {{}}, createPublicKey() {{}},
+                    createSecretKey() {{}}, diffieHellman() {{}}, generateKeyPair() {{}},
+                    generateKeyPairSync() {{}}, keyDer() {{}}, prepareSecretKey() {{}},
+                  }},
+                }};
+                globalThis.require = (id) => modules[id];
+                const module = {{ exports: {{}} }};
+                {source}
+                const crypto = module.exports;
+                const assertEq = (a, b, msg) => {{
+                  if (a !== b) throw new Error(`${{msg}}: expected ${{JSON.stringify(b)}}, got ${{JSON.stringify(a)}}`);
+                }};
+
+                assertEq(typeof crypto.subtle, 'object', 'crypto.subtle exported');
+                assertEq(crypto.subtle, crypto.webcrypto.subtle, 'crypto.subtle === webcrypto.subtle');
+                assertEq(typeof crypto.getRandomValues, 'function', 'getRandomValues exported');
+
+                let caught;
+                try {{ crypto.createHash('sha3-256'); }} catch (e) {{ caught = e; }}
+                assertEq(caught?.code, 'ERR_CRYPTO_INVALID_DIGEST', 'createHash code');
+                assertEq(caught.message.includes('\u0000'), false, 'no NUL in message');
+                assertEq(caught.message.includes('sha3-256'), true, 'digest name in message');
+
+                let caughtHash;
+                try {{ crypto.hash('sha3-256', new Uint8Array(1)); }} catch (e) {{ caughtHash = e; }}
+                assertEq(caughtHash?.code, 'ERR_CRYPTO_INVALID_DIGEST', 'hash() code');
+                assertEq(caughtHash.message.includes('\u0000'), false, 'hash() no NUL');
+
+                crypto.subtle.generateKey({{ name: 'Ed448' }}, true, ['sign']).then(
+                  () => false,
+                  (e) => e instanceof DOMException && e.name === 'NotSupportedError' && !e.message.includes('crypto.crypto.'),
+                )
+                "
+            );
+            let promise: Promise<'_> = ctx
+                .eval(harness)
+                .unwrap_or_else(|err| panic!("crypto.js unit test failed: {err:?}"));
+            let dom_ok: bool = promise.finish().expect("settle subtle.generateKey promise");
+            assert!(dom_ok);
+        });
+    }
 }

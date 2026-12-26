@@ -5,7 +5,8 @@ Engine-neutral, standalone WebAssembly runtime wrapping
 (`WAMR-2.4.6`, commit `0fa421193212b3fb45c7f59ec53662cc2851fcc7`) through its
 wasm-c-api. Link kits build it from pinned upstream sources with Thinpack's
 minimal host-side patches (`scripts/link-kit/wamr/table-grow.patch`,
-`memory-grow.patch`, and `memory-import.patch`).
+`memory-grow.patch`, `memory-import.patch`, `size-slim.patch`, and
+`silent-trap.patch`).
 
 ## Runtime library modes
 

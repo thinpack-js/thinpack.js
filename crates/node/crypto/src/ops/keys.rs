@@ -710,9 +710,11 @@ pub(super) fn op_crypto_import_jwk(
 #[op2(async(lazy))]
 #[serde]
 pub(super) async fn op_crypto_import_jwk_async(
+    #[string] kind: String,
     #[serde] jwk: jwk::Jwk,
 ) -> Result<KeyData, JsErrorBox> {
-    blocking(move || jwk::import(&jwk, false)).await
+    let as_private = kind == "private";
+    blocking(move || jwk::import(&jwk, as_private)).await
 }
 
 #[op2]

@@ -2178,55 +2178,350 @@
   }, true, NUMBER_SUPPORTED_LOCALES);
 
   const COLLATOR_COLLATIONS = new Set(["emoji", "eor"]);
+  const COLLATOR_USAGE = ["sort", "search"];
+  const COLLATOR_SENSITIVITY = ["base", "accent", "case", "variant"];
+  const COLLATOR_CASE_FIRST = ["upper", "lower", "false"];
+
+  // DUCET / UCA-aligned collation weights for English/Latin and general Unicode.
+  // Primary weight classes: control < whitespace < punctuation < symbol < digit < Latin < other.
+  const COLL_BASE_SEC = 1;
+  const COLL_NUM_PRIMARY = 0x00400000;
+  const COLL_ASCII_WS = "\t\n\x0b\x0c\r ";
+  const COLL_ASCII_PUNCT = "_-,;:!?.'\"()[]{}@*/\\&#%";
+  const COLL_ASCII_SYM = "`^+<=>|~$";
+  const COLL_MARK_ORDER = [
+    0x0301, 0x0300, 0x0306, 0x0302, 0x030c, 0x030a, 0x0308, 0x030b,
+    0x0303, 0x0307, 0x0327, 0x0328, 0x0304, 0x0323, 0x0331,
+  ];
+  const COLL_MARK_WEIGHT = new Map(COLL_MARK_ORDER.map((cp, idx) => [cp, idx + 2]));
+  // Non-NFD Latin letters & expansions: [baseLetters, secondaryMark, isUpper].
+  // Secondary mark weights sit above common combining diacritics (500+) so e.g.
+  // "ae" < "áe" < "æ" < "af", "o" < "ø" < "p", "l" < "ł" < "m", "ss" < "ß" < "st".
+  const COLL_LATIN_SPECIAL = new Map([
+    [0x00e6, ["ae", 501, false]], [0x00c6, ["ae", 501, true]],   // æ Æ
+    [0x0153, ["oe", 502, false]], [0x0152, ["oe", 502, true]],   // œ Œ
+    [0x00df, ["ss", 503, false]], [0x1e9e, ["ss", 503, true]],   // ß ẞ
+    [0x00fe, ["th", 504, false]], [0x00de, ["th", 504, true]],   // þ Þ
+    [0x0133, ["ij", 505, false]], [0x0132, ["ij", 505, true]],   // ĳ Ĳ
+    [0x00f8, ["o", 510, false]],  [0x00d8, ["o", 510, true]],    // ø Ø
+    [0x0142, ["l", 511, false]],  [0x0141, ["l", 511, true]],    // ł Ł
+    [0x0111, ["d", 512, false]],  [0x0110, ["d", 512, true]],    // đ Đ
+    [0x00f0, ["d", 513, false]],  [0x00d0, ["d", 513, true]],    // ð Ð
+    [0x0127, ["h", 514, false]],  [0x0126, ["h", 514, true]],    // ħ Ħ
+    [0x0167, ["t", 515, false]],  [0x0166, ["t", 515, true]],    // ŧ Ŧ
+    [0x0131, ["i", 516, false]],                                  // ı
+    [0x014b, ["n", 517, false]],  [0x014a, ["n", 517, true]],    // ŋ Ŋ
+    [0x017f, ["s", 518, false]],                                  // ſ
+    [0x0138, ["k", 519, false]],                                  // ĸ
+    [0xfb00, ["ff", 520, false]], [0xfb01, ["fi", 521, false]],
+    [0xfb02, ["fl", 522, false]], [0xfb03, ["ffi", 523, false]],
+    [0xfb04, ["ffl", 524, false]],
+  ]);
+  const RE_COLL_MARK = /^\p{M}$/u;
+  const RE_COLL_PUNCT = /^\p{P}$/u;
+  const RE_COLL_SPACE = /^\s$/u;
+  const RE_COLL_SYMBOL = /^\p{S}$/u;
+
+  const parseUnicodeExt = (tag) => {
+    const out = Object.create(null);
+    if (!tag) return out;
+    const parts = tag.full.split("-");
+    const uIdx = parts.indexOf("u");
+    if (uIdx === -1) return out;
+    let i = uIdx + 1;
+    // Skip attributes (3-8 chars before first 2-char key).
+    while (i < parts.length && parts[i].length > 2) i += 1;
+    while (i < parts.length && parts[i].length === 2) {
+      const key = parts[i++];
+      const vals = [];
+      while (i < parts.length && parts[i].length > 2) vals.push(parts[i++]);
+      if (out[key] === undefined) out[key] = vals.join("-");
+    }
+    return out;
+  };
+
+  const buildCollationKeys = (text, numeric, ignorePunctuation, upperFirst) => {
+    const nfd = text.normalize("NFD");
+    const prim = [];
+    const sec = [];
+    const tert = [];
+    const lowerW = upperFirst ? 2 : 1;
+    const upperW = upperFirst ? 1 : 2;
+    const len = nfd.length;
+
+    for (let i = 0; i < len;) {
+      const cp = nfd.codePointAt(i);
+      const step = cp > 0xffff ? 2 : 1;
+
+      // Numeric collation: coalesce contiguous ASCII digit runs into one numeric element.
+      if (numeric && cp >= 0x30 && cp <= 0x39) {
+        let j = i + 1;
+        while (j < len) {
+          const d = nfd.charCodeAt(j);
+          if (d < 0x30 || d > 0x39) break;
+          j += 1;
+        }
+        let k = i;
+        while (k < j - 1 && nfd.charCodeAt(k) === 0x30) k += 1;
+        prim.push(nfd.slice(k, j));
+        sec.push(COLL_BASE_SEC);
+        tert.push(0);
+        i = j;
+        continue;
+      }
+
+      i += step;
+
+      // ASCII fast path.
+      if (cp < 0x80) {
+        if (cp >= 0x61 && cp <= 0x7a) {
+          prim.push(0x00500000 + (cp - 0x61));
+          sec.push(COLL_BASE_SEC);
+          tert.push(lowerW);
+        } else if (cp >= 0x41 && cp <= 0x5a) {
+          prim.push(0x00500000 + (cp - 0x41));
+          sec.push(COLL_BASE_SEC);
+          tert.push(upperW);
+        } else if (cp >= 0x30 && cp <= 0x39) {
+          prim.push(COLL_NUM_PRIMARY + (cp - 0x30));
+          sec.push(COLL_BASE_SEC);
+          tert.push(0);
+        } else {
+          const ch = String.fromCharCode(cp);
+          const wsIdx = COLL_ASCII_WS.indexOf(ch);
+          if (wsIdx !== -1) {
+            if (!ignorePunctuation) {
+              prim.push(0x00100000 + wsIdx);
+              sec.push(COLL_BASE_SEC);
+              tert.push(0);
+            }
+          } else {
+            const pIdx = COLL_ASCII_PUNCT.indexOf(ch);
+            if (pIdx !== -1) {
+              if (!ignorePunctuation) {
+                prim.push(0x00200000 + pIdx);
+                sec.push(COLL_BASE_SEC);
+                tert.push(0);
+              }
+            } else {
+              const sIdx = COLL_ASCII_SYM.indexOf(ch);
+              if (sIdx !== -1) {
+                prim.push(0x00300000 + sIdx);
+                sec.push(COLL_BASE_SEC);
+                tert.push(0);
+              } else {
+                prim.push(0x00010000 + cp);
+                sec.push(COLL_BASE_SEC);
+                tert.push(0);
+              }
+            }
+          }
+        }
+        continue;
+      }
+
+      // Non-NFD special Latin letters and expansions.
+      const special = COLL_LATIN_SPECIAL.get(cp);
+      if (special !== undefined) {
+        const [letters, mark, isUpper] = special;
+        const caseW = isUpper ? upperW : lowerW;
+        for (let k = 0; k < letters.length; k += 1) {
+          prim.push(0x00500000 + (letters.charCodeAt(k) - 0x61));
+          sec.push(COLL_BASE_SEC);
+          if (k === 0) sec.push(mark);
+          tert.push(caseW);
+        }
+        continue;
+      }
+
+      const ch = String.fromCodePoint(cp);
+
+      // Combining marks contribute only to secondary weights.
+      if (RE_COLL_MARK.test(ch)) {
+        sec.push(COLL_MARK_WEIGHT.get(cp) ?? (0x1000 + cp));
+        continue;
+      }
+
+      if (RE_COLL_SPACE.test(ch)) {
+        if (!ignorePunctuation) {
+          prim.push(0x00100100 + cp);
+          sec.push(COLL_BASE_SEC);
+          tert.push(0);
+        }
+        continue;
+      }
+
+      if (RE_COLL_PUNCT.test(ch)) {
+        if (!ignorePunctuation) {
+          prim.push(0x00200100 + cp);
+          sec.push(COLL_BASE_SEC);
+          tert.push(0);
+        }
+        continue;
+      }
+
+      if (RE_COLL_SYMBOL.test(ch)) {
+        prim.push(0x00300100 + cp);
+        sec.push(COLL_BASE_SEC);
+        tert.push(0);
+        continue;
+      }
+
+      // General Unicode letter / ideograph / other script (case-folded primary).
+      const lower = ch.toLowerCase();
+      const upper = ch.toUpperCase();
+      const lowerCp = lower.codePointAt(0);
+      const isUpper = ch !== lower;
+      const isLower = !isUpper && ch !== upper;
+      prim.push(
+        lowerCp >= 0x61 && lowerCp <= 0x7a
+          ? 0x00500000 + (lowerCp - 0x61)
+          : 0x00600000 + lowerCp,
+      );
+      sec.push(COLL_BASE_SEC);
+      tert.push(isUpper ? upperW : isLower ? lowerW : 0);
+    }
+
+    return { prim, sec, tert };
+  };
+
+  const comparePrimary = (left, right) => {
+    const count = Math.min(left.length, right.length);
+    for (let i = 0; i < count; i += 1) {
+      const a = left[i];
+      const b = right[i];
+      if (a === b) continue;
+      const aNum = typeof a === "string";
+      const bNum = typeof b === "string";
+      if (aNum && bNum) {
+        if (a.length !== b.length) return a.length < b.length ? -1 : 1;
+        return a < b ? -1 : 1;
+      }
+      const av = aNum ? COLL_NUM_PRIMARY : a;
+      const bv = bNum ? COLL_NUM_PRIMARY : b;
+      if (av !== bv) return av < bv ? -1 : 1;
+    }
+    return left.length < right.length ? -1 : left.length > right.length ? 1 : 0;
+  };
+
+  const compareLevel = (left, right) => {
+    const count = Math.min(left.length, right.length);
+    for (let i = 0; i < count; i += 1) {
+      if (left[i] !== right[i]) return left[i] < right[i] ? -1 : 1;
+    }
+    return left.length < right.length ? -1 : left.length > right.length ? 1 : 0;
+  };
+
   install("Collator", class Collator {
     #locale;
-    #options;
+    #usage;
+    #sensitivity;
+    #ignorePunctuation;
     #collation;
+    #numeric;
+    #caseFirst;
     #compare;
 
-    static #natCmp(left, right, numeric) {
-      if (!numeric) return left < right ? -1 : left > right ? 1 : 0;
-      const a = left.match(/\d+|\D+/g) || [];
-      const b = right.match(/\d+|\D+/g) || [];
-      const count = Math.min(a.length, b.length);
-      for (let i = 0; i < count; i += 1) {
-        if (a[i] === b[i]) continue;
-        if (/^\d+$/.test(a[i]) && /^\d+$/.test(b[i])) {
-          const diff = Number(a[i]) - Number(b[i]);
-          if (diff !== 0) return diff < 0 ? -1 : 1;
-          if (a[i].length !== b[i].length) return a[i].length < b[i].length ? -1 : 1;
-        } else {
-          return a[i] < b[i] ? -1 : 1;
-        }
+    constructor(locales, options) {
+      const matched = matchLocale(EN_LOCALES, locales);
+      const baseLocale = matched?.base ?? "en-US";
+      const uExt = parseUnicodeExt(matched);
+      const source = coerceOpts(options);
+      this.#usage = readEnum(source, "usage", COLLATOR_USAGE, "sort", "Intl.Collator");
+      readEnum(source, "localeMatcher", MATCHER, "best fit", "Intl.Collator");
+
+      // Collation option overrides -u-co; "search" usage always resolves to "default".
+      const extParts = [];
+      let extCo;
+      if (this.#usage === "sort" && uExt.co !== undefined &&
+          uExt.co !== "standard" && uExt.co !== "search" &&
+          COLLATOR_COLLATIONS.has(uExt.co)) {
+        extCo = uExt.co;
       }
-      return a.length < b.length ? -1 : a.length > b.length ? 1 : 0;
+      const optCo = source.collation !== undefined
+        ? readUnicodeType(source.collation, "collation", COLLATOR_COLLATIONS, "default")
+        : undefined;
+      if (this.#usage === "search") {
+        this.#collation = "default";
+      } else if (optCo !== undefined) {
+        this.#collation = optCo;
+      } else if (extCo !== undefined) {
+        this.#collation = extCo;
+        extParts.push(`co-${extCo}`);
+      } else {
+        this.#collation = "default";
+      }
+
+      // Numeric option overrides -u-kn.
+      const extKn = uExt.kn === "" || uExt.kn === "true"
+        ? true
+        : uExt.kn === "false"
+          ? false
+          : undefined;
+      if (source.numeric !== undefined) {
+        this.#numeric = Boolean(source.numeric);
+      } else if (extKn !== undefined) {
+        this.#numeric = extKn;
+        extParts.push(extKn ? "kn" : "kn-false");
+      } else {
+        this.#numeric = false;
+      }
+
+      // caseFirst option overrides -u-kf.
+      const extKf = COLLATOR_CASE_FIRST.includes(uExt.kf) ? uExt.kf : undefined;
+      if (source.caseFirst !== undefined) {
+        this.#caseFirst = readEnum(source, "caseFirst", COLLATOR_CASE_FIRST, "false", "Intl.Collator");
+      } else if (extKf !== undefined) {
+        this.#caseFirst = extKf;
+        extParts.push(`kf-${extKf}`);
+      } else {
+        this.#caseFirst = "false";
+      }
+
+      extParts.sort();
+      this.#locale = extParts.length > 0 ? `${baseLocale}-u-${extParts.join("-")}` : baseLocale;
+      this.#sensitivity = readEnum(source, "sensitivity", COLLATOR_SENSITIVITY, "variant", "Intl.Collator");
+      this.#ignorePunctuation = Boolean(source.ignorePunctuation);
     }
 
-    constructor(locales, options) {
-      this.#locale = resolveSupportedLocale(EN_LOCALES, locales);
-      const source = coerceOpts(options);
-      readEnum(source, "localeMatcher", MATCHER, "best fit", "Intl.Collator");
-      this.#options = source;
-      this.#collation = readUnicodeType(source.collation, "collation", COLLATOR_COLLATIONS, "default");
+    #compareStrings(left, right) {
+      if (left === right) return 0;
+      const upperFirst = this.#caseFirst === "upper";
+      const a = buildCollationKeys(left, this.#numeric, this.#ignorePunctuation, upperFirst);
+      const b = buildCollationKeys(right, this.#numeric, this.#ignorePunctuation, upperFirst);
+      const pDiff = comparePrimary(a.prim, b.prim);
+      if (pDiff !== 0) return pDiff;
+      const sens = this.#sensitivity;
+      if (sens === "base") return 0;
+      if (sens === "accent" || sens === "variant") {
+        const sDiff = compareLevel(a.sec, b.sec);
+        if (sDiff !== 0) return sDiff;
+      }
+      if (sens === "case" || sens === "variant") {
+        const tDiff = compareLevel(a.tert, b.tert);
+        if (tDiff !== 0) return tDiff;
+      }
+      return 0;
     }
+
     get compare() {
       if (this.#compare === undefined) {
-        const bound = (left, right) => Collator.#natCmp(toStr(left), toStr(right), Boolean(this.#options.numeric));
+        const bound = (left, right) => this.#compareStrings(toStr(left), toStr(right));
         Object.defineProperty(bound, "name", { value: "", configurable: true });
         this.#compare = bound;
       }
       return this.#compare;
     }
+
     resolvedOptions() {
-      const o = this.#options;
       return {
         locale: this.#locale,
-        usage: o.usage || "sort",
-        sensitivity: o.sensitivity || "variant",
-        ignorePunctuation: Boolean(o.ignorePunctuation),
+        usage: this.#usage,
+        sensitivity: this.#sensitivity,
+        ignorePunctuation: this.#ignorePunctuation,
         collation: this.#collation,
-        numeric: Boolean(o.numeric),
-        caseFirst: o.caseFirst || "false",
+        numeric: this.#numeric,
+        caseFirst: this.#caseFirst,
       };
     }
   }, true, EN_LOCALES);

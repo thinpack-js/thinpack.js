@@ -6,6 +6,8 @@
   const Stream = require("node:stream");
   const { Duplex, Readable } = Stream;
   const net = require("node:net");
+  let tlsModule;
+  const getTls = () => (tlsModule ??= require("node:tls"));
   const { codes, opError, opErrorParts, UVException } = require("node:thinpack/internal/errors");
   const { parseAddress } = require("node:thinpack/internal/net/address");
 
@@ -555,8 +557,8 @@
     #opRefs = new OpRefs();
     #id = 0;
     #closed = false;
-    #destroyed = false;
     #pumping = false;
+    #pendingSocket = null;
     #streams = new Set();
     #queued = new Set();
     #pendingGoaway = [];
@@ -590,45 +592,74 @@
       return this.#id;
     }
 
+    #waitForSocket(socket, tls) {
+      const readyEvent = tls ? "secureConnect" : "connect";
+      if (socket.connecting !== true) {
+        return Promise.resolve({ socket, tls });
+      }
+      this.#pendingSocket = socket;
+      return new Promise((resolve, reject) => {
+        const onReady = () => {
+          this.#pendingSocket = null;
+          socket.removeListener("error", onError);
+          // Claim ownership before TLSSocket's #adopt() starts its _read() pump
+          // so initial HTTP/2 server SETTINGS frames stay on the native TLS stream.
+          if (tls && typeof socket._thinpackReleaseTls === "function") {
+            socket._thinpackReleaseTls();
+          }
+          resolve({ socket, tls });
+        };
+        const onError = (error) => {
+          this.#pendingSocket = null;
+          socket.removeListener(readyEvent, onReady);
+          reject(error);
+        };
+        socket.once(readyEvent, onReady);
+        socket.once("error", onError);
+      });
+    }
+
     #socket() {
       const creator = this.options.createConnection;
       if (typeof creator === "function") {
         const socket = creator(this.authority, this.options);
         if (socket instanceof net.Socket) {
-          if (socket.connecting === true) {
-            return new Promise((resolve, reject) => {
-              socket.once("connect", () => resolve({ socket, tls: false }));
-              socket.once("error", reject);
-            });
-          }
-          return Promise.resolve({ socket, tls: false });
+          return this.#waitForSocket(socket, false);
         }
         if (socket && socket.encrypted === true && typeof socket._thinpackReleaseTls === "function") {
-          if (socket.connecting === true) {
-            return new Promise((resolve, reject) => {
-              socket.once("secureConnect", () => resolve({ socket, tls: true }));
-              socket.once("error", reject);
-            });
-          }
-          return Promise.resolve({ socket, tls: true });
+          return this.#waitForSocket(socket, true);
         }
         return Promise.reject(notImplemented("http2.connect with a non-thinpack socket"));
       }
       if (this.secure) {
-        return Promise.reject(notImplemented("http2.connect with https: without createConnection"));
+        const tls = getTls();
+        const connectOptions = {
+          ...this.options,
+          host: this.options.host ?? this.host,
+          port: this.options.port ?? this.port,
+          servername: this.options.servername ?? this.host,
+          ALPNProtocols: this.options.ALPNProtocols ?? ["h2"],
+        };
+        const socket = tls.connect(connectOptions);
+        return this.#waitForSocket(socket, true);
       }
-      return new Promise((resolve, reject) => {
-        const socket = net.connect({ host: this.host, port: this.port });
-        socket.once("connect", () => resolve({ socket, tls: false }));
-        socket.once("error", reject);
+      const socket = net.connect({
+        ...this.options,
+        host: this.options.host ?? this.host,
+        port: this.options.port ?? this.port,
       });
+      return this.#waitForSocket(socket, false);
     }
     open() {
       this.#socket()
         .then(async ({ socket, tls }) => {
+          if (this.#closed) {
+            socket.destroy?.();
+            return;
+          }
           this.socket = socket;
           this.encrypted = tls;
-          this.alpnProtocol = tls ? "h2" : false;
+          this.alpnProtocol = socket.alpnProtocol || (tls ? "h2" : false);
           let id;
           if (tls) {
             await socket._thinpackReleaseTls();
@@ -638,7 +669,7 @@
             await socket._thinpackReleaseSocket();
             id = await this.#opRefs.wait(ops.op_http2_connect(socket._thinpackConnectionId));
           }
-          if (this.#destroyed) {
+          if (this.#closed) {
             ops.op_http2_close_session(id);
             return;
           }
@@ -654,6 +685,7 @@
           // "remoteSettings" is honest, broadcasting defaults would not be.
         })
         .catch((error) => {
+          if (this.#closed) return;
           const failure = opError(error);
           for (const stream of this.#queued) stream.destroy(failure);
           this.#queued.clear();
@@ -694,6 +726,11 @@
       this.#closed = true;
       this.closed = true;
       this.destroyed = true;
+      if (this.#pendingSocket !== null) {
+        const pending = this.#pendingSocket;
+        this.#pendingSocket = null;
+        pending.destroy?.();
+      }
       if (this.#id !== 0) {
         ops.op_http2_close_session(this.#id);
         this.#id = 0;
@@ -832,7 +869,9 @@
     }
     const session = new ClientHttp2Session(url.host, options);
     session.secure = secure;
-    session.host = url.hostname;
+    session.host = url.hostname.startsWith("[") && url.hostname.endsWith("]")
+      ? url.hostname.slice(1, -1)
+      : url.hostname;
     session.port = url.port === "" ? (secure ? 443 : 80) : Number(url.port);
     if (typeof listener === "function") session.once("connect", listener);
     return session.open();

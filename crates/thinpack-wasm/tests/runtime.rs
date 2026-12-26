@@ -676,6 +676,61 @@ fn trap_captures_stack_frames() {
 }
 
 #[test]
+fn trap_does_not_pollute_stdout() {
+    const CHILD_ENV: &str = "THINPACK_WASM_SILENT_TRAP_CHILD";
+    const TRAP_MODULE: &[u8] = &[
+        0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, // header
+        0x01, 0x04, 0x01, 0x60, 0x00, 0x00, // type () -> ()
+        0x03, 0x03, 0x02, 0x00, 0x00, // two funcs of type 0
+        0x07, 0x08, 0x01, 0x04, b'b', b'o', b'o', b'm', 0x00, 0x00, // export "boom"
+        0x0a, 0x0a, 0x02, // code section: 2 bodies
+        0x04, 0x00, 0x10, 0x01, 0x0b, // boom: call 1; end
+        0x03, 0x00, 0x00, 0x0b, // inner: unreachable; end
+    ];
+
+    if std::env::var_os(CHILD_ENV).is_some() {
+        with_store(|store| {
+            let module = store.compile(TRAP_MODULE).expect("compile");
+            let instance = store
+                .instantiate(&module, Imports::new())
+                .expect("instantiate");
+            let boom = instance.func("boom").expect("boom");
+            let error = boom.call(&[]).expect_err("boom must trap");
+            match error {
+                Error::Trap { message, frames } => {
+                    assert!(message.contains("unreachable"), "{message}");
+                    assert!(frames.len() >= 2, "expected trap frames, got {frames:?}");
+                }
+                other => panic!("expected Error::Trap, got {other:?}"),
+            }
+        });
+        return;
+    }
+
+    if engine().is_none() {
+        return;
+    }
+
+    let exe = std::env::current_exe().expect("current test executable");
+    let output = std::process::Command::new(exe)
+        .args(["--exact", "trap_does_not_pollute_stdout", "--nocapture"])
+        .env(CHILD_ENV, "1")
+        .output()
+        .expect("spawn child test");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "child failed: {}\nstdout:\n{stdout}\nstderr:\n{stderr}",
+        output.status
+    );
+    assert!(
+        !stdout.contains("#00:") && !stdout.contains(" - boom") && !stdout.contains("$f1"),
+        "WAMR trap backtrace polluted stdout:\n{stdout}"
+    );
+}
+
+#[test]
 fn extern_ref_keeps_store_alive_and_rejects_cross_store_table_set() {
     let Some(engine) = engine() else {
         return;

@@ -1,0 +1,53 @@
+Suppress WAMR's automatic stdout call-stack dump on WebAssembly traps.
+
+Thinpack builds WAMR with `WAMR_BUILD_DUMP_CALL_STACK=1` so `wasm_trap_trace`
+captures WebAssembly call-stack frames for `Error::Trap`. Upstream WAMR also
+unconditionally calls `wasm_interp_dump_call_stack(exec_env, true, NULL, 0)`
+right after `wasm_interp_create_call_stack(exec_env)`, which prints `#00: ...`
+lines directly to C `stdout` via `os_printf`/`vprintf` even when JavaScript
+catches the trap in `try { ... } catch {}` and `wasm_runtime_set_log_level(0)`
+is active.
+
+Keep `wasm_interp_create_call_stack(exec_env)` so `module_inst->frames` and
+`wasm_trap_trace` continue to populate structured trap frames, while removing
+the unconditional stdout dump.
+
+diff --git a/core/iwasm/interpreter/wasm_interp_fast.c b/core/iwasm/interpreter/wasm_interp_fast.c
+--- a/core/iwasm/interpreter/wasm_interp_fast.c
++++ b/core/iwasm/interpreter/wasm_interp_fast.c
+@@ -7984,9 +7984,7 @@
+     else {
+ #if WASM_ENABLE_DUMP_CALL_STACK != 0
+-        if (wasm_interp_create_call_stack(exec_env)) {
+-            wasm_interp_dump_call_stack(exec_env, true, NULL, 0);
+-        }
++        wasm_interp_create_call_stack(exec_env);
+ #endif
+     }
+ 
+diff --git a/core/iwasm/interpreter/wasm_interp_classic.c b/core/iwasm/interpreter/wasm_interp_classic.c
+--- a/core/iwasm/interpreter/wasm_interp_classic.c
++++ b/core/iwasm/interpreter/wasm_interp_classic.c
+@@ -7544,9 +7544,7 @@
+     else {
+ #if WASM_ENABLE_DUMP_CALL_STACK != 0
+-        if (wasm_interp_create_call_stack(exec_env)) {
+-            wasm_interp_dump_call_stack(exec_env, true, NULL, 0);
+-        }
++        wasm_interp_create_call_stack(exec_env);
+ #endif
+     }
+ 
+diff --git a/core/iwasm/interpreter/wasm_runtime.c b/core/iwasm/interpreter/wasm_runtime.c
+--- a/core/iwasm/interpreter/wasm_runtime.c
++++ b/core/iwasm/interpreter/wasm_runtime.c
+@@ -3643,9 +3643,7 @@
+     if (!ret) {
+ #if WASM_ENABLE_DUMP_CALL_STACK != 0
+-        if (wasm_interp_create_call_stack(exec_env)) {
+-            wasm_interp_dump_call_stack(exec_env, true, NULL, 0);
+-        }
++        wasm_interp_create_call_stack(exec_env);
+ #endif
+         /* Restore operand frames */
+         wasm_exec_env_set_cur_frame(exec_env, prev_frame);
