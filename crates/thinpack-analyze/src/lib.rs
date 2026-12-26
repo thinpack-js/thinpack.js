@@ -1,6 +1,7 @@
 mod ast_util;
 mod cache;
 mod collector;
+mod const_eval;
 mod constants;
 mod discovery;
 mod manifest;
@@ -484,6 +485,43 @@ pub trait StaticDirPolicy {
     ) -> io::Result<DirectoryExpansion>;
 }
 
+/// Why static analysis selected a capability module outside direct builtin
+/// `require`/`import` edges.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum CapabilityReason {
+    /// Unshadowed reference to a global identifier or global-object property
+    /// (e.g. `Intl`, `fetch`, `CompressionStream`, `performance`).
+    Global(String),
+    /// Locale-sensitive prototype method call (e.g. `toLocaleString`, `localeCompare`).
+    LocaleMethod(&'static str),
+    /// Non-builtin `TextDecoder` / `TextDecoderStream` encoding label.
+    LegacyEncoding,
+    /// `stripTypeScriptTypes` API reference.
+    StripTypeScriptTypes,
+    /// Native addon `.node` file, `process.dlopen`, or addon loader package.
+    NativeAddon,
+    /// `CompressionStream` / `DecompressionStream` imported from `node:stream/web`.
+    StreamWebCompression(&'static str),
+}
+
+impl fmt::Display for CapabilityReason {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Global(name) => write!(formatter, "global {name}"),
+            Self::LocaleMethod("localeCompare") => formatter.write_str("*.localeCompare(...)"),
+            Self::LocaleMethod(method) => write!(formatter, "*.{method}(locale)"),
+            Self::LegacyEncoding => formatter.write_str("TextDecoder(encoding)"),
+            Self::StripTypeScriptTypes => formatter.write_str("stripTypeScriptTypes"),
+            Self::NativeAddon => formatter.write_str("native addon"),
+            Self::StreamWebCompression(name) => write!(formatter, "stream/web {name}"),
+        }
+    }
+}
+
+/// Per-module attribution map for [`Analysis::capability_reasons`]:
+/// capability module name -> selection reason -> requiring source files.
+pub type CapabilityReasons = BTreeMap<String, BTreeMap<CapabilityReason, BTreeSet<PathBuf>>>;
+
 #[derive(Debug)]
 pub struct Analysis {
     /// The canonicalized entry file path.
@@ -508,6 +546,9 @@ pub struct Analysis {
     /// Capability modules selected by a global reference, including modules
     /// that provide no Node builtin (`WebAssembly` selects `wasm`).
     pub global_modules: BTreeSet<String>,
+    /// Detailed provenance for each module in [`Self::global_modules`]: maps
+    /// capability module name -> selection reason -> requiring source files.
+    pub capability_reasons: CapabilityReasons,
     /// Files whose module format packing detected (a typeless `.js` or `.ts`
     /// written as an ES module); the payload records them so the loader reads
     /// the same format.
@@ -736,6 +777,7 @@ pub(crate) struct WalkOutput {
     pub(crate) missing_assets: Vec<(PathBuf, PathBuf)>,
     pub(crate) data_files: BTreeSet<PathBuf>,
     pub(crate) global_modules: BTreeSet<String>,
+    pub(crate) capability_reasons: CapabilityReasons,
 }
 
 pub(crate) struct ParsedModule {

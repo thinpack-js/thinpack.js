@@ -64,6 +64,9 @@ impl<'a> SpecifierCollector<'a, '_> {
     pub(super) fn record_worker_modules(&mut self, check_threads: bool) {
         if self.worker_threads || check_threads {
             for node in self.semantic.nodes().iter() {
+                if self.is_in_dead_span(node.kind().span()) {
+                    continue;
+                }
                 match node.kind() {
                     AstKind::ObjectProperty(property) if self.worker_threads => {
                         self.worker_property(property);

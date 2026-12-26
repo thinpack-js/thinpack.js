@@ -713,7 +713,11 @@ pub(crate) fn resolve(
         return parse_url(specifier).map(|url| (url, None));
     }
     if specifier.starts_with("file:") {
-        return parse_url(specifier).map(|url| (canonicalize_file_url(fs, url), None));
+        let url = parse_url(specifier)?;
+        if thinpack_resolve::has_encoded_path_separator(url.path()) {
+            return Err(invalid_module_specifier(specifier, referrer));
+        }
+        return Ok((canonicalize_file_url(fs, url), None));
     }
     if let Some(name) = node_builtin_name(builtins, specifier) {
         return parse_url(&name).map(|url| (url, None));
@@ -731,6 +735,30 @@ pub(crate) fn resolve(
         })
         .transpose()?;
     let base = parent.as_deref().unwrap_or_else(|| Path::new("/"));
+    let url_suffix = match thinpack_resolve::parse_esm_path_specifier(specifier) {
+        Err(_) => return Err(invalid_module_specifier(specifier, referrer)),
+        Ok(Some(parsed)) if parsed.query.is_some() || parsed.fragment.is_some() => {
+            let joined = parent_url
+                .as_ref()
+                .and_then(|parent| parent.join(specifier).ok())
+                .or_else(|| Url::parse("file:///").ok()?.join(specifier).ok());
+            Some(joined.map_or_else(
+                || {
+                    (
+                        parsed.query.map(str::to_owned),
+                        parsed.fragment.map(str::to_owned),
+                    )
+                },
+                |joined| {
+                    (
+                        joined.query().map(str::to_owned),
+                        joined.fragment().map(str::to_owned),
+                    )
+                },
+            ))
+        }
+        Ok(_) => None,
+    };
     let resolved =
         thinpack_resolve::resolve_with_conditions(specifier, base, fs, fs.conditions(true))
             .map_err(|error| {
@@ -759,13 +787,32 @@ pub(crate) fn resolve(
                     thinpack_resolve::Error::NotFound => module_error,
                 }
             })?;
-    let url = file_url(&resolved.path).ok_or_else(|| {
+    let mut url = file_url(&resolved.path).ok_or_else(|| {
         JsError::generic(format!(
             "{} cannot be represented as a URL",
             fs.js_path(&resolved.path)
         ))
     })?;
+    if let Some((query, fragment)) = url_suffix {
+        url.set_query(query.as_deref());
+        url.set_fragment(fragment.as_deref());
+    }
     Ok((url, Some((resolved.format, resolved.path))))
+}
+
+fn invalid_module_specifier(specifier: &str, referrer: &str) -> JsError {
+    let mut message = format!(
+        "Invalid module \"{specifier}\" must not include encoded \"/\" or \"\\\\\" characters"
+    );
+    if !referrer.is_empty() {
+        let _ = write!(message, " imported from {referrer}");
+    }
+    LoaderError {
+        code: "ERR_INVALID_MODULE_SPECIFIER",
+        message,
+        url: None,
+    }
+    .into()
 }
 
 /// Canonicalizes an existing `file:` URL through `fs.realpath`, matching Node's
@@ -1227,5 +1274,138 @@ mod tests {
         );
         std::fs::write(&path, "exports.v = 200;\n").expect("write v2");
         assert!(cache.take("file:///host/mod.cjs").is_none());
+    }
+
+    #[test]
+    fn esm_whatwg_url_percent_decoding_and_query_cache_keys_match_node() {
+        use thinpack_core::{BuiltinSources, Runtime};
+        use thinpack_engine::OpValue;
+
+        use crate::{Main, ModuleFs, esm_loader, init};
+
+        let dir = crate::tests::harness::FixtureDir::new("esm-whatwg-url");
+        dir.write(
+            "has space.mjs",
+            "export const id = Math.random();\nexport const url = import.meta.url;\n",
+        );
+        dir.write(
+            "a#b.mjs",
+            "export const v = 'hash-ok';\nexport const url = import.meta.url;\n",
+        );
+        dir.write(
+            "rand.mjs",
+            "let count = (globalThis.__randInits = (globalThis.__randInits || 0) + 1);\n\
+             export const seq = count;\n\
+             export const url = import.meta.url;\n",
+        );
+        dir.write(
+            "main.mjs",
+            r"
+import { id as space1, url as spaceUrl1 } from './has%20space.mjs';
+import { id as space2, url as spaceUrl2 } from './has space.mjs';
+import { v as hashVal, url as hashUrl } from './a%23b.mjs';
+import { seq as q1, url as qUrl1 } from './rand.mjs?a=1';
+import { seq as q2, url as qUrl2 } from './rand.mjs?a=2';
+import { seq as q1Again } from './rand.mjs?a=1';
+import { seq as h1, url as hUrl1 } from './rand.mjs#h1';
+import { seq as h2, url as hUrl2 } from './rand.mjs#h2';
+const dyn1 = await import('./rand.mjs?a=1');
+const dyn3 = await import('./rand.mjs?a=3');
+let encodedSlashCode = 'none';
+try {
+  await import('./rand.mjs%2f..%2frand.mjs');
+} catch (error) {
+  encodedSlashCode = error.code || error.name;
+}
+globalThis.__whatwg = {
+  sameSpaceInstance: space1 === space2,
+  spaceUrlEncoded: spaceUrl1.endsWith('/has%20space.mjs') && spaceUrl1 === spaceUrl2,
+  hashVal,
+  hashUrlEncoded: hashUrl.endsWith('/a%23b.mjs'),
+  distinctQueryInstances: q1 !== q2 && q1 === q1Again && dyn1.seq === q1 && dyn3.seq !== q1 && dyn3.seq !== q2,
+  queryUrls: qUrl1.endsWith('/rand.mjs?a=1') && qUrl2.endsWith('/rand.mjs?a=2') && dyn3.url.endsWith('/rand.mjs?a=3'),
+  distinctHashInstances: h1 !== h2 && hUrl1.endsWith('/rand.mjs#h1') && hUrl2.endsWith('/rand.mjs#h2'),
+  encodedSlashCode,
+};
+",
+        );
+
+        let module_fs = ModuleFs::Host;
+        let mut extensions = vec![init(Main::Eval(String::new()), module_fs.clone())];
+        let builtins = BuiltinSources::collect(&mut extensions);
+        let loader = esm_loader(module_fs, builtins.clone());
+        let mut runtime = Runtime::new(extensions, builtins, loader).expect("start QuickJS");
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("tokio runtime");
+        rt.block_on(runtime.run_esm_file(&dir.0.join("main.mjs")))
+            .expect("run ESM entry");
+
+        let eval_str = |runtime: &mut Runtime, expr: &str| match runtime
+            .core_mut()
+            .evaluate_named("<check>", expr)
+            .expect("eval check")
+        {
+            OpValue::Text(text) => text,
+            other => panic!("expected text for `{expr}`, got {other:?}"),
+        };
+        assert_eq!(
+            eval_str(&mut runtime, "String(__whatwg.sameSpaceInstance)"),
+            "true"
+        );
+        assert_eq!(
+            eval_str(&mut runtime, "String(__whatwg.spaceUrlEncoded)"),
+            "true"
+        );
+        assert_eq!(eval_str(&mut runtime, "__whatwg.hashVal"), "hash-ok");
+        assert_eq!(
+            eval_str(&mut runtime, "String(__whatwg.hashUrlEncoded)"),
+            "true"
+        );
+        assert_eq!(
+            eval_str(&mut runtime, "String(__whatwg.distinctQueryInstances)"),
+            "true"
+        );
+        assert_eq!(eval_str(&mut runtime, "String(__whatwg.queryUrls)"), "true");
+        assert_eq!(
+            eval_str(&mut runtime, "String(__whatwg.distinctHashInstances)"),
+            "true"
+        );
+        assert_eq!(
+            eval_str(&mut runtime, "__whatwg.encodedSlashCode"),
+            "ERR_INVALID_MODULE_SPECIFIER"
+        );
+    }
+
+    #[test]
+    fn cjs_require_keeps_percent_encoding_literal() {
+        use thinpack_core::{BuiltinSources, Runtime};
+        use thinpack_engine::OpValue;
+
+        use crate::{Main, ModuleFs, esm_loader, init};
+
+        let dir = crate::tests::harness::FixtureDir::new("cjs-literal-percent");
+        dir.write("a%20b.cjs", "module.exports = 'cjs-literal';\n");
+        dir.write(
+            "cjs_main.cjs",
+            "globalThis.__cjsLiteral = require('./a%20b.cjs');\n",
+        );
+
+        let module_fs = ModuleFs::Host;
+        let mut extensions = vec![init(
+            Main::File(dir.0.join("cjs_main.cjs")),
+            module_fs.clone(),
+        )];
+        let builtins = BuiltinSources::collect(&mut extensions);
+        let loader = esm_loader(module_fs, builtins.clone());
+        let mut cjs_runtime =
+            Runtime::new(extensions, builtins, loader).expect("start CJS QuickJS");
+        crate::run(&mut cjs_runtime).expect("run CJS entry");
+        let value = cjs_runtime
+            .core_mut()
+            .evaluate_named("<check>", "__cjsLiteral")
+            .expect("eval check");
+        assert_eq!(value, OpValue::Text("cjs-literal".to_owned()));
     }
 }

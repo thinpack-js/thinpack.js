@@ -689,6 +689,169 @@ pub fn is_relative_specifier(specifier: &str) -> bool {
         || specifier.starts_with("..\\")
 }
 
+/// Parsed components of an ESM relative or absolute path specifier
+/// (`./...`, `../...`, `/...`) following WHATWG URL rules.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EsmPathSpecifier<'a> {
+    /// Percent-decoded filesystem path (without `?query` or `#fragment`).
+    pub path: Cow<'a, str>,
+    /// Raw query substring without its leading `?`.
+    pub query: Option<&'a str>,
+    /// Raw fragment substring without its leading `#`.
+    pub fragment: Option<&'a str>,
+}
+
+/// Returns whether `path` contains a percent-encoded `/` (`%2f`/`%2F`) or `\`
+/// (`%5c`/`%5C`), which Node.js ESM forbids in module URLs
+/// (`ERR_INVALID_MODULE_SPECIFIER`).
+#[must_use]
+pub const fn has_encoded_path_separator(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    let mut i = 0;
+    while i + 2 < bytes.len() {
+        if bytes[i] == b'%'
+            && let Some(decoded) = decode_hex_byte(bytes[i + 1], bytes[i + 2])
+            && matches!(decoded, b'/' | b'\\')
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Error returned by [`parse_esm_path_specifier`] for specifiers that violate
+/// Node.js WHATWG ESM URL rules (encoded path separators or non-UTF-8 escapes).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InvalidEsmSpecifier;
+
+impl fmt::Display for InvalidEsmSpecifier {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("invalid ESM module specifier")
+    }
+}
+
+impl std::error::Error for InvalidEsmSpecifier {}
+
+/// Splits and percent-decodes an ESM URL path specifier (`./...`, `../...`, or
+/// `/...`) into its filesystem path, optional query, and optional fragment.
+///
+/// Returns `Ok(None)` for bare specifiers, `#` package imports, and exact `.` /
+/// `..`. Returns `Err(InvalidEsmSpecifier)` when the path portion contains an
+/// encoded `/` or `\` (`%2f` / `%5c`) or invalid UTF-8 percent escapes.
+///
+/// # Errors
+///
+/// Returns [`InvalidEsmSpecifier`] for specifiers with encoded path separators
+/// or non-UTF-8 percent-encoded byte sequences.
+pub fn parse_esm_path_specifier(
+    specifier: &str,
+) -> Result<Option<EsmPathSpecifier<'_>>, InvalidEsmSpecifier> {
+    if !(specifier.starts_with("./") || specifier.starts_with("../") || specifier.starts_with('/'))
+    {
+        return Ok(None);
+    }
+    let (raw_path, query, fragment) = split_query_and_fragment(specifier);
+    if has_encoded_path_separator(raw_path) {
+        return Err(InvalidEsmSpecifier);
+    }
+    let path = percent_decode_utf8(raw_path)?;
+    Ok(Some(EsmPathSpecifier {
+        path,
+        query,
+        fragment,
+    }))
+}
+
+fn split_query_and_fragment(specifier: &str) -> (&str, Option<&str>, Option<&str>) {
+    match specifier.find(['?', '#']) {
+        None => (specifier, None, None),
+        Some(pos) if specifier.as_bytes()[pos] == b'#' => {
+            (&specifier[..pos], None, Some(&specifier[pos + 1..]))
+        }
+        Some(q_pos) => {
+            let after_q = &specifier[q_pos + 1..];
+            after_q.find('#').map_or_else(
+                || (&specifier[..q_pos], Some(after_q), None),
+                |h_rel| {
+                    (
+                        &specifier[..q_pos],
+                        Some(&after_q[..h_rel]),
+                        Some(&after_q[h_rel + 1..]),
+                    )
+                },
+            )
+        }
+    }
+}
+
+const fn decode_hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+const fn decode_hex_byte(hi: u8, lo: u8) -> Option<u8> {
+    match (decode_hex_nibble(hi), decode_hex_nibble(lo)) {
+        (Some(high), Some(low)) => Some((high << 4) | low),
+        _ => None,
+    }
+}
+
+fn percent_decode_utf8(input: &str) -> Result<Cow<'_, str>, InvalidEsmSpecifier> {
+    if !input.contains('%') {
+        return Ok(Cow::Borrowed(input));
+    }
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    let mut changed = false;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let Some(decoded) = decode_hex_byte(bytes[i + 1], bytes[i + 2])
+        {
+            out.push(decoded);
+            i += 3;
+            changed = true;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    if !changed {
+        return Ok(Cow::Borrowed(input));
+    }
+    String::from_utf8(out)
+        .map(Cow::Owned)
+        .map_err(|_| InvalidEsmSpecifier)
+}
+
+fn file_url_path_part(specifier: &str) -> Option<&str> {
+    let rest = specifier.strip_prefix("file://")?;
+    if !rest.starts_with('/') {
+        return None;
+    }
+    Some(rest)
+}
+
+fn normalize_file_url_path(decoded: &str) -> &str {
+    let bytes = decoded.as_bytes();
+    if cfg!(windows)
+        && bytes.len() >= 3
+        && bytes[0] == b'/'
+        && bytes[1].is_ascii_alphabetic()
+        && bytes[2] == b':'
+    {
+        &decoded[1..]
+    } else {
+        decoded
+    }
+}
+
 /// Resolves `specifier` from one `Module._findPath` search-path entry.
 ///
 /// The directory itself contains the target: relative requests join it, bare
@@ -757,6 +920,33 @@ fn resolve_with<P: Pass + ?Sized>(
 ) -> Result<(PathBuf, bool), Error> {
     if specifier.starts_with('#') {
         return resolve_package_import(specifier, parent, pass, conditions);
+    }
+    if conditions.import {
+        if let Some(url_path) = file_url_path_part(specifier) {
+            let parsed = parse_esm_path_specifier(url_path)
+                .map_err(|_| Error::NotFound)?
+                .ok_or(Error::NotFound)?;
+            let fs_path = normalize_file_url_path(parsed.path.as_ref());
+            return load_path(&normalize(Path::new(fs_path)), pass);
+        }
+        if let Some(parsed) = parse_esm_path_specifier(specifier).map_err(|_| Error::NotFound)? {
+            let decoded = parsed.path.as_ref();
+            if Path::new(decoded).is_absolute() || decoded.starts_with('/') {
+                return load_path(&normalize(Path::new(decoded)), pass);
+            }
+            if let Some(paths) = search {
+                for path in paths {
+                    match load_path(&normalize(&path.join(decoded)), pass) {
+                        Ok(resolved) => return Ok(resolved),
+                        Err(Error::NotFound) => {}
+                        Err(error) => return Err(error),
+                    }
+                }
+                return Err(Error::NotFound);
+            }
+            let base = parent.parent().unwrap_or_else(|| Path::new("/"));
+            return load_path(&normalize(&base.join(decoded)), pass);
+        }
     }
     // A leading `/` is rooted on Unix and virtual `/app` paths on Windows are
     // not host-absolute (they have no drive), but they are still absolute
@@ -2935,5 +3125,93 @@ mod tests {
                 .kind(),
             io::ErrorKind::NotFound
         );
+    }
+
+    #[test]
+    fn esm_resolution_applies_whatwg_url_decoding_and_query_stripping_without_affecting_cjs() {
+        let fs = MemoryFs::new(&[
+            ("/app/main.mjs", ""),
+            ("/app/main.cjs", ""),
+            ("/app/has space.mjs", ""),
+            ("/app/a#b.mjs", ""),
+            ("/app/a?b.mjs", ""),
+            ("/app/café.mjs", ""),
+            ("/app/rand.mjs", ""),
+            ("/app/a%20b.cjs", ""),
+            ("/app/a?b.cjs", ""),
+            ("/app/node_modules/pkg/index.mjs", ""),
+        ]);
+
+        let esm = |spec: &str| {
+            resolve_with_conditions(spec, Path::new("/app/main.mjs"), &fs, Conditions::import())
+        };
+        let cjs = |spec: &str| {
+            resolve_with_conditions(spec, Path::new("/app/main.cjs"), &fs, Conditions::require())
+        };
+
+        // ESM decodes %XX and strips ?query / #fragment for filesystem lookup.
+        assert_eq!(
+            esm("./has%20space.mjs").unwrap().path,
+            PathBuf::from("/app/has space.mjs")
+        );
+        assert_eq!(
+            esm("./has space.mjs").unwrap().path,
+            PathBuf::from("/app/has space.mjs")
+        );
+        assert_eq!(
+            esm("./a%23b.mjs").unwrap().path,
+            PathBuf::from("/app/a#b.mjs")
+        );
+        assert_eq!(
+            esm("./a%3fb.mjs").unwrap().path,
+            PathBuf::from("/app/a?b.mjs")
+        );
+        assert_eq!(
+            esm("./caf%C3%A9.mjs").unwrap().path,
+            PathBuf::from("/app/café.mjs")
+        );
+        assert_eq!(
+            esm("./rand.mjs?a=1").unwrap().path,
+            PathBuf::from("/app/rand.mjs")
+        );
+        assert_eq!(
+            esm("./rand.mjs#frag").unwrap().path,
+            PathBuf::from("/app/rand.mjs")
+        );
+        assert_eq!(
+            esm("./rand.mjs?a=1#frag").unwrap().path,
+            PathBuf::from("/app/rand.mjs")
+        );
+        assert_eq!(
+            esm("./sub/%2e%2e/rand.mjs?x=1").unwrap().path,
+            PathBuf::from("/app/rand.mjs")
+        );
+        assert_eq!(
+            esm("file:///app/has%20space.mjs?a=1").unwrap().path,
+            PathBuf::from("/app/has space.mjs")
+        );
+
+        // Encoded path separators are rejected in ESM.
+        assert!(matches!(esm("./sub%2frand.mjs"), Err(Error::NotFound)));
+        assert!(matches!(esm("./sub%5Crand.mjs"), Err(Error::NotFound)));
+        assert!(matches!(
+            esm("file:///app/sub%2frand.mjs"),
+            Err(Error::NotFound)
+        ));
+
+        // Bare package specifiers do not strip query strings.
+        assert!(matches!(esm("pkg?a=1"), Err(Error::NotFound)));
+
+        // CJS require MUST treat %XX and ? literally without URL decoding or stripping.
+        assert_eq!(
+            cjs("./a%20b.cjs").unwrap().path,
+            PathBuf::from("/app/a%20b.cjs")
+        );
+        assert_eq!(
+            cjs("./a?b.cjs").unwrap().path,
+            PathBuf::from("/app/a?b.cjs")
+        );
+        assert!(matches!(cjs("./has%20space.mjs"), Err(Error::NotFound)));
+        assert!(matches!(cjs("./rand.mjs?a=1"), Err(Error::NotFound)));
     }
 }

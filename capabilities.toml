@@ -179,6 +179,7 @@ deps = ["buffer"]
 [modules.zlib]
 builtins = ["zlib"]
 deps = ["buffer", "stream"]
+globals = ["CompressionStream", "DecompressionStream"]
 
 [modules.crypto]
 builtins = ["crypto"]
@@ -252,8 +253,6 @@ globals = [
     "CountQueuingStrategy",
     "TextEncoderStream",
     "TextDecoderStream",
-    "CompressionStream",
-    "DecompressionStream",
 ]
 
 [modules.string_decoder]

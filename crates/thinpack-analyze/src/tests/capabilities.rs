@@ -930,3 +930,544 @@ worker_1.expose({ helloWorld() { return helper; } });
     }
     assert!(analysis.warnings.is_empty(), "{:?}", analysis.warnings);
 }
+
+#[test]
+fn compression_stream_and_decompression_stream_select_zlib_without_affecting_plain_stream() {
+    use crate::CapabilityReason;
+
+    for (source, expected_reason) in [
+        (
+            "new CompressionStream('gzip');\n",
+            CapabilityReason::Global("CompressionStream".to_owned()),
+        ),
+        (
+            "new DecompressionStream('deflate');\n",
+            CapabilityReason::Global("DecompressionStream".to_owned()),
+        ),
+        (
+            "global.CompressionStream;\n",
+            CapabilityReason::Global("CompressionStream".to_owned()),
+        ),
+        (
+            "globalThis['DecompressionStream'];\n",
+            CapabilityReason::Global("DecompressionStream".to_owned()),
+        ),
+        (
+            "self.CompressionStream;\n",
+            CapabilityReason::Global("CompressionStream".to_owned()),
+        ),
+        (
+            "const { DecompressionStream } = global;\nnew DecompressionStream('gzip');\n",
+            CapabilityReason::Global("DecompressionStream".to_owned()),
+        ),
+        (
+            "import { CompressionStream } from 'node:stream/web';\nnew CompressionStream('gzip');\n",
+            CapabilityReason::StreamWebCompression("CompressionStream"),
+        ),
+        (
+            "import { DecompressionStream } from 'stream/web';\nnew DecompressionStream('gzip');\n",
+            CapabilityReason::StreamWebCompression("DecompressionStream"),
+        ),
+        (
+            "const { CompressionStream } = require('node:stream/web');\nnew CompressionStream('gzip');\n",
+            CapabilityReason::StreamWebCompression("CompressionStream"),
+        ),
+        (
+            "const web = require('node:stream/web');\nnew web.DecompressionStream('gzip');\n",
+            CapabilityReason::StreamWebCompression("DecompressionStream"),
+        ),
+        (
+            "const web = require('node:stream/web');\nnew web['CompressionStream']('gzip');\n",
+            CapabilityReason::StreamWebCompression("CompressionStream"),
+        ),
+        (
+            "const { CompressionStream } = await import('node:stream/web');\nnew CompressionStream('gzip');\n",
+            CapabilityReason::StreamWebCompression("CompressionStream"),
+        ),
+    ] {
+        let path = if source.contains("import ") || source.contains("await import") {
+            "/app/main.mjs"
+        } else {
+            "/app/main.cjs"
+        };
+        let fs = MemoryFs::new(&[(path, source)]);
+        let analysis = analyze(Path::new(path), &fs).unwrap();
+        let caps = capabilities(&analysis);
+        assert!(
+            caps.iter().any(|name| name == "zlib"),
+            "{source} did not pull zlib: {caps:?}"
+        );
+        assert!(
+            caps.iter().any(|name| name == "stream"),
+            "{source} did not pull stream: {caps:?}"
+        );
+        let reasons = analysis
+            .capability_reasons
+            .get("zlib")
+            .unwrap_or_else(|| panic!("{source} missing zlib capability_reasons"));
+        assert!(
+            reasons
+                .get(&expected_reason)
+                .is_some_and(|files| files.contains(&PathBuf::from(path))),
+            "{source}: expected {expected_reason:?} in {reasons:?}"
+        );
+    }
+
+    for source in [
+        "new ReadableStream();\n",
+        "new TransformStream();\n",
+        "const stream = require('node:stream');\nstream.PassThrough;\n",
+        "const { ReadableStream } = require('node:stream/web');\nnew ReadableStream();\n",
+        "class CompressionStream {}\nnew CompressionStream('gzip');\n",
+    ] {
+        let fs = MemoryFs::new(&[("/app/main.cjs", source)]);
+        let analysis = analyze(Path::new("/app/main.cjs"), &fs).unwrap();
+        let caps = capabilities(&analysis);
+        assert!(
+            !caps.iter().any(|name| name == "zlib"),
+            "{source} unexpectedly pulled zlib: {caps:?}"
+        );
+    }
+}
+
+#[test]
+fn detects_global_aliases_computed_accesses_and_destructuring() {
+    for (source, expected_cap) in [
+        ("global.fetch('http://127.0.0.1/');\n", "fetch"),
+        ("global.crypto.randomUUID();\n", "crypto"),
+        ("self.fetch('http://127.0.0.1/');\n", "fetch"),
+        ("self.WebSocket;\n", "websocket"),
+        ("globalThis['fetch']('http://127.0.0.1/');\n", "fetch"),
+        ("global['crypto'].randomUUID();\n", "crypto"),
+        ("self['WebAssembly'];\n", "wasm"),
+        ("global[`performance`].now();\n", "perf_hooks"),
+        ("global['fet' + 'ch']('http://127.0.0.1/');\n", "fetch"),
+        (
+            "const key = 'crypto';\nglobalThis[key].randomUUID();\n",
+            "crypto",
+        ),
+        (
+            "const key = 'fetch';\nglobal[key]('http://127.0.0.1/');\n",
+            "fetch",
+        ),
+        (
+            "const { fetch } = global;\nfetch('http://127.0.0.1/');\n",
+            "fetch",
+        ),
+        (
+            "const { crypto: c } = globalThis;\nc.randomUUID();\n",
+            "crypto",
+        ),
+        (
+            "const { ['fetch']: f } = self;\nf('http://127.0.0.1/');\n",
+            "fetch",
+        ),
+        (
+            "let crypto;\n({ crypto } = global);\ncrypto.randomUUID();\n",
+            "crypto",
+        ),
+        (
+            "const g = global;\ng.fetch('http://127.0.0.1/');\n",
+            "fetch",
+        ),
+        (
+            "const root = typeof globalThis !== 'undefined' ? globalThis : global;\nroot.crypto.randomUUID();\n",
+            "crypto",
+        ),
+        ("globalThis.global.fetch('http://127.0.0.1/');\n", "fetch"),
+        ("new global.TextDecoder('shift_jis');\n", "encoding"),
+        ("new self['TextDecoder']('gbk');\n", "encoding"),
+        ("global.process.dlopen(module, './a.node');\n", "napi"),
+        ("global['process']['dlopen'](module, './a.node');\n", "napi"),
+    ] {
+        let fs = MemoryFs::new(&[("/app/main.js", source)]);
+        let analysis = analyze(Path::new("/app/main.js"), &fs).unwrap();
+        let caps = capabilities(&analysis);
+        assert!(
+            caps.iter().any(|name| name == expected_cap),
+            "{source} did not pull {expected_cap}: {caps:?}"
+        );
+        assert!(
+            analysis.warnings.is_empty(),
+            "{source} emitted unexpected warnings: {:?}",
+            analysis.warnings
+        );
+    }
+
+    // Conditional literal key pulls both branches cleanly without warnings.
+    let fs = MemoryFs::new(&[(
+        "/app/main.js",
+        "const fn = globalThis[process.argv[2] ? 'fetch' : 'crypto'];\nconsole.log(fn);\n",
+    )]);
+    let analysis = analyze(Path::new("/app/main.js"), &fs).unwrap();
+    let caps = capabilities(&analysis);
+    assert!(caps.iter().any(|name| name == "fetch"), "{caps:?}");
+    assert!(caps.iter().any(|name| name == "crypto"), "{caps:?}");
+    assert!(analysis.warnings.is_empty(), "{:?}", analysis.warnings);
+
+    // Built-in encodings through global/self/computed TextDecoder do not pull `encoding`.
+    for source in [
+        "new global.TextDecoder('utf-8');\n",
+        "new globalThis['TextDecoder']('latin1');\n",
+        "new self.TextDecoder();\n",
+    ] {
+        let fs = MemoryFs::new(&[("/app/main.js", source)]);
+        let analysis = analyze(Path::new("/app/main.js"), &fs).unwrap();
+        assert!(
+            !analysis.global_modules.contains("encoding"),
+            "{source} unexpectedly pulled encoding"
+        );
+    }
+
+    // Shadowed global / self bindings must not pull capabilities.
+    for source in [
+        "const global = { fetch() {} };\nglobal.fetch();\n",
+        "const self = this;\nself.crypto;\n",
+        "function run(self) { return self['fetch']; }\n",
+        "const global = { crypto: 1 };\nconst { crypto } = global;\nconsole.log(crypto);\n",
+    ] {
+        let fs = MemoryFs::new(&[("/app/main.js", source)]);
+        let analysis = analyze(Path::new("/app/main.js"), &fs).unwrap();
+        let caps = capabilities(&analysis);
+        assert!(
+            !caps.iter().any(|name| name == "fetch" || name == "crypto"),
+            "{source} pulled capability despite shadowing: {caps:?}"
+        );
+    }
+}
+
+#[test]
+fn warns_strict_for_truly_dynamic_global_indexing_without_noisy_false_positives() {
+    for source in [
+        "const name = process.argv[2];\nconsole.log(globalThis[name]);\n",
+        "console.log(global[getName()]);\n",
+        "console.log(self[prop]);\n",
+        "const g = globalThis;\nconsole.log(g[process.argv[2]]);\n",
+    ] {
+        let fs = MemoryFs::new(&[("/app/main.js", source)]);
+        let analysis = analyze(Path::new("/app/main.js"), &fs).unwrap();
+        assert!(
+            analysis
+                .warnings
+                .iter()
+                .any(|w| w.strict && w.message.contains("dynamic property access")),
+            "{source} did not emit a strict dynamic global access warning: {:?}",
+            analysis.warnings
+        );
+    }
+
+    // Symbols, pure writes, deletes, numeric keys, namespaced templates, and
+    // shadowed objects must not produce noisy warnings.
+    for source in [
+        "globalThis[Symbol.for('app.state')];\n",
+        "const SYM = Symbol('tag');\nglobal[SYM];\n",
+        "globalThis[key] = 42;\n",
+        "delete global[key];\n",
+        "globalThis[0];\n",
+        "globalThis[`__MY_APP_${id}`];\n",
+        "global['__custom_' + id];\n",
+        "const key = 'notACapability';\nglobalThis[key];\n",
+        "const self = this;\nself[key];\n",
+    ] {
+        let fs = MemoryFs::new(&[("/app/main.js", source)]);
+        let analysis = analyze(Path::new("/app/main.js"), &fs).unwrap();
+        assert!(
+            analysis.warnings.is_empty(),
+            "{source} emitted noisy warning: {:?}",
+            analysis.warnings
+        );
+    }
+}
+
+#[test]
+fn to_locale_string_avoids_false_positives_and_tracks_accurate_intl_attribution() {
+    use crate::CapabilityReason;
+
+    // Custom objects, non-Intl built-in receivers, and non-locale arguments must NOT pull `intl`.
+    for source in [
+        "myObj.toLocaleString('foo');\n",
+        "const myObj = { toLocaleString(x) { return x; } };\nmyObj.toLocaleString('foo');\n",
+        "const myObj = { toLocaleString(x) { return x; } };\nmyObj.toLocaleString('en-US');\n",
+        "({ toLocaleString(x) { return x; } }).toLocaleString('en-US');\n",
+        "class Custom { toLocaleString(x) { return x; } }\nnew Custom().toLocaleString('en-US');\n",
+        "Buffer.from('hi').toLocaleString('en-US');\n",
+        "'hello'.toLocaleString('en-US');\n",
+        "new Map().toLocaleString('en-US');\n",
+        "Object.create(null).toLocaleString('en-US');\n",
+        "x.toLocaleString(undefined);\n",
+        "x.toLocaleString(123);\n",
+        "x.toLocaleString('YYYY-MM-DD');\n",
+        "x.toLocaleString('not a locale');\n",
+        "x.toLocaleString('foo-bar');\n",
+        "x.toLocaleString([]);\n",
+        "const myObj = { localeCompare(x) { return 0; } };\nmyObj.localeCompare('b');\n",
+    ] {
+        let fs = MemoryFs::new(&[("/app/main.js", source)]);
+        let analysis = analyze(Path::new("/app/main.js"), &fs).unwrap();
+        assert!(
+            !analysis.global_modules.contains("intl"),
+            "{source} falsely pulled intl: {:?}",
+            analysis.capability_reasons
+        );
+    }
+
+    // Genuine locale calls select `intl` with accurate method attribution + file path,
+    // NOT misleading `global Intl`.
+    for (source, expected_reason, expected_display) in [
+        (
+            "(1234).toLocaleString('de-DE');\n",
+            CapabilityReason::LocaleMethod("toLocaleString"),
+            "*.toLocaleString(locale)",
+        ),
+        (
+            "(1234).toLocaleString(undefined, { style: 'currency', currency: 'USD' });\n",
+            CapabilityReason::LocaleMethod("toLocaleString"),
+            "*.toLocaleString(locale)",
+        ),
+        (
+            "new Date().toLocaleDateString('en-US', { timeZone: 'UTC' });\n",
+            CapabilityReason::LocaleMethod("toLocaleDateString"),
+            "*.toLocaleDateString(locale)",
+        ),
+        (
+            "new Date().toLocaleTimeString('en-US');\n",
+            CapabilityReason::LocaleMethod("toLocaleTimeString"),
+            "*.toLocaleTimeString(locale)",
+        ),
+        (
+            "'a'.localeCompare('b');\n",
+            CapabilityReason::LocaleMethod("localeCompare"),
+            "*.localeCompare(...)",
+        ),
+        (
+            "new Intl.DateTimeFormat('en-US');\n",
+            CapabilityReason::Global("Intl".to_owned()),
+            "global Intl",
+        ),
+    ] {
+        let fs = MemoryFs::new(&[("/app/src/format.js", source)]);
+        let analysis = analyze(Path::new("/app/src/format.js"), &fs).unwrap();
+        assert!(analysis.global_modules.contains("intl"), "{source}");
+        let reasons = analysis
+            .capability_reasons
+            .get("intl")
+            .unwrap_or_else(|| panic!("{source} missing intl provenance"));
+        assert_eq!(reasons.len(), 1, "{source}: {reasons:?}");
+        assert_eq!(
+            reasons.get(&expected_reason),
+            Some(&std::collections::BTreeSet::from([PathBuf::from(
+                "/app/src/format.js"
+            )])),
+            "{source}: {reasons:?}"
+        );
+        assert_eq!(expected_reason.to_string(), expected_display);
+    }
+}
+
+#[test]
+fn constant_folding_skips_unreachable_literal_branches() {
+    // Literal falsy / truthy branches skip dead requires, globals, and missing modules.
+    let fs = MemoryFs::new(&[
+        (
+            "/app/main.cjs",
+            r"
+if (false) {
+  require('node:sqlite');
+  fetch('http://dead.invalid/');
+  require('./does-not-exist.cjs');
+}
+if (0) { require('node:dns'); }
+if (!true) { require('node:dgram'); }
+if ('') { require('node:vm'); }
+if (null) { require('node:tls'); }
+if (undefined) { require('node:http2'); }
+while (false) { require('node:cluster'); }
+false && require('node:inspector');
+true || require('node:repl');
+'ok' ?? require('node:v8');
+const live1 = true ? require('node:path') : require('node:sqlite');
+const live2 = false ? require('node:dns') : require('./live.cjs');
+if (true) {
+  require('node:os');
+} else {
+  require('node:net');
+  new WebSocket('ws://dead.invalid');
+}
+console.log(live1, live2);
+",
+        ),
+        ("/app/live.cjs", "module.exports = 1;\n"),
+    ]);
+    let analysis = analyze(Path::new("/app/main.cjs"), &fs).unwrap();
+    let caps = capabilities(&analysis);
+    assert!(caps.iter().any(|c| c == "path"), "{caps:?}");
+    assert!(caps.iter().any(|c| c == "os"), "{caps:?}");
+    assert!(analysis.files.contains(&PathBuf::from("/app/live.cjs")));
+    for dead in [
+        "sqlite",
+        "fetch",
+        "dns",
+        "dgram",
+        "vm",
+        "tls",
+        "http2",
+        "cluster",
+        "inspector",
+        "repl",
+        "v8",
+        "net",
+        "websocket",
+    ] {
+        assert!(
+            !caps.iter().any(|c| c == dead),
+            "dead capability `{dead}` leaked into {caps:?}"
+        );
+    }
+    assert!(analysis.warnings.is_empty(), "{:?}", analysis.warnings);
+
+    // Dead worker inside `if (false)` is not followed.
+    let worker_fs = MemoryFs::new(&[
+        (
+            "/app/main.mjs",
+            "import { Worker } from 'node:worker_threads';\nif (false) { new Worker(new URL('./dead-worker.mjs', import.meta.url)); }\n",
+        ),
+        ("/app/dead-worker.mjs", "export const x = 1;\n"),
+    ]);
+    let worker_analysis = analyze(Path::new("/app/main.mjs"), &worker_fs).unwrap();
+    assert!(
+        !worker_analysis
+            .files
+            .contains(&PathBuf::from("/app/dead-worker.mjs"))
+    );
+}
+
+#[test]
+fn target_dead_branch_elimination_skips_non_matching_platform_and_arch() {
+    use crate::{AnalyzeOptions, TargetPlatform, analyze_with};
+
+    // Target-aware `process.platform` / `process.arch` dead-branch elimination.
+    let platform_fs = MemoryFs::new(&[
+        (
+            "/app/main.cjs",
+            r"
+if (process.platform === 'win32') {
+  require('node:sqlite');
+  require('./win.cjs');
+} else {
+  require('node:fs');
+  require('./posix.cjs');
+}
+if (process.platform !== 'linux') {
+  require('node:dns');
+}
+if (process.arch === 'arm64' && process.platform === 'linux') {
+  require('node:dgram');
+}
+if (process.platform === 'win32' || process.arch !== 'x64') {
+  require('node:vm');
+}
+if (!(process.platform === 'linux')) {
+  require('node:tls');
+}
+const isWin = process.platform === 'win32';
+if (isWin) {
+  require('node:http2');
+}
+const { platform } = process;
+if (platform === 'darwin') {
+  require('node:cluster');
+}
+",
+        ),
+        ("/app/win.cjs", "module.exports = 'win';\n"),
+        ("/app/posix.cjs", "module.exports = 'posix';\n"),
+    ]);
+
+    let linux_x64 =
+        AnalyzeOptions::new().with_target(TargetPlatform::new("linux", "x64", Some("glibc")));
+    let linux_analysis =
+        analyze_with(Path::new("/app/main.cjs"), &platform_fs, &linux_x64).unwrap();
+    let linux_caps = capabilities(&linux_analysis);
+    assert!(linux_caps.iter().any(|c| c == "fs"), "{linux_caps:?}");
+    assert!(
+        linux_analysis
+            .files
+            .contains(&PathBuf::from("/app/posix.cjs"))
+    );
+    assert!(
+        !linux_analysis
+            .files
+            .contains(&PathBuf::from("/app/win.cjs"))
+    );
+    for dead in ["sqlite", "dns", "dgram", "vm", "tls", "http2", "cluster"] {
+        assert!(
+            !linux_caps.iter().any(|c| c == dead),
+            "linux-x64 leaked dead capability `{dead}`: {linux_caps:?}"
+        );
+    }
+
+    let win_x64 = AnalyzeOptions::new().with_target(TargetPlatform::new("win32", "x64", None));
+    let win_analysis = analyze_with(Path::new("/app/main.cjs"), &platform_fs, &win_x64).unwrap();
+    let win_caps = capabilities(&win_analysis);
+    for live in ["sqlite", "dns", "vm", "tls", "http2"] {
+        assert!(
+            win_caps.iter().any(|c| c == live),
+            "win32-x64 missing live capability `{live}`: {win_caps:?}"
+        );
+    }
+    assert!(win_analysis.files.contains(&PathBuf::from("/app/win.cjs")));
+    assert!(
+        !win_analysis
+            .files
+            .contains(&PathBuf::from("/app/posix.cjs"))
+    );
+    assert!(!win_caps.iter().any(|c| c == "fs"), "{win_caps:?}");
+    assert!(!win_caps.iter().any(|c| c == "dgram"), "{win_caps:?}");
+    assert!(!win_caps.iter().any(|c| c == "cluster"), "{win_caps:?}");
+
+    let linux_arm64 =
+        AnalyzeOptions::new().with_target(TargetPlatform::new("linux", "arm64", Some("glibc")));
+    let arm_analysis =
+        analyze_with(Path::new("/app/main.cjs"), &platform_fs, &linux_arm64).unwrap();
+    let arm_caps = capabilities(&arm_analysis);
+    assert!(arm_caps.iter().any(|c| c == "dgram"), "{arm_caps:?}");
+    assert!(arm_caps.iter().any(|c| c == "vm"), "{arm_caps:?}");
+    assert!(!arm_caps.iter().any(|c| c == "sqlite"), "{arm_caps:?}");
+}
+
+#[test]
+fn target_dead_branch_elimination_stays_conservative_for_unknown_or_shadowed_process() {
+    use crate::{AnalyzeOptions, TargetPlatform, analyze_with};
+
+    let platform_fs = MemoryFs::new(&[
+        (
+            "/app/main.cjs",
+            "if (process.platform === 'win32') { require('./win.cjs'); } else { require('./posix.cjs'); }\n",
+        ),
+        ("/app/win.cjs", "module.exports = 'win';\n"),
+        ("/app/posix.cjs", "module.exports = 'posix';\n"),
+    ]);
+    let unknown =
+        AnalyzeOptions::new().with_target(TargetPlatform::new("unknown", "unknown", None));
+    let unknown_analysis =
+        analyze_with(Path::new("/app/main.cjs"), &platform_fs, &unknown).unwrap();
+    assert!(
+        unknown_analysis
+            .files
+            .contains(&PathBuf::from("/app/win.cjs"))
+    );
+    assert!(
+        unknown_analysis
+            .files
+            .contains(&PathBuf::from("/app/posix.cjs"))
+    );
+
+    let linux_x64 =
+        AnalyzeOptions::new().with_target(TargetPlatform::new("linux", "x64", Some("glibc")));
+    let shadowed_fs = MemoryFs::new(&[(
+        "/app/main.cjs",
+        "function run(process) { if (process.platform === 'win32') { require('node:sqlite'); } }\n",
+    )]);
+    let shadowed = analyze_with(Path::new("/app/main.cjs"), &shadowed_fs, &linux_x64).unwrap();
+    assert!(shadowed.builtins.contains_key("sqlite"));
+}

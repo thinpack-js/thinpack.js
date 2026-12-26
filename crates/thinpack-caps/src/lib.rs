@@ -566,6 +566,26 @@ mod tests {
     }
 
     #[test]
+    fn compression_stream_globals_select_zlib_without_pulling_zlib_for_stream() {
+        for global in ["CompressionStream", "DecompressionStream"] {
+            let module = module_for_global(global).expect("compression stream global is mapped");
+            assert_eq!(module.name, "zlib");
+        }
+        let zlib_closure =
+            closure_excluding(&["zlib".to_owned()], &[]).expect("zlib closure succeeds");
+        assert!(
+            zlib_closure.iter().any(|module| module.name == "stream"),
+            "zlib closure must include stream so CompressionStream/DecompressionStream globals exist"
+        );
+        let stream_closure =
+            closure_excluding(&["stream".to_owned()], &[]).expect("stream closure succeeds");
+        assert!(
+            !stream_closure.iter().any(|module| module.name == "zlib"),
+            "ordinary stream closure must not pull zlib"
+        );
+    }
+
+    #[test]
     fn closure_excluding_prunes_excluded_branches() {
         let with_https = closure_excluding(&["https".to_owned(), "dns".to_owned()], &[])
             .expect("https closure succeeds");

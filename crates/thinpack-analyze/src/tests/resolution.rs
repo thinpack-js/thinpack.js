@@ -2864,3 +2864,43 @@ fn symlinked_project_root_maps_payload_without_spurious_parent_symlinks() {
         layout.symlinks
     );
 }
+
+#[test]
+fn esm_whatwg_url_specifiers_resolve_while_cjs_stays_literal() {
+    let fs = MemoryFs::new(&[
+        (
+            "/app/main.mjs",
+            r"
+import { a } from './has%20space.mjs';
+import { b } from './a%23b.mjs';
+import { id as id1 } from './rand.mjs?a=1';
+import { id as id2 } from './rand.mjs?a=2';
+import { id as id3 } from './rand.mjs#frag';
+console.log(a, b, id1, id2, id3);
+",
+        ),
+        ("/app/has space.mjs", "export const a = 1;\n"),
+        ("/app/a#b.mjs", "export const b = 2;\n"),
+        ("/app/rand.mjs", "export const id = Math.random();\n"),
+        ("/app/cjs.cjs", "module.exports = require('./a%20b.cjs');\n"),
+        ("/app/a%20b.cjs", "module.exports = 'literal';\n"),
+    ]);
+
+    let esm = analyze(Path::new("/app/main.mjs"), &fs).unwrap();
+    assert!(esm.warnings.is_empty(), "{:?}", esm.warnings);
+    for expected in [
+        "/app/main.mjs",
+        "/app/has space.mjs",
+        "/app/a#b.mjs",
+        "/app/rand.mjs",
+    ] {
+        assert!(
+            esm.files.contains(&PathBuf::from(expected)),
+            "missing {expected} in {:?}",
+            esm.files
+        );
+    }
+
+    let cjs = analyze(Path::new("/app/cjs.cjs"), &fs).unwrap();
+    assert!(cjs.files.contains(&PathBuf::from("/app/a%20b.cjs")));
+}

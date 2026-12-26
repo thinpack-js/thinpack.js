@@ -13,9 +13,9 @@ use thinpack_resolve::{Conditions, FileSystem, Format, Resolver};
 
 use crate::cache::{ModuleCache, ModuleSource, ParseArenas};
 use crate::{
-    Analysis, AnalyzeOptions, DirectoryExpansion, Error, FileOutcome, ParsedModule, Reach,
-    StaticDir, StaticDirPolicy, TargetPlatform, Usage, WalkOutput, Warning, WarningHint, manifest,
-    native_addon, pkg_util, record_static_dir,
+    Analysis, AnalyzeOptions, CapabilityReason, CapabilityReasons, DirectoryExpansion, Error,
+    FileOutcome, ParsedModule, Reach, StaticDir, StaticDirPolicy, TargetPlatform, Usage,
+    WalkOutput, Warning, WarningHint, manifest, native_addon, pkg_util, record_static_dir,
 };
 
 pub(crate) struct NoStaticDirs;
@@ -279,6 +279,7 @@ impl<'a> AnalysisSession<'a> {
         );
         let mut warnings = self.output.warnings;
         let mut global_modules = self.output.global_modules;
+        let mut capability_reasons = self.output.capability_reasons;
         warnings.extend(
             self.optional_modules
                 .into_values()
@@ -292,13 +293,12 @@ impl<'a> AnalysisSession<'a> {
             &required_addons,
             &mut warnings,
         )?;
-        if files
-            .iter()
-            .chain(data_files.iter())
-            .any(|path| is_native_addon(path))
-        {
-            global_modules.insert("napi".to_owned());
-        }
+        Self::record_native_addon_capabilities(
+            &files,
+            &data_files,
+            &mut global_modules,
+            &mut capability_reasons,
+        );
         let ManifestCollection {
             manifests,
             symlinks,
@@ -344,6 +344,7 @@ impl<'a> AnalysisSession<'a> {
             direct_edges: self.direct_edges,
             builtins: self.builtins,
             global_modules,
+            capability_reasons,
             formats: self.formats,
             data_files,
             static_dirs: self.static_dirs,
@@ -351,6 +352,27 @@ impl<'a> AnalysisSession<'a> {
             contents,
             warnings,
         })
+    }
+
+    fn record_native_addon_capabilities(
+        files: &BTreeSet<PathBuf>,
+        data_files: &BTreeSet<PathBuf>,
+        global_modules: &mut BTreeSet<String>,
+        capability_reasons: &mut CapabilityReasons,
+    ) {
+        for path in files
+            .iter()
+            .chain(data_files.iter())
+            .filter(|path| is_native_addon(path))
+        {
+            global_modules.insert("napi".to_owned());
+            capability_reasons
+                .entry("napi".to_owned())
+                .or_default()
+                .entry(CapabilityReason::NativeAddon)
+                .or_default()
+                .insert(path.clone());
+        }
     }
 
     fn collect_manifests_and_symlinks(
@@ -561,6 +583,12 @@ impl<'a> AnalysisSession<'a> {
             self.output.data_files.insert(canonical);
         }
         self.output.global_modules.extend(output.global_modules);
+        for (module, reasons) in output.capability_reasons {
+            let entry = self.output.capability_reasons.entry(module).or_default();
+            for (reason, paths) in reasons {
+                entry.entry(reason).or_default().extend(paths);
+            }
+        }
         self.discover_package_manifest(&path, reach);
         let warnings = self.output.warnings.len();
         self.walk_dependencies(&path, &parsed, reach)?;
@@ -619,6 +647,13 @@ impl<'a> AnalysisSession<'a> {
         for ((specifier, is_import), usage) in &parsed.specifiers {
             if crate::collector::is_native_addon_loader_package(specifier) {
                 self.output.global_modules.insert("napi".to_owned());
+                self.output
+                    .capability_reasons
+                    .entry("napi".to_owned())
+                    .or_default()
+                    .entry(CapabilityReason::NativeAddon)
+                    .or_default()
+                    .insert(path.to_path_buf());
             }
             // A dependency listed in `optionalDependencies` is optional even when the
             // request is unguarded, so a hoisted install the payload cannot reach is

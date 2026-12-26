@@ -74,8 +74,33 @@ pub(crate) fn named_import(
             .is_some_and(|module| modules.contains(&module))
 }
 
+/// Whether `name` is one of the built-in global object aliases.
+pub(crate) fn is_global_object_name(name: &str) -> bool {
+    matches!(name, "globalThis" | "global" | "self")
+}
+
+/// Whether `expression` refers to the unshadowed global object (`globalThis`,
+/// `global`, or `self`), including chained reads such as `globalThis.global`.
+pub(crate) fn is_global_object(expression: &Expression<'_>, semantic: &Semantic<'_>) -> bool {
+    match expression.without_parentheses() {
+        Expression::Identifier(object) => {
+            is_global_object_name(object.name.as_str())
+                && object.is_global_reference(semantic.scoping())
+        }
+        Expression::StaticMemberExpression(member) => {
+            is_global_object_name(member.property.name.as_str())
+                && is_global_object(&member.object, semantic)
+        }
+        Expression::ComputedMemberExpression(member) => {
+            ast_util::literal_string(&member.expression).is_some_and(is_global_object_name)
+                && is_global_object(&member.object, semantic)
+        }
+        _ => false,
+    }
+}
+
 /// Whether this module leaves global `name` (and optionally its member
-/// `property`) untouched, both directly and through `globalThis.<name>`.
+/// `property`) untouched, both directly and through `globalThis`/`global`/`self`.
 pub(crate) fn global_member_is_stable(
     name: &str,
     property: Option<&str>,
@@ -98,12 +123,13 @@ pub(crate) fn global_member_is_stable(
                     if !reference.flags().is_member_write_target() {
                         return true;
                     }
-                    let AstKind::StaticMemberExpression(member) =
-                        semantic.nodes().parent_kind(reference.node_id())
-                    else {
-                        return true;
-                    };
-                    member.property.name != property
+                    match semantic.nodes().parent_kind(reference.node_id()) {
+                        AstKind::StaticMemberExpression(member) => member.property.name != property,
+                        AstKind::ComputedMemberExpression(member) => {
+                            ast_util::literal_string(&member.expression) != Some(property)
+                        }
+                        _ => true,
+                    }
                 })
             });
     direct_is_read_only && global_this_member_is_read_only(name, semantic)
@@ -111,23 +137,26 @@ pub(crate) fn global_member_is_stable(
 
 fn global_this_member_is_read_only(name: &str, semantic: &Semantic<'_>) -> bool {
     let scoping = semantic.scoping();
-    scoping
-        .root_unresolved_references()
-        .get("globalThis")
-        .is_none_or(|references| {
-            references.iter().all(|&id| {
-                let reference = scoping.get_reference(id);
-                if !reference.flags().is_member_write_target() {
-                    return true;
-                }
-                let AstKind::StaticMemberExpression(member) =
-                    semantic.nodes().parent_kind(reference.node_id())
-                else {
-                    return true;
-                };
-                member.property.name != name
+    ["globalThis", "global", "self"].into_iter().all(|alias| {
+        scoping
+            .root_unresolved_references()
+            .get(alias)
+            .is_none_or(|references| {
+                references.iter().all(|&id| {
+                    let reference = scoping.get_reference(id);
+                    if !reference.flags().is_member_write_target() {
+                        return true;
+                    }
+                    match semantic.nodes().parent_kind(reference.node_id()) {
+                        AstKind::StaticMemberExpression(member) => member.property.name != name,
+                        AstKind::ComputedMemberExpression(member) => {
+                            ast_util::literal_string(&member.expression) != Some(name)
+                        }
+                        _ => true,
+                    }
+                })
             })
-        })
+    })
 }
 
 /// Whether `expression` is a `URL` constructor the analyzer can trust.
@@ -183,13 +212,7 @@ fn is_global_url_self_assignment(reference: &Reference, semantic: &Semantic<'_>)
     let Expression::StaticMemberExpression(member) = assignment.right.without_parentheses() else {
         return false;
     };
-    member.property.name == "URL"
-        && matches!(
-            member.object.without_parentheses(),
-            Expression::Identifier(object)
-                if object.name == "globalThis"
-                    && object.is_global_reference(semantic.scoping())
-        )
+    member.property.name == "URL" && is_global_object(&member.object, semantic)
 }
 
 /// Whether `expression` is `String.raw` with the untouched global `String`.
@@ -217,13 +240,11 @@ pub(crate) fn is_function_constructor(
             identifier.name == "Function" && identifier.is_global_reference(semantic.scoping())
         }
         Expression::StaticMemberExpression(member) => {
-            member.property.name == "Function"
-                && matches!(
-                    &member.object,
-                    Expression::Identifier(object)
-                        if object.name == "globalThis"
-                            && object.is_global_reference(semantic.scoping())
-                )
+            member.property.name == "Function" && is_global_object(&member.object, semantic)
+        }
+        Expression::ComputedMemberExpression(member) => {
+            ast_util::literal_string(&member.expression) == Some("Function")
+                && is_global_object(&member.object, semantic)
         }
         _ => false,
     }
