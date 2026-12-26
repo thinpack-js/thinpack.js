@@ -1985,11 +1985,29 @@ assert.equal(fnSite.isToplevel(), true);
 assert.equal(ctorSite.isToplevel(), false);
 assert.equal(ctorSite.isConstructor(), true);
 
-// 2. Engine/loader internal globals must not be enumerable in Object.keys(globalThis).
+// 2. Engine/loader internal globals must not be enumerable in Object.keys(globalThis),
+//    even after loading built-in modules.
+for (const mod of [
+  'node:url',
+  'node:timers',
+  'node:async_hooks',
+  'node:process',
+  'node:module',
+  'node:crypto',
+]) {
+  require(mod);
+}
+const leaked = Object.keys(globalThis).filter(
+  (k) => k.startsWith('__thinpack') || k === '__engineCore',
+);
+assert.deepEqual(leaked, [], `unexpected enumerable internal globals: ${leaked.join(', ')}`);
 const enumerable = new Set(Object.keys(globalThis));
 for (const hidden of [
   '__engineCore',
   '__thinpack',
+  '__thinpack_url',
+  '__thinpack_timers',
+  '__thinpack_async_hooks_active',
   '__thinpack_run_main',
   '__thinpack_builtin_modules',
   '__thinpack_create_require__',
@@ -2026,7 +2044,7 @@ for (const removed of [
 console.log('callsite and global hygiene ok');
 ",
         )],
-        capabilities: &["assert", "module"],
+        capabilities: &["assert", "async_hooks", "crypto", "module"],
         error: None,
     },
     PackedTest {

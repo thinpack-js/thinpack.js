@@ -719,6 +719,11 @@
       return value;
     },
   });
-  globalThis.__thinpack_url = urlImpl;
+  Object.defineProperty(globalThis, "__thinpack_url", {
+    value: urlImpl,
+    writable: true,
+    enumerable: false,
+    configurable: true,
+  });
   module.exports = urlImpl;
 })();
