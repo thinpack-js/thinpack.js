@@ -57,7 +57,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - run: npm ci
-      - uses: thinpack-js/thinpack.js@36a7b8070fc87b329ae8b7f11c3c7a0756daaa4a # v0.8.15
+      - uses: thinpack-js/thinpack.js@b4550f37198109054d3f0793286d357d86deea29 # v0.8.15
         id: pack
         with:
           version: v0.8.15
@@ -136,7 +136,7 @@ from one `ubuntu-24.04` runner (no macOS or Windows CI minutes required for pure
     steps:
       - uses: actions/checkout@v7
       - run: npm ci
-      - uses: thinpack-js/thinpack.js@36a7b8070fc87b329ae8b7f11c3c7a0756daaa4a # v0.8.15
+      - uses: thinpack-js/thinpack.js@b4550f37198109054d3f0793286d357d86deea29 # v0.8.15
         id: pack
         with:
           version: v0.8.15
