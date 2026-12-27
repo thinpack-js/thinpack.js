@@ -94,10 +94,27 @@
     setTimerRefCore(id, refed);
     timer[kRefed] = refed;
   };
+  const scheduleHandle = (timer, kind, delay) => {
+    const id = scheduleTimerCore(kind, delay, timer[kRefed] !== false);
+    timer._timerId = id;
+    timer[timerIdSymbol] = id;
+    registerTimerCallbackCore(
+      id,
+      timer._wrapper,
+      timer._timerArgs === undefined ? emptyTimerArgs : timer._timerArgs,
+      timer,
+    );
+    return id;
+  };
   const refreshTimer = (timer) => {
     const id = timerIdOf(timer);
-    if (id === null) return;
-    refreshTimerCore(id);
+    if (id === null || timerKindOf(timer) === IMMEDIATE) return;
+    if (refreshTimerCore(id)) return;
+    if (typeof timer._onTimeout !== "function") return;
+    timer._destroyed = false;
+    const kind = timer._repeat ? INTERVAL : TIMEOUT;
+    const delay = normalizeTimerDelay(timer._repeat || timer._idleTimeout);
+    scheduleHandle(timer, kind, delay);
   };
   const cancelTimer = (timer) => {
     const id = timerIdOf(timer);
@@ -126,15 +143,31 @@
       _destroyed: false,
       _timerId: id,
     };
-    hidden(timer, timerIdSymbol, id);
+    objectDefineProperty(timer, timerIdSymbol, {
+      value: id, writable: true, enumerable: false, configurable: false,
+    });
     objectDefineProperty(
       timer,
       timerKindSymbol,
       isRepeat ? intervalKindDescriptor : timeoutKindDescriptor,
     );
+    timer[kRefed] = !!isRefed;
+    const wrapper = isRepeat
+      ? callback
+      : function (...timerArgs) {
+        const firedId = timer._timerId;
+        const fn = timer._onTimeout;
+        if (typeof fn === "function") reflectApply(fn, this, timerArgs);
+        if (!timer._destroyed && timer._repeat && timer._timerId === firedId) {
+          scheduleHandle(timer, INTERVAL, normalizeTimerDelay(timer._repeat));
+        }
+      };
+    objectDefineProperty(timer, "_wrapper", {
+      value: wrapper, writable: false, enumerable: false, configurable: false,
+    });
     registerTimerCallbackCore(
       id,
-      callback,
+      wrapper,
       args === undefined ? emptyTimerArgs : args,
       timer,
     );

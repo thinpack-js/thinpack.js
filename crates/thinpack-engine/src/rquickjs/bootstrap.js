@@ -78,6 +78,23 @@
     const location = mapped.file + ":" + mapped.line + ":" + mapped.col;
     return outFunc ? "    at " + outFunc + " (" + location + ")" : "    at " + location;
   };
+  const isAsciiDigits = (text, start, end) => {
+    if (start >= end) return false;
+    for (let index = start; index < end; index++) {
+      const code = text.charCodeAt(index);
+      if (code < 48 || code > 57) return false;
+    }
+    return true;
+  };
+  const stripLineCol = (loc) => {
+    const lastColon = loc.lastIndexOf(":");
+    if (lastColon <= 0 || !isAsciiDigits(loc, lastColon + 1, loc.length)) return null;
+    const prevColon = loc.lastIndexOf(":", lastColon - 1);
+    if (prevColon > 0 && isAsciiDigits(loc, prevColon + 1, lastColon)) {
+      return loc.slice(0, prevColon);
+    }
+    return loc.slice(0, lastColon);
+  };
   const extractFrameFile = (line) => {
     if (!line.startsWith("    at ")) return null;
     if (line.endsWith(")")) {
@@ -85,17 +102,12 @@
       if (open === -1) return null;
       const inner = line.slice(open + 2, -1);
       if (inner === "native") return "native";
-      const lastColon = inner.lastIndexOf(":");
-      if (lastColon <= 0) return null;
-      const prevColon = inner.lastIndexOf(":", lastColon - 1);
-      return prevColon > 0 ? inner.slice(0, prevColon) : null;
+      return stripLineCol(inner);
     }
-    const loc = line.slice(7);
-    const lastColon = loc.lastIndexOf(":");
-    if (lastColon <= 0) return null;
-    const prevColon = loc.lastIndexOf(":", lastColon - 1);
-    return prevColon > 0 ? loc.slice(0, prevColon) : null;
+    return stripLineCol(line.slice(7));
   };
+  const THINPACK_NODE_PREFIX = "thinpack:node/";
+  const THINPACK_INTERNAL_PREFIX = "node:thinpack/internal/";
   const isLoaderFrame = (file) =>
     file === "thinpack:loader" || (file !== null && file.startsWith("thinpack:loader-"));
   const isInternalStackFile = (file) =>
@@ -107,6 +119,23 @@
       file === "<thinpack:esm-main>" ||
       file === "<finish>"
     );
+  const isRuntimeNodeFrame = (file) =>
+    file !== null && (
+      file.startsWith(THINPACK_NODE_PREFIX) ||
+      file.startsWith(THINPACK_INTERNAL_PREFIX)
+    );
+  const sanitizeRuntimeNodeFrame = (line, file) => {
+    const publicFile = file.startsWith(THINPACK_NODE_PREFIX)
+      ? "node:internal/" + file.slice(THINPACK_NODE_PREFIX.length)
+      : "node:internal/" + file.slice(THINPACK_INTERNAL_PREFIX.length);
+    if (line.endsWith(")")) {
+      const open = line.indexOf(" (", 7);
+      if (open !== -1) {
+        return line.slice(0, open + 2) + publicFile + ")";
+      }
+    }
+    return "    at " + publicFile;
+  };
   const adjustCjsFrameLine = (line) => {
     if (!line.startsWith("    at ") || !line.includes(":1:")) return line;
     let prefixEnd = 7;
@@ -137,17 +166,24 @@
   const formatStackFrames = (frames) => {
     const lines = frames.split("\n");
     const kept = [];
+    const fallback = [];
     const shouldMap =
       mapStackFrameHook !== null && !inSourceMapRemap && isSourceMapsActive();
     for (let index = 0; index < lines.length; index++) {
       const line = lines[index];
       if ((line === "    at call (native)" || line === "    at apply (native)") &&
-          index + 1 < lines.length &&
-          isInternalStackFile(extractFrameFile(lines[index + 1]))) {
-        continue;
+          index + 1 < lines.length) {
+        const nextFile = extractFrameFile(lines[index + 1]);
+        if (isInternalStackFile(nextFile) || isRuntimeNodeFrame(nextFile)) {
+          continue;
+        }
       }
       const file = extractFrameFile(line);
       if (isInternalStackFile(file)) {
+        continue;
+      }
+      if (isRuntimeNodeFrame(file)) {
+        fallback.push(sanitizeRuntimeNodeFrame(line, file));
         continue;
       }
       let formatted = adjustCjsFrameLine(line);
@@ -169,7 +205,7 @@
       }
       kept.push(formatted);
     }
-    return kept.join("\n");
+    return (kept.length > 0 ? kept : fallback).join("\n");
   };
   const errorStackHeader = (error) => {
     const rawName = error.name;
@@ -298,7 +334,8 @@
         timerCallbacks.delete(id);
         throw error;
       } finally {
-        if (!repeating && handle !== null && typeof handle === "object") {
+        if (!repeating && handle !== null && typeof handle === "object" &&
+            handle[timerIdSymbol] === id) {
           handle._destroyed = true;
         }
       }

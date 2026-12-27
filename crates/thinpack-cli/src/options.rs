@@ -220,6 +220,21 @@ pub(crate) struct PackArgs {
     pub no_precompile: bool,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
+pub(crate) enum InputType {
+    Module,
+    Commonjs,
+}
+
+impl InputType {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Module => "module",
+            Self::Commonjs => "commonjs",
+        }
+    }
+}
+
 #[derive(Debug, Args)]
 pub(crate) struct RunArgs {
     #[command(flatten)]
@@ -227,7 +242,16 @@ pub(crate) struct RunArgs {
     /// Link and run with only the entry's exact derived capability closure instead of the shared dev runtime.
     #[arg(long)]
     pub exact_capabilities: bool,
-    /// Entry JavaScript module followed by arguments forwarded to the script.
+    /// Evaluate inline JavaScript code instead of a script file.
+    #[arg(short = 'e', long, value_name = "code", conflicts_with = "print")]
+    pub eval: Option<String>,
+    /// Evaluate inline JavaScript code and print the result.
+    #[arg(short = 'p', long, value_name = "code", conflicts_with = "eval")]
+    pub print: Option<String>,
+    /// Module format for `-e`/`-p`/stdin (`module` or `commonjs`).
+    #[arg(long = "input-type", value_name = "type", value_enum)]
+    pub input_type: Option<InputType>,
+    /// Entry JavaScript module (or `-` for stdin) followed by arguments forwarded to the script.
     #[arg(trailing_var_arg = true, value_name = "entry.js [args...]")]
     pub command: Vec<String>,
 }
@@ -288,6 +312,10 @@ impl PackOptions {
 pub(crate) struct RunOptions {
     pub common: CommonOptions,
     pub exact_capabilities: bool,
+    pub eval: Option<String>,
+    pub print: Option<String>,
+    pub input_type: Option<InputType>,
+    pub stdin: bool,
     pub rest: Vec<String>,
 }
 
@@ -357,7 +385,15 @@ impl PackArgs {
 impl RunArgs {
     pub(crate) fn into_options(self) -> RunOptions {
         let mut iter = self.command.into_iter();
-        let entry = iter.next().map(PathBuf::from);
+        let (entry, stdin) = if self.eval.is_some() || self.print.is_some() {
+            (None, false)
+        } else {
+            match iter.next() {
+                Some(arg) if arg == "-" => (None, true),
+                Some(arg) => (Some(PathBuf::from(arg)), false),
+                None => (None, false),
+            }
+        };
         let mut rest: Vec<String> = iter.collect();
         if rest.first().is_some_and(|arg| arg == "--") {
             rest.remove(0);
@@ -365,6 +401,10 @@ impl RunArgs {
         RunOptions {
             common: self.common.into_options(entry),
             exact_capabilities: self.exact_capabilities,
+            eval: self.eval,
+            print: self.print,
+            input_type: self.input_type,
+            stdin,
             rest,
         }
     }
@@ -641,6 +681,49 @@ mod tests {
         assert_eq!(
             parse("run --help").expect_err("help").kind(),
             ErrorKind::DisplayHelp
+        );
+
+        let eval_cmd = parse_run("run -e console.log(1) -- arg1 --flag");
+        assert!(
+            eval_cmd.common.entry.is_none()
+                && !eval_cmd.stdin
+                && eval_cmd.eval.as_deref() == Some("console.log(1)")
+                && eval_cmd.print.is_none()
+                && eval_cmd.rest == ["arg1", "--flag"]
+        );
+
+        let print_cmd = parse_run("run --input-type=module -p 1+2");
+        assert!(
+            print_cmd.common.entry.is_none()
+                && !print_cmd.stdin
+                && print_cmd.eval.is_none()
+                && print_cmd.print.as_deref() == Some("1+2")
+                && print_cmd.input_type == Some(InputType::Module)
+        );
+
+        let stdin_cmd = parse_run("run --input-type commonjs - arg1");
+        assert!(
+            stdin_cmd.common.entry.is_none()
+                && stdin_cmd.stdin
+                && stdin_cmd.input_type == Some(InputType::Commonjs)
+                && stdin_cmd.rest == ["arg1"]
+        );
+
+        // Flags after an explicit entry still forward verbatim to the script.
+        let fwd = parse_run("run app.js -e user-arg -p user-print --input-type=raw");
+        assert!(
+            fwd.common.entry == Some(PathBuf::from("app.js"))
+                && fwd.eval.is_none()
+                && fwd.print.is_none()
+                && fwd.input_type.is_none()
+                && fwd.rest == ["-e", "user-arg", "-p", "user-print", "--input-type=raw"]
+        );
+
+        assert_eq!(
+            parse("run -e 1 -p 2")
+                .expect_err("eval/print conflict")
+                .kind(),
+            ErrorKind::ArgumentConflict
         );
     }
 

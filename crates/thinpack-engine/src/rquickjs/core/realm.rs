@@ -51,15 +51,24 @@ impl ScriptTable {
     }
 }
 
-#[derive(Default)]
 pub(crate) struct RealmTable {
     next_id: u32,
+    runtime: Option<Runtime>,
     contexts: FxHashMap<u32, rquickjs::Context>,
 }
 
 impl RealmTable {
+    pub(crate) fn new(runtime: Runtime) -> Self {
+        Self {
+            next_id: 0,
+            runtime: Some(runtime),
+            contexts: FxHashMap::default(),
+        }
+    }
+
     pub(crate) fn clear(&mut self) {
         self.contexts.clear();
+        self.runtime = None;
     }
 }
 
@@ -137,12 +146,17 @@ fn install_realm_hooks(hooks: &RefCell<RealmHooks>, ctx: &Ctx<'_>) -> rquickjs::
 pub(super) fn realm_create_function<'js>(
     ctx: &Ctx<'js>,
     realms: Rc<RefCell<RealmTable>>,
-    runtime: Runtime,
     #[cfg(feature = "wasm")] realm_hooks: Rc<RefCell<RealmHooks>>,
 ) -> rquickjs::Result<Function<'js>> {
     Function::new(
         ctx.clone(),
         move |call_ctx: Ctx<'js>, _codegen_strings: Opt<bool>| -> rquickjs::Result<Value<'js>> {
+            let Some(runtime) = realms.borrow().runtime.clone() else {
+                return Err(Exception::throw_internal(
+                    &call_ctx,
+                    "cannot create JavaScript realm after runtime teardown",
+                ));
+            };
             // SAFETY: `call_ctx` is the live context and `JS_GetRuntime` returns its
             // owning runtime without transferring ownership.
             let runtime_ptr = unsafe { qjs::JS_GetRuntime(call_ctx.as_raw().as_ptr()) };
@@ -157,7 +171,7 @@ pub(super) fn realm_create_function<'js>(
             };
             // SAFETY: `JS_NewContext` returned a context with an owned reference that
             // `Context::from_raw` takes over and frees when the realm is destroyed.
-            let context = unsafe { rquickjs::Context::from_raw(raw_context, runtime.clone()) };
+            let context = unsafe { rquickjs::Context::from_raw(raw_context, runtime) };
             let raw_context = context.as_raw();
             let id = {
                 let mut table = realms.borrow_mut();
@@ -426,26 +440,6 @@ pub(super) fn realm_run_script_function<'js>(
               import_callback: Value<'js>|
               -> rquickjs::Result<Value<'js>> {
             let target = target_realm_context(&call_ctx, &realms, realm_id)?;
-            let (filename, compiled) = {
-                let table = scripts.borrow();
-                let Some(entry) = table.get(script_id) else {
-                    return Err(Exception::throw_internal(
-                        &call_ctx,
-                        "compiled script handle is no longer valid",
-                    ));
-                };
-                let payload = entry.bytecode.get(VM_CACHE_HASH_LEN..).unwrap_or(&[]);
-                (
-                    entry.filename.clone(),
-                    deserialize_bytecode_function(&target, payload),
-                )
-            };
-            let Some(compiled) = compiled else {
-                return Err(Exception::throw_internal(
-                    &call_ctx,
-                    "failed to deserialize compiled script bytecode",
-                ));
-            };
             let import_option = match import_id.cmp(&0) {
                 std::cmp::Ordering::Less => CompileImportDynamically::DefaultLoader,
                 std::cmp::Ordering::Greater => {
@@ -459,6 +453,16 @@ pub(super) fn realm_run_script_function<'js>(
                 }
                 std::cmp::Ordering::Equal => CompileImportDynamically::Missing,
             };
+            let filename = {
+                let table = scripts.borrow();
+                let Some(entry) = table.get(script_id) else {
+                    return Err(Exception::throw_internal(
+                        &call_ctx,
+                        "compiled script handle is no longer valid",
+                    ));
+                };
+                entry.filename.clone()
+            };
             register_compile_import_route(
                 &call_ctx,
                 &registered,
@@ -466,6 +470,23 @@ pub(super) fn realm_run_script_function<'js>(
                 import_option,
                 |callback| Ok(callback.clone()),
             )?;
+            let compiled = {
+                let table = scripts.borrow();
+                let Some(entry) = table.get(script_id) else {
+                    return Err(Exception::throw_internal(
+                        &call_ctx,
+                        "compiled script handle is no longer valid",
+                    ));
+                };
+                let payload = entry.bytecode.get(VM_CACHE_HASH_LEN..).unwrap_or(&[]);
+                deserialize_bytecode_function(&target, payload)
+            };
+            let Some(compiled) = compiled else {
+                return Err(Exception::throw_internal(
+                    &call_ctx,
+                    "failed to deserialize compiled script bytecode",
+                ));
+            };
             eval_with_timeout(&call_ctx, &target, &timeouts, timeout_ms, || {
                 eval_compiled_script(&target, compiled)
             })

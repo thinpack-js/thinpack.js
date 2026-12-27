@@ -27,6 +27,16 @@ struct Staged {
     files: FxHashMap<String, PathBuf>,
 }
 
+impl Drop for Staged {
+    fn drop(&mut self) {
+        if let Some(dir) = self.directory.take() {
+            let path = dir.path().to_path_buf();
+            drop(dir);
+            thinpack_core::unregister_exit_temp_dir(&path);
+        }
+    }
+}
+
 impl StagedPayload {
     fn stage(&self, files: &VirtualFilesRef, program: &str) -> Result<Option<String>, ChildError> {
         let Some(virtual_path) = payload_path(program) else {
@@ -67,6 +77,7 @@ impl StagedPayload {
                 .prefix("thinpack-exec-")
                 .tempdir()
                 .map_err(ChildError::spawn)?;
+            thinpack_core::register_exit_temp_dir(directory.path().to_path_buf());
             staged.directory = Some(directory);
         }
         let root = staged

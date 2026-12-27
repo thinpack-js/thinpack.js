@@ -759,34 +759,36 @@ pub(crate) fn resolve(
         }
         Ok(_) => None,
     };
+    let map_resolve_error = |error: thinpack_resolve::Error| {
+        if let (thinpack_resolve::Error::NotFound, Some(parent_url)) = (&error, &parent_url)
+            && !specifier.starts_with('#')
+        {
+            let is_path = matches!(specifier, "." | "..")
+                || specifier.starts_with("./")
+                || specifier.starts_with("../")
+                || specifier.starts_with('/');
+            let url = is_path.then(|| parent_url.join(specifier).ok()).flatten();
+            return module_not_found(fs, specifier, url.as_ref(), Some(parent_url));
+        }
+        let module_error = JsError::generic(format!(
+            "cannot resolve `{specifier}` from `{referrer}`: {}",
+            error.message(|path| fs.js_path(path))
+        ));
+        match error {
+            thinpack_resolve::Error::NotExported { .. } => {
+                module_error.with_code("ERR_PACKAGE_PATH_NOT_EXPORTED")
+            }
+            thinpack_resolve::Error::InvalidPackage { .. } => {
+                module_error.with_code("ERR_INVALID_PACKAGE_CONFIG")
+            }
+            thinpack_resolve::Error::Io { .. } => module_error.with_code("ERR_MODULE_READ"),
+            thinpack_resolve::Error::NotFound => module_error,
+        }
+    };
     let resolved =
         thinpack_resolve::resolve_with_conditions(specifier, base, fs, fs.conditions(true))
-            .map_err(|error| {
-                if let (thinpack_resolve::Error::NotFound, Some(parent_url)) = (&error, &parent_url)
-                    && !specifier.starts_with('#')
-                {
-                    let is_path = matches!(specifier, "." | "..")
-                        || specifier.starts_with("./")
-                        || specifier.starts_with("../")
-                        || specifier.starts_with('/');
-                    let url = is_path.then(|| parent_url.join(specifier).ok()).flatten();
-                    return module_not_found(fs, specifier, url.as_ref(), Some(parent_url));
-                }
-                let module_error = JsError::generic(format!(
-                    "cannot resolve `{specifier}` from `{referrer}`: {}",
-                    error.message(|path| fs.js_path(path))
-                ));
-                match error {
-                    thinpack_resolve::Error::NotExported { .. } => {
-                        module_error.with_code("ERR_PACKAGE_PATH_NOT_EXPORTED")
-                    }
-                    thinpack_resolve::Error::InvalidPackage { .. } => {
-                        module_error.with_code("ERR_INVALID_PACKAGE_CONFIG")
-                    }
-                    thinpack_resolve::Error::Io { .. } => module_error.with_code("ERR_MODULE_READ"),
-                    thinpack_resolve::Error::NotFound => module_error,
-                }
-            })?;
+            .map_err(map_resolve_error)?;
+    let format = refine_format(&resolved.path, resolved.format, fs).map_err(map_resolve_error)?;
     let mut url = file_url(&resolved.path).ok_or_else(|| {
         JsError::generic(format!(
             "{} cannot be represented as a URL",
@@ -797,7 +799,7 @@ pub(crate) fn resolve(
         url.set_query(query.as_deref());
         url.set_fragment(fragment.as_deref());
     }
-    Ok((url, Some((resolved.format, resolved.path))))
+    Ok((url, Some((format, resolved.path))))
 }
 
 fn invalid_module_specifier(specifier: &str, referrer: &str) -> JsError {
@@ -881,9 +883,9 @@ fn collect_reexports(
         if !visited.insert(resolved.path.clone()) {
             continue;
         }
-        if resolved.format != Format::CommonJs {
+        let Ok(Format::CommonJs) = refine_format(&resolved.path, resolved.format, fs) else {
             continue;
-        }
+        };
         let Ok(contents) = fs.read_cow(&resolved.path) else {
             continue;
         };
@@ -924,7 +926,7 @@ pub(crate) fn default_format(
     match specifier.scheme() {
         "node" => builtins.contains(specifier.as_str()).then_some("builtin"),
         "file" => resolved_format
-            .or_else(|| thinpack_resolve::format_of(&path_from_url(specifier)?, fs).ok())
+            .or_else(|| detect_format(&path_from_url(specifier)?, fs).ok())
             .map(format_name),
         _ => None,
     }
@@ -1022,7 +1024,7 @@ fn read_default_source(
                 }
             }
             let format = resolved_format
-                .map_or_else(|| thinpack_resolve::format_of(path, fs), Ok)
+                .map_or_else(|| detect_format(path, fs), Ok)
                 .map_err(|error| JsError::generic(error.message(|path| fs.js_path(path))))?;
             if format == Format::Native {
                 return Ok(LoadedSource {
@@ -1192,9 +1194,64 @@ fn is_reserved(name: &str) -> bool {
     )
 }
 
+/// Resolves the module format of `path`, falling back to ESM syntax detection
+/// for typeless host `.js`, `.ts`, and extensionless files (matching Node.js).
+pub(crate) fn detect_format(path: &Path, fs: &ModuleFs) -> Result<Format, thinpack_resolve::Error> {
+    let canonical = fs.realpath(path).ok();
+    let effective = canonical.as_deref().unwrap_or(path);
+    let format = thinpack_resolve::format_of(effective, fs)?;
+    refine_format(effective, format, fs)
+}
+
+/// Refines a `Format::CommonJs` result on an already-canonicalized path by
+/// checking for ESM syntax when the file has no governing `package.json` `type`.
+pub(crate) fn refine_format(
+    path: &Path,
+    format: Format,
+    fs: &ModuleFs,
+) -> Result<Format, thinpack_resolve::Error> {
+    if format != Format::CommonJs {
+        return Ok(format);
+    }
+    if fs.is_packed(path) || fs.format_override(path).is_some() {
+        return Ok(Format::CommonJs);
+    }
+    let extension = match path.extension() {
+        None => None,
+        Some(ext) => match ext.to_str() {
+            Some(ext @ ("js" | "ts")) => Some(ext),
+            _ => return Ok(Format::CommonJs),
+        },
+    };
+    // Explicit `"type": "commonjs"` in the nearest `package.json` disables
+    // ESM syntax detection (matching Node.js).
+    if thinpack_resolve::package_type_of(path, fs)?.is_some() {
+        return Ok(Format::CommonJs);
+    }
+    let Ok(bytes) = fs.read_cow(path) else {
+        return Ok(Format::CommonJs);
+    };
+    let Ok(text) = std::str::from_utf8(&bytes) else {
+        return Ok(Format::CommonJs);
+    };
+    let source = if extension == Some("ts") {
+        let Some(stripped) = crate::strip_typescript_for_detection(text, path) else {
+            return Ok(Format::CommonJs);
+        };
+        Cow::Owned(stripped)
+    } else {
+        Cow::Borrowed(text)
+    };
+    if thinpack_engine::is_esm_syntax(&source) {
+        Ok(Format::Esm)
+    } else {
+        Ok(Format::CommonJs)
+    }
+}
+
 #[must_use]
 pub fn is_esm(path: &Path, fs: &ModuleFs) -> bool {
-    matches!(thinpack_resolve::format_of(path, fs), Ok(Format::Esm))
+    matches!(detect_format(path, fs), Ok(Format::Esm))
 }
 
 #[cfg(test)]
@@ -1407,5 +1464,166 @@ globalThis.__whatwg = {
             .evaluate_named("<check>", "__cjsLiteral")
             .expect("eval check");
         assert_eq!(value, OpValue::Text("cjs-literal".to_owned()));
+    }
+
+    fn mock_ts_stripper(source: &str, _path: &std::path::Path) -> Result<String, String> {
+        if source.contains("enum ") {
+            return Err("unsupported enum".to_owned());
+        }
+        Ok(source.replace(": number", "").replace(": string", ""))
+    }
+
+    #[test]
+    fn detect_format_and_is_esm_handle_typeless_js_ts_and_explicit_cjs() {
+        use thinpack_resolve::Format;
+
+        use super::{detect_format, is_esm};
+        use crate::{ModuleFs, install_ts_stripper};
+
+        install_ts_stripper(mock_ts_stripper);
+        let dir = crate::tests::harness::FixtureDir::new("detect-format");
+
+        let js_esm = dir.write("esm.js", "export const value = 1;\n");
+        let shebang_js = dir.write("shebang.js", "#!/usr/bin/env node\nimport './esm.js';\n");
+        let tla_js = dir.write("tla.js", "const x = await Promise.resolve(1);\n");
+        let js_cjs = dir.write("cjs.js", "module.exports = { value: 1 };\n");
+        let extless_esm = dir.write("cli-bin", "#!/usr/bin/env node\nexport const ok = true;\n");
+        let cjs_file = dir.write("always.cjs", "export const nope = 1;\n");
+        let ts_cjs_ext = dir.write("always.cts", "export const nope: number = 1;\n");
+
+        let _typeless_pkg = dir.write("typeless-pkg/package.json", r#"{"name":"demo"}"#);
+        let typeless_pkg_esm = dir.write("typeless-pkg/mod.js", "export default 42;\n");
+
+        let _explicit_cjs_pkg = dir.write("explicit-cjs/package.json", r#"{"type":"commonjs"}"#);
+        let explicit_js = dir.write("explicit-cjs/mod.js", "export const value = 1;\n");
+        let explicit_typescript =
+            dir.write("explicit-cjs/mod.ts", "export const value: number = 1;\n");
+
+        let typescript_esm = dir.write("esm.ts", "export const value: number = 1;\n");
+        let typescript_cjs = dir.write(
+            "cjs.ts",
+            "const value: number = 1;\nmodule.exports = value;\n",
+        );
+        let unsupported_ts = dir.write("bad.ts", "export enum Color { Red }\n");
+
+        let fs = ModuleFs::Host;
+        assert_eq!(detect_format(&js_esm, &fs), Ok(Format::Esm));
+        assert!(is_esm(&js_esm, &fs));
+        assert!(is_esm(&shebang_js, &fs));
+        assert!(is_esm(&tla_js, &fs));
+        assert!(is_esm(&extless_esm, &fs));
+        assert!(is_esm(&typeless_pkg_esm, &fs));
+
+        assert_eq!(detect_format(&js_cjs, &fs), Ok(Format::CommonJs));
+        assert!(!is_esm(&js_cjs, &fs));
+        assert_eq!(detect_format(&cjs_file, &fs), Ok(Format::CommonJs));
+        assert_eq!(detect_format(&ts_cjs_ext, &fs), Ok(Format::CommonJs));
+        assert_eq!(detect_format(&explicit_js, &fs), Ok(Format::CommonJs));
+        assert_eq!(
+            detect_format(&explicit_typescript, &fs),
+            Ok(Format::CommonJs)
+        );
+
+        assert_eq!(detect_format(&typescript_esm, &fs), Ok(Format::Esm));
+        assert!(is_esm(&typescript_esm, &fs));
+        assert_eq!(detect_format(&typescript_cjs, &fs), Ok(Format::CommonJs));
+        assert!(!is_esm(&typescript_cjs, &fs));
+        assert_eq!(detect_format(&unsupported_ts, &fs), Ok(Format::CommonJs));
+    }
+
+    #[test]
+    fn import_and_require_load_typeless_esm_js_and_ts_and_reject_explicit_cjs() {
+        use std::borrow::Cow;
+
+        use thinpack_engine::Extension;
+        use thinpack_ops::{OpDecl, op2};
+
+        use crate::install_ts_stripper;
+        use crate::tests::harness::{
+            FixtureDir, eval_runtime, path_literal, run_event_loop, url_literal,
+        };
+
+        #[op2]
+        #[string]
+        fn op_module_strip_typescript_types(
+            #[string] code: &str,
+            #[string] _filename: &str,
+        ) -> String {
+            code.replace(": number", "").replace(": string", "")
+        }
+
+        const OPS: &[OpDecl] = &[op_module_strip_typescript_types()];
+
+        install_ts_stripper(mock_ts_stripper);
+        let dir = FixtureDir::new("typeless-esm-e2e");
+        let js_module = dir.write(
+            "helper.js",
+            "globalThis.__typelessJsLoads = (globalThis.__typelessJsLoads || 0) + 1;\n\
+             export const answer = 42;\n",
+        );
+        let typescript_module = dir.write(
+            "helper.ts",
+            "globalThis.__typelessTsLoads = (globalThis.__typelessTsLoads || 0) + 1;\n\
+             export const label: string = 'typed-esm';\n",
+        );
+        let _cjs_pkg = dir.write("explicit-cjs/package.json", r#"{"type":"commonjs"}"#);
+        let explicit_cjs_js = dir.write("explicit-cjs/bad.js", "export const x = 1;\n");
+
+        let mut runtime = eval_runtime(vec![Extension {
+            name: "mock_ts_strip_detect",
+            ops: Cow::Borrowed(OPS),
+            ..Default::default()
+        }]);
+        runtime
+            .execute_script(
+                "<typeless-esm-check>",
+                &format!(
+                    r"
+const reqJs = require({js_path});
+if (reqJs.answer !== 42) throw new Error('require(typeless esm .js) failed');
+const reqTs = require({ts_path});
+if (reqTs.label !== 'typed-esm') throw new Error('require(typeless esm .ts) failed');
+
+let explicitCjsErr;
+try {{ require({bad_path}); }} catch (error) {{ explicitCjsErr = error; }}
+if (!(explicitCjsErr instanceof SyntaxError)) {{
+  throw new Error('expected SyntaxError for explicit type=commonjs, got ' + explicitCjsErr);
+}}
+
+globalThis.__done = false;
+Promise.all([
+  import({js_url}),
+  import({ts_url}),
+  import({bad_url}).then(() => 'unexpected', (error) => error),
+]).then(([impJs, impTs, impBad]) => {{
+  if (impJs !== reqJs || globalThis.__typelessJsLoads !== 1) {{
+    throw new Error('import/require typeless .js did not share cache');
+  }}
+  if (impTs !== reqTs || globalThis.__typelessTsLoads !== 1) {{
+    throw new Error('import/require typeless .ts did not share cache');
+  }}
+  if (!(impBad instanceof SyntaxError)) {{
+    throw new Error('expected SyntaxError importing explicit type=commonjs, got ' + impBad);
+  }}
+  globalThis.__done = true;
+}});
+",
+                    js_path = path_literal(&js_module),
+                    ts_path = path_literal(&typescript_module),
+                    bad_path = path_literal(&explicit_cjs_js),
+                    js_url = url_literal(&js_module),
+                    ts_url = url_literal(&typescript_module),
+                    bad_url = url_literal(&explicit_cjs_js),
+                ),
+            )
+            .expect("start typeless esm checks");
+        run_event_loop(&mut runtime, "run typeless esm event loop");
+        runtime
+            .execute_script(
+                "<verify-typeless-esm>",
+                "if (!globalThis.__done) throw new Error('typeless esm checks did not settle');",
+            )
+            .expect("typeless esm checks passed");
+        let _ = dir;
     }
 }

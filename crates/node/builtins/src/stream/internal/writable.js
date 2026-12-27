@@ -34,6 +34,7 @@ const {
   FunctionPrototypeSymbolHasInstance,
   ObjectDefineProperties,
   ObjectDefineProperty,
+  ObjectGetPrototypeOf,
   ObjectSetPrototypeOf,
   Promise,
   StringPrototypeToLowerCase,
@@ -1207,3 +1208,20 @@ Writable.prototype[SymbolAsyncDispose] = async function() {
     lazyEos()(this, (err) => (err && err.name !== 'AbortError' ? reject(err) : resolve(null))),
   );
 };
+
+// Wire `Writable.prototype` into the shared stdout/stderr prototype lazily so
+// `process.stdout instanceof Writable` and `process.stderr instanceof Writable`
+// hold without loading `node:stream` during startup.
+if (globalThis.process?.stdout) {
+  const proto = ObjectGetPrototypeOf(globalThis.process.stdout);
+  if (proto && proto !== Object.prototype) {
+    const parent = ObjectGetPrototypeOf(proto);
+    if (
+      parent === Object.prototype ||
+      parent === EE.prototype ||
+      parent === Stream.prototype
+    ) {
+      ObjectSetPrototypeOf(proto, Writable.prototype);
+    }
+  }
+}

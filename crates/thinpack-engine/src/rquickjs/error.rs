@@ -247,7 +247,7 @@ fn extract_exception_details(value: &Value<'_>, format_in_js: bool) -> (JsError,
     let properties = exception_properties(exception);
     let mut error = JsError::new(name, exception.message().unwrap_or_default());
     if let Some(stack) = exception.stack() {
-        error = error.with_stack(stack);
+        error = error.with_stack(clean_internal_stack_frames(stack));
     }
     error = error.with_properties(properties);
     let formatted = format_in_js.then(|| format_thrown_in_js(value)).flatten();
@@ -397,5 +397,265 @@ pub(crate) fn describe_value_type(value: &Value<'_>) -> &'static str {
         "constructor" | "function" => "function",
         "exception" | "proxy" => "object",
         other => other,
+    }
+}
+
+const THINPACK_NODE_PREFIX: &str = "thinpack:node/";
+const THINPACK_INTERNAL_PREFIX: &str = "node:thinpack/internal/";
+
+fn is_ascii_digits(text: &str) -> bool {
+    !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+fn strip_line_col(loc: &str) -> Option<&str> {
+    let last_colon = loc.rfind(':')?;
+    if last_colon == 0 || !is_ascii_digits(&loc[last_colon + 1..]) {
+        return None;
+    }
+    let before_last = &loc[..last_colon];
+    if let Some(prev_colon) = before_last.rfind(':')
+        && prev_colon > 0
+        && is_ascii_digits(&before_last[prev_colon + 1..])
+    {
+        return Some(&before_last[..prev_colon]);
+    }
+    Some(before_last)
+}
+
+fn extract_frame_file(line: &str) -> Option<&str> {
+    let rest = line.strip_prefix("    at ")?;
+    if let Some(without_paren) = rest.strip_suffix(')') {
+        let open = without_paren.find(" (")?;
+        let inner = &without_paren[open + 2..];
+        if inner == "native" {
+            return Some("native");
+        }
+        return strip_line_col(inner);
+    }
+    strip_line_col(rest)
+}
+
+fn is_internal_stack_file(file: Option<&str>) -> bool {
+    let Some(file) = file else {
+        return false;
+    };
+    file == "thinpack:loader"
+        || file.starts_with("thinpack:loader-")
+        || file.starts_with("thinpack:engine/")
+        || matches!(file, "<thinpack:main>" | "<thinpack:esm-main>" | "<finish>")
+}
+
+fn is_runtime_node_frame(file: Option<&str>) -> bool {
+    file.is_some_and(|file| {
+        file.starts_with(THINPACK_NODE_PREFIX) || file.starts_with(THINPACK_INTERNAL_PREFIX)
+    })
+}
+
+fn sanitize_runtime_node_frame(line: &str, file: &str) -> String {
+    let suffix = file
+        .strip_prefix(THINPACK_NODE_PREFIX)
+        .or_else(|| file.strip_prefix(THINPACK_INTERNAL_PREFIX))
+        .unwrap_or(file);
+    if line.ends_with(')')
+        && let Some(open) = line.get(7..).and_then(|rest| rest.find(" ("))
+    {
+        let prefix_end = 7 + open + 2;
+        return format!("{}node:internal/{suffix})", &line[..prefix_end]);
+    }
+    format!("    at node:internal/{suffix}")
+}
+
+fn clean_internal_stack_frames(stack: String) -> String {
+    if !stack.contains(THINPACK_NODE_PREFIX) && !stack.contains(THINPACK_INTERNAL_PREFIX) {
+        return stack;
+    }
+    let trimmed = stack.strip_suffix('\n').unwrap_or(&stack);
+    let lines: Vec<&str> = trimmed.split('\n').collect();
+    let Some(first_frame) = lines.iter().position(|line| line.starts_with("    at ")) else {
+        return stack;
+    };
+    let header = &lines[..first_frame];
+    let frame_lines = &lines[first_frame..];
+
+    let mut kept: Vec<&str> = Vec::with_capacity(frame_lines.len());
+    let mut fallback: Vec<String> = Vec::new();
+    for (index, &line) in frame_lines.iter().enumerate() {
+        if matches!(line, "    at call (native)" | "    at apply (native)")
+            && let Some(&next) = frame_lines.get(index + 1)
+        {
+            let next_file = extract_frame_file(next);
+            if is_internal_stack_file(next_file) || is_runtime_node_frame(next_file) {
+                continue;
+            }
+        }
+        let file = extract_frame_file(line);
+        if is_internal_stack_file(file) {
+            continue;
+        }
+        if let Some(file) = file.filter(|file| is_runtime_node_frame(Some(file))) {
+            fallback.push(sanitize_runtime_node_frame(line, file));
+            continue;
+        }
+        kept.push(line);
+    }
+
+    let mut out = String::with_capacity(stack.len());
+    for (index, line) in header.iter().enumerate() {
+        if index > 0 {
+            out.push('\n');
+        }
+        out.push_str(line);
+    }
+    if kept.is_empty() {
+        for line in fallback {
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            out.push_str(&line);
+        }
+    } else {
+        for line in kept {
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            out.push_str(line);
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::clean_internal_stack_frames;
+
+    #[test]
+    fn clean_internal_stack_frames_strips_runtime_node_frames_when_user_frames_exist() {
+        let raw = "\
+TypeError [ERR_INVALID_ARG_TYPE]: bad arg
+    at validateString (node:thinpack/internal/validators:1:412)
+    at apply (native)
+    at getBuiltinModule (thinpack:node/process:3:8130)
+    at main (/app/index.js:4:9)
+    at call (native)
+    at invokeFactory (thinpack:loader:89:12)";
+        assert_eq!(
+            clean_internal_stack_frames(raw.to_owned()),
+            "TypeError [ERR_INVALID_ARG_TYPE]: bad arg\n    at main (/app/index.js:4:9)"
+        );
+
+        let message_only =
+            "Error: cannot open thinpack:node/process\n    at main (/app/index.js:1:1)";
+        assert_eq!(
+            clean_internal_stack_frames(message_only.to_owned()),
+            message_only
+        );
+    }
+
+    #[test]
+    fn clean_internal_stack_frames_sanitizes_when_only_runtime_frames_exist() {
+        let raw = "\
+Error: internal boom
+    at validateString (node:thinpack/internal/validators:12:45)
+    at call (native)
+    at getBuiltinModule (thinpack:node/process:3:8130)
+    at thinpack:node/timers:7:20
+    at <thinpack:main>:1:1";
+        assert_eq!(
+            clean_internal_stack_frames(raw.to_owned()),
+            "\
+Error: internal boom
+    at validateString (node:internal/validators)
+    at getBuiltinModule (node:internal/process)
+    at node:internal/timers"
+        );
+    }
+
+    #[test]
+    fn bootstrap_error_stack_hides_or_sanitizes_runtime_node_frames() {
+        let mut runtime = crate::RuntimeCore::new().expect("runtime core");
+        runtime
+            .evaluate_named(
+                "node:thinpack/internal/validators",
+                "globalThis.__validate = function validateString() { throw new TypeError('bad'); }; undefined;",
+            )
+            .expect("define validator");
+        runtime
+            .evaluate_named(
+                "thinpack:node/process",
+                "globalThis.__getBuiltin = function getBuiltinModule() { return globalThis.__validate.call(null); };\n\
+                 globalThis.__captureOnlyInternal = function captureOnly() {\n\
+                   const target = { name: 'Error', message: 'captured' };\n\
+                   Error.captureStackTrace(target);\n\
+                   return target.stack;\n\
+                 };\n\
+                 undefined;",
+            )
+            .expect("define process shim");
+
+        let user_stack = match runtime
+            .evaluate_named(
+                "/app/index.js",
+                "(() => { try { globalThis.__getBuiltin(); } catch (e) { return String(e.stack); } })()",
+            )
+            .expect("run user call")
+        {
+            crate::OpValue::Text(text) => text,
+            other => panic!("expected text, got {other:?}"),
+        };
+        assert!(
+            user_stack.contains("/app/index.js"),
+            "missing user frame: {user_stack}"
+        );
+        assert!(
+            !user_stack.contains("thinpack:node/"),
+            "leaked thinpack:node frame: {user_stack}"
+        );
+        assert!(
+            !user_stack.contains("node:thinpack/internal/"),
+            "leaked node:thinpack/internal frame: {user_stack}"
+        );
+        assert!(
+            !user_stack.contains("at call (native)"),
+            "leaked native call frame: {user_stack}"
+        );
+
+        let internal_only = match runtime
+            .evaluate_named(
+                "thinpack:node/process",
+                "try { globalThis.__getBuiltin(); } catch (e) { String(e.stack) }",
+            )
+            .expect("run internal-only call")
+        {
+            crate::OpValue::Text(text) => text,
+            other => panic!("expected text, got {other:?}"),
+        };
+        assert!(
+            internal_only.contains("    at validateString (node:internal/validators)"),
+            "expected sanitized validator frame: {internal_only}"
+        );
+        assert!(
+            internal_only.contains("    at getBuiltinModule (node:internal/process)"),
+            "expected sanitized process frame: {internal_only}"
+        );
+        assert!(
+            !internal_only.contains("thinpack:node/")
+                && !internal_only.contains("node:thinpack/internal/"),
+            "leaked raw runtime frame: {internal_only}"
+        );
+
+        let captured_only = match runtime
+            .evaluate_named(
+                "thinpack:node/process",
+                "globalThis.__captureOnlyInternal()",
+            )
+            .expect("run captureStackTrace")
+        {
+            crate::OpValue::Text(text) => text,
+            other => panic!("expected text, got {other:?}"),
+        };
+        assert!(
+            captured_only.contains("    at captureOnly (node:internal/process)"),
+            "expected sanitized captureStackTrace frame: {captured_only}"
+        );
     }
 }

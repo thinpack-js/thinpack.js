@@ -216,7 +216,7 @@ fn write_parallel_host_asset_project(root: &Path, asset_count: usize) -> (PathBu
         .collect();
     let global_references = global_references
         .iter()
-        .map(|global| format!("    typeof {global};"))
+        .map(|global| format!("    void {global};"))
         .collect::<Vec<_>>()
         .join("\n");
     let entry = root.join("main.cjs");
@@ -1016,10 +1016,8 @@ fn pack_no_bytecode_cache_disables_runtime_cache_creation() {
 
     let cli = copy_cli(&directory);
     install_quickjs_link_kit(root);
-    // Default `--precompile` strips function source text (`JS_WRITE_OBJ_STRIP_SOURCE`)
-    // while preserving runtime behavior and exact stack line/column locations;
-    // `--no-precompile` keeps full `Function.prototype.toString()` source text.
-    let expected_stripped = "{\"val\":42,\"src\":false,\"line\":true}\n";
+    // Both default `--precompile` and `--no-precompile` preserve full
+    // `Function.prototype.toString()` source text and exact stack line/column locations.
     let expected_source = "{\"val\":42,\"src\":true,\"line\":true}\n";
     let read_manifest = |path: &Path| {
         thinpack_pack::read_manifest_from_executable(path)
@@ -1027,14 +1025,14 @@ fn pack_no_bytecode_cache_disables_runtime_cache_creation() {
             .expect("packed payload")
     };
 
-    // 1. Default pack disables on-disk cache AND embeds stripped precompiled bytecode.
+    // 1. Default pack disables on-disk cache AND embeds precompiled bytecode with source text.
     let default_output = root.join("app-default");
     pack_all_caps(&cli, root, &entry, &default_output, &[]);
     let default_manifest = read_manifest(&default_output);
     assert!(!default_manifest.bytecode_cache);
     assert_eq!(default_manifest.bytecode.len(), 2);
     let default_cache = root.join("runtime-cache-default");
-    assert_packed_run(&default_output, root, &default_cache, expected_stripped);
+    assert_packed_run(&default_output, root, &default_cache, expected_source);
     assert_eq!(count_qbc_files(&default_cache), 0);
 
     // 2. `--no-bytecode-cache` remains accepted for backward compatibility.
@@ -1048,12 +1046,11 @@ fn pack_no_bytecode_cache_disables_runtime_cache_creation() {
     );
     assert!(!read_manifest(&no_cache_output).bytecode_cache);
     let disabled_cache = root.join("runtime-cache-disabled");
-    assert_packed_run(&no_cache_output, root, &disabled_cache, expected_stripped);
+    assert_packed_run(&no_cache_output, root, &disabled_cache, expected_source);
     assert_eq!(count_qbc_files(&disabled_cache), 0);
 
     // 3. `--bytecode-cache` opts into on-disk `.qbc` caching; pair with `--no-precompile`
-    // so user modules exercise the disk cache (builtins are precompiled at build time)
-    // and preserve full `fn.toString()` source text.
+    // so user modules exercise the disk cache (builtins are precompiled at build time).
     let opt_in_output = root.join("app-opt-in-cache");
     pack_all_caps(
         &cli,
@@ -1187,7 +1184,7 @@ fn pack_precompiles_esm_with_cycles_import_attributes_and_zero_disk_writes() {
         &output,
         root,
         &cache_dir,
-        "{\"cycle\":\"A->B(A)\",\"attr\":\"ok:9\",\"cjs\":42,\"cjsName\":\"double\",\"cjsSrc\":false,\"metaMain\":true}\n",
+        "{\"cycle\":\"A->B(A)\",\"attr\":\"ok:9\",\"cjs\":42,\"cjsName\":\"double\",\"cjsSrc\":true,\"metaMain\":true}\n",
     );
     assert_eq!(count_qbc_files(&cache_dir), 0);
 }
@@ -1370,4 +1367,142 @@ fn packed_runtime_executes_embedded_cjs_and_esm_bytecode_and_recovers_on_corrupt
         "{\"esm\":\"from-source\",\"cjs\":\"from-source\"}\n",
     );
     assert_eq!(count_qbc_files(&corrupt_cache), 0);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn packed_payload_temp_dirs_cleaned_on_process_exit_and_exit_code() {
+    let directory = TempDir::new("pack-temp-cleanup");
+    let root = directory.path();
+    let cli = copy_cli(&directory);
+    install_quickjs_link_kit(root);
+
+    let app_dir = root.join("app");
+    fs::create_dir_all(app_dir.join("bin")).expect("create app/bin");
+    fs::write(
+        app_dir.join("package.json"),
+        r#"{ "name": "cleanup-app", "type": "commonjs" }"#,
+    )
+    .expect("write manifest");
+    let helper = app_dir.join("bin/helper.sh");
+    fs::write(&helper, "#!/bin/sh\necho helper-ok\n").expect("write helper");
+    fs::set_permissions(&helper, fs::Permissions::from_mode(0o755)).expect("chmod helper");
+    let entry = app_dir.join("main.cjs");
+    fs::write(
+        &entry,
+        r"
+const path = require('node:path');
+const { execFileSync } = require('node:child_process');
+const out = execFileSync(path.join(__dirname, 'bin', 'helper.sh'), [], { encoding: 'utf8' });
+process.stdout.write(out);
+if (process.argv[2] === 'exit') {
+  process.exit(0);
+} else {
+  process.exitCode = 7;
+}
+",
+    )
+    .expect("write entry");
+
+    let binary = root.join("cleanup-app-bin");
+    pack_all_caps(&cli, &app_dir, &entry, &binary, &[]);
+
+    let private_tmp = root.join("private-tmp");
+    fs::create_dir_all(&private_tmp).expect("create private tmp");
+
+    let count_staged_dirs = || {
+        fs::read_dir(&private_tmp)
+            .expect("read private tmp")
+            .filter_map(Result::ok)
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("thinpack-exec-")
+            })
+            .count()
+    };
+
+    // 1. Explicit `process.exit(0)` must clean staged payload temp dirs.
+    let mut cmd_exit = Command::new(&binary);
+    cmd_exit
+        .arg("exit")
+        .env("TMPDIR", &private_tmp)
+        .env("THINPACK_CACHE", root.join("cache"));
+    let out_exit = run_with_timeout(&mut cmd_exit);
+    assert!(out_exit.status.success(), "{out_exit:?}");
+    assert_eq!(String::from_utf8_lossy(&out_exit.stdout), "helper-ok\n");
+    assert_eq!(
+        count_staged_dirs(),
+        0,
+        "process.exit(0) leaked thinpack-exec-* temp dir"
+    );
+
+    // 2. Setting `process.exitCode = 7` and returning cleanly must preserve exit
+    //    code 7 AND clean staged payload temp dirs via Rust Drop.
+    let mut cmd_code = Command::new(&binary);
+    cmd_code
+        .arg("code")
+        .env("TMPDIR", &private_tmp)
+        .env("THINPACK_CACHE", root.join("cache"));
+    let out_code = run_with_timeout(&mut cmd_code);
+    assert_eq!(out_code.status.code(), Some(7), "{out_code:?}");
+    assert_eq!(String::from_utf8_lossy(&out_code.stdout), "helper-ok\n");
+    assert_eq!(
+        count_staged_dirs(),
+        0,
+        "process.exitCode leaked thinpack-exec-* temp dir"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn packed_default_precompile_and_full_preserve_function_to_string() {
+    let directory = TempDir::new("pack-fn-to-string");
+    let root = directory.path();
+    let cli = copy_cli(&directory);
+    install_quickjs_link_kit(root);
+
+    let app_dir = root.join("app");
+    fs::create_dir_all(&app_dir).expect("create app dir");
+    fs::write(app_dir.join("package.json"), r#"{ "name": "fn-str" }"#).expect("write manifest");
+    let entry = app_dir.join("main.js");
+    fs::write(
+        &entry,
+        r"
+const assert = require('node:assert/strict');
+class Foo { bar(a, b) { return a + b; } }
+const add = (x, y) => x + y;
+assert.ok(/^class Foo\b/.test(Foo.toString()), `bad class toString: ${Foo.toString()}`);
+assert.ok(Foo.toString().includes('return a + b'), `missing body: ${Foo.toString()}`);
+assert.ok(add.toString().includes('x + y'), `bad arrow toString: ${add.toString()}`);
+assert.ok(!Foo.toString().includes('[native code]'));
+assert.ok(!add.toString().includes('[native code]'));
+console.log('fn.toString ok');
+",
+    )
+    .expect("write entry");
+
+    for (label, extra_args) in [("default", &[][..]), ("full", &["--full"][..])] {
+        let bin = root.join(format!("app-{label}"));
+        if extra_args.is_empty() {
+            pack_all_caps(&cli, &app_dir, &entry, &bin, &[]);
+        } else {
+            let output_arg = bin.to_str().expect("output path");
+            let mut args = vec!["--output", output_arg];
+            args.extend_from_slice(extra_args);
+            let res = run_pack_raw(&cli, &app_dir, &entry, &args);
+            assert!(
+                res.status.success(),
+                "pack {label} failed:\n{}",
+                String::from_utf8_lossy(&res.stderr)
+            );
+        }
+        assert_packed_run(
+            &bin,
+            root,
+            &root.join(format!("cache-{label}")),
+            "fn.toString ok\n",
+        );
+    }
 }

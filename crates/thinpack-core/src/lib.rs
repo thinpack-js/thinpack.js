@@ -26,13 +26,22 @@ pub use cancel::CancelFlag;
 pub use counter::IdCounter;
 pub use error::Error;
 pub use isolate::IsolateInputs;
-pub use process::kill_process;
+pub use process::{
+    ProcessExitCode, cleanup_exit_temp_dirs, kill_process, register_exit_temp_dir,
+    unregister_exit_temp_dir,
+};
 pub use runtime::{Runtime, file_url, path_from_url, spawn_blocking};
 pub use thinpack_engine::{
     install_wasm_library, install_wasm_library_loader, install_wasm_library_path,
     js_string_literal, set_bytecode_cache_dir,
 };
 pub use virtual_files::{VirtualEntry, VirtualFiles, VirtualFilesRef, VirtualStat};
+
+/// Starting descriptor number reserved for virtual payload file handles.
+///
+/// Any descriptor `>= FIRST_VIRTUAL_FD` belongs to the in-memory virtual mount
+/// and must never be passed to host OS syscalls such as `isatty` or `fcntl`.
+pub const FIRST_VIRTUAL_FD: i32 = 1 << 30;
 
 #[derive(Debug)]
 pub struct Invocation {

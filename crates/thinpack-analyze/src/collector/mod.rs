@@ -18,7 +18,7 @@ use aho_corasick::AhoCorasick;
 use oxc_ast::AstKind;
 use oxc_ast::ast::{
     Argument, ArrowFunctionExpression, AssignmentExpression, AssignmentOperator, AssignmentTarget,
-    AssignmentTargetProperty, BinaryOperator, BindingPattern, CallExpression,
+    AssignmentTargetProperty, BinaryOperator, BindingPattern, CallExpression, ChainElement,
     ComputedMemberExpression, ConditionalExpression, ExportAllDeclaration, ExportFromDeclaration,
     Expression, FormalParameters, IdentifierReference, IfStatement, ImportDeclaration,
     ImportExpression, ImportMeta, LogicalExpression, LogicalOperator, NewExpression,
@@ -1650,11 +1650,33 @@ impl<'a> VisitJs<'a> for SpecifierCollector<'a, '_> {
     }
 
     fn visit_unary_expression(&mut self, expression: &UnaryExpression<'a>) {
-        if expression.operator == UnaryOperator::Typeof
-            && let Some(name) = self.text_decoder_callee(&expression.argument)
-        {
-            self.add_global(name);
-            return;
+        if expression.operator == UnaryOperator::Typeof {
+            let member = match expression.argument.without_parentheses() {
+                Expression::Identifier(_) => return,
+                Expression::StaticMemberExpression(member) => Some((&member.object, None)),
+                Expression::ComputedMemberExpression(member) => {
+                    Some((&member.object, Some(&member.expression)))
+                }
+                Expression::ChainExpression(chain) => match &chain.expression {
+                    ChainElement::StaticMemberExpression(member) => Some((&member.object, None)),
+                    ChainElement::ComputedMemberExpression(member) => {
+                        Some((&member.object, Some(&member.expression)))
+                    }
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some((object, computed_key)) = member
+                && self.is_global_object(object)
+            {
+                self.visit_expression(object);
+                if let Some(key) = computed_key
+                    && literal_string_expr(key).is_none()
+                {
+                    self.visit_expression(key);
+                }
+                return;
+            }
         }
         walk_js::walk_unary_expression(self, expression);
     }

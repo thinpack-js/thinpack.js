@@ -176,7 +176,7 @@ fn list_capabilities_aligns_columns_dynamically_and_reports_full_provenance() {
     put(
         &entry,
         "const fs = require('node:fs');\n\
-         console.log(typeof fs, typeof fetch, typeof WebAssembly, typeof performance);\n\
+         console.log(fs, fetch, WebAssembly, performance);\n\
          new TextDecoder('shift_jis');\n",
     );
 
@@ -616,4 +616,89 @@ fn cache_prune_and_post_link_evict_templates_by_lru() {
         .collect();
     assert_eq!(remaining.len(), 2, "remaining={remaining:?}");
     assert!(!t2.exists() && t3.exists());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn thinpack_run_supports_eval_print_stdin_and_typeless_esm() {
+    use std::io::Write as _;
+    use std::process::Stdio;
+
+    let dir = TempDir::new("run-dx-eval-stdin-esm");
+    let root = dir.path();
+    let cli = Path::new(env!("CARGO_BIN_EXE_thinpack"));
+
+    // Locate sibling debug `thinpack-rt` so `thinpack run` uses the real runtime directly.
+    let rt_dir = cli.parent().expect("cli parent");
+    assert!(
+        rt_dir.join("thinpack-rt").is_file(),
+        "expected sibling thinpack-rt beside {}",
+        cli.display()
+    );
+
+    let run_cli = |args: &[&str]| {
+        let mut cmd = Command::new(cli);
+        cmd.current_dir(root)
+            .env("THINPACK_CACHE", root.join("cache"))
+            .env("NO_COLOR", "1")
+            .args(args);
+        run_with_timeout(&mut cmd)
+    };
+
+    let eval_out = run_cli(&["run", "-e", "console.log(10 + 5)"]);
+    assert!(eval_out.status.success(), "{eval_out:?}");
+    assert_eq!(String::from_utf8_lossy(&eval_out.stdout), "15\n");
+
+    let print_out = run_cli(&["run", "-p", "'thin' + 'pack'"]);
+    assert!(print_out.status.success(), "{print_out:?}");
+    assert_eq!(String::from_utf8_lossy(&print_out.stdout), "'thinpack'\n");
+
+    let esm_eval = run_cli(&[
+        "run",
+        "--input-type=module",
+        "-e",
+        "import os from 'node:os'; console.log(typeof os.platform);",
+    ]);
+    assert!(esm_eval.status.success(), "{esm_eval:?}");
+    assert_eq!(String::from_utf8_lossy(&esm_eval.stdout), "function\n");
+
+    // Typeless ESM `.js` and `.ts` without `package.json`.
+    let js_entry = root.join("app.js");
+    let ts_entry = root.join("app.ts");
+    put(
+        &js_entry,
+        "import os from 'node:os';\nconsole.log('esm-js:' + typeof os.platform);\n",
+    );
+    put(
+        &ts_entry,
+        "import os from 'node:os';\nconst k: string = typeof os.platform;\nconsole.log('esm-ts:' + k);\n",
+    );
+    let js_out = run_cli(&["run", js_entry.to_str().unwrap()]);
+    assert!(js_out.status.success(), "{js_out:?}");
+    assert_eq!(String::from_utf8_lossy(&js_out.stdout), "esm-js:function\n");
+
+    let ts_out = run_cli(&["run", ts_entry.to_str().unwrap()]);
+    assert!(ts_out.status.success(), "{ts_out:?}");
+    assert_eq!(String::from_utf8_lossy(&ts_out.stdout), "esm-ts:function\n");
+
+    // Piped stdin with `-`.
+    let mut child = Command::new(cli)
+        .current_dir(root)
+        .env("THINPACK_CACHE", root.join("cache"))
+        .env("NO_COLOR", "1")
+        .args(["run", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn thinpack run -");
+    child
+        .stdin
+        .take()
+        .expect("stdin")
+        .write_all(b"console.log('piped-run-ok');\n")
+        .expect("write stdin");
+    let piped = child.wait_with_output().expect("wait thinpack run -");
+    assert!(piped.status.success(), "{piped:?}");
+    assert_eq!(String::from_utf8_lossy(&piped.stdout), "piped-run-ok\n");
 }

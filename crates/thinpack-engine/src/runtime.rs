@@ -573,8 +573,20 @@ impl RuntimeCore {
         }
     }
 
-    fn has_active_handles(&self) -> bool {
+    /// Returns whether any refed async op promise, timer, or immediate keeps the event loop alive.
+    #[must_use]
+    pub fn has_active_handles(&self) -> bool {
         self.state.borrow().has_refed_promise() || self.runtime.has_refed_timers_or_immediates()
+    }
+
+    /// Drains queued `process.nextTick` callbacks, Promise microtasks, and
+    /// settled op checkpoints without waiting for timers or async I/O.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Backend`] if draining jobs surfaces an uncaught
+    /// JavaScript exception or unhandled rejection.
+    pub fn drain_microtasks(&self) -> Result<usize, CoreError> {
+        self.drain_jobs()
     }
 
     async fn poll_ready_ops_once(&self) -> bool {

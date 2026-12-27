@@ -10,7 +10,15 @@ module.exports.execPath = process.execPath;
 module.exports.exitCode = process.exitCode;
 globalThis.__thinpack_declare_builtin_exports__(
   "node:process",
-  ["env", "report", "sourceMapsEnabled", "versions"],
+  [
+    "allowedNodeEnvironmentFlags",
+    "env",
+    "exitCode",
+    "features",
+    "report",
+    "sourceMapsEnabled",
+    "versions",
+  ],
 );
 module.exports.platform = process.platform;
 module.exports.pid = process.pid;
@@ -33,8 +41,8 @@ module.exports.uptime = process.uptime;
 module.exports.memoryUsage = process.memoryUsage;
 module.exports.cpuUsage = process.cpuUsage;
 module.exports.resourceUsage = process.resourceUsage;
-module.exports.features = process.features;
+module.exports.getBuiltinModule = process.getBuiltinModule;
+module.exports.loadEnvFile = process.loadEnvFile;
 module.exports.emitWarning = process.emitWarning;
 module.exports.setSourceMapsEnabled = process.setSourceMapsEnabled;
-module.exports.sourceMapsEnabled = process.sourceMapsEnabled;
 module.exports.on = process.on;

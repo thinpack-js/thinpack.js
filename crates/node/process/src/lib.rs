@@ -527,4 +527,303 @@ if (!message.includes("/__thinpack__/addon.node") || !message.includes("require 
             )
             .expect("process.dlopen behavior");
     }
+
+    #[test]
+    fn features_gate_tls_and_typescript_on_linked_capabilities() {
+        let mut minimal = process_runtime(&[], false, false);
+        minimal
+            .execute_script(
+                "<check-minimal-features>",
+                r#"
+const expected = {
+  inspector: false,
+  debug: false,
+  uv: false,
+  ipv6: true,
+  tls_alpn: false,
+  tls_sni: false,
+  tls_ocsp: false,
+  tls: false,
+  openssl_is_boringssl: false,
+  sea: false,
+  cached_builtins: false,
+  require_module: true,
+  dtls: false,
+  quic: false,
+  typescript: false,
+};
+const keys = Object.keys(process.features).sort();
+const expectedKeys = Object.keys(expected).sort();
+if (keys.join(",") !== expectedKeys.join(",")) {
+  throw new Error(`feature key mismatch: ${keys.join(",")} !== ${expectedKeys.join(",")}`);
+}
+for (const [k, v] of Object.entries(expected)) {
+  if (process.features[k] !== v) {
+    throw new Error(`minimal feature ${k}: got ${process.features[k]}, expected ${v}`);
+  }
+}
+"#,
+            )
+            .expect("minimal process.features");
+
+        let mut full = process_runtime(&["node:tls"], true, false);
+        full.execute_script(
+            "<check-tls-ts-features>",
+            r#"
+if (
+  process.features.tls !== true ||
+  process.features.tls_alpn !== true ||
+  process.features.tls_sni !== true ||
+  process.features.typescript !== "strip"
+) {
+  throw new Error(`unexpected linked features: ${JSON.stringify(process.features)}`);
+}
+"#,
+        )
+        .expect("linked process.features");
+    }
+
+    #[op2]
+    #[string]
+    fn op_loader_resolve_builtin(#[string] id: &str) -> Option<String> {
+        match id {
+            "fs" | "node:fs" => Some("node:fs".to_owned()),
+            "node:sqlite" => Some("node:sqlite".to_owned()),
+            _ => None,
+        }
+    }
+
+    #[op2]
+    fn op_test_recorded_exit_code(state: &OpState) -> i32 {
+        state
+            .try_borrow::<thinpack_core::ProcessExitCode>()
+            .and_then(|code| code.0)
+            .unwrap_or(-1)
+    }
+
+    #[test]
+    fn get_builtin_module_validates_and_resolves() {
+        const RESOLVE_OPS: &[OpDecl] = &[op_loader_resolve_builtin()];
+
+        let mut fallback_rt = process_runtime(&["node:fs", "node:sqlite"], false, false);
+        fallback_rt
+            .execute_script(
+                "<check-get-builtin-fallback>",
+                r#"
+const loaded = {};
+globalThis.__thinpack_require__ = (id) => {
+  if (id === "node:thinpack/internal/errors") {
+    return {
+      codes: {
+        ERR_INVALID_ARG_TYPE: class extends TypeError {
+          constructor(name) {
+            super(name);
+            this.code = "ERR_INVALID_ARG_TYPE";
+          }
+        },
+      },
+    };
+  }
+  return (loaded[id] ??= { id });
+};
+
+let badCode = null;
+try {
+  process.getBuiltinModule(123);
+} catch (error) {
+  badCode = error.code;
+}
+if (badCode !== "ERR_INVALID_ARG_TYPE") {
+  throw new Error(`expected ERR_INVALID_ARG_TYPE, got ${badCode}`);
+}
+if (process.getBuiltinModule("node:thinpack/internal/errors") !== undefined) {
+  throw new Error("internal node:thinpack/* must return undefined");
+}
+if (process.getBuiltinModule("thinpack/internal/errors") !== undefined) {
+  throw new Error("internal thinpack/* must return undefined");
+}
+if (process.getBuiltinModule("sqlite") !== undefined) {
+  throw new Error("node:-only sqlite must return undefined without node: prefix");
+}
+if (process.getBuiltinModule("node:sqlite")?.id !== "node:sqlite") {
+  throw new Error("node:sqlite should resolve");
+}
+if (process.getBuiltinModule("fs")?.id !== "node:fs") {
+  throw new Error("fs should resolve to node:fs");
+}
+if (process.getBuiltinModule("missing") !== undefined) {
+  throw new Error("unknown builtin must return undefined");
+}
+"#,
+            )
+            .expect("getBuiltinModule fallback");
+
+        let resolver_ext = Extension {
+            name: "thinpack_test_resolve_builtin",
+            ops: Cow::Borrowed(RESOLVE_OPS),
+            ..Default::default()
+        };
+        let mut extensions = vec![loader_stub(), resolver_ext, io::init(), init()];
+        let builtins = BuiltinSources::collect(&mut extensions);
+        let mut op_rt =
+            Runtime::new(extensions, builtins, Rc::new(NoopModuleLoader)).expect("start runtime");
+        op_rt
+            .execute_script(
+                "<check-get-builtin-op>",
+                r#"
+globalThis.__thinpack_require__ = (id) => ({ resolved: id });
+if (process.getBuiltinModule("fs")?.resolved !== "node:fs") {
+  throw new Error("expected fs to delegate to op_loader_resolve_builtin");
+}
+if (process.getBuiltinModule("sqlite") !== undefined) {
+  throw new Error("expected unresolvable sqlite to return undefined");
+}
+if (process.getBuiltinModule("node:sqlite")?.resolved !== "node:sqlite") {
+  throw new Error("expected node:sqlite to resolve");
+}
+"#,
+            )
+            .expect("getBuiltinModule via op_loader_resolve_builtin");
+    }
+
+    #[test]
+    fn load_env_file_reads_file_preserves_existing_and_reports_errors() {
+        let dir = std::env::temp_dir().join(format!(
+            "thinpack-node-process-env-test-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let env_file = dir.join("sample.env");
+        std::fs::write(
+            &env_file,
+            "THINPACK_NEW_VAR=hello\nTHINPACK_EXISTING=overwritten\n",
+        )
+        .expect("write env file");
+        let missing_file = dir.join("missing.env");
+        let env_path = env_file.to_string_lossy().into_owned();
+        let missing_path = missing_file.to_string_lossy().into_owned();
+
+        let mut runtime = process_runtime(&[], false, false);
+        runtime
+            .execute_script(
+                "<check-load-env-file>",
+                &format!(
+                    r#"
+globalThis.__thinpack_require__ = (id) => {{
+  if (id === "node:thinpack/internal/errors") {{
+    return {{
+      codes: {{
+        ERR_INVALID_ARG_TYPE: class extends TypeError {{
+          constructor(name) {{
+            super(name);
+            this.code = "ERR_INVALID_ARG_TYPE";
+          }}
+        }},
+      }},
+      UVException: class extends Error {{
+        constructor(ctx) {{
+          super(`${{ctx.syscall}} ${{ctx.errno}} ${{ctx.path}}`);
+          this.errno = ctx.errno;
+          this.syscall = ctx.syscall;
+          this.path = ctx.path;
+        }}
+      }},
+    }};
+  }}
+  if (id === "node:thinpack/internal/binding/util") {{
+    return {{
+      parseEnv(content) {{
+        const out = Object.create(null);
+        for (const line of content.split("\n")) {{
+          const eq = line.indexOf("=");
+          if (eq > 0) out[line.slice(0, eq)] = line.slice(eq + 1);
+        }}
+        return out;
+      }},
+    }};
+  }}
+  throw new Error(`unexpected require: ${{id}}`);
+}};
+
+if (process.loadEnvFile.length !== 0) {{
+  throw new Error(`expected loadEnvFile.length === 0, got ${{process.loadEnvFile.length}}`);
+}}
+process.env.THINPACK_EXISTING = "kept";
+process.loadEnvFile({env_path:?});
+if (process.env.THINPACK_NEW_VAR !== "hello") {{
+  throw new Error(`expected THINPACK_NEW_VAR=hello, got ${{process.env.THINPACK_NEW_VAR}}`);
+}}
+if (process.env.THINPACK_EXISTING !== "kept") {{
+  throw new Error(`existing env var was overwritten: ${{process.env.THINPACK_EXISTING}}`);
+}}
+
+let missingErr = null;
+try {{
+  process.loadEnvFile({missing_path:?});
+}} catch (error) {{
+  missingErr = error;
+}}
+if (!missingErr || missingErr.syscall !== "open" || missingErr.path !== {missing_path:?}) {{
+  throw new Error(`unexpected missing env file error: ${{missingErr}}`);
+}}
+
+let badTypeCode = null;
+try {{
+  process.loadEnvFile(42);
+}} catch (error) {{
+  badTypeCode = error.code;
+}}
+if (badTypeCode !== "ERR_INVALID_ARG_TYPE") {{
+  throw new Error(`expected ERR_INVALID_ARG_TYPE, got ${{badTypeCode}}`);
+}}
+"#
+                ),
+            )
+            .expect("process.loadEnvFile");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn exit_code_records_in_op_state_on_finish() {
+        const OPS: &[OpDecl] = &[op_test_recorded_exit_code()];
+        const STARTUP: &[ExtensionFileSource] = &[ExtensionFileSource::new(
+            "thinpack:test/finish-runner",
+            r#"
+const finishHooks = [];
+Object.defineProperty(globalThis, "__thinpack_on_finish", {
+  value: (fn) => finishHooks.push(fn),
+  writable: true,
+  enumerable: false,
+  configurable: true,
+});
+globalThis.__thinpack_run_finish = () => {
+  for (const fn of finishHooks) fn();
+};
+"#,
+        )];
+        let hook_ext = Extension {
+            name: "thinpack_test_finish_hooks",
+            ops: Cow::Borrowed(OPS),
+            js_files: Cow::Borrowed(STARTUP),
+            ..Default::default()
+        };
+        let mut extensions = vec![hook_ext, io::init(), init()];
+        let builtins = BuiltinSources::collect(&mut extensions);
+        let mut runtime =
+            Runtime::new(extensions, builtins, Rc::new(NoopModuleLoader)).expect("start runtime");
+        runtime
+            .execute_script(
+                "<check-exit-code-finish>",
+                r"
+process.exitCode = 42;
+globalThis.__thinpack_run_finish();
+const recorded = globalThis.__thinpack.core.ops.op_test_recorded_exit_code();
+if (recorded !== 42) {
+  throw new Error(`expected ProcessExitCode(42), got ${recorded}`);
+}
+",
+            )
+            .expect("exitCode recorded via op_process_set_exit_code");
+    }
 }

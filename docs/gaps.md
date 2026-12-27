@@ -27,10 +27,9 @@ usage are documented in the [runtime reference](reference.md).
   [Benchmarks](benchmarks.md)). QuickJS stack limits are configured from the
   active OS thread stack on Linux, macOS, and Windows (capped at 6 MiB with
   512 KiB headroom, `crates/thinpack-engine/src/rquickjs/mod.rs`). Default
-  pack-time `--precompile` strips function source text
-  (`JS_WRITE_OBJ_STRIP_SOURCE`) to minimize payload size while preserving exact
-  stack line/column locations and function names; pass `--no-precompile` if
-  application code relies on `Function.prototype.toString()` reflection. QuickJS
+  pack-time `--precompile` embeds precompiled QuickJS-NG bytecode while
+  preserving function source text (`Function.prototype.toString()`), function
+  names, and exact stack line/column locations. QuickJS
   also stores lexical scope ids in 16 bits. For functions that exceed that
   limit, the loader rewrites safe `if`/`else` blocks as arrow IIFEs; blocks
   containing `var`, `return`, `break`, `continue`, `await`, `yield`, `with`,
@@ -87,21 +86,26 @@ usage are documented in the [runtime reference](reference.md).
   `Intl` (`crates/node/intl`, `thinpack-node-intl`) is linked only when `Intl`
   is referenced or locale-sensitive prototype methods (`toLocaleString`,
   `toLocaleDateString`, `toLocaleTimeString`, `localeCompare`) are called with
-  arguments (or `--with intl`). Constructors follow ECMA-402 §9.2
+  arguments (or `--with intl`). When `intl` is linked, `intl_globals.js` lazily
+  wires ECMA-402 prototype methods (`Number.prototype.toLocaleString`,
+  `BigInt.prototype.toLocaleString`, `Date.prototype.toLocaleString`/
+  `toLocaleDateString`/`toLocaleTimeString`, `String.prototype.localeCompare`,
+  `Array.prototype.toLocaleString`, and `%TypedArray%.prototype.toLocaleString`)
+  with zero startup cost until invoked. Constructors follow ECMA-402 §9.2
   `ResolveLocale` and `supportedLocalesOf` honestly instead of silently echoing
   unsupported non-English locale tags while formatting in English:
-  - `Intl.DateTimeFormat`, `Intl.DisplayNames`, `Intl.Collator`,
-    `Intl.Segmenter`, and `Intl.DurationFormat` accept only English (`en` /
-    `en-*`) locales in `supportedLocalesOf`, and resolve unsupported locales to
-    `"en-US"` (or `"en"` when `"en"` is requested) in
+  - `Intl.DateTimeFormat`, `Intl.NumberFormat`, `Intl.PluralRules`,
+    `Intl.RelativeTimeFormat`, and `Intl.ListFormat` filter `supportedLocalesOf`
+    to their actual bundled CLDR 48.0 locales and fall back cleanly across
+    preference lists (resolving to `"en-US"` when no requested locale is
+    bundled).
+  - `Intl.DisplayNames`, `Intl.Collator`, and `Intl.DurationFormat` accept only
+    English (`en` / `en-*`) locales in `supportedLocalesOf`, and resolve
+    unsupported locales to `"en-US"` (or `"en"` when `"en"` is requested) in
     `resolvedOptions().locale`.
   - Calendars and numbering systems always format as Gregorian/Latin
     (`gregory`/`latn`), even when non-Gregorian calendars or non-Latin numbering
     systems are accepted and echoed in `resolvedOptions()`.
-  - `Intl.NumberFormat`, `Intl.PluralRules`, `Intl.RelativeTimeFormat`, and
-    `Intl.ListFormat` filter `supportedLocalesOf` to their actual bundled CLDR
-    locales and fall back cleanly across preference lists (resolving to
-    `"en-US"` when no requested locale is bundled).
   - `Intl.Collator` implements DUCET/UCA-aligned collation weights (`usage`,
     `sensitivity`, `numeric`, `ignorePunctuation`, `caseFirst`, and Unicode
     extension subtags) for English/Latin and general Unicode, but lacks
@@ -110,16 +114,18 @@ usage are documented in the [runtime reference](reference.md).
     deterministic English approximations.
 - `Intl.DateTimeFormat` is implemented in `crates/node/intl/src/intl_fallback.js`
   with Jiff-backed IANA transitions/default-zone lookup
-  (`crates/node/intl/src/ops.rs`) and embedded CLDR 48.0 English
-  formatting/name data (`crates/node/intl/src/intl_cldr.js`). IANA and
+  (`crates/node/intl/src/ops.rs`) and embedded CLDR 48.0 data
+  (`crates/node/intl/src/intl_cldr.js` and compact multi-locale tables for
+  `en`, `en-GB`, `zh`, `zh-TW`, `zh-HK`/`zh-Hant`, `ja`, `ko`, `de`, `fr`,
+  `es`, `pt`, `it`, `ru`). IANA and
   fixed-offset zones, DST/half-hour offsets, host default time zone and `TZ`,
   requested components, `formatToParts`, `resolvedOptions`, hour cycles,
   fractional seconds, date/time styles and `timeZoneName`
   `short`/`long`/`shortOffset`/`longOffset` (plus generic styles) match Node 26
-  for the English data. Generic zone names follow CLDR metazone data rather than
+  for the bundled locales. Generic zone names follow CLDR metazone data rather than
   ICU region fallback for every zone, and historical metazone changes are not
   modeled. `formatRange`/`formatRangeToParts` and the `dayPeriod` component
-  option are implemented for English CLDR 48.0 data.
+  option are implemented for CLDR 48.0 data.
 - `Intl.DisplayNames` is backed by embedded CLDR 48.0 English display names
   (`crates/node/intl/src/intl_display_names.js`) and matches Node 26 for
   `of()`/`resolvedOptions()` and its `type`, `style`, `fallback` and
@@ -129,8 +135,7 @@ usage are documented in the [runtime reference](reference.md).
   `Intl.Segmenter`, and `Intl.ListFormat` implement ECMA-402 semantics matching
   Node 26.13.1 / CLDR 48.0 in `crates/node/intl/src/intl_fallback.js` (filtering
   `supportedLocalesOf` honestly against each constructor's supported locale set
-  — English-only for `Segmenter`, bundled major locales for the other four — and
-  falling back to `"en-US"` for unbundled locales):
+  and falling back to `"en-US"` for unbundled locales):
   - `Intl.NumberFormat`: decimal, percent, currency (ISO 4217 minor-unit digits,
     `symbol`/`narrowSymbol`/`code`/`name`, `currencySign`), single and compound
     units, `compact`/`scientific`/`engineering` notation, all 9 rounding modes,
@@ -146,8 +151,9 @@ usage are documented in the [runtime reference](reference.md).
     `narrow` styles, and `format()`/`formatToParts()` across major locales
     (`en`, `zh`, `ja`, `de`, `fr`, `es`, `ko`).
   - `Intl.Segmenter`: UAX #29 grapheme (regional-indicator flag pairs, ZWJ emoji
-    sequences, skin tones, keycaps, Hangul, Indic, CRLF), word (`isWordLike`),
-    and sentence granularities, plus `Segments.prototype.containing()`.
+    sequences, skin tones, keycaps, Hangul, Indic, CRLF), word (`isWordLike`,
+    with UAX #29 per-ideograph Han word breaks rather than a multi-MB CJK word
+    dictionary), and sentence granularities, plus `Segments.prototype.containing()`.
   - `Intl.ListFormat`: `conjunction`/`disjunction`/`unit` types, `long`/`short`/
     `narrow` styles, and `format()`/`formatToParts()` across major locales
     (`en`, `en-GB`, `zh`, `zh-TW`, `ja`, `de`, `fr`, `es`, `ko`, `pt`, `it`,
@@ -511,7 +517,25 @@ usage are documented in the [runtime reference](reference.md).
   (`crates/thinpack-node-internals/src/async_hooks.js`,
   `crates/thinpack-engine/src/rquickjs/core/promise_hooks.rs`).
 - `util.parseEnv` parses `.env` text matching Node.js semantics
-  (`crates/thinpack-node-internals/src/binding_util.js`).
+  (`crates/thinpack-node-internals/src/binding_util.js`), and
+  `process.loadEnvFile([path])` loads `.env` files into `process.env` without
+  overwriting existing variables (`crates/node/process/src/process.js`).
+- `process.features` is lazily materialized and capability-gated: `tls`,
+  `tls_alpn`, and `tls_sni` reflect whether `node:tls` is linked, `typescript`
+  reports `"strip"` when `ts_strip` is linked (otherwise `false`),
+  `require_module` is `true`, and `uv` is `false`. `process.getBuiltinModule(id)`
+  resolves linked public builtins, enforces `node:`-prefixed-only builtins
+  (`sea`, `sqlite`, `test`, `test/reporters`, `ffi`), hides internal
+  `node:thinpack/*` modules, and returns `undefined` for missing/unknown IDs
+  without throwing (`crates/node/process/src/process.js`,
+  `crates/thinpack-loader/src/ops.rs`).
+- `process.stdout` / `process.stderr` and `process.stdin` lazily link
+  `stream.Writable.prototype` and `stream.Readable.prototype` when `node:stream`
+  loads, honor Buffer encodings (`utf8`, `hex`, `base64`, `base64url`, `latin1`,
+  `ascii`, `utf16le`) without requiring the legacy `encoding` capability, and
+  emit Node `EPIPE` `ErrnoException` events (terminating promptly when
+  unhandled in Unix pipelines such as `cli | head`)
+  (`crates/node/process/src/process.js`, `crates/thinpack-core/src/io.rs`).
 - `process.report` implements `getReport()`, `writeReport()` and the
   `directory`, `filename`, `compact`, `excludeNetwork`, `excludeEnv`, `signal`,
   `reportOnFatalError`, `reportOnSignal` and `reportOnUncaughtException`

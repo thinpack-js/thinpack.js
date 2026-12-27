@@ -1,4 +1,43 @@
 use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
+
+/// Process exit code recorded by JavaScript (`process.exitCode`) for the host
+/// runtime to return after unwinding and dropping isolate state.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ProcessExitCode(pub Option<i32>);
+
+static EXIT_TEMP_DIRS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+/// Registers a temporary directory to be removed if the process terminates
+/// abruptly via `process.exit()`.
+pub fn register_exit_temp_dir(path: PathBuf) {
+    let mut dirs = EXIT_TEMP_DIRS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    dirs.push(path);
+}
+
+/// Unregisters a temporary directory that has already been cleaned up normally.
+pub fn unregister_exit_temp_dir(path: &Path) {
+    let mut dirs = EXIT_TEMP_DIRS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    dirs.retain(|entry| entry != path);
+}
+
+/// Removes all registered temporary directories before an abrupt process exit.
+pub fn cleanup_exit_temp_dirs() {
+    let dirs = {
+        let mut guard = EXIT_TEMP_DIRS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        std::mem::take(&mut *guard)
+    };
+    for dir in dirs {
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
 
 /// Sends `signal` to the process (or process group on Unix) identified by `pid`.
 ///
@@ -72,7 +111,9 @@ pub fn kill_process(_pid: i32, _signal: i32) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::kill_process;
+    use super::{
+        cleanup_exit_temp_dirs, kill_process, register_exit_temp_dir, unregister_exit_temp_dir,
+    };
 
     #[test]
     fn probing_current_process_succeeds() {
@@ -86,5 +127,29 @@ mod tests {
         let pid = i32::try_from(std::process::id()).expect("current pid fits in i32");
         let error = kill_process(pid, -1).expect_err("negative signal must fail");
         assert_eq!(error.raw_os_error(), Some(libc::EINVAL));
+    }
+
+    #[test]
+    fn exit_temp_dir_registry_cleans_only_registered_dirs() {
+        let base = std::env::temp_dir().join(format!(
+            "thinpack-core-exit-temp-dirs-{}",
+            std::process::id()
+        ));
+        let keep = base.join("keep");
+        let remove = base.join("remove");
+        std::fs::create_dir_all(&keep).expect("create keep dir");
+        std::fs::create_dir_all(&remove).expect("create remove dir");
+        std::fs::write(remove.join("staged"), b"payload").expect("write staged file");
+
+        register_exit_temp_dir(keep.clone());
+        register_exit_temp_dir(remove.clone());
+        unregister_exit_temp_dir(&keep);
+
+        cleanup_exit_temp_dirs();
+
+        assert!(!remove.exists(), "registered directory should be removed");
+        assert!(keep.exists(), "unregistered directory should remain");
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -2995,4 +2995,109 @@ console.log('util.parseEnv ok');
         capabilities: &["assert", "util"],
         error: None,
     },
+    PackedTest {
+        name: "packed::process-features-capability-gated",
+        directory: "process-features-capability-gated",
+        entry: "/__thinpack__/main.cjs",
+        files: &[(
+            "/__thinpack__/main.cjs",
+            r"
+const assert = require('node:assert/strict');
+// Simulate a minimal linked runtime without `tls` or `ts_strip` (matching
+// `packed::process-versions-selective-capabilities` in the all-features debug binary).
+const modules = globalThis.__thinpack_builtin_modules;
+const tlsIndex = modules.indexOf('node:tls');
+assert.notEqual(tlsIndex, -1);
+modules.splice(tlsIndex, 1);
+delete globalThis.__thinpack.core.ops.op_module_strip_typescript_types;
+
+assert.equal(process.features.tls, false);
+assert.equal(process.features.tls_alpn, false);
+assert.equal(process.features.tls_sni, false);
+assert.equal(process.features.typescript, false);
+assert.equal(process.features.require_module, true);
+assert.equal(process.features.uv, false);
+assert.equal(process.features.sea, false);
+assert.equal(process.getBuiltinModule('nonexistent'), undefined);
+assert.equal(process.getBuiltinModule('sqlite'), undefined);
+console.log('process.features gated ok');
+",
+        )],
+        capabilities: &["assert"],
+        error: None,
+    },
+    PackedTest {
+        name: "packed::vfs-fd-spawn-sync-ebadf",
+        directory: "vfs-fd-spawn-sync-ebadf",
+        entry: "/__thinpack__/main.cjs",
+        files: &[
+            (
+                "/__thinpack__/main.cjs",
+                r"
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const { spawnSync } = require('node:child_process');
+
+if (process.platform === 'win32') {
+  console.log('vfs fd spawnSync ok');
+} else {
+  const vfsFd = fs.openSync('/__thinpack__/data.txt', 'r');
+  try {
+    const result = spawnSync('/bin/true', [], { stdio: [vfsFd, 'pipe', 'pipe'] });
+    assert.ok(result.error instanceof Error, 'expected spawnSync EBADF error');
+    assert.equal(result.error.code, 'EBADF');
+    assert.equal(result.error.syscall, 'spawnSync /bin/true');
+    assert.ok(typeof result.error.errno === 'number' && result.error.errno < 0);
+    assert.ok(
+      !result.error.message.includes('os error 9'),
+      `leaked raw Rust error: ${result.error.message}`,
+    );
+  } finally {
+    fs.closeSync(vfsFd);
+  }
+  console.log('vfs fd spawnSync ok');
+}
+",
+            ),
+            ("/__thinpack__/data.txt", "hello vfs\n"),
+        ],
+        capabilities: &["assert", "child_process", "fs"],
+        error: None,
+    },
+    PackedTest {
+        name: "packed::intl-prototype-methods-packed",
+        directory: "intl-prototype-methods-packed",
+        entry: "/__thinpack__/main.cjs",
+        files: &[(
+            "/__thinpack__/main.cjs",
+            r"
+const assert = require('node:assert/strict');
+assert.equal((1234.5).toLocaleString('en-US', { style: 'currency', currency: 'USD' }), '$1,234.50');
+assert.equal((1234567.89).toLocaleString('de-DE'), '1.234.567,89');
+assert.equal(
+  new Date('2026-12-27T12:34:56Z').toLocaleDateString('en-US', {
+    weekday: 'long',
+    timeZone: 'UTC',
+  }),
+  'Sunday',
+);
+assert.equal(
+  new Date('2026-12-27T12:34:56Z').toLocaleDateString('zh-CN', {
+    weekday: 'long',
+    timeZone: 'UTC',
+  }),
+  '星期日',
+);
+assert.equal('file2'.localeCompare('file10', 'en', { numeric: true }), -1);
+const segs = Array.from(
+  new Intl.Segmenter('zh-CN', { granularity: 'word' }).segment('我喜欢编程语言'),
+  (s) => s.segment,
+);
+assert.ok(segs.length > 1, `expected CJK segmentation, got ${JSON.stringify(segs)}`);
+console.log('packed intl prototypes ok');
+",
+        )],
+        capabilities: &["assert", "intl"],
+        error: None,
+    },
 ];

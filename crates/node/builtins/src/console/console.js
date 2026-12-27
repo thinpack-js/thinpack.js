@@ -46,13 +46,18 @@
   const ignoreStreamError = () => {};
   function writeToStream(stream, body, ignoreErrors) {
     if (!ignoreErrors) return stream.write(body);
+    let errorSeen = false;
+    const onSyncError = () => {
+      errorSeen = true;
+    };
     try {
       if (stream.listenerCount?.("error") === 0) {
-        stream.once("error", ignoreStreamError);
+        stream.once("error", onSyncError);
       }
       stream.write(body, (error) => {
         if (
-          error && !stream._writableState?.errorEmitted &&
+          error && !errorSeen && stream._writableState &&
+          !stream._writableState.errorEmitted &&
           stream.listenerCount?.("error") === 0
         ) {
           stream.once("error", ignoreStreamError);
@@ -63,7 +68,7 @@
         throw error;
       }
     } finally {
-      stream.removeListener?.("error", ignoreStreamError);
+      stream.removeListener?.("error", onSyncError);
     }
   }
 
@@ -86,7 +91,8 @@
       // `promise.then(console.log)` keep working.
       for (const name of Object.getOwnPropertyNames(Console.prototype)) {
         if (name === "constructor") continue;
-        this[name] = this[name].bind(this);
+        const desc = Object.getOwnPropertyDescriptor(Console.prototype, name);
+        if (typeof desc?.value === "function") this[name] = desc.value.bind(this);
       }
     }
 
@@ -98,15 +104,29 @@
       const stream = isError ? this.#stderr : this.#stdout;
       if (stream !== null && typeof stream.write === "function") {
         writeToStream(stream, body, this.#ignoreErrors);
+      } else {
+        const std = isError ? globalThis.process?.stderr : globalThis.process?.stdout;
+        if (std && typeof std.write === "function") std.write(body);
+        else write(body, isError);
       }
-      else write(body, isError);
     }
 
-    log(...values) { this.#write(false, values); }
-    info(...values) { this.#write(false, values); }
-    debug(...values) { this.#write(false, values); }
-    warn(...values) { this.#write(true, values); }
-    error(...values) { this.#write(true, values); }
+    get _stdout() { return this.#stdout ?? globalThis.process?.stdout; }
+    set _stdout(value) { this.#stdout = value; }
+    get _stderr() { return this.#stderr ?? globalThis.process?.stderr; }
+    set _stderr(value) { this.#stderr = value; }
+
+    #publish(method, values) {
+      if (this.#stdout !== null) return;
+      const ch = globalThis.__thinpack_console_channels?.[method];
+      if (ch?.hasSubscribers) ch.publish(values);
+    }
+
+    log(...values) { this.#publish("log", values); this.#write(false, values); }
+    info(...values) { this.#publish("info", values); this.#write(false, values); }
+    debug(...values) { this.#publish("debug", values); this.#write(false, values); }
+    warn(...values) { this.#publish("warn", values); this.#write(true, values); }
+    error(...values) { this.#publish("error", values); this.#write(true, values); }
     dir(value) { this.#write(false, [value]); }
     trace(...values) {
       // Node renders a synthetic error's default stack, which formats as

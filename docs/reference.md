@@ -38,7 +38,7 @@ your platform, then run the CLI in the staging directory under `dist/`.
 | Command / option | Effect |
 | --- | --- |
 | `pack [entry] [-o <out>]` | analyze the module graph and write a single-file artifact; `<entry>` may be a file, a package directory (such as `.`), or omitted when configured in `thinpack.json` / `package.json#thinpack`; `-o` creates missing parent directories automatically |
-| `run [options] <entry> [args...]` | run `<entry>` using a cached shared dev runtime (all kit-supported capabilities) so edit-run loops skip relinking; place Thinpack flags before `<entry>` and pass script arguments directly after `<entry>` (an explicit `--` right after `<entry>` is stripped) |
+| `run [options] <entry> [args...]` | run `<entry>` (or `-e`/`--eval <code>`, `-p`/`--print <code>`, `--input-type=<module\|commonjs>`, or `-`/piped stdin) using a cached shared dev runtime (all kit-supported capabilities) so edit-run loops skip relinking; place Thinpack flags before `<entry>` and pass script arguments directly after `<entry>` (an explicit `--` right after `<entry>` is stripped) |
 | `--exact-capabilities` | (`run`) link and run with only the entry's exact derived capability closure instead of the shared dev runtime (also implied when `--without` is passed) |
 | `cache <dir\|info\|prune\|clean>` | print the cache root (`dir`), show per-bucket disk usage (`info` / `status`), prune stale templates, LRU-cap current-version templates (`--max-templates`, `--max-template-mb`), prune older fetched kits, and LRU-trim `.qbc` bytecode (`--max-bytecode-mb`) (`prune`), or delete cache buckets (`clean [--templates] [--bytecode] [--wasm] [--kits] [--launcher] [--all]`) |
 | `target <list\|add\|remove>` | list supported targets and installation status (`list`), download and verify a standalone link kit into the cache (`add <target> [--offline]`), or remove a cached target kit (`remove <target>`) |
@@ -57,7 +57,7 @@ your platform, then run the CLI in the staging directory under `dist/`.
 | `--allow-missing <package>` | (`pack`, `run`) allow a missing package (turns it into a warning); use only for dependencies an inactive feature branch loads |
 | `--conditions <name>` `-C <name>` | add custom `exports`/`imports` conditions, like Node's `--conditions`; the payload records them for runtime resolution |
 | `--compression <fast\|balanced\|max>` | (`pack`) compress the app payload. `balanced` is the default. `fast` favors packing speed and `max` compresses the whole payload with solid Brotli for size (and disables pack-time bytecode precompilation unless `--precompile` is also passed). |
-| `--precompile` `--no-precompile` | (`pack`) embed or skip pack-time precompiled QuickJS-NG bytecode (CJS and ESM) in the payload for zero-disk-write warm startup; enabled by default for `fast`/`balanced`, off by default for `--compression max`. Precompiled bytecode strips function source text (`JS_WRITE_OBJ_STRIP_SOURCE`) while keeping exact stack line/column locations; pass `--no-precompile` if code relies on `fn.toString()` reflection |
+| `--precompile` `--no-precompile` | (`pack`) embed or skip pack-time precompiled QuickJS-NG bytecode (CJS and ESM) in the payload for zero-disk-write warm startup; enabled by default for `fast`/`balanced`, off by default for `--compression max`. Precompiled bytecode preserves `Function.prototype.toString()` source text and exact stack line/column locations |
 | `--bytecode-cache` `--no-bytecode-cache` | (`pack`) opt into or disable the end-user on-disk `.qbc` bytecode cache for the packed executable; defaults to **off** (`bytecode_cache: false` in the payload manifest) so packed executables write zero files to `$HOME/.cache/thinpack/bytecode/` by default |
 | `--strict` | a `require`/`import` that cannot be statically evaluated is an error; missing optional dependencies only warn |
 | `--list-capabilities` | (`pack`) print the derived capability provenance table (`module`, `builtins`, `required by`) and exit |
@@ -518,13 +518,12 @@ By default, packed executables start warm with **zero disk writes**:
 - **Pack-time bytecode precompilation (`--precompile` / `--no-precompile`, config `"precompile"`):**
   Enabled by default for `--compression fast` and `--compression balanced`; disabled by default for
   `--compression max` (to minimize binary size). `thinpack pack` precompiles both CommonJS scripts
-  and ES modules into QuickJS-NG bytecode with function source text stripped
-  (`JS_WRITE_OBJ_STRIP_SOURCE`, preserving function names and exact stack line/column locations)
+  and ES modules into QuickJS-NG bytecode (preserving `Function.prototype.toString()` source text,
+  function names, and exact stack line/column locations)
   and embeds the bytecode slices directly inside the payload (format-v8 manifest, template API
   level 4), eliminating cold-start JS parsing without writing any files to disk. Built-in runtime
   scripts and modules are also precompiled at build time into the runtime binary (`thinpack-js`).
-  Pass `--no-precompile` (or `"precompile": false`) if application code relies on
-  `Function.prototype.toString()` source reflection. Huge generated functions near QuickJS's 16-bit
+  Huge generated functions near QuickJS's 16-bit
   lexical-scope limit, ES modules with static import attributes, JSON/non-UTF-8 files, and
   unparseable optional files fall back cleanly to source.
 - **Opt-in on-disk `.qbc` bytecode cache (`--bytecode-cache` / `--no-bytecode-cache`, config
@@ -549,15 +548,15 @@ current target.
 
 ### Module format
 
-Entry and dependency formats follow Node.js: `.mjs` is an ES module, `.cjs` is CommonJS, and a
-`.js` file is CommonJS unless the nearest `package.json` declares `"type": "module"`. A `.js`
+Entry and dependency formats follow Node.js: `.mjs`/`.mts` is an ES module, `.cjs`/`.cts` is CommonJS, and a
+`.js`/`.ts` file is CommonJS unless the nearest `package.json` declares `"type": "module"`. A `.js`/`.ts`
 file in a package without a `type` that contains ESM syntax is detected silently as an ES module
-at pack time, and the detected format is recorded in the payload so the loader agrees. If the
-package explicitly declares `"type": "commonjs"`, the file still fails at pack time: the error
-names the file and both remedies — rename it to `.mjs` or add `"type": "module"` — and the mirror
-case points at `.cjs` and at removing the declaration. `.cjs` and `.mjs` fix their format by
-extension and keep the parser's own diagnostic. The runtime keeps the same check for modules that
-reach it another way.
+both at pack time (recording the detected format in the payload) and at run time (`thinpack run` and
+host modules). If the
+package explicitly declares `"type": "commonjs"`, the file still fails: the error
+names the file and both remedies — rename it to `.mjs` (or `.mts` for TypeScript) or add `"type": "module"` — and the mirror
+case points at `.cjs` (or `.cts`) and at removing the declaration. `.cjs`, `.cts`, `.mjs`, and `.mts` fix their format by
+extension and keep the parser's own diagnostic.
 
 Both `thinpack run` and `thinpack pack` support **Node.js-style strip-only TypeScript** for
 `.ts`, `.mts`, and `.cts` modules via OXC (`thinpack-ts-strip`), erasing type syntax in place

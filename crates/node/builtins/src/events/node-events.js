@@ -1299,8 +1299,9 @@ function listenersController() {
   };
 }
 
-// Wire `EventEmitter.prototype` into `process`'s prototype chain lazily once
-// `node:events` is actually loaded so startup does not eagerly parse events.
+// Wire `EventEmitter.prototype` into `process` and its stdio streams' prototype
+// chains lazily once `node:events` is actually loaded so startup does not
+// eagerly parse events.
 if (globalThis.process) {
   const processProto = ObjectGetPrototypeOf(globalThis.process);
   if (
@@ -1309,5 +1310,16 @@ if (globalThis.process) {
     ObjectGetPrototypeOf(processProto) === Object.prototype
   ) {
     ObjectSetPrototypeOf(processProto, EventEmitter.prototype);
+  }
+  for (const stdio of [globalThis.process.stdout, globalThis.process.stdin]) {
+    if (!stdio) continue;
+    const proto = ObjectGetPrototypeOf(stdio);
+    if (
+      proto &&
+      proto !== Object.prototype &&
+      ObjectGetPrototypeOf(proto) === Object.prototype
+    ) {
+      ObjectSetPrototypeOf(proto, EventEmitter.prototype);
+    }
   }
 }

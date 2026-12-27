@@ -139,6 +139,26 @@
   };
   const resolveSupportedLocale = (supportedLangs, locales) =>
     matchLocale(supportedLangs, locales)?.base ?? "en-US";
+  const localeParts = (locale) => {
+    const parts = locale.split("-");
+    const lang = (parts[0] || "en").toLowerCase();
+    let script;
+    let region;
+    for (let i = 1; i < parts.length; i += 1) {
+      const p = parts[i];
+      if (!script && p.length === 4) script = p;
+      else if (!region && (p.length === 2 || /^\d{3}$/.test(p))) region = p.toUpperCase();
+    }
+    return { lang, script, region };
+  };
+  const lookupLocale = (table, locale, fallbackKey = "en") => {
+    const { lang, script, region } = localeParts(locale);
+    return (script && region && table[`${lang}-${script}-${region}`]) ??
+      (region && table[`${lang}-${region}`]) ??
+      (script && table[`${lang}-${script}`]) ??
+      table[lang] ??
+      table[fallbackKey];
+  };
   const makeSupportedLocalesOf = (supportedLangs, ctorName) => {
     function supportedLocalesOf(locales, options = undefined) {
       if (options !== undefined) {
@@ -436,9 +456,14 @@
           }
           bounds.push(i < n ? offs[i] : len);
           wordLike.push(true);
-        } else if (k >= 5 && k <= 7) {
+        } else if (k === 5 || k === 6) {
           i += 1;
           while (i < n && (this.#wordKind(cps[i], r) === k || this.#inR(cps[i], r.ext))) i += 1;
+          bounds.push(i < n ? offs[i] : len);
+          wordLike.push(true);
+        } else if (k === 7) {
+          i += 1;
+          while (i < n && (this.#inR(cps[i], r.ext) || cps[i] === 0x200d)) i += 1;
           bounds.push(i < n ? offs[i] : len);
           wordLike.push(true);
         } else {
@@ -530,7 +555,7 @@
             bounds: g === "sentence" ? Segmenter.#sentenceBounds(text) : Segmenter.#graphemeBounds(text),
             wordLike: null,
           };
-        if (text.length >= 32) {
+        if (text.length >= 32 && text.length <= (1 << 18)) {
           while (this.#cache.size > 0 && this.#cacheChars + text.length > (1 << 18)) {
             const oldest = this.#cache.keys().next().value;
             this.#cache.delete(oldest);
@@ -569,8 +594,177 @@
   };
   const RANGE_SEP = "\u2009\u2013\u2009";
 
+  // Compact CLDR 48.0 DateTimeFormat locale data matching Node.js v26.13.1.
+  const CJK_MONTH_NUMS = "\u4e00 \u4e8c \u4e09 \u56db \u4e94 \u516d \u4e03 \u516b \u4e5d \u5341 \u5341\u4e00 \u5341\u4e8c".split(" ");
+  const DTF_LOCALES = {
+    en: { useEn: true, ord: "mdy", sep: "/", hc: "h12", ampm: ["AM", "PM"] },
+    "en-GB": {
+      useEn: true, ms9: "Sept", ord: "dmy", sep: "/", hc: "h23",
+      def2d: true, short2d: true, shortY: "numeric", ampm: ["am", "pm"],
+    },
+    zh: {
+      cjkWd: ["\u65e5\u4e00\u4e8c\u4e09\u56db\u4e94\u516d", "\u661f\u671f", "", "\u5468"],
+      zhMo: true, cjk: ["\u5e74", "\u6708", "\u65e5"], cjkSpace: "", wdPre: "",
+      ord: "ymd", sep: "/", hc: "h23", shortY: "numeric", dtSep: " ", dtAt: " ",
+      ampm: ["\u4e0a\u5348", "\u4e0b\u5348"], dpPre: "", era: [["\u516c\u5143\u524d", "\u516c\u5143"]],
+    },
+    "zh-TW": {
+      cjkWd: ["\u65e5\u4e00\u4e8c\u4e09\u56db\u4e94\u516d", "\u661f\u671f", "", "\u9031"],
+      cjk: ["\u5e74", "\u6708", "\u65e5"], cjkSpace: "", wdPre: " ",
+      ord: "ymd", sep: "/", hc: "h12", shortY: "numeric", dtSep: " ", dtAt: " ",
+      ampm: ["\u4e0a\u5348", "\u4e0b\u5348"], dpPre: "", era: [["\u897f\u5143\u524d", "\u897f\u5143"]],
+    },
+    ja: {
+      cjkWd: ["\u65e5\u6708\u706b\u6c34\u6728\u91d1\u571f", "", "\u66dc\u65e5", ""],
+      jaMo: true, cjk: ["\u5e74", "\u6708", "\u65e5"], cjkSpace: "", wdPre: "",
+      ord: "ymd", sep: "/", hc: "h23", h23NoPad: true, short2d: true, shortY: "numeric", medNum: "2d",
+      dtSep: " ", dtAt: " ", ampm: ["\u5348\u524d", "\u5348\u5f8c"], dpPre: "",
+      era: [["\u7d00\u5143\u524d", "\u897f\u66a6"], null, ["BC", "AD"]],
+    },
+    ko: {
+      cjkWd: ["\uc77c\uc6d4\ud654\uc218\ubaa9\uae08\ud1a0", "", "\uc694\uc77c", ""],
+      cjk: ["\ub144", "", "\uc77c"], cjkSpace: " ", wdPre: " ",
+      ord: "ymd", sep: ". ", numEnd: ".", hc: "h12", medNum: "num",
+      dtSep: " ", dtAt: " ", ampm: ["\uc624\uc804", "\uc624\ud6c4"], dpPre: " ",
+      era: [["\uae30\uc6d0\uc804", "\uc11c\uae30"], ["BC", "AD"]],
+    },
+    de: {
+      wd: ["Sonntag Montag Dienstag Mittwoch Donnerstag Freitag Samstag", "So Mo Di Mi Do Fr Sa", "S M D M D F S"],
+      mo: [
+        "Januar Februar M\u00e4rz April Mai Juni Juli August September Oktober November Dezember",
+        "Jan Feb M\u00e4r Apr Mai Jun Jul Aug Sep Okt Nov Dez",
+        "J F M A M J J A S O N D",
+      ],
+      moF: [null, "Jan. Feb. M\u00e4rz Apr. Mai Juni Juli Aug. Sept. Okt. Nov. Dez."],
+      era: [["v. Chr.", "n. Chr."]],
+      ord: "dmy", sep: ".", hc: "h23", short2d: true, medNum: "2d", dmSep: ". ", dtAt: " um ", ampm: ["AM", "PM"],
+    },
+    fr: {
+      wd: ["dimanche lundi mardi mercredi jeudi vendredi samedi", "dim. lun. mar. mer. jeu. ven. sam.", "D L M M J V S"],
+      mo: [
+        "janvier f\u00e9vrier mars avril mai juin juillet ao\u00fbt septembre octobre novembre d\u00e9cembre",
+        "janv. f\u00e9vr. mars avr. mai juin juil. ao\u00fbt sept. oct. nov. d\u00e9c.",
+        "J F M A M J J A S O N D",
+      ],
+      era: [["avant J\u00e9sus-Christ", "apr\u00e8s J\u00e9sus-Christ"], ["av. J.-C.", "ap. J.-C."]],
+      ord: "dmy", sep: "/", hc: "h23", def2d: true, short2d: true, shortY: "numeric",
+      wdSep: " ", dtSep: " ", dtAt: " \u00e0 ", ampm: ["AM", "PM"],
+    },
+    es: {
+      wd: ["domingo lunes martes mi\u00e9rcoles jueves viernes s\u00e1bado", "dom lun mar mi\u00e9 jue vie s\u00e1b", "D L M X J V S"],
+      mo: [
+        "enero febrero marzo abril mayo junio julio agosto septiembre octubre noviembre diciembre",
+        "ene feb mar abr may jun jul ago sept oct nov dic",
+        "E F M A M J J A S O N D",
+      ],
+      era: [["antes de Cristo", "despu\u00e9s de Cristo"], ["a. C.", "d. C."]],
+      ord: "dmy", sep: "/", hc: "h23", h23NoPad: true,
+      dmSep: " de ", mySep: " de ", longDe: true, dtAt: " a las ", ampm: ["a. m.", "p. m."],
+    },
+    pt: {
+      wd: ["domingo segunda-feira ter\u00e7a-feira quarta-feira quinta-feira sexta-feira s\u00e1bado", "dom. seg. ter. qua. qui. sex. s\u00e1b.", "D S T Q Q S S"],
+      mo: [
+        "janeiro fevereiro mar\u00e7o abril maio junho julho agosto setembro outubro novembro dezembro",
+        "jan. fev. mar. abr. mai. jun. jul. ago. set. out. nov. dez.",
+        "J F M A M J J A S O N D",
+      ],
+      era: [["antes de Cristo", "depois de Cristo"], ["a.C.", "d.C."]],
+      ord: "dmy", sep: "/", hc: "h23", def2d: true, short2d: true, shortY: "numeric",
+      dmSep: " de ", mySep: " de ", dtAt: " \u00e0s ", ampm: ["AM", "PM"],
+    },
+    it: {
+      wd: ["domenica luned\u00ec marted\u00ec mercoled\u00ec gioved\u00ec venerd\u00ec sabato", "dom lun mar mer gio ven sab", "D L M M G V S"],
+      mo: [
+        "gennaio febbraio marzo aprile maggio giugno luglio agosto settembre ottobre novembre dicembre",
+        "gen feb mar apr mag giu lug ago set ott nov dic",
+        "G F M A M G L A S O N D",
+      ],
+      era: [["avanti Cristo", "dopo Cristo"], ["a.C.", "d.C."], ["aC", "dC"]],
+      ord: "dmy", sep: "/", hc: "h23", def2d: true, short2d: true,
+      wdSep: " ", dtAt: " alle ore ", ampm: ["AM", "PM"],
+    },
+    ru: {
+      wd: [
+        "\u0432\u043e\u0441\u043a\u0440\u0435\u0441\u0435\u043d\u044c\u0435 \u043f\u043e\u043d\u0435\u0434\u0435\u043b\u044c\u043d\u0438\u043a \u0432\u0442\u043e\u0440\u043d\u0438\u043a \u0441\u0440\u0435\u0434\u0430 \u0447\u0435\u0442\u0432\u0435\u0440\u0433 \u043f\u044f\u0442\u043d\u0438\u0446\u0430 \u0441\u0443\u0431\u0431\u043e\u0442\u0430",
+        "\u0432\u0441 \u043f\u043d \u0432\u0442 \u0441\u0440 \u0447\u0442 \u043f\u0442 \u0441\u0431",
+        "\u0412 \u041f \u0412 \u0421 \u0427 \u041f \u0421",
+      ],
+      mo: [
+        "\u044f\u043d\u0432\u0430\u0440\u044c \u0444\u0435\u0432\u0440\u0430\u043b\u044c \u043c\u0430\u0440\u0442 \u0430\u043f\u0440\u0435\u043b\u044c \u043c\u0430\u0439 \u0438\u044e\u043d\u044c \u0438\u044e\u043b\u044c \u0430\u0432\u0433\u0443\u0441\u0442 \u0441\u0435\u043d\u0442\u044f\u0431\u0440\u044c \u043e\u043a\u0442\u044f\u0431\u0440\u044c \u043d\u043e\u044f\u0431\u0440\u044c \u0434\u0435\u043a\u0430\u0431\u0440\u044c",
+        "\u044f\u043d\u0432. \u0444\u0435\u0432\u0440. \u043c\u0430\u0440\u0442 \u0430\u043f\u0440. \u043c\u0430\u0439 \u0438\u044e\u043d\u044c \u0438\u044e\u043b\u044c \u0430\u0432\u0433. \u0441\u0435\u043d\u0442. \u043e\u043a\u0442. \u043d\u043e\u044f\u0431. \u0434\u0435\u043a.",
+        "\u042f \u0424 \u041c \u0410 \u041c \u0418 \u0418 \u0410 \u0421 \u041e \u041d \u0414",
+      ],
+      moF: [
+        "\u044f\u043d\u0432\u0430\u0440\u044f \u0444\u0435\u0432\u0440\u0430\u043b\u044f \u043c\u0430\u0440\u0442\u0430 \u0430\u043f\u0440\u0435\u043b\u044f \u043c\u0430\u044f \u0438\u044e\u043d\u044f \u0438\u044e\u043b\u044f \u0430\u0432\u0433\u0443\u0441\u0442\u0430 \u0441\u0435\u043d\u0442\u044f\u0431\u0440\u044f \u043e\u043a\u0442\u044f\u0431\u0440\u044f \u043d\u043e\u044f\u0431\u0440\u044f \u0434\u0435\u043a\u0430\u0431\u0440\u044f",
+        "\u044f\u043d\u0432. \u0444\u0435\u0432\u0440. \u043c\u0430\u0440. \u0430\u043f\u0440. \u043c\u0430\u044f \u0438\u044e\u043d. \u0438\u044e\u043b. \u0430\u0432\u0433. \u0441\u0435\u043d\u0442. \u043e\u043a\u0442. \u043d\u043e\u044f\u0431. \u0434\u0435\u043a.",
+      ],
+      era: [
+        ["\u0434\u043e \u0420\u043e\u0436\u0434\u0435\u0441\u0442\u0432\u0430 \u0425\u0440\u0438\u0441\u0442\u043e\u0432\u0430", "\u043e\u0442 \u0420\u043e\u0436\u0434\u0435\u0441\u0442\u0432\u0430 \u0425\u0440\u0438\u0441\u0442\u043e\u0432\u0430"],
+        ["\u0434\u043e \u043d. \u044d.", "\u043d. \u044d."],
+        ["\u0434\u043e \u043d.\u044d.", "\u043d.\u044d."],
+      ],
+      ord: "dmy", sep: ".", hc: "h23", def2d: true, short2d: true, shortY: "numeric",
+      ySuf: " \u0433.", dtAt: " \u0432 ", ampm: ["AM", "PM"],
+    },
+  };
+  DTF_LOCALES["zh-Hant"] = DTF_LOCALES["zh-HK"] = DTF_LOCALES["zh-TW"];
+  const DTF_SUPPORTED_LOCALES = new Set(Object.keys(DTF_LOCALES).map((k) => k.split("-")[0]));
+
+  const dtfNames = (loc, data) => {
+    if (loc._n) return loc._n;
+    if (loc.useEn) {
+      const en = data.locale;
+      const ms = loc.ms9 ? en.months.short.map((m, i) => (i === 8 ? loc.ms9 : m)) : en.months.short;
+      return (loc._n = {
+        wd: en.weekdays,
+        mo: { long: en.months.long, short: ms, narrow: en.months.narrow },
+        moF: { long: en.months.long, short: ms, narrow: en.months.narrow },
+        era: en.eras,
+      });
+    }
+    const sp = (s) => s.split(" ");
+    let wd;
+    let mo;
+    let moF;
+    if (loc.cjkWd) {
+      const [chars, pre, suf, sPre] = loc.cjkWd;
+      const arr = [...chars];
+      wd = {
+        long: arr.map((c) => `${pre}${c}${suf}`),
+        short: sPre ? arr.map((c) => `${sPre}${c}`) : arr,
+        narrow: arr,
+      };
+      const nums = Array.from({ length: 12 }, (_, i) => String(i + 1));
+      const mSuf = loc.cjk[1] || "\uc6d4";
+      const withUnit = nums.map((n) => `${n}${mSuf}`);
+      mo = {
+        long: loc.zhMo ? CJK_MONTH_NUMS.map((n) => `${n}\u6708`) : withUnit,
+        short: withUnit,
+        narrow: loc.cjk[1] && !loc.jaMo ? nums : withUnit,
+      };
+      const fmt = loc.cjk[1] ? nums : withUnit;
+      moF = { long: fmt, short: fmt, narrow: fmt };
+    } else {
+      wd = { long: sp(loc.wd[0]), short: sp(loc.wd[1]), narrow: sp(loc.wd[2]) };
+      const ml = sp(loc.mo[0]);
+      const ms = sp(loc.mo[1]);
+      const mn = sp(loc.mo[2]);
+      mo = { long: ml, short: ms, narrow: mn };
+      moF = {
+        long: loc.moF?.[0] ? sp(loc.moF[0]) : ml,
+        short: loc.moF?.[1] ? sp(loc.moF[1]) : ms,
+        narrow: mn,
+      };
+    }
+    const eraL = loc.era[0];
+    const eraS = loc.era[1] ?? eraL;
+    const eraN = loc.era[2] ?? eraS;
+    return (loc._n = { wd, mo, moF, era: { long: eraL, short: eraS, narrow: eraN } });
+  };
+
   install("DateTimeFormat", class DateTimeFormat {
     #locale;
+    #locData;
     #calendar;
     #numberingSystem;
     #fields;
@@ -697,7 +891,8 @@
 
     #buildSegs(epochMs, offsetSeconds, dst) {
       const data = getCldr();
-      const locale = data.locale;
+      const locData = this.#locData;
+      const names = dtfNames(locData, data);
       const options = this.#formatFields;
       const localMs = epochMs + offsetSeconds * 1000;
       const days = Math.floor(localMs / 86_400_000);
@@ -731,42 +926,131 @@
       };
 
       const dateParts = [];
+      const hasWeekday = options.weekday !== undefined;
       const hasMonth = options.month !== undefined;
       const hasDay = options.day !== undefined;
       const hasYear = options.year !== undefined;
       const monthTextual = LSN.includes(options.month);
+      const monthNumStr = options.month === "2-digit" ? pad2(month) : String(month);
       const dayStr = options.day === "2-digit" ? pad2(day) : String(day);
       const yearStr = options.year === "2-digit" ? pad2(eraYear % 100) : String(eraYear);
 
-      if (options.weekday !== undefined) add(dateParts, "weekday", locale.weekdays[options.weekday][weekday]);
-      if (hasMonth) {
-        if (options.weekday !== undefined) lit(dateParts, ", ");
-        add(
-          dateParts,
-          "month",
-          monthTextual
-            ? locale.months[options.month][month - 1]
-            : (options.month === "2-digit" ? pad2(month) : month),
-        );
-        if (hasDay) {
-          lit(dateParts, monthTextual ? " " : "/");
-          add(dateParts, "day", dayStr);
+      if (locData.ord === "ymd") {
+        if (!hasYear && !hasMonth && !hasDay) {
+          if (hasWeekday) add(dateParts, "weekday", names.wd[options.weekday][weekday]);
+        } else if (!hasYear && !hasDay && hasMonth) {
+          add(
+            dateParts,
+            "month",
+            monthTextual ? names.mo[options.month][month - 1] : `${monthNumStr}${locData.cjk[1] || "\uc6d4"}`,
+          );
+          if (hasWeekday) {
+            lit(dateParts, locData.wdPre);
+            add(dateParts, "weekday", names.wd[options.weekday][weekday]);
+          }
+        } else if (monthTextual || (!hasMonth && (!hasYear || !hasDay))) {
+          const [yUnit, mUnit, dUnit] = locData.cjk;
+          const sp = locData.cjkSpace;
+          if (hasYear) {
+            add(dateParts, "year", yearStr);
+            lit(dateParts, yUnit);
+          }
+          if (hasMonth) {
+            if (dateParts.length > 0 && sp) lit(dateParts, sp);
+            add(dateParts, "month", names.moF[options.month][month - 1]);
+            if (mUnit) lit(dateParts, mUnit);
+          }
+          if (hasDay) {
+            if (dateParts.length > 0 && sp) lit(dateParts, sp);
+            add(dateParts, "day", dayStr);
+            lit(dateParts, dUnit);
+          }
+          if (hasWeekday) {
+            if (dateParts.length > 0 && locData.wdPre) lit(dateParts, locData.wdPre);
+            add(dateParts, "weekday", names.wd[options.weekday][weekday]);
+          }
+        } else {
+          if (hasYear) add(dateParts, "year", yearStr);
+          if (hasMonth) {
+            if (dateParts.length > 0) lit(dateParts, locData.sep);
+            add(dateParts, "month", monthNumStr);
+          }
+          if (hasDay) {
+            if (dateParts.length > 0) lit(dateParts, locData.sep);
+            add(dateParts, "day", dayStr);
+          }
+          if (locData.numEnd) lit(dateParts, locData.numEnd);
+          if (hasWeekday) {
+            if (locData.wdPre) lit(dateParts, locData.wdPre);
+            add(dateParts, "weekday", names.wd[options.weekday][weekday]);
+          }
         }
-        if (hasYear) {
-          lit(dateParts, monthTextual ? (hasDay ? ", " : " ") : "/");
-          add(dateParts, "year", yearStr);
+        if (options.era !== undefined) {
+          const eraParts = [{ type: "era", value: names.era[options.era][eraIndex] }];
+          if (dateParts.length > 0 && locData.cjkSpace) eraParts.push({ type: "literal", value: locData.cjkSpace });
+          dateParts.unshift(...eraParts);
         }
-      } else if (hasDay || hasYear) {
-        if (options.weekday !== undefined) lit(dateParts, ", ");
-        if (hasDay) {
-          add(dateParts, "day", dayStr);
-          if (hasYear) lit(dateParts, "/");
+      } else if (locData.ord === "dmy") {
+        if (hasWeekday) add(dateParts, "weekday", names.wd[options.weekday][weekday]);
+        if (hasMonth || hasDay || hasYear) {
+          if (hasWeekday) lit(dateParts, locData.wdSep ?? ", ");
+          if (monthTextual) {
+            const mName = (hasDay ? names.moF : names.mo)[options.month][month - 1];
+            const useDe = !locData.longDe || options.month === "long";
+            const dmSep = useDe ? (locData.dmSep ?? " ") : " ";
+            const mySep = useDe ? (locData.mySep ?? " ") : " ";
+            if (hasDay) {
+              add(dateParts, "day", dayStr);
+              lit(dateParts, dmSep);
+            }
+            add(dateParts, "month", mName);
+            if (hasYear) {
+              lit(dateParts, mySep);
+              add(dateParts, "year", yearStr);
+              if (locData.ySuf) lit(dateParts, locData.ySuf);
+            }
+          } else {
+            const nStart = dateParts.length;
+            if (hasDay) add(dateParts, "day", dayStr);
+            if (hasMonth) {
+              if (dateParts.length > nStart) lit(dateParts, locData.sep);
+              add(dateParts, "month", monthNumStr);
+            }
+            if (hasYear) {
+              if (dateParts.length > nStart) lit(dateParts, locData.sep);
+              add(dateParts, "year", yearStr);
+            }
+          }
         }
-        if (hasYear) add(dateParts, "year", yearStr);
-      }
-      if (options.era !== undefined) {
-        if (dateParts.length > 0) lit(dateParts, " ");
-        add(dateParts, "era", locale.eras[options.era][eraIndex]);
+        if (options.era !== undefined) {
+          if (dateParts.length > 0) lit(dateParts, " ");
+          add(dateParts, "era", names.era[options.era][eraIndex]);
+        }
+      } else {
+        if (hasWeekday) add(dateParts, "weekday", names.wd[options.weekday][weekday]);
+        if (hasMonth) {
+          if (hasWeekday) lit(dateParts, ", ");
+          add(dateParts, "month", monthTextual ? names.mo[options.month][month - 1] : monthNumStr);
+          if (hasDay) {
+            lit(dateParts, monthTextual ? " " : "/");
+            add(dateParts, "day", dayStr);
+          }
+          if (hasYear) {
+            lit(dateParts, monthTextual ? (hasDay ? ", " : " ") : "/");
+            add(dateParts, "year", yearStr);
+          }
+        } else if (hasDay || hasYear) {
+          if (hasWeekday) lit(dateParts, ", ");
+          if (hasDay) {
+            add(dateParts, "day", dayStr);
+            if (hasYear) lit(dateParts, "/");
+          }
+          if (hasYear) add(dateParts, "year", yearStr);
+        }
+        if (options.era !== undefined) {
+          if (dateParts.length > 0) lit(dateParts, " ");
+          add(dateParts, "era", names.era[options.era][eraIndex]);
+        }
       }
 
       const timeParts = [];
@@ -783,7 +1067,8 @@
       else if (hc === "h24") shownHour = hour24 === 0 ? 24 : hour24;
 
       if (hasHour) {
-        add(timeParts, "hour", hc === "h23" || hc === "h24" || options.hour === "2-digit" ? pad2(shownHour) : shownHour);
+        const padHour = options.hour === "2-digit" || ((hc === "h23" || hc === "h24") && !locData.h23NoPad);
+        add(timeParts, "hour", padHour ? pad2(shownHour) : shownHour);
       }
       if (hasMinute) {
         if (timeParts.length > 0) lit(timeParts, ":");
@@ -800,18 +1085,24 @@
       if ((hasHour && hour12Mode) || (!hasHour && options.dayPeriod !== undefined)) {
         dayPeriodText = options.dayPeriod !== undefined
           ? DateTimeFormat.#dayPeriod(options.dayPeriod, hour24, minute, second, hasMinute, hasSecond)
-          : locale.dayPeriods[hour24 < 12 ? "am" : "pm"];
-        if (timeParts.length > 0) lit(timeParts, " ");
-        add(timeParts, "dayPeriod", dayPeriodText);
+          : locData.ampm[hour24 < 12 ? 0 : 1];
+        if (locData.dpPre !== undefined && options.dayPeriod === undefined) {
+          const pre = [{ type: "dayPeriod", value: dayPeriodText }];
+          if (timeParts.length > 0 && locData.dpPre !== "") pre.push({ type: "literal", value: locData.dpPre });
+          timeParts.unshift(...pre);
+        } else {
+          if (timeParts.length > 0) lit(timeParts, " ");
+          add(timeParts, "dayPeriod", dayPeriodText);
+        }
       }
 
       const parts = [];
       if (dateParts.length > 0) parts.push(...dateParts);
       if (dateParts.length > 0 && timeParts.length > 0) {
-        const weekdayOnly = options.weekday !== undefined && !hasMonth && !hasDay && !hasYear &&
+        const weekdayOnly = hasWeekday && !hasMonth && !hasDay && !hasYear &&
           options.era === undefined && (hasHour || hasMinute || hasSecond || fracDigits !== undefined);
         const useAt = options.month === "long" || this.#dateStyle === "full" || this.#dateStyle === "long";
-        lit(parts, weekdayOnly ? " " : useAt ? " at " : ", ");
+        lit(parts, weekdayOnly ? " " : useAt ? (locData.dtAt ?? " at ") : (locData.dtSep ?? ", "));
       }
       if (timeParts.length > 0) parts.push(...timeParts);
 
@@ -829,7 +1120,7 @@
       const hasTz = options.timeZoneName !== undefined;
       const canCollapse = options.second === undefined && this.#fracDigits === undefined;
       const shareTz = hasTz && canCollapse && sSeg.tzName === eSeg.tzName;
-      const shareDp = options.hour !== undefined && canCollapse &&
+      const shareDp = this.#locData.dpPre === undefined && options.hour !== undefined && canCollapse &&
         sSeg.dayPeriodText !== undefined && sSeg.dayPeriodText === eSeg.dayPeriodText &&
         (!hasTz || shareTz);
 
@@ -877,7 +1168,7 @@
 
       if (hasDate && hasTime && sameParts(sSeg.dateParts, eSeg.dateParts)) {
         pushAll(sSeg.dateParts, "shared");
-        out.push({ type: "literal", value: ", ", source: "shared" });
+        out.push({ type: "literal", value: this.#locData.dtSep ?? ", ", source: "shared" });
         this.#appendTimeRange(out, sSeg, eSeg);
         return out;
       }
@@ -885,7 +1176,7 @@
         this.#appendTimeRange(out, sSeg, eSeg);
         return out;
       }
-      if (hasDate && !hasTime && !hasTz) {
+      if (this.#locData.ord === "mdy" && hasDate && !hasTime && !hasTz) {
         const hasEra = options.era !== undefined;
         const hasYear = options.year !== undefined;
         const monthTextual = LSN.includes(options.month);
@@ -928,8 +1219,9 @@
 
     constructor(locales, options) {
       const data = getCldr();
-      const resolvedLoc = resolveSupportedLocale(EN_LOCALES, locales);
-      const source = options === undefined || options === null ? {} : Object(options);
+      const resolvedLoc = resolveSupportedLocale(DTF_SUPPORTED_LOCALES, locales);
+      const locData = lookupLocale(DTF_LOCALES, resolvedLoc, "en");
+      const source = coerceOpts(options);
       const dtf = "Intl.DateTimeFormat";
       readEnum(source, "localeMatcher", MATCHER, "best fit", dtf);
       const dateStyle = readEnum(source, "dateStyle", FLMS, undefined, dtf);
@@ -958,12 +1250,20 @@
       let fields = {};
       let formatFields = {};
       let hourCycle;
-      const hc = hour12 !== undefined ? (hour12 ? "h12" : "h23") : (hcOpt ?? "h12");
+      const hc = hour12 !== undefined ? (hour12 ? "h12" : "h23") : (hcOpt ?? locData.hc);
       if (dateStyle !== undefined || timeStyle !== undefined) {
         for (const name of "weekday era year month day hour minute second timeZoneName fractionalSecondDigits dayPeriod".split(" ")) {
           if (source[name] !== undefined) throw new TypeError("Invalid option : option");
         }
-        if (dateStyle !== undefined) Object.assign(formatFields, DATE_STYLES[dateStyle]);
+        if (dateStyle === "short") {
+          const md = locData.short2d ? "2-digit" : "numeric";
+          Object.assign(formatFields, { month: md, day: md, year: locData.shortY ?? "2-digit" });
+        } else if (dateStyle === "medium" && locData.medNum) {
+          const md = locData.medNum === "2d" ? "2-digit" : "numeric";
+          Object.assign(formatFields, { month: md, day: md, year: "numeric" });
+        } else if (dateStyle !== undefined) {
+          Object.assign(formatFields, DATE_STYLES[dateStyle]);
+        }
         if (timeStyle !== undefined) {
           Object.assign(formatFields, TIME_STYLES[timeStyle]);
           hourCycle = hc;
@@ -975,7 +1275,7 @@
         const hasHour = fields.hour !== undefined;
         if (hasHour) {
           hourCycle = hc;
-          if (hourCycle === "h23" || hourCycle === "h24") fields.hour = "2-digit";
+          if ((hourCycle === "h23" || hourCycle === "h24") && !locData.h23NoPad) fields.hour = "2-digit";
         }
         if (dayPeriod !== undefined && (!hasHour || hourCycle === "h11" || hourCycle === "h12")) {
           fields.dayPeriod = dayPeriod;
@@ -991,13 +1291,17 @@
         const hasDate = fields.year !== undefined || fields.month !== undefined || fields.day !== undefined;
         const hasTime = hasHour || hasMinute || hasSecond || fracDigits !== undefined || fields.dayPeriod !== undefined;
         if (fields.weekday === undefined && !hasDate && !hasTime) {
-          fields.year = fields.month = fields.day = "numeric";
+          fields.year = "numeric";
+          fields.month = fields.day = locData.def2d ? "2-digit" : "numeric";
+        } else if (locData.def2d && fields.year !== undefined && fields.month === "numeric" && fields.day === "numeric") {
+          fields.month = fields.day = "2-digit";
         }
         formatFields = { ...fields };
         if (timeZoneName !== undefined) formatFields.timeZoneName = timeZoneName;
       }
 
       this.#locale = resolvedLoc;
+      this.#locData = locData;
       this.#calendar = calendar;
       this.#numberingSystem = numberingSystem;
       this.#fields = fields;
@@ -1009,6 +1313,8 @@
       this.#zone = timeZone.zone;
       this.#hourCycle = hourCycle;
     }
+
+    get [Symbol.toStringTag]() { return "Intl.DateTimeFormat"; }
 
     get format() {
       if (this.#boundFormat === undefined) {
@@ -1055,9 +1361,9 @@
       if (this.#formatFields.timeZoneName !== undefined) result.timeZoneName = this.#formatFields.timeZoneName;
       return result;
     }
-  }, true, EN_LOCALES);
+  }, true, DTF_SUPPORTED_LOCALES);
 
-  // Shared locale lookup and numbering system resolution.
+  // Shared numbering system resolution.
   const resolveNu = (tag, source) => {
     let nu = "latn";
     if (tag) {
@@ -1065,26 +1371,6 @@
       if (m && SUPPORTED_NUMBERING_SYSTEMS_SET.has(m[1].toLowerCase())) nu = m[1].toLowerCase();
     }
     return readUnicodeType(source.numberingSystem, "numberingSystem", SUPPORTED_NUMBERING_SYSTEMS_SET, nu);
-  };
-  const localeParts = (locale) => {
-    const parts = locale.split("-");
-    const lang = (parts[0] || "en").toLowerCase();
-    let script;
-    let region;
-    for (let i = 1; i < parts.length; i += 1) {
-      const p = parts[i];
-      if (!script && p.length === 4) script = p;
-      else if (!region && (p.length === 2 || /^\d{3}$/.test(p))) region = p.toUpperCase();
-    }
-    return { lang, script, region };
-  };
-  const lookupLocale = (table, locale, fallbackKey = "en") => {
-    const { lang, script, region } = localeParts(locale);
-    return (script && region && table[`${lang}-${script}-${region}`]) ??
-      (region && table[`${lang}-${region}`]) ??
-      (script && table[`${lang}-${script}`]) ??
-      table[lang] ??
-      table[fallbackKey];
   };
 
   // Exact base-10 decimal math & rounding shared by NumberFormat and PluralRules.
@@ -3169,8 +3455,10 @@
   Object.defineProperty(intl, "supportedValuesOf", {
     value: supportedValuesOf, writable: true, configurable: true,
   });
-  Object.defineProperty(globalThis, "Intl", {
-    value: intl, writable: true, configurable: true, enumerable: false,
-  });
+  if (!Object.prototype.hasOwnProperty.call(globalThis, "Intl")) {
+    Object.defineProperty(globalThis, "Intl", {
+      value: intl, writable: true, configurable: true, enumerable: false,
+    });
+  }
   module.exports = intl;
 })();

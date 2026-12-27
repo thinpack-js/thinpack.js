@@ -497,7 +497,7 @@
         }
       }
       this.#closed = true;
-      this.input.pause?.();
+      this.pause();
       this.input.removeListener("data", this.#onData);
       this.input.removeListener("end", this.#onEnd);
       if (this.terminal) {

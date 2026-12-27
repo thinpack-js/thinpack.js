@@ -19,6 +19,8 @@ pub(crate) const OPS: &[OpDecl] = &[
     op_process_chdir(),
     op_process_info(),
     op_process_exit(),
+    op_process_set_exit_code(),
+    op_process_read_env_file(),
     op_process_kill(),
     op_process_umask(),
     op_process_ids(),
@@ -34,6 +36,29 @@ pub(crate) const OPS: &[OpDecl] = &[
     op_process_report_metadata(),
     op_process_report_write(),
 ];
+
+fn host_runtime_flag_prefix_len(args: &[String]) -> usize {
+    let mut index = 0;
+    while index < args.len() {
+        let arg = args[index].as_str();
+        if arg == "--input-type" {
+            index = (index + 2).min(args.len());
+            continue;
+        }
+        if arg.starts_with("--input-type=") {
+            index += 1;
+            continue;
+        }
+        if matches!(arg, "-e" | "--eval" | "-p" | "--print") {
+            return (index + 2).min(args.len());
+        }
+        if arg == "-" || arg.starts_with("--eval=") || arg.starts_with("--print=") {
+            return index + 1;
+        }
+        break;
+    }
+    index
+}
 
 fn resolve_exec_path(raw_argv0: &str) -> String {
     std::env::current_exe().map_or_else(
@@ -62,20 +87,21 @@ pub(crate) fn op_process_argv(state: &OpState) -> String {
             (true, usize::from(invocation.script_argv_consumed))
         });
 
-    // The host `thinpack-rt -e <code> [args]` form hides the eval source pair
-    // from `process.argv`. A packed executable always has its own Invocation
-    // and every OS argument belongs to the app, except the leading arguments
-    // the runtime consumed for the script being executed.
+    // Unpacked host runs (`thinpack-rt -e <code> [args]`, `-p`, `--eval=...`,
+    // `--print=...`, `--input-type ...`) hide the runtime flags from
+    // `process.argv`. A packed executable always has its own Invocation and
+    // every OS argument belongs to the app, except the leading arguments the
+    // runtime consumed for the script being executed.
     let rest: Vec<String> = arguments.skip(script_argv_consumed).collect();
-    let fields: Vec<String> =
-        if !packed && matches!(rest.first().map(String::as_str), Some("-e" | "--eval")) {
-            [raw_argv0, executable]
-                .into_iter()
-                .chain(rest.into_iter().skip(2))
-                .collect()
-        } else {
-            [raw_argv0, executable].into_iter().chain(rest).collect()
-        };
+    let skip = if packed {
+        0
+    } else {
+        host_runtime_flag_prefix_len(&rest)
+    };
+    let fields: Vec<String> = [raw_argv0, executable]
+        .into_iter()
+        .chain(rest.into_iter().skip(skip))
+        .collect();
     fields.join("\0")
 }
 
@@ -135,10 +161,26 @@ pub(crate) fn op_process_info() -> String {
 
 #[op2]
 pub(crate) fn op_process_exit(code: i32) {
+    let _ = std::io::Write::flush(&mut std::io::stdout());
+    let _ = std::io::Write::flush(&mut std::io::stderr());
     // Node restores the terminal from its exit path; the local terminal registry
     // owns the saved mode.
     tty::reset_mode();
+    thinpack_core::cleanup_exit_temp_dirs();
     std::process::exit(code);
+}
+
+#[op2]
+pub(crate) fn op_process_set_exit_code(state: &mut OpState, code: i32) {
+    state.put(thinpack_core::ProcessExitCode(Some(code)));
+}
+
+#[op2]
+#[string]
+pub(crate) fn op_process_read_env_file(#[string] path: &str) -> Result<String, JsErrorBox> {
+    let bytes =
+        std::fs::read(path).map_err(|error| JsErrorBox::coded(io_error_to_uv(&error), error))?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 #[op2]
@@ -204,5 +246,40 @@ pub(crate) fn op_process_set_raw_mode(
     match tty::set_mode(fd, tty_mode(mode)) {
         0 => Ok(()),
         status => Err(JsErrorBox::generic(status.to_string())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::host_runtime_flag_prefix_len;
+
+    fn owned(items: &[&str]) -> Vec<String> {
+        items.iter().map(|item| (*item).to_owned()).collect()
+    }
+
+    #[test]
+    fn strips_host_eval_print_and_input_type_flags() {
+        assert_eq!(host_runtime_flag_prefix_len(&owned(&["-e", "1", "a"])), 2);
+        assert_eq!(host_runtime_flag_prefix_len(&owned(&["--eval", "1"])), 2);
+        assert_eq!(host_runtime_flag_prefix_len(&owned(&["-p", "1", "a"])), 2);
+        assert_eq!(host_runtime_flag_prefix_len(&owned(&["--print", "1"])), 2);
+        assert_eq!(host_runtime_flag_prefix_len(&owned(&["--eval=1", "a"])), 1);
+        assert_eq!(host_runtime_flag_prefix_len(&owned(&["--print=1", "a"])), 1);
+        assert_eq!(
+            host_runtime_flag_prefix_len(&owned(&["--input-type", "module", "-e", "1", "a"])),
+            4,
+        );
+        assert_eq!(
+            host_runtime_flag_prefix_len(&owned(&["--input-type=module", "--print=1", "a"])),
+            2,
+        );
+        assert_eq!(
+            host_runtime_flag_prefix_len(&owned(&["--input-type", "module", "script.js", "a"])),
+            2,
+        );
+        assert_eq!(
+            host_runtime_flag_prefix_len(&owned(&["script.js", "-e", "foo"])),
+            0,
+        );
     }
 }

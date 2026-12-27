@@ -10,7 +10,7 @@ use std::ffi::OsStr;
 use std::path::Path;
 
 use thinpack_resolve::Resolver;
-use thinpack_ts_strip::ErrorKind;
+use thinpack_ts_strip::{ErrorKind, StripOptions};
 
 use crate::Error;
 
@@ -62,7 +62,10 @@ pub(crate) fn strip(path: &Path, source: String) -> Result<String, Error> {
     }
 
     let filename = path.display().to_string();
-    thinpack_ts_strip::strip(source, Some(&filename)).map_err(|error| {
+    let options = StripOptions {
+        erase_type_only_imports_from: Some(&thinpack_caps::is_node_builtin),
+    };
+    thinpack_ts_strip::strip_with_options(source, Some(&filename), &options).map_err(|error| {
         let message = error.message().to_owned();
         if error.kind() == ErrorKind::UnsupportedSyntax {
             let base = message.trim_end_matches('.');

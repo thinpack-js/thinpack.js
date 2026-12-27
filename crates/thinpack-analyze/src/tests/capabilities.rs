@@ -260,7 +260,6 @@ fn detects_intl_global_and_locale_methods() {
         "Intl.NumberFormat('de-DE').format(1);\n",
         "globalThis.Intl.PluralRules;\n",
         "const { Intl: I } = globalThis;\nconsole.log(I);\n",
-        "typeof Intl;\n",
         "(1234).toLocaleString('de-DE');\n",
         "new Date().toLocaleDateString('en-US', { timeZone: 'UTC' });\n",
         "new Date().toLocaleTimeString('en-US');\n",
@@ -1482,4 +1481,154 @@ fn target_dead_branch_elimination_stays_conservative_for_unknown_or_shadowed_pro
     )]);
     let shadowed = analyze_with(Path::new("/app/main.cjs"), &shadowed_fs, &linux_x64).unwrap();
     assert!(shadowed.builtins.contains_key("sqlite"));
+}
+
+#[test]
+fn typeof_feature_detection_does_not_pull_unused_capabilities() {
+    let baseline = analyze(
+        Path::new("/app/main.js"),
+        &MemoryFs::new(&[("/app/main.js", "console.log('ok');\n")]),
+    )
+    .unwrap();
+    let baseline_caps = capabilities(&baseline);
+
+    let probe_fs = MemoryFs::new(&[(
+        "/app/main.js",
+        r"
+typeof fetch === 'function';
+typeof WebAssembly === 'object';
+typeof WebSocket === 'function';
+typeof Intl === 'object';
+typeof BroadcastChannel === 'function';
+typeof CompressionStream === 'function';
+typeof TextDecoder === 'function';
+typeof TextDecoderStream === 'function';
+typeof globalThis.fetch;
+typeof global['Intl'];
+typeof self.WebAssembly;
+typeof globalThis?.WebSocket;
+typeof globalThis?.['fetch'];
+typeof globalThis[getKey()];
+console.log('ok');
+",
+    )]);
+    let probe_analysis = analyze(Path::new("/app/main.js"), &probe_fs).unwrap();
+    assert_eq!(capabilities(&probe_analysis), baseline_caps);
+    assert!(
+        probe_analysis.warnings.is_empty(),
+        "{:?}",
+        probe_analysis.warnings
+    );
+
+    // Guarded real usage and compound expressions inside `typeof` still select capabilities.
+    for (source, expected) in [
+        (
+            "if (typeof fetch === 'function') fetch('https://example.com');\n",
+            "fetch",
+        ),
+        (
+            "typeof fetch === 'function' && fetch('https://example.com');\n",
+            "fetch",
+        ),
+        ("typeof fetch.bind;\n", "fetch"),
+        ("typeof globalThis.fetch.bind;\n", "fetch"),
+        ("typeof globalThis?.fetch?.bind;\n", "fetch"),
+        ("typeof fn(WebSocket);\n", "websocket"),
+        ("typeof new WebSocket('ws://127.0.0.1:1');\n", "websocket"),
+        (
+            "typeof globalThis[require('node:path').basename('a')];\n",
+            "path",
+        ),
+    ] {
+        let fs = MemoryFs::new(&[("/app/main.cjs", source)]);
+        let analysis = analyze(Path::new("/app/main.cjs"), &fs).unwrap();
+        let caps = capabilities(&analysis);
+        assert!(
+            caps.iter().any(|name| name == expected),
+            "{source} did not pull {expected}: {caps:?}"
+        );
+    }
+}
+
+#[test]
+fn typescript_inline_type_only_builtin_imports_do_not_pull_capabilities() {
+    let baseline = analyze(
+        Path::new("/app/main.ts"),
+        &MemoryFs::new(&[("/app/main.ts", "console.log('ok');\n")]),
+    )
+    .unwrap();
+    let baseline_caps = capabilities(&baseline);
+
+    let type_only_fs = MemoryFs::new(&[(
+        "/app/main.ts",
+        "import { type Stats } from 'node:fs';\n\
+         import { type IncomingMessage } from 'http';\n\
+         import { type DatabaseSync } from 'node:sqlite';\n\
+         export { type Dirent } from 'node:fs';\n\
+         const value: Stats | IncomingMessage | DatabaseSync | Dirent | null = null;\n\
+         console.log(value);\n",
+    )]);
+    let analysis = analyze(Path::new("/app/main.ts"), &type_only_fs).unwrap();
+    assert_eq!(capabilities(&analysis), baseline_caps);
+    assert!(analysis.builtins.is_empty(), "{:?}", analysis.builtins);
+    assert!(analysis.warnings.is_empty(), "{:?}", analysis.warnings);
+
+    // Mixed value + type imports, bare side-effect imports, and empty specifier lists still pull `fs`.
+    for source in [
+        "import { type Stats, readFileSync } from 'node:fs';\nreadFileSync('x');\n",
+        "import 'node:fs';\n",
+        "import {} from 'node:fs';\n",
+    ] {
+        let fs = MemoryFs::new(&[("/app/main.ts", source)]);
+        let analysis = analyze(Path::new("/app/main.ts"), &fs).unwrap();
+        assert!(
+            analysis.builtins.contains_key("fs"),
+            "{source} did not pull fs: {:?}",
+            analysis.builtins
+        );
+    }
+
+    // Local modules and bare npm packages (including `sqlite` without `node:`) preserve side effects.
+    let local_fs = MemoryFs::new(&[
+        ("/app/package.json", r#"{"type":"module"}"#),
+        (
+            "/app/main.ts",
+            "import { type Foo } from './side-effect.ts';\n\
+             import { type Bar } from 'sqlite';\n\
+             const x: Foo | Bar | null = null;\n\
+             console.log(x);\n",
+        ),
+        (
+            "/app/side-effect.ts",
+            "export interface Foo { a: number }\nconsole.log('side effect');\n",
+        ),
+        (
+            "/app/node_modules/sqlite/package.json",
+            r#"{"name":"sqlite","type":"module","main":"index.js"}"#,
+        ),
+        (
+            "/app/node_modules/sqlite/index.js",
+            "console.log('sqlite pkg side effect');\n",
+        ),
+    ]);
+    let local_analysis = analyze(Path::new("/app/main.ts"), &local_fs).unwrap();
+    assert!(
+        local_analysis
+            .files
+            .contains(&PathBuf::from("/app/side-effect.ts")),
+        "{:?}",
+        local_analysis.files
+    );
+    assert!(
+        local_analysis
+            .files
+            .contains(&PathBuf::from("/app/node_modules/sqlite/index.js")),
+        "{:?}",
+        local_analysis.files
+    );
+    assert!(
+        !local_analysis.builtins.contains_key("sqlite"),
+        "{:?}",
+        local_analysis.builtins
+    );
 }

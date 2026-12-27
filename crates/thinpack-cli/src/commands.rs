@@ -1,7 +1,8 @@
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::fs;
-use std::path::Path;
+use std::io::IsTerminal as _;
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus};
 
 use anyhow::{Context as _, Result, anyhow};
@@ -88,8 +89,18 @@ pub(crate) fn pack_command(mut options: PackOptions) -> Result<()> {
         &output,
     )?;
 
+    let file_noun = if bundle.manifest.files.len() == 1 {
+        "file"
+    } else {
+        "files"
+    };
+    let capability_noun = if bundle.manifest.capabilities.len() == 1 {
+        "capability"
+    } else {
+        "capabilities"
+    };
     println!(
-        "packed {} files, {} capabilities ({} bytes payload, {} bytes total) -> {}",
+        "packed {} {file_noun}, {} {capability_noun} ({} bytes payload, {} bytes total) -> {}",
         bundle.manifest.files.len(),
         bundle.manifest.capabilities.len(),
         payload_len,
@@ -111,42 +122,106 @@ pub(crate) fn warm_cache_command(packed: &Path) -> Result<i32> {
     Ok(exit_code(status))
 }
 
-pub(crate) fn run_command(mut options: RunOptions) -> Result<i32> {
-    if let Some(loaded) = config::load_config(&options.common)? {
-        config::apply_common_config(&mut options.common, &loaded);
-    }
-
-    let analyzed = analyze_entry(&options.common, None)?;
-    let use_exact = options.exact_capabilities || !options.common.without.is_empty();
-
-    let (runtime_path, wasm_library) = if !use_exact && !link_kit::has_host_link_kit() {
-        if let Some(sibling) = link_kit::find_sibling_dev_runtime(&analyzed.capabilities) {
+fn resolve_run_runtime(
+    capabilities: &[&'static thinpack_caps::Module],
+    use_exact: bool,
+) -> Result<(PathBuf, Option<PathBuf>)> {
+    if !use_exact && !link_kit::has_host_link_kit() {
+        if let Some(sibling) = link_kit::find_sibling_dev_runtime(capabilities) {
             let wasm_lib = std::env::var_os("THINPACK_WAMR_LIB")
                 .filter(|value| !value.is_empty())
-                .map(std::path::PathBuf::from);
-            (sibling.path, wasm_lib)
+                .map(PathBuf::from);
+            Ok((sibling.path, wasm_lib))
         } else {
-            let selection = Selection::open_host_dev(&analyzed.capabilities)?;
+            let selection = Selection::open_host_dev(capabilities)?;
             let wasm_library = selection.wasm_support().dynamic_library();
             let template = selection.resolve(&thinpack_secure_fs::cache_root()?)?;
-            (template.path, wasm_library)
+            Ok((template.path, wasm_library))
         }
     } else if use_exact {
-        let selection = Selection::open_host(&analyzed.capabilities)?;
-        let wasm_library = uses_wasm(&analyzed.capabilities)
+        let selection = Selection::open_host(capabilities)?;
+        let wasm_library = uses_wasm(capabilities)
             .then(|| selection.wasm_support().dynamic_library())
             .flatten();
         let template = selection.resolve(&thinpack_secure_fs::cache_root()?)?;
-        (template.path, wasm_library)
+        Ok((template.path, wasm_library))
     } else {
-        let selection = Selection::open_host_dev(&analyzed.capabilities)?;
+        let selection = Selection::open_host_dev(capabilities)?;
         let wasm_library = selection.wasm_support().dynamic_library();
         let template = selection.resolve(&thinpack_secure_fs::cache_root()?)?;
-        (template.path, wasm_library)
-    };
+        Ok((template.path, wasm_library))
+    }
+}
+
+fn inline_run_capabilities(
+    common: &crate::options::CommonOptions,
+) -> Result<Vec<&'static thinpack_caps::Module>> {
+    let mut excluded = BTreeSet::new();
+    for name in &common.without {
+        if !thinpack_caps::MODULES
+            .iter()
+            .any(|module| module.name == name)
+        {
+            return Err(anyhow!("unknown capability module `{name}`"));
+        }
+        excluded.insert(name.as_str());
+    }
+    for name in &common.with {
+        if !thinpack_caps::MODULES
+            .iter()
+            .any(|module| module.name == name)
+        {
+            return Err(anyhow!("unknown capability module `{name}`"));
+        }
+    }
+    let roots: Vec<String> = thinpack_caps::MODULES
+        .iter()
+        .filter(|module| !excluded.contains(module.name))
+        .map(|module| module.name.to_owned())
+        .collect();
+    thinpack_caps::closure(&roots).map_err(|error| anyhow!(error))
+}
+
+pub(crate) fn run_command(mut options: RunOptions) -> Result<i32> {
+    let explicit_inline = options.eval.is_some() || options.print.is_some() || options.stdin;
+    if !explicit_inline && let Some(loaded) = config::load_config(&options.common)? {
+        config::apply_common_config(&mut options.common, &loaded);
+    }
+    let read_stdin = options.stdin
+        || (options.eval.is_none()
+            && options.print.is_none()
+            && options.common.entry.is_none()
+            && !std::io::stdin().is_terminal());
+
+    let use_exact = options.exact_capabilities || !options.common.without.is_empty();
+    let (runtime_path, wasm_library, entry) =
+        if options.eval.is_some() || options.print.is_some() || read_stdin {
+            let capabilities = inline_run_capabilities(&options.common)?;
+            let (runtime_path, wasm_library) = resolve_run_runtime(&capabilities, use_exact)?;
+            (runtime_path, wasm_library, None)
+        } else {
+            let analyzed = analyze_entry(&options.common, None)?;
+            let (runtime_path, wasm_library) =
+                resolve_run_runtime(&analyzed.capabilities, use_exact)?;
+            (runtime_path, wasm_library, Some(analyzed.entry))
+        };
 
     let mut command = Command::new(&runtime_path);
-    command.arg(analyzed.entry).args(&options.rest);
+    if let Some(entry) = entry {
+        command.arg(entry);
+    } else {
+        if let Some(input_type) = options.input_type {
+            command.arg(format!("--input-type={}", input_type.as_str()));
+        }
+        if let Some(code) = &options.eval {
+            command.arg("-e").arg(code);
+        } else if let Some(code) = &options.print {
+            command.arg("-p").arg(code);
+        } else {
+            command.arg("-");
+        }
+    }
+    command.args(&options.rest);
     if options.common.conditions.is_empty() {
         command.env_remove("THINPACK_INTERNAL_CONDITIONS");
     } else {

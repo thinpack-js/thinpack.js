@@ -1083,14 +1083,12 @@ module = "timers"
 
 [tests."parallel/test-timers-nan-duration-warning.js"]
 module = "timers"
-ignore = "setTimeout does not emit TimeoutNaNWarning"
 
 [tests."parallel/test-timers-negative-duration-warning-emit-once-per-process.js"]
 module = "timers"
 
 [tests."parallel/test-timers-negative-duration-warning.js"]
 module = "timers"
-ignore = "setTimeout does not emit TimeoutNegativeWarning"
 
 [tests."parallel/test-timers-nested.js"]
 module = "timers"

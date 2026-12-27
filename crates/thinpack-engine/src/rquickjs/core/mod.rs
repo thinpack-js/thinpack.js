@@ -14,7 +14,7 @@ use std::sync::{Arc, OnceLock};
 
 use crate::source::{ExtensionFileSource, LoadedExtensionCode};
 use rquickjs::function::Opt;
-use rquickjs::{Array, Ctx, Exception, Function, Object, Runtime, TypedArray, Value, qjs};
+use rquickjs::{Array, Ctx, Exception, Function, Object, TypedArray, Value, qjs};
 
 use crate::wtf8_to_string;
 
@@ -66,7 +66,6 @@ pub(crate) fn install_core_facade<'js>(
     registered: &RegisteredModules,
     callbacks: &Rc<RefCell<super::host::CallbackTable>>,
     realms: &Rc<RefCell<RealmTable>>,
-    runtime: &Runtime,
     promise_hooks: &Rc<RefCell<PromiseHooksState>>,
     promise_hooks_active: &Rc<Cell<bool>>,
     promise_hook: WeakPromiseHookController,
@@ -122,7 +121,6 @@ pub(crate) fn install_core_facade<'js>(
         realm_create_function(
             ctx,
             Rc::clone(realms),
-            runtime.clone(),
             #[cfg(feature = "wasm")]
             Rc::clone(realm_hooks),
         )?,

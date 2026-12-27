@@ -390,12 +390,8 @@ pub(crate) fn run(
     fs: ModuleFs,
     assets: Assets,
     invocation: Option<Invocation>,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let code = run_exit(input, fs, assets, invocation)?;
-    if code != ExitCode::SUCCESS {
-        std::process::exit(i32::from(UNSETTLED_TOP_LEVEL_AWAIT_EXIT_CODE));
-    }
-    Ok(())
+) -> Result<ExitCode, Box<dyn std::error::Error>> {
+    run_exit(input, fs, assets, invocation)
 }
 
 pub(crate) fn run_exit(
@@ -416,9 +412,8 @@ pub(crate) fn run_print_eval(
     fs: ModuleFs,
     assets: Assets,
     invocation: Option<Invocation>,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let _ = run_with_eval_source(Main::Eval(source), fs, assets, invocation, None)?;
-    Ok(())
+) -> Result<ExitCode, Box<dyn std::error::Error>> {
+    run_with_eval_source(Main::Eval(source), fs, assets, invocation, None)
 }
 
 fn run_with_eval_source(
@@ -429,8 +424,8 @@ fn run_with_eval_source(
     eval_source: Option<&str>,
 ) -> Result<ExitCode, Box<dyn std::error::Error>> {
     prepare_run(&fs, &assets);
-    let entry = match &input {
-        Main::File(path) => Some((path.clone(), thinpack_loader::is_esm(path, &fs))),
+    let entry_path = match &input {
+        Main::File(path) => Some(path.clone()),
         Main::Eval(_) | Main::WorkerEval(_) => None,
     };
     let error_fs = fs.clone();
@@ -438,6 +433,12 @@ fn run_with_eval_source(
         .block_on(async move {
             let mut runtime = isolate_runtime(input, &fs, assets, true, true, invocation, None)
                 .map_err(|error| error.to_string())?;
+            // Resolve entry format after `isolate_runtime` initializes extensions so
+            // `ts_strip::init()` has installed the optional host TypeScript stripper.
+            let entry = entry_path.map(|path| {
+                let esm = thinpack_loader::is_esm(&path, &fs);
+                (path, esm)
+            });
             execute(&mut runtime, entry, true).await.map_err(|error| {
                 let rendered = runtime
                     .core()
@@ -454,12 +455,12 @@ pub(crate) fn run_eval_module(
     fs: ModuleFs,
     assets: Assets,
     invocation: Option<Invocation>,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<ExitCode, Box<dyn std::error::Error>> {
     prepare_run(&fs, &assets);
     let source = source.to_owned();
     let eval_source = source.clone();
     let error_fs = fs.clone();
-    let exit_code = event_loop(registry::needs_io())?
+    event_loop(registry::needs_io())?
         .block_on(async move {
             let mut runtime = isolate_runtime(
                 Main::Eval(source.clone()),
@@ -474,7 +475,7 @@ pub(crate) fn run_eval_module(
             let specifier = eval_module_specifier();
             let outcome = async {
                 runtime.run_esm_source(&specifier, &source).await?;
-                finish_esm(&mut runtime, Some(specifier.as_str()), true)
+                finish_esm(&mut runtime, Some(specifier.as_str()), true).await
             }
             .await;
             outcome.map_err(|error| {
@@ -485,11 +486,7 @@ pub(crate) fn run_eval_module(
                 crate::error_format::format_rendered_error(&rendered, &error_fs, Some(&eval_source))
             })
         })
-        .map_err(Box::<dyn std::error::Error>::from)?;
-    if exit_code != ExitCode::SUCCESS {
-        std::process::exit(i32::from(UNSETTLED_TOP_LEVEL_AWAIT_EXIT_CODE));
-    }
-    Ok(())
+        .map_err(Into::into)
 }
 
 fn event_loop(enable_io: bool) -> Result<tokio::runtime::Runtime, std::io::Error> {
@@ -578,14 +575,58 @@ fn check_unsettled_top_level_await(
     Ok(ExitCode::SUCCESS)
 }
 
-fn finish_esm(
+fn recorded_exit_code(runtime: &Runtime, fallback: ExitCode) -> ExitCode {
+    runtime
+        .core()
+        .op_state()
+        .try_borrow::<thinpack_core::ProcessExitCode>()
+        .and_then(|exit| exit.0)
+        .map_or(fallback, |code| {
+            ExitCode::from(u8::try_from(code & 0xff).expect("masked exit code fits in u8"))
+        })
+}
+
+async fn drain_before_exit(
+    runtime: &mut Runtime,
+    is_main: bool,
+) -> Result<(), thinpack_core::Error> {
+    if !is_main {
+        return Ok(());
+    }
+    while matches!(
+        runtime.core_mut().evaluate_named(
+            "<before-exit>",
+            "(() => {\n\
+               const p = globalThis.process;\n\
+               if (!p || typeof p.listenerCount !== 'function' || p.listenerCount('beforeExit') === 0) return false;\n\
+               try {\n\
+                 p.emit('beforeExit', p.exitCode === undefined ? 0 : p.exitCode | 0);\n\
+               } catch (error) {\n\
+                 if (typeof p._fatalException !== 'function' || !p._fatalException(error, false)) throw error;\n\
+               }\n\
+               return true;\n\
+             })()",
+        )?,
+        thinpack_engine::OpValue::Bool(true)
+    ) {
+        runtime.core().drain_microtasks()?;
+        if !runtime.core().has_active_handles() {
+            break;
+        }
+        runtime.run_event_loop().await?;
+    }
+    Ok(())
+}
+
+async fn finish_esm(
     runtime: &mut Runtime,
     specifier: Option<&str>,
     is_main: bool,
 ) -> Result<ExitCode, thinpack_core::Error> {
-    let exit_code = check_unsettled_top_level_await(runtime, specifier, is_main)?;
+    drain_before_exit(runtime, is_main).await?;
+    let fallback = check_unsettled_top_level_await(runtime, specifier, is_main)?;
     runtime.execute_script("<finish>", "__thinpack_finish()")?;
-    Ok(exit_code)
+    Ok(recorded_exit_code(runtime, fallback))
 }
 
 async fn execute(
@@ -596,12 +637,13 @@ async fn execute(
     if let Some((path, true)) = entry {
         let specifier = thinpack_core::file_url(&path).map(String::from);
         runtime.run_esm_file(&path).await?;
-        finish_esm(runtime, specifier.as_deref(), is_main)
+        finish_esm(runtime, specifier.as_deref(), is_main).await
     } else {
         thinpack_loader::run(runtime)?;
         runtime.run_event_loop().await?;
+        drain_before_exit(runtime, is_main).await?;
         runtime.execute_script("<finish>", "__thinpack_finish()")?;
-        Ok(ExitCode::SUCCESS)
+        Ok(recorded_exit_code(runtime, ExitCode::SUCCESS))
     }
 }
 
@@ -685,11 +727,8 @@ fn run_worker(
     assets: Assets,
 ) -> Result<(), Error> {
     let (entry, context) = spec.into_parts();
-    let (input, entry, module_eval) = match entry {
-        WorkerEntry::File(path) => {
-            let esm = thinpack_loader::is_esm(&path, &fs);
-            (Main::File(path.clone()), Some((path, esm)), None)
-        }
+    let (input, entry_path, module_eval) = match entry {
+        WorkerEntry::File(path) => (Main::File(path.clone()), Some(path), None),
         WorkerEntry::Eval(source) => (Main::WorkerEval(source), None, None),
         WorkerEntry::ModuleEval(source) => (Main::WorkerEval(source.clone()), None, Some(source)),
         WorkerEntry::AutoEval(source) => {
@@ -708,6 +747,10 @@ fn run_worker(
             runtime.run_esm_source(&specifier, &source).await?;
             runtime.execute_script("<finish>", "__thinpack_finish()")?;
         } else {
+            let entry = entry_path.map(|path| {
+                let esm = thinpack_loader::is_esm(&path, &fs);
+                (path, esm)
+            });
             let _ = execute(&mut runtime, entry, false).await?;
         }
         Ok(())

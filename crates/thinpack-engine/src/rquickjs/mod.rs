@@ -658,6 +658,9 @@ impl Drop for RQuickJsRuntime {
         if let Ok(mut realms) = self.realms.try_borrow_mut() {
             realms.clear();
         }
+        if let Ok(mut dispatcher) = self.dispatcher.try_borrow_mut() {
+            *dispatcher = None;
+        }
         #[cfg(feature = "napi")]
         if let Ok(mut napi) = self.napi.try_borrow_mut() {
             napi.clear();
@@ -703,7 +706,7 @@ impl RQuickJsRuntime {
         let dispatcher = Rc::new(RefCell::new(None));
         let callbacks = Rc::new(RefCell::new(host::CallbackTable::default()));
         let host_handle = Rc::new(host::RQuickJsHost::new(Rc::clone(&callbacks)));
-        let realms = Rc::new(RefCell::new(core::RealmTable::default()));
+        let realms = Rc::new(RefCell::new(core::RealmTable::new(runtime.clone())));
         let promise_hooks = Rc::new(RefCell::new(core::PromiseHooksState::default()));
         #[cfg(feature = "wasm")]
         let realm_hooks = Rc::new(RefCell::new(core::RealmHooks::default()));
@@ -817,7 +820,6 @@ impl RQuickJsRuntime {
                     &self.registered,
                     &self.callbacks,
                     &self.realms,
-                    &self.runtime,
                     &self.promise_hooks,
                     promise_hooks_active,
                     self.promise_hook.downgrade(),

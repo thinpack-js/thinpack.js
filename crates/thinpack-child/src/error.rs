@@ -47,15 +47,59 @@ impl ChildError {
         Self::io(signal_code(&error), error)
     }
 
-    /// A failure to start a process, which is the one place the error kind selects the code.
+    /// A failure to start a process, mapping raw OS errors before falling back to `ErrorKind`.
     #[must_use]
     pub fn spawn(error: std::io::Error) -> Self {
-        let code = match error.kind() {
-            std::io::ErrorKind::NotFound => "ENOENT",
-            std::io::ErrorKind::PermissionDenied => "EACCES",
-            _ => "EIO",
-        };
-        Self::io(code, error)
+        Self::io(spawn_code(&error), error)
+    }
+}
+
+#[cfg(unix)]
+const fn unix_spawn_code(errno: i32) -> Option<&'static str> {
+    match errno {
+        libc::E2BIG => Some("E2BIG"),
+        libc::EACCES => Some("EACCES"),
+        libc::EAGAIN => Some("EAGAIN"),
+        libc::EBADF => Some("EBADF"),
+        libc::EBUSY => Some("EBUSY"),
+        libc::EFAULT => Some("EFAULT"),
+        libc::EINTR => Some("EINTR"),
+        libc::EINVAL => Some("EINVAL"),
+        libc::EIO => Some("EIO"),
+        libc::EISDIR => Some("EISDIR"),
+        libc::ELOOP => Some("ELOOP"),
+        libc::EMFILE => Some("EMFILE"),
+        libc::ENAMETOOLONG => Some("ENAMETOOLONG"),
+        libc::ENFILE => Some("ENFILE"),
+        libc::ENOENT => Some("ENOENT"),
+        libc::ENOEXEC => Some("ENOEXEC"),
+        libc::ENOMEM => Some("ENOMEM"),
+        libc::ENOTDIR => Some("ENOTDIR"),
+        libc::EPERM => Some("EPERM"),
+        libc::EPIPE => Some("EPIPE"),
+        libc::ETXTBSY => Some("ETXTBSY"),
+        _ => None,
+    }
+}
+
+fn spawn_code(error: &std::io::Error) -> &'static str {
+    #[cfg(unix)]
+    if let Some(code) = error.raw_os_error().and_then(unix_spawn_code) {
+        return code;
+    }
+
+    match error.kind() {
+        std::io::ErrorKind::NotFound => "ENOENT",
+        std::io::ErrorKind::PermissionDenied => "EACCES",
+        std::io::ErrorKind::IsADirectory => "EISDIR",
+        std::io::ErrorKind::NotADirectory => "ENOTDIR",
+        std::io::ErrorKind::InvalidInput => "EINVAL",
+        std::io::ErrorKind::BrokenPipe => "EPIPE",
+        std::io::ErrorKind::WouldBlock => "EAGAIN",
+        std::io::ErrorKind::Interrupted => "EINTR",
+        std::io::ErrorKind::OutOfMemory => "ENOMEM",
+        std::io::ErrorKind::ResourceBusy => "EBUSY",
+        _ => "EIO",
     }
 }
 
@@ -117,6 +161,17 @@ mod tests {
         assert_eq!(
             os.property("errno"),
             Some(thinpack_core::uv::UV_ENOENT.to_string().as_str())
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn spawn_error_maps_unix_ebadf() {
+        let os = ChildError::spawn(io::Error::from_raw_os_error(libc::EBADF)).into_op_error();
+        assert!(os.message.starts_with("EBADF\0"), "got: {}", os.message);
+        assert_eq!(
+            os.property("errno"),
+            Some(thinpack_core::uv::UV_EBADF.to_string().as_str())
         );
     }
 }

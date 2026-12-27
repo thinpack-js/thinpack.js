@@ -25,6 +25,40 @@ pub(crate) enum SelfExecAction {
     },
 }
 
+pub(crate) fn run_eval(
+    source: String,
+    print: bool,
+    input_type: Option<EvalMode>,
+    invocation: Option<Invocation>,
+    fs: ModuleFs,
+    assets: Assets,
+) -> ExitCode {
+    if print && input_type == Some(EvalMode::Module) {
+        eprintln!("Error [ERR_EVAL_ESM_CANNOT_PRINT]: --print cannot be used with ESM input");
+        return ExitCode::FAILURE;
+    }
+    let effective_mode =
+        if input_type.is_none() && !print && thinpack_engine::is_esm_syntax(&source) {
+            Some(EvalMode::Module)
+        } else {
+            input_type
+        };
+    let result = if effective_mode == Some(EvalMode::Module) {
+        run_eval_module(&source, fs, assets, invocation)
+    } else if print {
+        run_print_eval(wrap_print_eval(&source), fs, assets, invocation)
+    } else {
+        run(Main::Eval(source), fs, assets, invocation)
+    };
+    match result {
+        Ok(code) => code,
+        Err(error) => {
+            eprintln!("{error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 pub(crate) fn run_self_exec_eval(
     source: String,
     print: bool,
@@ -34,37 +68,14 @@ pub(crate) fn run_self_exec_eval(
     fs: ModuleFs,
     assets: Assets,
 ) -> ExitCode {
-    if print && input_type == Some(EvalMode::Module) {
-        eprintln!("Error [ERR_EVAL_ESM_CANNOT_PRINT]: --print cannot be used with ESM input");
-        return ExitCode::FAILURE;
-    }
     let invocation = Invocation {
-        script: "[eval]".to_owned(),
+        script: String::new(),
         argv0: None,
         exec_argv: Vec::new(),
         self_exec_depth,
         script_argv_consumed: consumed,
     };
-    let effective_mode =
-        if input_type.is_none() && !print && thinpack_engine::is_esm_syntax(&source) {
-            Some(EvalMode::Module)
-        } else {
-            input_type
-        };
-    let result = if effective_mode == Some(EvalMode::Module) {
-        run_eval_module(&source, fs, assets, Some(invocation))
-    } else if print {
-        run_print_eval(wrap_print_eval(&source), fs, assets, Some(invocation))
-    } else {
-        run(Main::Eval(source), fs, assets, Some(invocation))
-    };
-    match result {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(error) => {
-            eprintln!("{error}");
-            ExitCode::FAILURE
-        }
-    }
+    run_eval(source, print, input_type, Some(invocation), fs, assets)
 }
 
 pub(crate) fn handle_node_query(query: Option<&str>) -> Option<ExitCode> {
@@ -87,7 +98,7 @@ pub(crate) fn handle_node_query(query: Option<&str>) -> Option<ExitCode> {
     }
 }
 
-fn parse_eval_mode(value: &str) -> Result<EvalMode, String> {
+pub(crate) fn parse_eval_mode(value: &str) -> Result<EvalMode, String> {
     match value {
         "module" => Ok(EvalMode::Module),
         "commonjs" => Ok(EvalMode::CommonJs),

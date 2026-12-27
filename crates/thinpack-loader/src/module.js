@@ -56,10 +56,12 @@
   const compileFailure = (failure, id) => {
     if (!(failure instanceof SyntaxError)) return failure;
     const frames = String(failure.stack).split("\n").slice(1);
+    const isTs = id.endsWith(".ts") || id.endsWith(".cts");
+    const esmExt = isTs ? ".mts" : ".mjs";
     failure.message = `${failure.message} (${id}, loaded as CommonJS)`;
     failure.stack = [
       `${failure.name}: ${failure.message}`,
-      `${id} is loaded as CommonJS; if it is an ES module, rename it to .mjs ` +
+      `${id} is loaded as CommonJS; if it is an ES module, rename it to ${esmExt} ` +
         `or add "type": "module" to the nearest package.json.`,
       ...frames,
     ].join("\n");

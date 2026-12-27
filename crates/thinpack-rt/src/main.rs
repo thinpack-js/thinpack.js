@@ -8,7 +8,7 @@
 
 use std::env;
 use std::ffi::OsString;
-use std::io::Write;
+use std::io::{IsTerminal as _, Read as _, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -31,15 +31,28 @@ mod runtime;
 
 mod self_exec;
 
+use self_exec::EvalMode;
+
 const USAGE: &str = "\
 Usage: thinpack-rt <script.js>
-       thinpack-rt -e <javascript>
+       thinpack-rt [--input-type=<module|commonjs>] -e <javascript>
+       thinpack-rt [--input-type=<module|commonjs>] -p <javascript>
+       thinpack-rt [--input-type=<module|commonjs>] -
        thinpack-rt --capabilities
        thinpack-rt --template-info
        thinpack-rt --warm-cache <packed-executable>";
 
+#[derive(Debug, PartialEq, Eq)]
 enum Command {
-    Run(Main),
+    RunFile(PathBuf),
+    Eval {
+        source: String,
+        print: bool,
+        input_type: Option<EvalMode>,
+    },
+    Stdin {
+        input_type: Option<EvalMode>,
+    },
     WarmCache(PathBuf),
     Capabilities,
     TemplateInfo,
@@ -83,41 +96,71 @@ fn main() -> ExitCode {
         return runtime::run_packed(&pack);
     }
     let args: Vec<OsString> = env::args_os().skip(1).collect();
-    if args.is_empty() {
-        eprintln!("missing script\n{USAGE}");
-        return ExitCode::from(2);
-    }
-
-    let command = match parse(args.into_iter()) {
-        Ok(command) => command,
-        Err(message) => {
-            eprintln!("{message}\n{USAGE}");
+    let command = if args.is_empty() {
+        if std::io::stdin().is_terminal() {
+            eprintln!("missing script\n{USAGE}");
             return ExitCode::from(2);
+        }
+        Command::Stdin { input_type: None }
+    } else {
+        match parse(args.into_iter(), !std::io::stdin().is_terminal()) {
+            Ok(command) => command,
+            Err(message) => {
+                eprintln!("{message}\n{USAGE}");
+                return ExitCode::from(2);
+            }
         }
     };
 
+    run_host_command(command)
+}
+
+fn run_host_command(command: Command) -> ExitCode {
     match command {
-        Command::Run(main) => {
+        Command::RunFile(path) => {
             // Host paths from argv become absolute; packed entries are virtual
             // `/__thinpack__/...` paths and must keep their root on Windows too.
-            let main = match main {
-                Main::File(path) => match std::path::absolute(path) {
-                    Ok(path) => Main::File(path),
-                    Err(error) => {
-                        eprintln!("{error}");
-                        return ExitCode::FAILURE;
-                    }
-                },
-                Main::Eval(source) => Main::Eval(source),
-                Main::WorkerEval(source) => Main::WorkerEval(source),
+            let path = match std::path::absolute(path) {
+                Ok(path) => path,
+                Err(error) => {
+                    eprintln!("{error}");
+                    return ExitCode::FAILURE;
+                }
             };
-            match runtime::run_exit(main, ModuleFs::Host, Assets::host(), None) {
+            match runtime::run_exit(Main::File(path), ModuleFs::Host, Assets::host(), None) {
                 Ok(code) => code,
                 Err(error) => {
                     eprintln!("{error}");
                     ExitCode::FAILURE
                 }
             }
+        }
+        Command::Eval {
+            source,
+            print,
+            input_type,
+        } => self_exec::run_eval(
+            source,
+            print,
+            input_type,
+            None,
+            ModuleFs::Host,
+            Assets::host(),
+        ),
+        Command::Stdin { input_type } => {
+            let mut source = String::new();
+            if let Err(error) = std::io::stdin().read_to_string(&mut source) {
+                eprintln!("{error}");
+                return ExitCode::FAILURE;
+            }
+            self_exec::run_eval(
+                source,
+                false,
+                input_type,
+                None,
+                ModuleFs::Host,
+                Assets::host(),
+            )
         }
         Command::WarmCache(packed) => match runtime::warm_from_executable(&packed) {
             Ok(compiled) => {
@@ -153,34 +196,79 @@ fn main() -> ExitCode {
     }
 }
 
-fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Command, String> {
-    let Some(first) = args.next() else {
-        return Err("missing script".to_owned());
-    };
-
-    match first.to_str() {
-        Some("-h" | "--help") => Ok(Command::Help),
-        Some("-v" | "--version") => Ok(Command::Version),
-        Some("--capabilities") => Ok(Command::Capabilities),
-        Some("--warm-cache") => {
-            let path = args
-                .next()
-                .ok_or_else(|| "missing argument for --warm-cache".to_owned())?;
-            if args.next().is_some() {
-                return Err("unexpected argument after --warm-cache <packed-executable>".to_owned());
+fn parse(mut args: impl Iterator<Item = OsString>, stdin_piped: bool) -> Result<Command, String> {
+    let mut input_type = None;
+    while let Some(arg) = args.next() {
+        match arg.to_str() {
+            Some("-h" | "--help") if input_type.is_none() => return Ok(Command::Help),
+            Some("-v" | "--version") if input_type.is_none() => return Ok(Command::Version),
+            Some("--capabilities") if input_type.is_none() => return Ok(Command::Capabilities),
+            Some("--template-info") if input_type.is_none() => return Ok(Command::TemplateInfo),
+            Some("--warm-cache") if input_type.is_none() => {
+                let path = args
+                    .next()
+                    .ok_or_else(|| "missing argument for --warm-cache".to_owned())?;
+                if args.next().is_some() {
+                    return Err(
+                        "unexpected argument after --warm-cache <packed-executable>".to_owned()
+                    );
+                }
+                return Ok(Command::WarmCache(PathBuf::from(path)));
             }
-            Ok(Command::WarmCache(PathBuf::from(path)))
+            Some("--input-type") => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| "missing argument for --input-type".to_owned())?;
+                input_type = Some(self_exec::parse_eval_mode(&value.to_string_lossy())?);
+            }
+            Some(flag) if flag.starts_with("--input-type=") => {
+                input_type = Some(self_exec::parse_eval_mode(
+                    flag.trim_start_matches("--input-type="),
+                )?);
+            }
+            Some("-e" | "--eval") => {
+                let code = args
+                    .next()
+                    .ok_or_else(|| "missing argument for --eval".to_owned())?;
+                return Ok(Command::Eval {
+                    source: code.to_string_lossy().into_owned(),
+                    print: false,
+                    input_type,
+                });
+            }
+            Some("-p" | "--print") => {
+                let code = args
+                    .next()
+                    .ok_or_else(|| "missing argument for --print".to_owned())?;
+                return Ok(Command::Eval {
+                    source: code.to_string_lossy().into_owned(),
+                    print: true,
+                    input_type,
+                });
+            }
+            Some(flag) if flag.starts_with("--eval=") => {
+                return Ok(Command::Eval {
+                    source: flag.trim_start_matches("--eval=").to_owned(),
+                    print: false,
+                    input_type,
+                });
+            }
+            Some(flag) if flag.starts_with("--print=") => {
+                return Ok(Command::Eval {
+                    source: flag.trim_start_matches("--print=").to_owned(),
+                    print: true,
+                    input_type,
+                });
+            }
+            Some("-") => return Ok(Command::Stdin { input_type }),
+            _ => return Ok(Command::RunFile(PathBuf::from(arg))),
         }
-        Some("--template-info") => Ok(Command::TemplateInfo),
-        Some("-e" | "--eval") => {
-            let code = args
-                .next()
-                .ok_or_else(|| "missing argument for --eval".to_owned())?;
-            Ok(Command::Run(Main::Eval(
-                code.to_string_lossy().into_owned(),
-            )))
-        }
-        _ => Ok(Command::Run(Main::File(PathBuf::from(first)))),
+    }
+
+    if stdin_piped && input_type.is_some() {
+        Ok(Command::Stdin { input_type })
+    } else {
+        Err("missing script".to_owned())
     }
 }
 
@@ -213,5 +301,75 @@ fn print_capabilities() {
                 return;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::OsString;
+    use std::path::PathBuf;
+
+    use super::{Command, parse};
+    use crate::self_exec::EvalMode;
+
+    fn parse_args(args: &[&str], stdin_piped: bool) -> Result<Command, String> {
+        parse(args.iter().map(OsString::from), stdin_piped)
+    }
+
+    #[test]
+    fn parses_eval_print_input_type_and_stdin_flags() {
+        assert_eq!(
+            parse_args(&["-e", "1 + 2", "arg"], false),
+            Ok(Command::Eval {
+                source: "1 + 2".to_owned(),
+                print: false,
+                input_type: None,
+            })
+        );
+        assert_eq!(
+            parse_args(&["--input-type=module", "--eval=export {}"], false),
+            Ok(Command::Eval {
+                source: "export {}".to_owned(),
+                print: false,
+                input_type: Some(EvalMode::Module),
+            })
+        );
+        assert_eq!(
+            parse_args(&["--input-type", "commonjs", "-p", "2 * 3"], false),
+            Ok(Command::Eval {
+                source: "2 * 3".to_owned(),
+                print: true,
+                input_type: Some(EvalMode::CommonJs),
+            })
+        );
+        assert_eq!(
+            parse_args(&["--print=42"], false),
+            Ok(Command::Eval {
+                source: "42".to_owned(),
+                print: true,
+                input_type: None,
+            })
+        );
+        assert_eq!(
+            parse_args(&["-"], false),
+            Ok(Command::Stdin { input_type: None })
+        );
+        assert_eq!(
+            parse_args(&["--input-type=module", "-"], false),
+            Ok(Command::Stdin {
+                input_type: Some(EvalMode::Module),
+            })
+        );
+        assert_eq!(
+            parse_args(&["--input-type=module"], true),
+            Ok(Command::Stdin {
+                input_type: Some(EvalMode::Module),
+            })
+        );
+        assert!(parse_args(&["--input-type=module"], false).is_err());
+        assert_eq!(
+            parse_args(&["app.js", "-e", "ignored"], false),
+            Ok(Command::RunFile(PathBuf::from("app.js")))
+        );
     }
 }

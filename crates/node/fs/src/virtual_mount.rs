@@ -3,9 +3,7 @@ use std::cell::{Cell, RefCell};
 use std::fmt;
 
 use rustc_hash::FxHashMap;
-use thinpack_core::{VirtualEntry, VirtualFilesRef, VirtualStat};
-
-const FIRST_VIRTUAL_FD: i32 = 1 << 30;
+use thinpack_core::{FIRST_VIRTUAL_FD, VirtualEntry, VirtualFilesRef, VirtualStat};
 
 pub struct VirtualMount {
     files: VirtualFilesRef,

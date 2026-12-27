@@ -31,6 +31,7 @@ use oxc_span::{GetSpan, Span};
 use oxc_syntax::operator::BinaryOperator;
 
 use crate::{
+    StripOptions,
     edit::{EditPlan, FixedSubstitution},
     token_cursor::TokenCursor,
 };
@@ -84,12 +85,14 @@ pub(crate) fn erase<'a>(
     program: &Program<'_>,
     source: &'a str,
     tokens: &'a [Token],
+    options: &StripOptions<'_>,
 ) -> Result<Cow<'a, str>, Vec<StripDiagnostic>> {
     let mut eraser = TypeEraser {
         tokens: TokenCursor::new(source, tokens),
         edits: EditPlan::default(),
         diagnostics: Vec::new(),
         item_context: ItemContext::default(),
+        erase_type_only_imports_from: options.erase_type_only_imports_from,
     };
     eraser.visit_program(program);
     if eraser.diagnostics.is_empty() {
@@ -124,14 +127,21 @@ struct FieldSuffix<'a> {
     value: Option<&'a Expression<'a>>,
 }
 
-struct TypeEraser<'a> {
+struct TypeEraser<'a, 'o> {
     tokens: TokenCursor<'a>,
     edits: EditPlan,
     diagnostics: Vec<StripDiagnostic>,
     item_context: ItemContext,
+    erase_type_only_imports_from: Option<&'o dyn Fn(&str) -> bool>,
 }
 
-impl TypeEraser<'_> {
+impl TypeEraser<'_, '_> {
+    fn should_erase_type_only_import(&self, specifier: Option<&str>) -> bool {
+        specifier
+            .zip(self.erase_type_only_imports_from)
+            .is_some_and(|(specifier, predicate)| predicate(specifier))
+    }
+
     fn report_unsupported(&mut self, span: Span, kind: UnsupportedSyntax) {
         self.diagnostics.push(StripDiagnostic { span, kind });
     }
@@ -437,7 +447,7 @@ impl TypeEraser<'_> {
     }
 }
 
-impl<'a> Visit<'a> for TypeEraser<'_> {
+impl<'a> Visit<'a> for TypeEraser<'_, '_> {
     fn visit_program(&mut self, program: &Program<'a>) {
         self.visit_statement_list_with_directives(&program.directives, &program.body);
     }
@@ -677,6 +687,19 @@ impl<'a> Visit<'a> for TypeEraser<'_> {
         let Some(specifiers) = &import.specifiers else {
             return;
         };
+        if !specifiers.is_empty()
+            && specifiers.iter().all(|specifier| {
+                matches!(
+                    specifier,
+                    ImportDeclarationSpecifier::ImportSpecifier(named)
+                        if named.import_kind.is_type()
+                )
+            })
+            && self.should_erase_type_only_import(import.source.value.as_str())
+        {
+            self.erase_statement(import.span);
+            return;
+        }
         for (index, specifier) in specifiers.iter().enumerate() {
             if let ImportDeclarationSpecifier::ImportSpecifier(named) = specifier
                 && named.import_kind.is_type()
@@ -708,6 +731,16 @@ impl<'a> Visit<'a> for TypeEraser<'_> {
 
     fn visit_export_from_declaration(&mut self, export: &ExportFromDeclaration<'a>) {
         if export.export_kind.is_type() {
+            self.erase_statement(export.span);
+            return;
+        }
+        if !export.specifiers.is_empty()
+            && export
+                .specifiers
+                .iter()
+                .all(|specifier| specifier.export_kind.is_type())
+            && self.should_erase_type_only_import(export.source.value.as_str())
+        {
             self.erase_statement(export.span);
             return;
         }

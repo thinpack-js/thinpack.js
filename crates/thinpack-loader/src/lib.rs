@@ -59,6 +59,12 @@ pub fn host_conditions() -> &'static [String] {
     HOST_CONDITIONS.get().map_or(&[], Vec::as_slice)
 }
 
+pub use thinpack_engine::{TsStripper, install_ts_stripper};
+
+pub(crate) fn strip_typescript_for_detection(source: &str, path: &Path) -> Option<String> {
+    thinpack_engine::strip_typescript_for_detection(source, path)
+}
+
 /// Where the module system finds the files it loads.
 ///
 /// `Host` is the unpacked runtime, and every path is the machine's. `Packed`

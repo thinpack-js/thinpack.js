@@ -1,33 +1,29 @@
 use std::io::{self, Write};
 
 use thinpack_engine::Extension;
-use thinpack_ops::op2;
+use thinpack_ops::{JsErrorBox, op2};
 
 fn write(is_err: bool, bytes: &[u8]) -> io::Result<()> {
-    let result = if is_err {
+    if is_err {
         io::stderr().lock().write_all(bytes)
     } else {
         io::stdout().lock().write_all(bytes)
-    };
-    // A downstream pipeline (`cli | head`) closing stdout is normal; Node exits
-    // quietly instead of reporting a broken pipe as an application error.
-    match result {
-        Err(error) if error.kind() == io::ErrorKind::BrokenPipe => Ok(()),
-        _ => result,
     }
 }
 
 #[op2]
-pub(crate) fn op_thinpack_io_write(#[string] text: &str, is_err: bool) -> Result<(), io::Error> {
+pub(crate) fn op_thinpack_io_write(#[string] text: &str, is_err: bool) -> Result<(), JsErrorBox> {
     write(is_err, text.as_bytes())
+        .map_err(|error| JsErrorBox::coded(crate::uv::io_error_to_uv(&error), error))
 }
 
 #[op2]
 pub(crate) fn op_thinpack_io_write_bytes(
     #[buffer] bytes: &[u8],
     is_err: bool,
-) -> Result<(), io::Error> {
+) -> Result<(), JsErrorBox> {
     write(is_err, bytes)
+        .map_err(|error| JsErrorBox::coded(crate::uv::io_error_to_uv(&error), error))
 }
 
 #[op2(async(lazy))]
@@ -44,6 +40,9 @@ pub(crate) async fn op_thinpack_io_read_stdin() -> Result<Vec<u8>, io::Error> {
 
 #[cfg(unix)]
 fn is_tty(fd: i32) -> bool {
+    if !(0..crate::FIRST_VIRTUAL_FD).contains(&fd) {
+        return false;
+    }
     // SAFETY: `isatty` only inspects the descriptor and reports a bad one through its
     // return value instead of being undefined behaviour.
     unsafe { libc::isatty(fd) == 1 }

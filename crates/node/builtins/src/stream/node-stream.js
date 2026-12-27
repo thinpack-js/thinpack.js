@@ -26,7 +26,9 @@
 
 const {
   ObjectDefineProperty,
+  ObjectGetPrototypeOf,
   ObjectKeys,
+  ObjectSetPrototypeOf,
   ReflectApply,
 } = primordials;
 
@@ -230,4 +232,20 @@ globalThis.__thinpack_declare_builtin_exports__('node:stream', [
   'finished',
   'destroy',
   'compose',
+  'promises',
 ]);
+
+// Wire `Stream.prototype` into stdio prototypes lazily when `node:stream` loads
+// unless `Writable.prototype` or `Readable.prototype` is already wired.
+if (globalThis.process) {
+  const eventEmitterProto = ObjectGetPrototypeOf(Stream.prototype);
+  for (const stdio of [globalThis.process.stdout, globalThis.process.stdin]) {
+    if (!stdio) continue;
+    const proto = ObjectGetPrototypeOf(stdio);
+    if (!proto || proto === Object.prototype) continue;
+    const parent = ObjectGetPrototypeOf(proto);
+    if (parent === Object.prototype || parent === eventEmitterProto) {
+      ObjectSetPrototypeOf(proto, Stream.prototype);
+    }
+  }
+}

@@ -52,6 +52,42 @@
   }
   Timeout.prototype[kTimeoutRefed] = true;
 
+  const TIMEOUT_MAX = 2147483647;
+  let negativeWarningEmitted = false;
+  let nanWarningEmitted = false;
+  const checkTimerDelay = (delay) => {
+    if (delay === undefined) return 1;
+    const after = Number(delay);
+    if (Number.isNaN(after)) {
+      if (!nanWarningEmitted) {
+        nanWarningEmitted = true;
+        globalThis.process?.emitWarning?.(
+          `${delay} is not a number.\nTimeout duration was set to 1.`,
+          "TimeoutNaNWarning",
+        );
+      }
+      return 1;
+    }
+    if (after > TIMEOUT_MAX) {
+      globalThis.process?.emitWarning?.(
+        `${after} does not fit into a 32-bit signed integer.\nTimeout duration was set to 1.`,
+        "TimeoutOverflowWarning",
+      );
+      return 1;
+    }
+    if (after < 0) {
+      if (!negativeWarningEmitted) {
+        negativeWarningEmitted = true;
+        globalThis.process?.emitWarning?.(
+          `${after} is a negative number.\nTimeout duration was set to 1.`,
+          "TimeoutNegativeWarning",
+        );
+      }
+      return 1;
+    }
+    return after < 1 ? 1 : Math.trunc(after);
+  };
+
   const create = (repeat) => function (callback, delay) {
     if (typeof callback !== "function") {
       throw invalidCallback();
@@ -62,7 +98,7 @@
       args = new Array(argCount - 2);
       for (let i = 2; i < argCount; i++) args[i - 2] = arguments[i];
     }
-    const ms = delay === undefined ? 1 : delay;
+    const ms = checkTimerDelay(delay);
     if ((globalThis.__thinpack_async_hooks_active | 0) !== 0) {
       const ah = hooks();
       const scope = ah.createResourceScope("Timeout");

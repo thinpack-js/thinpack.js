@@ -1,5 +1,6 @@
 (() => {
   const { EventEmitter } = require("node:events");
+  const path = require("node:path");
   const { codes, opErrorParts, UVException } = require("node:thinpack/internal/errors");
   const Worker = require("node:thinpack/internal/cluster/worker");
   const WorkerProcess = require("node:thinpack/internal/cluster/worker_process");
@@ -140,7 +141,8 @@
     const settings = cluster.settings;
     const args = [];
     if (settings.exec !== undefined && settings.exec !== process.execPath) {
-      args.push(String(settings.exec));
+      const execPath = String(settings.exec);
+      args.push(settings.cwd && !path.isAbsolute(execPath) ? path.resolve(execPath) : execPath);
     }
     args.push(...(settings.args ?? []).map(String));
 

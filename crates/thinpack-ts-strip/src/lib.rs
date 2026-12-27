@@ -55,6 +55,27 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
+/// Options controlling optional pack-time TypeScript erasure refinements.
+#[derive(Default)]
+pub struct StripOptions<'a> {
+    /// Optional predicate returning `true` for module specifiers known to be
+    /// side-effect-free (e.g. Node built-in modules) when an `import { type ... }`
+    /// or `export { type ... }` statement contains exclusively type specifiers.
+    pub erase_type_only_imports_from: Option<&'a dyn Fn(&str) -> bool>,
+}
+
+impl fmt::Debug for StripOptions<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("StripOptions")
+            .field(
+                "erase_type_only_imports_from",
+                &self.erase_type_only_imports_from.as_ref().map(|_| "<fn>"),
+            )
+            .finish()
+    }
+}
+
 /// Strips TypeScript types in place with Node's strip-only rules.
 ///
 /// `filename` is used only for diagnostics. Only erasable syntax is accepted:
@@ -65,15 +86,31 @@ impl std::error::Error for Error {}
 ///
 /// Returns an [`Error`] when the source contains transform-only TypeScript
 /// syntax or cannot be parsed.
-pub fn strip(source: String, _filename: Option<&str>) -> Result<String, Error> {
+pub fn strip(source: String, filename: Option<&str>) -> Result<String, Error> {
+    strip_with_options(source, filename, &StripOptions::default())
+}
+
+/// Strips TypeScript types in place with optional pack-time erasure refinements.
+///
+/// Behaves identically to [`strip`] when called with [`StripOptions::default()`].
+///
+/// # Errors
+///
+/// Returns an [`Error`] when the source contains transform-only TypeScript
+/// syntax or cannot be parsed.
+pub fn strip_with_options(
+    source: String,
+    _filename: Option<&str>,
+    options: &StripOptions<'_>,
+) -> Result<String, Error> {
     let allocator = Allocator::default();
-    let options = ParseOptions {
+    let parse_options = ParseOptions {
         preserve_parens: true,
         enable_ident_hashes: false,
         ..ParseOptions::default()
     };
     let parsed = Parser::new(&allocator, &source, SourceType::ts())
-        .with_options(options)
+        .with_options(parse_options)
         .with_config(TokensParserConfig)
         .parse();
 
@@ -100,7 +137,7 @@ pub fn strip(source: String, _filename: Option<&str>) -> Result<String, Error> {
         });
     }
 
-    match erase::erase(&parsed.program, &source, &parsed.tokens) {
+    match erase::erase(&parsed.program, &source, &parsed.tokens, options) {
         Ok(Cow::Borrowed(_)) => Ok(source),
         Ok(Cow::Owned(stripped)) => Ok(stripped),
         Err(diagnostics) => {
@@ -157,7 +194,7 @@ fn render_diagnostic(source: &str, offset: Option<usize>, message: &str) -> Stri
 
 #[cfg(test)]
 mod tests {
-    use super::{ErrorKind, strip};
+    use super::{ErrorKind, StripOptions, strip, strip_with_options};
 
     #[test]
     fn erases_type_syntax_in_place() {
@@ -317,5 +354,110 @@ mod tests {
     fn reports_parse_errors() {
         let error = strip("const value: number = ;".to_owned(), None).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::Parse);
+    }
+
+    #[test]
+    fn erases_type_only_side_effect_free_imports_and_exports_when_enabled() {
+        let is_builtin = |specifier: &str| matches!(specifier, "node:fs" | "http");
+        let options = StripOptions {
+            erase_type_only_imports_from: Some(&is_builtin),
+        };
+
+        // Default `strip` stays 100% Node `amaro`-compatible and preserves empty import/export forms.
+        assert_eq!(
+            strip(
+                "import { type Stats } from 'node:fs';\nconsole.log(1);".to_owned(),
+                None
+            )
+            .unwrap(),
+            "import {            } from 'node:fs';\nconsole.log(1);"
+        );
+        assert_eq!(
+            strip(
+                "export { type Server } from 'http';\nexport const x = 1;".to_owned(),
+                None
+            )
+            .unwrap(),
+            "export {             } from 'http';\nexport const x = 1;"
+        );
+
+        // All-type-specifier imports/exports from matching specifiers are erased as statements.
+        assert_eq!(
+            strip_with_options(
+                "import { type Stats } from 'node:fs';\nconsole.log(1);".to_owned(),
+                None,
+                &options
+            )
+            .unwrap(),
+            ";                                    \nconsole.log(1);"
+        );
+        assert_eq!(
+            strip_with_options(
+                "import { type Stats, type Dirent } from 'node:fs';\nconsole.log(1);".to_owned(),
+                None,
+                &options
+            )
+            .unwrap(),
+            ";                                                 \nconsole.log(1);"
+        );
+        assert_eq!(
+            strip_with_options(
+                "export { type Server } from 'http';\nexport const x = 1;".to_owned(),
+                None,
+                &options
+            )
+            .unwrap(),
+            ";                                  \nexport const x = 1;"
+        );
+        assert_eq!(
+            strip_with_options(
+                "export { type Server, type IncomingMessage } from 'http';".to_owned(),
+                None,
+                &options
+            )
+            .unwrap(),
+            ";                                                        "
+        );
+        // Line breaks and directive boundaries are preserved on multiline erasure.
+        assert_eq!(
+            strip_with_options(
+                "import {\n  type Stats,\n} from 'node:fs';\n'use strict';".to_owned(),
+                None,
+                &options
+            )
+            .unwrap(),
+            ";       \n             \n                 \n'use strict';"
+        );
+
+        // Bare side-effect imports, empty specifier lists, mixed value/type imports,
+        // and non-matching specifiers remain intact.
+        for (source, expected) in [
+            ("import 'node:fs';", "import 'node:fs';"),
+            ("import {} from 'node:fs';", "import {} from 'node:fs';"),
+            ("export {} from 'http';", "export {} from 'http';"),
+            (
+                "import { type Stats, readFileSync } from 'node:fs';",
+                "import {             readFileSync } from 'node:fs';",
+            ),
+            (
+                "import fs, { type Stats } from 'node:fs';",
+                "import fs, {            } from 'node:fs';",
+            ),
+            (
+                "export { type Server, createServer } from 'http';",
+                "export {              createServer } from 'http';",
+            ),
+            (
+                "import { type Foo } from './side-effect.mjs';",
+                "import {          } from './side-effect.mjs';",
+            ),
+            (
+                "export { type Foo } from './side-effect.mjs';",
+                "export {          } from './side-effect.mjs';",
+            ),
+        ] {
+            let output = strip_with_options(source.to_owned(), None, &options).unwrap();
+            assert_eq!(output, expected, "{source}");
+        }
     }
 }

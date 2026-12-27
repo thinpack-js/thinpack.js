@@ -72,7 +72,7 @@ fn pack_output_stays_quiet_with_the_adjacent_link_kit() {
     );
     assert!(result.status.success(), "{result:?}");
     let stdout = String::from_utf8_lossy(&result.stdout);
-    assert!(stdout.starts_with("packed 1 files, "), "{stdout}");
+    assert!(stdout.starts_with("packed 1 file, "), "{stdout}");
     assert_eq!(stdout.lines().count(), 1, "{stdout}");
     let stderr = String::from_utf8_lossy(&result.stderr);
     assert!(stderr.is_empty(), "{result:?}");
@@ -94,7 +94,7 @@ fn pack_reports_large_payload_progress_on_stderr_only() {
     );
     assert!(result.status.success(), "{result:?}");
     let stdout = String::from_utf8_lossy(&result.stdout);
-    assert!(stdout.starts_with("packed 1 files, "), "{stdout}");
+    assert!(stdout.starts_with("packed 1 file, "), "{stdout}");
     assert_eq!(stdout.lines().count(), 1, "{stdout}");
     let stderr = String::from_utf8_lossy(&result.stderr);
     assert!(stderr.starts_with("thinpack: compressing "), "{stderr}");

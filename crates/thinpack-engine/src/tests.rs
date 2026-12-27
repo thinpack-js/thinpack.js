@@ -1848,3 +1848,34 @@ fn js_error_display_deduplicates_header_already_present_in_stack() {
         "Error [ERR_BOOM]: boom\n    at main.js:2:3"
     );
 }
+
+fn touch_tracked_state(state: &mut OpState, _args: &[OpValue]) -> OpValue {
+    Bool(state.get::<TrackedResource>().is_some())
+}
+
+#[test]
+fn dropping_runtime_core_releases_op_state_without_cycles() {
+    let dropped = Rc::new(Cell::new(false));
+    {
+        let mut core = test_core();
+        let flag = Rc::clone(&dropped);
+        let ext = Extension::new("drop_state_test")
+            .op(test_ops::sync_with_state!(
+                "op_touch_state",
+                touch_tracked_state
+            ))
+            .init_state(move |state| {
+                state.put(TrackedResource(1, flag));
+            });
+        core.register_extension(ext).expect("register extension");
+        assert_eq!(
+            core.evaluate("__thinpack.ops.op_touch_state()")
+                .expect("call stateful op"),
+            Bool(true)
+        );
+    }
+    assert!(
+        dropped.get(),
+        "RuntimeCore drop must release OpState without reference cycles"
+    );
+}

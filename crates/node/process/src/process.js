@@ -168,35 +168,195 @@
     }
   }
 
-  const write = (isError) => (chunk, encoding, callback) => {
-    if (typeof chunk === "string") {
-      ops.op_thinpack_io_write(chunk, isError);
-    } else if (ArrayBuffer.isView(chunk)) {
-      ops.op_thinpack_io_write_bytes(
-        new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength),
-        isError,
-      );
-    } else if (chunk instanceof ArrayBuffer) {
-      ops.op_thinpack_io_write_bytes(new Uint8Array(chunk), isError);
-    } else {
-      throw invalidArgument("chunk", "string, Buffer, or Uint8Array");
+  const stdoutPrototype = Object.create(Object.prototype);
+  const stdinPrototype = Object.create(Object.prototype);
+
+  const isUtf8Encoding = (encoding) => {
+    if (encoding === undefined || encoding === null || encoding === "") return true;
+    if (typeof encoding !== "string") return false;
+    const lower = encoding.toLowerCase();
+    return lower === "utf8" || lower === "utf-8";
+  };
+
+  const normalizeBufferEncoding = (encoding) => {
+    if (typeof encoding !== "string" || encoding.length === 0) return undefined;
+    switch (encoding.toLowerCase()) {
+      case "utf8":
+      case "utf-8":
+        return "utf8";
+      case "utf16le":
+      case "utf-16le":
+      case "ucs2":
+      case "ucs-2":
+        return "utf16le";
+      case "base64":
+        return "base64";
+      case "base64url":
+        return "base64url";
+      case "hex":
+        return "hex";
+      case "latin1":
+      case "binary":
+        return "latin1";
+      case "ascii":
+        return "ascii";
+      default:
+        return undefined;
     }
-    const done = typeof encoding === "function" ? encoding : callback;
-    if (typeof done === "function") {
-      queueMicrotask(done);
+  };
+
+  const utf8LeadLen = (byte) => {
+    if ((byte & 0xe0) === 0xc0) return 2;
+    if ((byte & 0xf0) === 0xe0) return 3;
+    if ((byte & 0xf8) === 0xf0) return 4;
+    return 0;
+  };
+
+  const utf8IncompleteTail = (buf) => {
+    for (let back = 1; back <= 3 && back <= buf.length; back += 1) {
+      const byte = buf[buf.length - back];
+      if ((byte & 0xc0) === 0x80) continue;
+      const expected = utf8LeadLen(byte);
+      return back < expected ? back : 0;
     }
-    return true;
+    return 0;
+  };
+
+  const createStdinDecoder = (enc) => {
+    if (enc === "hex" || enc === "latin1" || enc === "ascii") {
+      return {
+        decode(bytes) {
+          if (bytes === undefined || bytes.length === 0) return "";
+          return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString(enc);
+        },
+      };
+    }
+    let carry = null;
+    return {
+      decode(bytes, options) {
+        if (bytes === undefined || !options?.stream) {
+          let buf = carry;
+          carry = null;
+          if (bytes !== undefined && bytes.length > 0) {
+            const chunk = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+            buf = buf === null ? chunk : Buffer.concat([buf, chunk]);
+          }
+          if (buf === null || buf.length === 0) return "";
+          return buf.toString(enc);
+        }
+        if (bytes.length === 0) return "";
+        let buf = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+        if (carry !== null) {
+          buf = Buffer.concat([carry, buf]);
+          carry = null;
+        }
+        let complete = buf.length;
+        if (enc === "utf8") {
+          complete -= utf8IncompleteTail(buf);
+        } else if (enc === "utf16le") {
+          complete = buf.length & ~1;
+          if (complete >= 2) {
+            const lastUnit = buf[complete - 2] | (buf[complete - 1] << 8);
+            if (lastUnit >= 0xd800 && lastUnit <= 0xdbff) complete -= 2;
+          }
+        } else {
+          complete -= buf.length % 3;
+        }
+        if (complete < buf.length) carry = Buffer.from(buf.subarray(complete));
+        return complete > 0 ? buf.toString(enc, 0, complete) : "";
+      },
+    };
   };
 
   const stream = (isError, fd) => {
     const isTTY = ops.op_thinpack_io_isatty(fd);
-    const sink = write(isError);
+    let emitter;
+    let writeErrorEmitted = null;
+    let defaultEncoding = "utf8";
+    const sink = (chunk, encoding, callback) => {
+      if (typeof encoding === "function") {
+        callback = encoding;
+        encoding = undefined;
+      }
+      const effectiveEncoding = encoding === undefined ? defaultEncoding : encoding;
+      let text = null;
+      let bytes = null;
+      if (typeof chunk === "string") {
+        if (isUtf8Encoding(effectiveEncoding)) {
+          text = chunk;
+        } else {
+          if (typeof Buffer !== "function" || !Buffer.isEncoding(effectiveEncoding)) {
+            const { codes } = internalErrors();
+            throw new codes.ERR_UNKNOWN_ENCODING(effectiveEncoding);
+          }
+          bytes = Buffer.from(chunk, effectiveEncoding);
+        }
+      } else if (ArrayBuffer.isView(chunk)) {
+        bytes = new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+      } else if (chunk instanceof ArrayBuffer) {
+        bytes = new Uint8Array(chunk);
+      } else {
+        throw invalidArgument("chunk", "string, Buffer, or Uint8Array");
+      }
+
+      if (writeErrorEmitted !== null) {
+        if (!emitter.isListening("error")) throw writeErrorEmitted;
+        if (typeof callback === "function") {
+          const err = writeErrorEmitted;
+          queueMicrotask(() => callback(err));
+        }
+        return false;
+      }
+
+      try {
+        if (text !== null) ops.op_thinpack_io_write(text, isError);
+        else ops.op_thinpack_io_write_bytes(bytes, isError);
+      } catch (error) {
+        const errno = Number(String(error.message).split("\0")[0]);
+        const writeError = Number.isInteger(errno)
+          ? new (internalErrors().ErrnoException)(errno, "write")
+          : error;
+        if (writeError.code === "EPIPE") {
+          writeErrorEmitted = writeError;
+          result.writableErrored = writeError;
+        }
+        if (typeof callback === "function") {
+          queueMicrotask(() => callback(writeError));
+        }
+        emitter.emit("error", writeError);
+        return false;
+      }
+
+      if (typeof callback === "function") {
+        queueMicrotask(callback);
+      }
+      return true;
+    };
     const result = {
       fd,
       isTTY,
       writable: true,
       destroyed: false,
+      closed: false,
       writableEnded: false,
+      writableFinished: false,
+      writableErrored: null,
+      writableAborted: false,
+      writableLength: 0,
+      writableHighWaterMark: 16384,
+      writableNeedDrain: false,
+      get errored() {
+        return result.writableErrored;
+      },
+      setDefaultEncoding(encoding) {
+        if (typeof encoding === "string") encoding = encoding.toLowerCase();
+        if (typeof Buffer !== "function" || !Buffer.isEncoding(encoding)) {
+          const { codes } = internalErrors();
+          throw new codes.ERR_UNKNOWN_ENCODING(encoding);
+        }
+        defaultEncoding = encoding;
+        return result;
+      },
       write: sink,
       cork() {},
       uncork() {},
@@ -223,7 +383,8 @@
         return result;
       },
     };
-    installEmitter(result);
+    Object.setPrototypeOf(result, stdoutPrototype);
+    emitter = installEmitter(result);
     if (isTTY) {
       const [columns, rows] = fields(ops.op_process_tty_size(fd)).map(Number);
       result.columns = columns;
@@ -247,10 +408,14 @@
     if (type) details.name = type;
     if (warningCode) details.code = warningCode;
     const prefix = warningCode ? "[" + warningCode + "] " : "";
-    ops.op_thinpack_io_write(
-      "(node:" + pid + ") " + prefix + name + ": " + details.message + "\n",
-      true,
-    );
+    try {
+      ops.op_thinpack_io_write(
+        "(node:" + pid + ") " + prefix + name + ": " + details.message + "\n",
+        true,
+      );
+    } catch {
+      // Ignore closed stderr when emitting process warnings.
+    }
     process.nextTick(() => process.emit("warning", details));
   };
 
@@ -452,7 +617,12 @@
     };
     const emit = (event, ...args) => {
       const entries = listeners.get(event);
-      if (entries === undefined || entries.length === 0) return false;
+      if (entries === undefined || entries.length === 0) {
+        if (event === "error") {
+          throw args[0] !== undefined ? args[0] : new Error("Unhandled error.");
+        }
+        return false;
+      }
       for (const listener of entries.slice()) listener.apply(target, args);
       return true;
     };
@@ -596,6 +766,24 @@
     return ttyWrapBinding;
   };
 
+  const availableBuiltins = () => {
+    try {
+      const modules = globalThis.__thinpack_builtin_modules;
+      if (Array.isArray(modules)) return modules;
+    } catch {
+      // Custom extension orders without the loader leave optional builtins absent.
+    }
+    return [];
+  };
+
+  const NODE_ONLY_BUILTINS = new Set([
+    "sea",
+    "sqlite",
+    "test",
+    "test/reporters",
+    "ffi",
+  ]);
+
   // Node reports toolchain/library versions from its build configuration and
   // omits features that were compiled out (`NODE_VERSIONS_KEYS` in
   // src/node_metadata.h). Build `process.versions` lazily on first access so
@@ -603,13 +791,7 @@
   // register after `process` — has installed its builtins and ops before the
   // table is materialized.
   const loadVersions = () => {
-    let availableBuiltins = [];
-    try {
-      const modules = globalThis.__thinpack_builtin_modules;
-      if (Array.isArray(modules)) availableBuiltins = modules;
-    } catch {
-      // Custom extension orders without the loader leave optional builtins absent.
-    }
+    const builtins = availableBuiltins();
     const versions = {
       node: "26.13.1",
       thinpack: "0.8.14",
@@ -618,7 +800,7 @@
     const defineGatedVersion = (name, available, value) => {
       if (available) versions[name] = value;
     };
-    const hasBuiltin = (builtin) => availableBuiltins.includes(builtin);
+    const hasBuiltin = (builtin) => builtins.includes(builtin);
     // Optional capability-backed versions: omitted unless the matching
     // capability is linked into this runtime. Thinpack runs on Tokio rather
     // than libuv, so `uv` is intentionally omitted.
@@ -656,6 +838,29 @@
     defineGatedVersion("zlib", hasBuiltin("node:zlib"), "1.3.2.1-motley-456ae73");
     defineGatedVersion("zstd", hasBuiltin("node:zlib"), "1.5.7");
     return versions;
+  };
+
+  const loadFeatures = () => {
+    const hasTls = availableBuiltins().includes("node:tls");
+    return {
+      inspector: false,
+      debug: false,
+      uv: false,
+      ipv6: true,
+      tls_alpn: hasTls,
+      tls_sni: hasTls,
+      tls_ocsp: false,
+      tls: hasTls,
+      openssl_is_boringssl: false,
+      sea: false,
+      cached_builtins: false,
+      require_module: true,
+      dtls: false,
+      quic: false,
+      typescript: typeof ops.op_module_strip_typescript_types === "function"
+        ? "strip"
+        : false,
+    };
   };
 
   // Node's process is an EventEmitter instance whose constructor is named
@@ -757,24 +962,76 @@
       this._maxListeners = n;
       return this;
     },
-    features: {
-      inspector: false,
-      debug: false,
-      uv: false,
-      ipv6: true,
-      tls: true,
-      tls_alpn: true,
-      tls_sni: true,
-      tls_ocsp: false,
-      tls_openssl: false,
-      sea: false,
-      cached_builtins: false,
+    get features() { return process.features = loadFeatures(); },
+    set features(value) {
+      Object.defineProperty(process, "features", {
+        value, writable: true, configurable: true, enumerable: true,
+      });
     },
-    getBuiltinModule: (id) => {
-      const specifier = String(id);
-      return globalThis.__thinpack_require__(
-        specifier.startsWith("node:") ? specifier : "node:" + specifier,
+    getBuiltinModule(id) {
+      if (typeof id !== "string") {
+        const { codes } = internalErrors();
+        throw new codes.ERR_INVALID_ARG_TYPE("id", "string", id);
+      }
+      if (typeof ops.op_loader_resolve_builtin === "function") {
+        const canonical = ops.op_loader_resolve_builtin(id);
+        if (!canonical) return undefined;
+        return globalThis.__thinpack_require__(canonical);
+      }
+      if (id.startsWith("node:thinpack/") || id.startsWith("thinpack/")) {
+        return undefined;
+      }
+      const builtins = availableBuiltins();
+      if (id.startsWith("node:")) {
+        return builtins.includes(id)
+          ? globalThis.__thinpack_require__(id)
+          : undefined;
+      }
+      if (NODE_ONLY_BUILTINS.has(id)) return undefined;
+      const canonical = "node:" + id;
+      return builtins.includes(canonical)
+        ? globalThis.__thinpack_require__(canonical)
+        : undefined;
+    },
+    loadEnvFile(path = ".env") {
+      let resolvedPath;
+      if (path === null || path === undefined) {
+        resolvedPath = ".env";
+      } else if (typeof path === "string") {
+        resolvedPath = path;
+      } else if (typeof Buffer === "function" && Buffer.isBuffer(path)) {
+        resolvedPath = path.toString("utf8");
+      } else if (
+        typeof path === "object" &&
+        typeof path.href === "string" &&
+        typeof path.protocol === "string"
+      ) {
+        resolvedPath = globalThis
+          .__thinpack_require__("node:thinpack/internal/url")
+          .fileURLToPath(path);
+      } else {
+        const { codes } = internalErrors();
+        throw new codes.ERR_INVALID_ARG_TYPE("path", ["string", "Buffer", "URL"], path);
+      }
+      let content;
+      try {
+        content = ops.op_process_read_env_file(resolvedPath);
+      } catch (error) {
+        const errno = Number(String(error.message).split("\0")[0]);
+        if (!Number.isInteger(errno)) throw error;
+        const { UVException } = internalErrors();
+        throw new UVException({ errno, syscall: "open", path: resolvedPath });
+      }
+      const { parseEnv } = globalThis.__thinpack_require__(
+        "node:thinpack/internal/binding/util",
       );
+      const parsed = parseEnv(content);
+      const env = process.env;
+      for (const [key, value] of Object.entries(parsed)) {
+        if (!Object.hasOwn(env, key) || env[key] === undefined) {
+          env[key] = value;
+        }
+      }
     },
     memoryUsage,
     cpuUsage: (previous) => {
@@ -814,6 +1071,8 @@
       let queueHead = 0;
       let queuedLength = 0;
       let decoder = null;
+      let readableEncoding = null;
+      let didRead = false;
       // A readable listener pulls chunks, a data listener consumes all of them.
       let demand = false;
       let flowing = false;
@@ -871,12 +1130,14 @@
       const finish = () => {
         if (endEmitted) return;
         endEmitted = true;
+        result.readableEnded = true;
         nextTick(() => emit("end"));
       };
       const drain = () => {
         while (flowing && queueHead < queue.length) {
           const chunk = popQueue();
           queuedLength -= chunk.length;
+          didRead = true;
           emit("data", chunk);
         }
         if (ended && queuedLength === 0) finish();
@@ -950,6 +1211,7 @@
           (error) => {
             reading = false;
             pending = null;
+            result.readableErrored = error;
             emit("error", error);
           },
         );
@@ -958,10 +1220,57 @@
         fd: 0,
         isTTY: ops.op_thinpack_io_isatty(0),
         readable: true,
+        destroyed: false,
+        closed: false,
+        readableEnded: false,
+        readableErrored: null,
+        readableAborted: false,
+        get errored() {
+          return result.readableErrored;
+        },
+        isPaused() {
+          return paused;
+        },
+        get readableDidRead() {
+          return didRead;
+        },
+        get readableHighWaterMark() {
+          return highWaterMark;
+        },
+        get readableFlowing() {
+          return flowing ? true : paused ? false : null;
+        },
+        get readableLength() {
+          return queuedLength;
+        },
+        get readableEncoding() {
+          return readableEncoding;
+        },
         setEncoding(encoding) {
-          // Node's StringDecoder keeps a leading BOM, unlike a default
-          // TextDecoder.
-          decoder = new TextDecoder(String(encoding), { ignoreBOM: true });
+          if (encoding === null || encoding === undefined) {
+            decoder = null;
+            readableEncoding = null;
+            return this;
+          }
+          if (typeof Buffer !== "function" || !Buffer.isEncoding(encoding)) {
+            const { codes } = internalErrors();
+            throw new codes.ERR_UNKNOWN_ENCODING(encoding);
+          }
+          const normalized = normalizeBufferEncoding(encoding);
+          if (normalized === undefined) {
+            const { codes } = internalErrors();
+            throw new codes.ERR_UNKNOWN_ENCODING(encoding);
+          }
+          readableEncoding = normalized;
+          decoder = createStdinDecoder(normalized);
+          return this;
+        },
+        destroy() {
+          paused = true;
+          flowing = false;
+          result.destroyed = true;
+          result.readable = false;
+          if (pending !== null) core.unrefOpPromise(pending);
           return this;
         },
         read(size) {
@@ -981,6 +1290,7 @@
             return null;
           }
           const chunk = collect(Math.min(wanted, queuedLength));
+          if (chunk !== null) didRead = true;
           if (ended && queuedLength === 0) finish();
           else {
             more();
@@ -1112,6 +1422,7 @@
         delete result.isRaw;
         delete result.setRawMode;
       }
+      Object.setPrototypeOf(result, stdinPrototype);
       emitter = installEmitter(result, (event) => {
         if (event === "data") {
           flowing = true;
@@ -1223,11 +1534,12 @@
       return true;
     },
     exit: (code) => {
-      if (exiting) return;
-      exiting = true;
       if (code !== undefined) exitCode = code | 0;
       const resolved = exitCode === undefined ? 0 : exitCode | 0;
-      process.emit("exit", resolved);
+      if (!exiting) {
+        exiting = true;
+        process.emit("exit", resolved);
+      }
       ops.op_child_channel_flush_all_sync?.();
       ops.op_process_exit(exitCode === undefined ? resolved : exitCode | 0);
     },
@@ -1375,7 +1687,7 @@
     process.emit("exit", exitCode === undefined ? 0 : exitCode | 0);
     ops.op_child_channel_flush_all_sync?.();
     if (exitCode !== undefined) {
-      ops.op_process_exit(exitCode | 0);
+      ops.op_process_set_exit_code(exitCode | 0);
     }
   });
 })();

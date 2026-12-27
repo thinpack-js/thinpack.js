@@ -48,7 +48,7 @@ mod unix {
     }
 
     fn is_tty(fd: c_int) -> bool {
-        if fd < 0 {
+        if !(0..thinpack_core::FIRST_VIRTUAL_FD).contains(&fd) {
             return false;
         }
         // SAFETY: `isatty` only inspects the descriptor and reports a bad one
@@ -402,5 +402,12 @@ mod tests {
         assert_ne!(restored.c_lflag & libc::ECHO, 0);
         assert_ne!(restored.c_lflag & libc::ICANON, 0);
         assert_eq!(reset_mode(), 0);
+    }
+
+    #[test]
+    fn virtual_fd_is_not_a_tty() {
+        let fd = thinpack_core::FIRST_VIRTUAL_FD;
+        assert_eq!(size(fd), (0, 0));
+        assert_eq!(set_mode(fd, Mode::Raw), -libc::EINVAL);
     }
 }

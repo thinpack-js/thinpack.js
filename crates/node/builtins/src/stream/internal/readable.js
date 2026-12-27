@@ -32,6 +32,7 @@ const {
   NumberIsNaN,
   NumberParseInt,
   ObjectDefineProperties,
+  ObjectGetPrototypeOf,
   ObjectKeys,
   ObjectSetPrototypeOf,
   Promise,
@@ -2244,4 +2245,21 @@ Readable.wrap = function(src, options) {
   Readable.prototype[toAsyncStreamable] = function() {
     throw new ERR_STREAM_ITER_MISSING_FLAG();
   };
+}
+
+// Wire `Readable.prototype` into `process.stdin`'s prototype lazily so
+// `process.stdin instanceof Readable` holds without loading `node:stream`
+// during startup.
+if (globalThis.process?.stdin) {
+  const proto = ObjectGetPrototypeOf(globalThis.process.stdin);
+  if (proto && proto !== Object.prototype) {
+    const parent = ObjectGetPrototypeOf(proto);
+    if (
+      parent === Object.prototype ||
+      parent === EE.prototype ||
+      parent === Stream.prototype
+    ) {
+      ObjectSetPrototypeOf(proto, Readable.prototype);
+    }
+  }
 }

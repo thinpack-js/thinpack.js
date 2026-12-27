@@ -711,6 +711,20 @@ dc_binding.linkNativeChannel((name, index) => {
   return linkedChannel;
 });
 
+ObjectDefineProperty(globalThis, '__thinpack_console_channels', {
+  __proto__: null,
+  value: {
+    log: channel('console.log'),
+    info: channel('console.info'),
+    debug: channel('console.debug'),
+    warn: channel('console.warn'),
+    error: channel('console.error'),
+  },
+  writable: true,
+  enumerable: false,
+  configurable: true,
+});
+
 module.exports = {
   channel,
   hasSubscribers,

@@ -1056,6 +1056,63 @@ fn list_capabilities_avoids_false_intl_and_misleading_global_intl_reason() {
     );
 }
 
+#[test]
+fn typeof_feature_probes_and_ts_inline_type_imports_do_not_pull_capabilities() {
+    let cli = Path::new(env!("CARGO_BIN_EXE_thinpack"));
+
+    // 1. `typeof` feature detection must not pull fetch/wasm/websocket/intl/tls/crypto.
+    let typeof_dir = TempDir::new("caps-typeof-probes");
+    let typeof_entry = typeof_dir.path().join("probes.js");
+    fs::write(
+        &typeof_entry,
+        "const a = typeof fetch === 'function';\n\
+         const b = typeof WebAssembly === 'object';\n\
+         const c = typeof WebSocket === 'function';\n\
+         const d = typeof Intl === 'object';\n\
+         console.log(a, b, c, d);\n",
+    )
+    .expect("write typeof probes entry");
+    let typeof_out = run_pack(
+        cli,
+        typeof_dir.path(),
+        &typeof_entry,
+        &["--list-capabilities"],
+    );
+    assert!(typeof_out.status.success(), "{typeof_out:?}");
+    let typeof_text = String::from_utf8_lossy(&typeof_out.stdout);
+    for forbidden in ["fetch", "wasm", "websocket", "intl", "tls", "crypto"] {
+        assert!(
+            !typeof_text
+                .lines()
+                .any(|line| line.split_whitespace().next() == Some(forbidden)),
+            "typeof probe falsely selected {forbidden}:\n{typeof_text}"
+        );
+    }
+
+    // 2. Inline TypeScript type-only builtin imports must not pull `fs` or `http`.
+    let ts_dir = TempDir::new("caps-ts-inline-type-import");
+    let ts_entry = ts_dir.path().join("app.ts");
+    fs::write(
+        &ts_entry,
+        "import { type Stats } from 'node:fs';\n\
+         import { type IncomingMessage } from 'node:http';\n\
+         const check = (s: Stats | null, req: IncomingMessage | null) => Boolean(s && req);\n\
+         console.log(check(null, null));\n",
+    )
+    .expect("write ts inline type import entry");
+    let ts_out = run_pack(cli, ts_dir.path(), &ts_entry, &["--list-capabilities"]);
+    assert!(ts_out.status.success(), "{ts_out:?}");
+    let ts_text = String::from_utf8_lossy(&ts_out.stdout);
+    for forbidden in ["fs", "http"] {
+        assert!(
+            !ts_text
+                .lines()
+                .any(|line| line.split_whitespace().next() == Some(forbidden)),
+            "inline TS type import falsely selected {forbidden}:\n{ts_text}"
+        );
+    }
+}
+
 fn executable_compression(path: &Path) -> u8 {
     let executable = fs::read(path).expect("read packed executable");
     let trailer_start = executable

@@ -440,6 +440,9 @@ pub struct InheritedFd {
 /// stdio slot cannot change its source.
 #[cfg(unix)]
 fn duplicate_fd(fd: RawFd) -> std::io::Result<OwnedFd> {
+    if !(0..thinpack_core::FIRST_VIRTUAL_FD).contains(&fd) {
+        return Err(std::io::Error::from_raw_os_error(libc::EBADF));
+    }
     // SAFETY: fcntl checks the descriptor and returns a newly owned duplicate.
     let duplicate = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 3) };
     if duplicate == -1 {
@@ -936,5 +939,29 @@ mod tests {
                 .get_envs()
                 .any(|(key, _)| key == OsStr::new(thinpack_loader::HOST_CONDITIONS_ENV))
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn virtual_fd_in_stdio_fails_with_ebadf() {
+        let virtual_fd = thinpack_core::FIRST_VIRTUAL_FD;
+        let state = thinpack_engine::OpState::new();
+        let request = Spawn::parse(exit_command(0), None, "").expect("valid request");
+        for spec in [
+            format!("fd:{virtual_fd}\0pipe\0pipe"),
+            format!("pipe\0pipe\0pipe\0fd:{virtual_fd}"),
+        ] {
+            let stdio = Stdio::parse(&spec).expect("valid stdio spec");
+            let error = run_to_completion(&state, &request, &stdio, Vec::new())
+                .expect_err("virtual fd must fail with EBADF");
+            let boxed = JsErrorBox::from(error);
+            let code = boxed.get_message().split('\0').next().unwrap_or_default();
+            assert_eq!(code, "EBADF", "spec={spec}");
+            assert_eq!(
+                boxed.property("errno"),
+                Some(thinpack_core::uv::UV_EBADF.to_string().as_str()),
+                "spec={spec}",
+            );
+        }
     }
 }

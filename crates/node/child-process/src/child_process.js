@@ -1,7 +1,7 @@
 (() => {
   const core = globalThis.__thinpack.core;
   const { ops } = core;
-  const { codes, opErrorParts } = require("node:thinpack/internal/errors");
+  const { codes, ErrnoException, opErrorParts } = require("node:thinpack/internal/errors");
   const {
     Child,
     signalName,
@@ -174,15 +174,25 @@
     ];
   };
 
-  const spawnError = (error, command) => {
+  const spawnError = (error, command, spawnargs, sync = false) => {
     const [code, detail] = opErrorParts(error);
     if (detail === undefined) return error;
-    const failure = new Error(detail);
-    failure.code = code;
+    const syscall = (sync ? "spawnSync " : "spawn ") + command;
     const errno = error.errno !== undefined ? Number(error.errno) : NaN;
-    failure.errno = Number.isInteger(errno) ? errno : undefined;
-    failure.syscall = "spawn";
+    let failure;
+    if (Number.isInteger(errno)) {
+      failure = new ErrnoException(errno, syscall);
+      if (failure.code === "UNKNOWN" && code) {
+        failure.code = code;
+        failure.message = `${syscall} ${code}`;
+      }
+    } else {
+      failure = new Error(detail);
+      failure.code = code;
+      failure.syscall = syscall;
+    }
     failure.path = command;
+    failure.spawnargs = spawnargs;
     return failure;
   };
 
@@ -345,7 +355,9 @@
           advanced ? "advanced" : "json",
         );
       } catch (error) {
-        queueMicrotask(() => this.emit("error", spawnError(error, this.spawnfile)));
+        queueMicrotask(() =>
+          this.emit("error", spawnError(error, this.spawnfile, this.spawnargs.slice(1), false)),
+        );
         return;
       }
       const [id, pid, channel, fd] = spawned;
@@ -574,7 +586,13 @@
         options.input === undefined ? new Uint8Array() : toBytes(options.input),
       );
     } catch (error) {
-      return { error: spawnError(error, String(file)), status: null, signal: null, stdout: null, stderr: null };
+      return {
+        error: spawnError(error, program, programArgs, true),
+        status: null,
+        signal: null,
+        stdout: null,
+        stderr: null,
+      };
     }
     const [status, signalCode, pid, stdoutBytes, stderrBytes, extraBytes] = payload;
     const signal = signalName(signalCode);

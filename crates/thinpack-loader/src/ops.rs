@@ -32,6 +32,7 @@ pub(crate) const OPS: &[OpDecl] = &[
     op_thinpack_is_main_isolate(),
     op_loader_is_packed(),
     op_loader_virtual_root(),
+    op_loader_resolve_builtin(),
     op_loader_read_text_file(),
     op_loader_record_source_map_content(),
     op_require_target(),
@@ -111,6 +112,23 @@ fn op_loader_is_packed(state: &OpState) -> bool {
 #[string]
 fn op_loader_virtual_root() -> String {
     thinpack_vfs::ROOT.to_owned()
+}
+
+fn resolve_builtin(builtins: &BuiltinSources, specifier: &str) -> String {
+    // `process.getBuiltinModule` must never expose internal `node:thinpack/...` modules.
+    if specifier.starts_with("node:thinpack/") || specifier.starts_with("thinpack/") {
+        return String::new();
+    }
+    match classify_builtin(builtins, specifier) {
+        Builtin::Present(name) => name.into_owned(),
+        Builtin::Missing(_) | Builtin::UnknownNode | Builtin::Absent => String::new(),
+    }
+}
+
+#[op2]
+#[string]
+fn op_loader_resolve_builtin(state: &OpState, #[string] specifier: &str) -> String {
+    resolve_builtin(state.borrow::<BuiltinSources>(), specifier)
 }
 
 thread_local! {
@@ -791,9 +809,14 @@ fn require_target(resolved: &Resolved, fs: &ModuleFs) -> String {
         return invalid_url(&path);
     };
 
+    let format = match crate::esm::refine_format(&resolved.path, resolved.format, fs) {
+        Ok(format) => format,
+        Err(error) => return resolve_error(&error, fs),
+    };
+
     let kind = if crate::unstripped_typescript(fs, &resolved.path).is_some() {
         if crate::is_strippable_typescript(&resolved.path) {
-            match resolved.format {
+            match format {
                 Format::Esm => 'M',
                 _ => 'T',
             }
@@ -801,7 +824,7 @@ fn require_target(resolved: &Resolved, fs: &ModuleFs) -> String {
             't'
         }
     } else {
-        match resolved.format {
+        match format {
             Format::CommonJs => 'f',
             Format::Json => 'j',
             Format::Esm => 'm',
@@ -1060,5 +1083,119 @@ mod tests {
             windows_drive_rooted_payload_path("/__thinpack__/main.js"),
             None
         );
+    }
+
+    #[test]
+    fn op_loader_resolve_builtin_enforces_visibility_and_prefix_rules() {
+        use std::borrow::Cow;
+
+        use thinpack_engine::{Extension, ExtensionFileSource, OpValue};
+
+        use crate::tests::harness::eval_runtime;
+
+        const MOCK_BUILTINS: &[ExtensionFileSource] = &[
+            ExtensionFileSource::new("node:fs", "module.exports = { mock: 'fs' };"),
+            ExtensionFileSource::new("node:sqlite", "module.exports = { mock: 'sqlite' };"),
+            ExtensionFileSource::new(
+                "node:thinpack/internal/errors",
+                "module.exports = { internal: true };",
+            ),
+        ];
+        let mut runtime = eval_runtime(vec![Extension {
+            name: "mock_builtins_for_resolve",
+            lazy_loaded_js_files: Cow::Borrowed(MOCK_BUILTINS),
+            ..Default::default()
+        }]);
+
+        let check = |runtime: &mut thinpack_core::Runtime, specifier: &str| {
+            let script = format!(
+                "globalThis.__thinpack.core.ops.op_loader_resolve_builtin({})",
+                thinpack_core::js_string_literal(specifier)
+            );
+            match runtime
+                .core_mut()
+                .evaluate_named("<resolve-builtin>", &script)
+                .expect("call op_loader_resolve_builtin")
+            {
+                OpValue::Text(text) => text,
+                other => panic!("expected text, got {other:?}"),
+            }
+        };
+
+        assert_eq!(check(&mut runtime, "fs"), "node:fs");
+        assert_eq!(check(&mut runtime, "node:fs"), "node:fs");
+        assert_eq!(check(&mut runtime, "path"), "");
+        assert_eq!(check(&mut runtime, "node:path"), "");
+        assert_eq!(check(&mut runtime, "node:sqlite"), "node:sqlite");
+        for node_only in ["sqlite", "sea", "test", "test/reporters", "ffi"] {
+            assert_eq!(
+                check(&mut runtime, node_only),
+                "",
+                "bare `{node_only}` must not resolve"
+            );
+        }
+        assert_eq!(check(&mut runtime, "nonexistent"), "");
+        assert_eq!(check(&mut runtime, "node:nonexistent"), "");
+        assert_eq!(check(&mut runtime, "node:thinpack/internal/errors"), "");
+        assert_eq!(check(&mut runtime, "thinpack/internal/errors"), "");
+    }
+
+    #[test]
+    fn compile_failure_suggests_mts_for_typescript_files() {
+        use std::borrow::Cow;
+
+        use thinpack_engine::Extension;
+        use thinpack_ops::{OpDecl, op2};
+
+        use crate::tests::harness::{FixtureDir, eval_runtime, path_literal};
+
+        #[op2]
+        #[string]
+        fn op_module_strip_typescript_types(
+            #[string] code: &str,
+            #[string] _filename: &str,
+        ) -> String {
+            code.replace(": number", "")
+        }
+
+        const OPS: &[OpDecl] = &[op_module_strip_typescript_types()];
+
+        let dir = FixtureDir::new("compile-failure-ts-hint");
+        let _pkg = dir.write("package.json", r#"{"type":"commonjs"}"#);
+        let ts_entry = dir.write("bad.ts", "export const x: number = 1;\n");
+        let cts_entry = dir.write("bad.cts", "export const x: number = 1;\n");
+        let commonjs_entry = dir.write("bad.cjs", "export const x = 1;\n");
+
+        let mut runtime = eval_runtime(vec![Extension {
+            name: "mock_ts_strip_hint",
+            ops: Cow::Borrowed(OPS),
+            ..Default::default()
+        }]);
+        runtime
+            .execute_script(
+                "<check-ts-hint>",
+                &format!(
+                    r#"
+const assertHint = (filePath, expectedExt) => {{
+  let caught;
+  try {{ require(filePath); }} catch (error) {{ caught = error; }}
+  if (!(caught instanceof SyntaxError)) {{
+    throw new Error('expected SyntaxError for ' + filePath + ', got ' + caught);
+  }}
+  const expected = 'rename it to ' + expectedExt + ' or add "type": "module" to the nearest package.json.';
+  if (!String(caught.stack).includes(expected)) {{
+    throw new Error('missing hint `' + expected + '` in stack:\n' + caught.stack);
+  }}
+}};
+assertHint({ts_entry}, '.mts');
+assertHint({cts_entry}, '.mts');
+assertHint({commonjs_entry}, '.mjs');
+"#,
+                    ts_entry = path_literal(&ts_entry),
+                    cts_entry = path_literal(&cts_entry),
+                    commonjs_entry = path_literal(&commonjs_entry),
+                ),
+            )
+            .expect("verify .ts/.cts/.cjs compileFailure hints");
     }
 }

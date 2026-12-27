@@ -85,6 +85,23 @@ pub use runtime::{LoopExit, OpOutcome, RuntimeCore, Turn};
 pub use source::{ExtensionFileSource, ExtensionFileSourceCode, SourceError};
 pub use value::{OpId, OpValue, PromiseId};
 
+/// Callback that strips erasable TypeScript syntax during host module format
+/// detection (installed by `ts_strip` only when that capability is linked).
+pub type TsStripper = fn(&str, &std::path::Path) -> Result<String, String>;
+
+static TS_STRIPPER: std::sync::OnceLock<TsStripper> = std::sync::OnceLock::new();
+
+/// Installs the optional TypeScript stripper used during host ESM syntax detection.
+pub fn install_ts_stripper(stripper: TsStripper) {
+    let _ = TS_STRIPPER.set(stripper);
+}
+
+/// Strips TypeScript types using the installed host stripper, if available.
+#[must_use]
+pub fn strip_typescript_for_detection(source: &str, path: &std::path::Path) -> Option<String> {
+    TS_STRIPPER.get().and_then(|strip| strip(source, path).ok())
+}
+
 /// Converts WTF-8 bytes produced by `QuickJS` into UTF-8, replacing lone
 /// surrogates and other invalid sequences with U+FFFD.
 #[must_use]

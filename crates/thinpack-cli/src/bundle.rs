@@ -486,22 +486,13 @@ impl QuickJsPrecompiler {
         })
     }
 
+    /// Compiles a user script or ES module to `QuickJS` bytecode while preserving
+    /// function source text (`JS_WRITE_OBJ_BYTECODE`, without
+    /// `JS_WRITE_OBJ_STRIP_SOURCE`) so `Function.prototype.toString()`,
+    /// `Class.prototype.toString()`, and `thinpack pack --full` match
+    /// `thinpack run` identically (chunked Brotli deduplicates the source text
+    /// stored right beside each module's bytecode).
     fn compile(&self, filename: &str, source: &str, kind: BytecodeKind) -> Option<Vec<u8>> {
-        self.compile_with_write_flags(
-            filename,
-            source,
-            kind,
-            qjs::JS_WRITE_OBJ_BYTECODE | qjs::JS_WRITE_OBJ_STRIP_SOURCE,
-        )
-    }
-
-    fn compile_with_write_flags(
-        &self,
-        filename: &str,
-        source: &str,
-        kind: BytecodeKind,
-        raw_write_flags: u32,
-    ) -> Option<Vec<u8>> {
         let c_filename = CString::new(filename).ok()?;
         let eval_flags = match kind {
             BytecodeKind::Script => {
@@ -514,7 +505,7 @@ impl QuickJsPrecompiler {
             )
             .ok()?,
         };
-        let write_flags = c_int::try_from(raw_write_flags).ok()?;
+        let write_flags = c_int::try_from(qjs::JS_WRITE_OBJ_BYTECODE).ok()?;
         let source_len = source.len().try_into().ok()?;
         let mut nul_source = Vec::with_capacity(source.len() + 1);
         nul_source.extend_from_slice(source.as_bytes());
@@ -1520,7 +1511,7 @@ mod tests {
     }
 
     #[test]
-    fn stripped_precompiled_bytecode_shrinks_payload_and_preserves_debug_locations() {
+    fn precompiled_bytecode_preserves_function_source_and_debug_locations() {
         use std::fmt::Write as _;
 
         let compiler = QuickJsPrecompiler::new().unwrap();
@@ -1532,59 +1523,58 @@ mod tests {
             )
             .unwrap();
         }
+        source.push_str("class Widget { render() { return 1; } }\n");
         source.push_str("function boom() {\n  throw new Error('line-check');\n}\n");
-        source.push_str("module.exports = { compute_0, compute_199, boom };\n");
+        source.push_str("module.exports = { compute_0, compute_199, Widget, boom };\n");
         let wrapped =
             format!("(function (exports, require, module, __filename, __dirname) {{{source}\n}})");
 
-        let unstripped = compiler
-            .compile_with_write_flags(
-                "/__thinpack__/app.cjs",
-                &wrapped,
-                BytecodeKind::Script,
-                qjs::JS_WRITE_OBJ_BYTECODE,
-            )
-            .unwrap();
-        let stripped = compiler
+        let bytecode = compiler
             .compile("/__thinpack__/app.cjs", &wrapped, BytecodeKind::Script)
             .unwrap();
 
-        // Stripping function source text removes the duplicated source strings from bytecode.
-        assert!(
-            stripped.len() * 2 < unstripped.len(),
-            "expected >50% smaller bytecode, got stripped={} unstripped={}",
-            stripped.len(),
-            unstripped.len()
-        );
-
-        // Verify debug line/column numbers remain intact when evaluating stripped bytecode.
+        // Verify both `Function.prototype.toString()` / `Class.prototype.toString()`
+        // and exact stack line/column locations remain intact in precompiled bytecode.
         let rt = rquickjs::Runtime::new().unwrap();
         let ctx = rquickjs::Context::full(&rt).unwrap();
         ctx.with(|ctx| {
             let ctx_ptr = ctx.as_raw().as_ptr();
             let flags = c_int::try_from(qjs::JS_READ_OBJ_BYTECODE).unwrap();
-            let stripped_len = u64::try_from(stripped.len()).unwrap();
-            // SAFETY: `ctx_ptr` is live and `stripped` is valid bytecode from `JS_WriteObject`.
-            let obj = unsafe { qjs::JS_ReadObject(ctx_ptr, stripped.as_ptr(), stripped_len, flags) };
+            let bytecode_len = u64::try_from(bytecode.len()).unwrap();
+            // SAFETY: `ctx_ptr` is live and `bytecode` is valid bytecode from `JS_WriteObject`.
+            let obj = unsafe { qjs::JS_ReadObject(ctx_ptr, bytecode.as_ptr(), bytecode_len, flags) };
             // SAFETY: `obj` is an owned compiled script function in `ctx_ptr`.
             let factory = unsafe { qjs::JS_EvalFunction(ctx_ptr, obj) };
             // SAFETY: `factory` is a non-exception function value owned in `ctx`.
             let factory = unsafe { rquickjs::Value::from_raw(ctx.clone(), factory) };
             ctx.globals().set("__factory", factory).unwrap();
-            let stack: String = ctx
+            let result: String = ctx
                 .eval(
                     "(() => {\n\
                        const mod = { exports: {} };\n\
                        __factory(mod.exports, () => {}, mod, '/__thinpack__/app.cjs', '/__thinpack__');\n\
                        if (mod.exports.compute_199(1, 2) !== 404) throw new Error('bad result');\n\
-                       try { mod.exports.boom(); } catch (err) { return String(err.stack); }\n\
-                       return '';\n\
+                       const fnSrc = mod.exports.compute_0.toString();\n\
+                       const clsSrc = mod.exports.Widget.toString();\n\
+                       let stack = '';\n\
+                       try { mod.exports.boom(); } catch (err) { stack = String(err.stack); }\n\
+                       return JSON.stringify({ fnSrc, clsSrc, stack });\n\
                      })()",
                 )
                 .unwrap();
+            let parsed: serde_json::Value = serde_json::from_str(&result).unwrap();
+            assert_eq!(
+                parsed["fnSrc"].as_str(),
+                Some("function compute_0(a, b) { const c = a + b + 0; return c * 2; }")
+            );
+            assert_eq!(
+                parsed["clsSrc"].as_str(),
+                Some("class Widget { render() { return 1; } }")
+            );
+            let stack = parsed["stack"].as_str().unwrap();
             assert!(
-                stack.contains("/__thinpack__/app.cjs:202:"),
-                "expected preserved file:line in stripped bytecode stack, got:\n{stack}"
+                stack.contains("/__thinpack__/app.cjs:203:"),
+                "expected preserved file:line in precompiled bytecode stack, got:\n{stack}"
             );
         });
     }

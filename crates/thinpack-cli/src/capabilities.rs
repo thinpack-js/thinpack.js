@@ -980,7 +980,7 @@ mod tests {
         write(
             &entry,
             "const fs = require('node:fs');\n\
-             console.log(typeof fs, typeof performance, typeof fetch, typeof WebAssembly);\n\
+             console.log(fs, performance.now(), fetch, WebAssembly.validate);\n\
              new TextDecoder('shift_jis');\n",
         );
         let common = CommonOptions {

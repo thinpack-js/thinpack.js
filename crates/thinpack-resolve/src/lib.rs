@@ -1462,6 +1462,21 @@ pub fn format_of(path: &Path, fs: &impl FileSystem) -> Result<Format, Error> {
     format_of_in(path, &Live::new(fs))
 }
 
+/// Returns the `type` field (`Some(true)` = `"module"`, `Some(false)` = `"commonjs"`,
+/// `None` = no `package.json` or no `"type"` field) governing `path`.
+///
+/// # Errors
+///
+/// Returns the manifest errors raised while looking for the nearest
+/// `package.json`.
+pub fn package_type_of(path: &Path, fs: &impl FileSystem) -> Result<Option<bool>, Error> {
+    let live = Live::new(fs);
+    let canonical = live.realpath(path).ok();
+    let effective = canonical.as_deref().unwrap_or(path);
+    let directory = effective.parent().unwrap_or_else(|| Path::new("/"));
+    package::package_type_in(directory, &live)
+}
+
 fn format_of_in<P: Pass + ?Sized>(path: &Path, pass: &P) -> Result<Format, Error> {
     let canonical = pass.realpath(path).ok();
     format_of_canonical_in(canonical.as_deref().unwrap_or(path), pass)
@@ -3213,5 +3228,38 @@ mod tests {
         );
         assert!(matches!(cjs("./has%20space.mjs"), Err(Error::NotFound)));
         assert!(matches!(cjs("./rand.mjs?a=1"), Err(Error::NotFound)));
+    }
+
+    #[test]
+    fn package_type_of_distinguishes_explicit_and_omitted_types() {
+        let fs = MemoryFs::new(&[
+            ("/esm/package.json", r#"{"type":"module"}"#),
+            ("/esm/index.js", ""),
+            ("/cjs/package.json", r#"{"type":"commonjs"}"#),
+            ("/cjs/index.js", ""),
+            ("/typeless-pkg/package.json", r#"{"name":"demo"}"#),
+            ("/typeless-pkg/index.js", ""),
+            ("/esm/nested-typeless/package.json", r#"{"name":"nested"}"#),
+            ("/esm/nested-typeless/index.js", ""),
+            ("/bare/index.js", ""),
+        ]);
+
+        assert_eq!(
+            package_type_of(Path::new("/esm/index.js"), &fs),
+            Ok(Some(true))
+        );
+        assert_eq!(
+            package_type_of(Path::new("/cjs/index.js"), &fs),
+            Ok(Some(false))
+        );
+        assert_eq!(
+            package_type_of(Path::new("/typeless-pkg/index.js"), &fs),
+            Ok(None)
+        );
+        assert_eq!(
+            package_type_of(Path::new("/esm/nested-typeless/index.js"), &fs),
+            Ok(None)
+        );
+        assert_eq!(package_type_of(Path::new("/bare/index.js"), &fs), Ok(None));
     }
 }

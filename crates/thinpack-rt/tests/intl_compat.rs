@@ -566,7 +566,11 @@ assert.deepEqual(
 );
 assert.deepEqual(
   [...segW.segment('こんにちは世界')].map((s) => [s.segment, s.isWordLike]),
-  [['こんにちは', true], ['世界', true]],
+  [['こんにちは', true], ['世', true], ['界', true]],
+);
+assert.deepEqual(
+  [...segW.segment('我喜欢编程语言')].map((s) => [s.segment, s.isWordLike]),
+  [['我', true], ['喜', true], ['欢', true], ['编', true], ['程', true], ['语', true], ['言', true]],
 );
 assert.deepEqual(
   [...segW.segment('hi 🇺🇸🇯🇵 there 👨‍💻!')].map((s) => [s.segment, s.isWordLike]),
@@ -708,7 +712,6 @@ const assert = require('node:assert/strict');
 // English-only constructors must filter supportedLocalesOf honestly and report
 // 'en-US' (not the unsupported requested tag) when falling back to English data.
 for (const [name, make] of [
-  ['DateTimeFormat', (loc) => new Intl.DateTimeFormat(loc, { timeZone: 'UTC' })],
   ['DisplayNames', (loc) => new Intl.DisplayNames(loc, { type: 'language' })],
   ['DurationFormat', (loc) => new Intl.DurationFormat(loc)],
   ['Collator', (loc) => new Intl.Collator(loc)],
@@ -730,6 +733,36 @@ for (const [name, make] of [
 
 // Multi-locale constructors must report their actual CLDR-supported sets and
 // fall back cleanly across preference lists.
+assert.deepEqual(
+  Intl.DateTimeFormat.supportedLocalesOf(['en-US', 'zh-CN', 'de-DE', 'ja-JP', 'fr-FR', 'ko-KR', 'nl-NL', 'xx']),
+  ['en-US', 'zh-CN', 'de-DE', 'ja-JP', 'fr-FR', 'ko-KR'],
+);
+assert.equal(new Intl.DateTimeFormat('nl-NL', { timeZone: 'UTC' }).resolvedOptions().locale, 'en-US');
+{
+  const instant = new Date('2026-12-27T12:34:56Z');
+  const morning = new Date('2026-01-05T09:05:09Z');
+  const dtf = new Intl.DateTimeFormat(['nl-NL', 'de-DE'], { dateStyle: 'long', timeZone: 'UTC' });
+  assert.equal(dtf.resolvedOptions().locale, 'de-DE');
+  assert.equal(dtf.format(instant), '27. Dezember 2026');
+
+  assert.equal(new Intl.DateTimeFormat('zh-CN', { dateStyle: 'full', timeZone: 'UTC' }).format(instant), '2026年12月27日星期日');
+  assert.equal(new Intl.DateTimeFormat('zh-CN', { dateStyle: 'long', timeZone: 'UTC' }).format(instant), '2026年12月27日');
+  assert.equal(new Intl.DateTimeFormat('zh-CN', { timeZone: 'UTC' }).format(instant), '2026/12/27');
+  assert.equal(new Intl.DateTimeFormat('zh-TW', { dateStyle: 'full', timeZone: 'UTC' }).format(instant), '2026年12月27日 星期日');
+  assert.equal(new Intl.DateTimeFormat('ja-JP', { dateStyle: 'full', timeZone: 'UTC' }).format(instant), '2026年12月27日日曜日');
+  assert.equal(new Intl.DateTimeFormat('ja-JP', { dateStyle: 'long', timeZone: 'UTC' }).format(instant), '2026年12月27日');
+  assert.equal(new Intl.DateTimeFormat('ko-KR', { dateStyle: 'full', timeZone: 'UTC' }).format(instant), '2026년 12월 27일 일요일');
+  assert.equal(new Intl.DateTimeFormat('ko-KR', { dateStyle: 'short', timeZone: 'UTC' }).format(instant), '26. 12. 27.');
+  assert.equal(new Intl.DateTimeFormat('ko-KR', { timeStyle: 'short', timeZone: 'UTC' }).format(morning), '오전 9:05');
+  assert.equal(new Intl.DateTimeFormat('fr-FR', { dateStyle: 'long', timeZone: 'UTC' }).format(instant), '27 décembre 2026');
+  assert.equal(new Intl.DateTimeFormat('es-ES', { dateStyle: 'long', timeZone: 'UTC' }).format(instant), '27 de diciembre de 2026');
+  assert.equal(new Intl.DateTimeFormat('pt-BR', { dateStyle: 'long', timeZone: 'UTC' }).format(instant), '27 de dezembro de 2026');
+  assert.equal(new Intl.DateTimeFormat('it-IT', { dateStyle: 'long', timeZone: 'UTC' }).format(instant), '27 dicembre 2026');
+  assert.equal(new Intl.DateTimeFormat('ru-RU', { dateStyle: 'long', timeZone: 'UTC' }).format(instant), '27 декабря 2026 г.');
+  assert.equal(new Intl.DateTimeFormat('en-GB', { dateStyle: 'long', timeZone: 'UTC' }).format(instant), '27 December 2026');
+  assert.equal(new Intl.DateTimeFormat('en-GB', { timeZone: 'UTC' }).format(instant), '27/12/2026');
+}
+
 assert.deepEqual(
   Intl.NumberFormat.supportedLocalesOf(['en-US', 'de-DE', 'zh-CN', 'ja-JP', 'fi-FI', 'xx']),
   ['en-US', 'de-DE', 'zh-CN', 'ja-JP'],
@@ -789,6 +822,79 @@ assert.throws(() => Intl.DateTimeFormat.supportedLocalesOf(null), TypeError);
 assert.deepEqual(Intl.getCanonicalLocales(['en-us', 'DE-de', 'en-US']), ['en-US', 'de-DE']);
 ";
 
+const PROTOTYPE_METHODS_SCRIPT: &str = r"
+'use strict';
+const assert = require('node:assert/strict');
+
+// ECMA-402 prototype method descriptors, names, and lengths.
+const TypedArrayProto = Object.getPrototypeOf(Int8Array.prototype);
+for (const [proto, prop, len] of [
+  [Number.prototype, 'toLocaleString', 0],
+  [BigInt.prototype, 'toLocaleString', 0],
+  [Date.prototype, 'toLocaleString', 0],
+  [Date.prototype, 'toLocaleDateString', 0],
+  [Date.prototype, 'toLocaleTimeString', 0],
+  [String.prototype, 'localeCompare', 1],
+  [Array.prototype, 'toLocaleString', 0],
+  [TypedArrayProto, 'toLocaleString', 0],
+]) {
+  const desc = Object.getOwnPropertyDescriptor(proto, prop);
+  assert.equal(desc.value.name, prop, `${prop} name`);
+  assert.equal(desc.value.length, len, `${prop} length`);
+  assert.equal(desc.writable, true, `${prop} writable`);
+  assert.equal(desc.enumerable, false, `${prop} enumerable`);
+  assert.equal(desc.configurable, true, `${prop} configurable`);
+}
+
+// Number.prototype.toLocaleString & BigInt.prototype.toLocaleString.
+assert.equal((1234.5).toLocaleString('en-US', { style: 'currency', currency: 'USD' }), '$1,234.50');
+assert.equal((1234567.89).toLocaleString('de-DE'), '1.234.567,89');
+assert.equal(new Number(1234.5).toLocaleString('de-DE'), '1.234,5');
+assert.equal(1234567n.toLocaleString('de-DE'), '1.234.567');
+assert.equal(12345678901234567890n.toLocaleString('de-DE'), '12.345.678.901.234.567.890');
+assert.equal((-1234n).toLocaleString('en-US', { style: 'currency', currency: 'USD' }), '-$1,234.00');
+assert.equal(Object(1234n).toLocaleString('de-DE'), '1.234');
+assert.throws(() => Number.prototype.toLocaleString.call('123'), TypeError);
+assert.throws(() => Number.prototype.toLocaleString.call(123n), TypeError);
+assert.throws(() => BigInt.prototype.toLocaleString.call(123), TypeError);
+
+// Date.prototype.toLocaleString / toLocaleDateString / toLocaleTimeString.
+const instant = new Date('2026-12-27T12:34:56Z');
+const opts = Object.freeze({ timeZone: 'UTC' });
+assert.equal(instant.toLocaleString('en-US', opts), '12/27/2026, 12:34:56 PM');
+assert.equal(instant.toLocaleDateString('en-US', { weekday: 'long', timeZone: 'UTC' }), 'Sunday');
+assert.equal(instant.toLocaleDateString('zh-CN', { weekday: 'long', timeZone: 'UTC' }), '星期日');
+assert.equal(instant.toLocaleDateString('zh-CN', { dateStyle: 'long', timeZone: 'UTC' }), '2026年12月27日');
+assert.equal(instant.toLocaleDateString('de-DE', { dateStyle: 'long', timeZone: 'UTC' }), '27. Dezember 2026');
+assert.equal(instant.toLocaleTimeString('en-US', { timeZone: 'UTC' }), '12:34:56 PM');
+assert.equal(instant.toLocaleTimeString('de-DE', { timeZone: 'UTC' }), '12:34:56');
+assert.equal(instant.toLocaleString('zh-CN', { timeZone: 'UTC' }), '2026/12/27 12:34:56');
+assert.equal(new Date(NaN).toLocaleString('en_US', { timeStyle: 'short' }), 'Invalid Date');
+assert.equal(new Date(NaN).toLocaleDateString('en_US', { timeStyle: 'short' }), 'Invalid Date');
+assert.equal(new Date(NaN).toLocaleTimeString('en_US', { dateStyle: 'short' }), 'Invalid Date');
+assert.throws(() => Date.prototype.toLocaleString.call({}), TypeError);
+assert.throws(() => instant.toLocaleDateString('en-US', { timeStyle: 'short' }), TypeError);
+assert.throws(() => instant.toLocaleTimeString('en-US', { dateStyle: 'short' }), TypeError);
+assert.throws(() => instant.toLocaleDateString('en-US', null), TypeError);
+
+// String.prototype.localeCompare.
+assert.equal(Math.sign('file2'.localeCompare('file10', 'en', { numeric: true })), -1);
+assert.equal('a'.localeCompare('A', 'en', { sensitivity: 'base' }), 0);
+assert.equal('undefined'.localeCompare(), 0);
+assert.throws(() => String.prototype.localeCompare.call(null, 'a'), TypeError);
+assert.throws(() => String.prototype.localeCompare.call(undefined, 'a'), TypeError);
+
+// Array.prototype.toLocaleString & %TypedArray%.prototype.toLocaleString.
+assert.equal([1234.5].toLocaleString('de-DE'), '1.234,5');
+assert.equal([1234.5, null, undefined, 6789].toLocaleString('de-DE'), '1.234,5,,,6.789');
+const circular = [1234.5];
+circular.push(circular);
+assert.equal(circular.toLocaleString('de-DE'), '1.234,5,');
+assert.equal(new Float64Array([1234.5, 6789.1]).toLocaleString('de-DE'), '1.234,5,6.789,1');
+assert.equal(new BigInt64Array([1234567n, -8901234n]).toLocaleString('de-DE'), '1.234.567,-8.901.234');
+assert.throws(() => TypedArrayProto.toLocaleString.call([1, 2]), TypeError);
+";
+
 #[test]
 fn list_format_locales_types_styles_and_parts() {
     run_js(LIST_FORMAT_SCRIPT);
@@ -797,4 +903,9 @@ fn list_format_locales_types_styles_and_parts() {
 #[test]
 fn honest_supported_locales_and_resolved_options() {
     run_js(HONEST_LOCALE_RESOLUTION_SCRIPT);
+}
+
+#[test]
+fn ecma402_prototype_methods() {
+    run_js(PROTOTYPE_METHODS_SCRIPT);
 }
