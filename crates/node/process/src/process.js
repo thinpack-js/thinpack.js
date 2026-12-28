@@ -794,7 +794,7 @@
     const builtins = availableBuiltins();
     const versions = {
       node: "26.13.1",
-      thinpack: "0.8.15",
+      thinpack: "0.8.16",
       modules: "147",
     };
     const defineGatedVersion = (name, available, value) => {

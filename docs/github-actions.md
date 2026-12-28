@@ -34,7 +34,7 @@ static QuickJS release.
 ## Publish on a version tag
 
 Save as `.github/workflows/release.yml` in your app repo. This example pins both the
-action source and the CLI to the v0.8.15 release. Change `src/cli.js` and `my-cli`
+action source and the CLI to the v0.8.16 release. Change `src/cli.js` and `my-cli`
 to match your app. If it doesn't need an install step, remove `npm ci`.
 
 ```yaml
@@ -57,10 +57,10 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - run: npm ci
-      - uses: thinpack-js/thinpack.js@b4550f37198109054d3f0793286d357d86deea29 # v0.8.15
+      - uses: thinpack-js/thinpack.js@29ae3750e29dee00f0815921504c045cb44ec27d # v0.8.16
         id: pack
         with:
-          version: v0.8.15
+          version: v0.8.16
           entry: src/cli.js
           name: my-cli
       - name: Smoke-test the executable
@@ -136,10 +136,10 @@ from one `ubuntu-24.04` runner (no macOS or Windows CI minutes required for pure
     steps:
       - uses: actions/checkout@v7
       - run: npm ci
-      - uses: thinpack-js/thinpack.js@b4550f37198109054d3f0793286d357d86deea29 # v0.8.15
+      - uses: thinpack-js/thinpack.js@29ae3750e29dee00f0815921504c045cb44ec27d # v0.8.16
         id: pack
         with:
-          version: v0.8.15
+          version: v0.8.16
           entry: src/cli.js
           name: my-cli
           target: ${{ matrix.target }}
