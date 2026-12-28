@@ -667,10 +667,15 @@
     mkdir(path, mode_, recursive, req) {
       const target = toPath(path);
       const rec = Boolean(recursive);
+      const formatCreated = (created) => {
+        if (created === "") return undefined;
+        return process.platform === "win32"
+          ? require("node:path").toNamespacedPath(created)
+          : created;
+      };
       if (req === undefined) {
         try {
-          const created = op_fs_mkdir(target, mode_, rec);
-          return created === "" ? undefined : created;
+          return formatCreated(op_fs_mkdir(target, mode_, rec));
         } catch (error) {
           throw uvError(error, "mkdir", path);
         }
@@ -681,7 +686,7 @@
         "mkdir",
         path,
         undefined,
-        (created) => (created === "" ? undefined : created),
+        formatCreated,
       );
     },
 
@@ -940,9 +945,9 @@
     },
 
     internalModuleStat(path) {
-      const { lstatSync } = require("node:fs");
+      const { statSync } = require("node:fs");
       try {
-        return lstatSync(path).isDirectory() ? 1 : 0;
+        return statSync(path).isDirectory() ? 1 : 0;
       } catch (error) {
         // `UVException.errno` is already the signed libuv value, matching
         // Node's negative return convention.

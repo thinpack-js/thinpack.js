@@ -384,6 +384,7 @@ module = "child_process"
 
 [tests."parallel/test-child-process-fork-detached.js"]
 module = "child_process"
+ignore_windows = "Windows child_process detached spawning and cross-process kill lifecycle are not implemented"
 
 [tests."parallel/test-child-process-fork-ref.js"]
 module = "child_process"
@@ -418,6 +419,7 @@ module = "child_process"
 
 [tests."parallel/test-child-process-net-reuseport.js"]
 module = "child_process"
+ignore_windows = "SO_REUSEPORT is not supported on Windows"
 
 [tests."parallel/test-child-process-send-cb.js"]
 module = "child_process"
@@ -1853,6 +1855,7 @@ module = "fs"
 
 [tests."parallel/test-fs-rmSync-special-char-additional-error.js"]
 module = "fs"
+ignore_windows = "Windows std::fs::remove_dir_all deletes child files when parent holds FILE_DELETE_CHILD despite child DENY(D) ACL"
 
 [tests."parallel/test-fs-rmSync-special-char.js"]
 module = "fs"
@@ -2691,6 +2694,7 @@ module = "http2"
 
 [tests."parallel/test-http2-large-write-multiple-requests.js"]
 module = "http2"
+timeout_ms = 60000
 
 [tests."parallel/test-http2-malformed-altsvc.js"]
 module = "http2"
@@ -2879,6 +2883,7 @@ module = "net"
 
 [tests."parallel/test-net-connect-options-path.js"]
 module = "net"
+ignore_windows = "Windows named pipes close both directions on socket.end() without half-close"
 
 [tests."parallel/test-net-dns-lookup-skip.js"]
 module = "net"

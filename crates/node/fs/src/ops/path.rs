@@ -13,6 +13,8 @@ use std::os::unix::fs::{DirBuilderExt, FileTypeExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+#[cfg(windows)]
+use thinpack_core::uv::UV_EPERM;
 use thinpack_core::uv::{
     UV_EEXIST, UV_EINVAL, UV_EIO, UV_EISDIR, UV_ENOENT, UV_ENOTDIR, UV_ENOTSUP, UV_EROFS,
 };
@@ -211,13 +213,22 @@ fn directory_builder(_mode: u32) -> DirBuilder {
     DirBuilder::new()
 }
 
+fn mkdir_error(error: io::Error) -> JsErrorBox {
+    #[cfg(windows)]
+    if error.raw_os_error() == Some(5) {
+        // libuv maps Win32 `ERROR_ACCESS_DENIED` (5) on `mkdir` to `EPERM`.
+        return errno_error(UV_EPERM);
+    }
+    fs_error(error)
+}
+
 fn make_directory(path: &str, mode: u32) -> Result<String, JsErrorBox> {
     let target = Path::new(path);
     match std::fs::metadata(target) {
         Ok(metadata) if metadata.is_dir() => return Ok(String::new()),
         Ok(_) => return Err(errno_error(UV_EEXIST)),
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(fs_error(error)),
+        Err(error) => return Err(mkdir_error(error)),
     }
 
     let mut missing: Vec<&Path> = target
@@ -244,9 +255,9 @@ fn make_directory(path: &str, mode: u32) -> Result<String, JsErrorBox> {
                 }) {
                     return Err(errno_error(UV_ENOTDIR));
                 }
-                return Err(fs_error(error));
+                return Err(mkdir_error(error));
             }
-            Err(error) => return Err(fs_error(error)),
+            Err(error) => return Err(mkdir_error(error)),
         }
     }
     Ok(first_created.map_or_default(|directory| directory.to_string_lossy().into_owned()))
@@ -272,7 +283,7 @@ fn mkdir(path: &str, mode: u32, recursive: bool) -> Result<String, JsErrorBox> {
     directory_builder(mode)
         .create(path)
         .map(|()| String::new())
-        .map_err(fs_error)
+        .map_err(mkdir_error)
 }
 
 #[op2]
@@ -1003,7 +1014,7 @@ fn mkdtemp(prefix: &str) -> Result<String, JsErrorBox> {
         match directory_builder(0o700).create(&candidate) {
             Ok(()) => return Ok(candidate),
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(error) => return Err(fs_error(error)),
+            Err(error) => return Err(mkdir_error(error)),
         }
     }
     Err(errno_error(UV_EEXIST))
