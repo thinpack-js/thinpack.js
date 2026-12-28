@@ -530,7 +530,11 @@
         return;
       }
       if (written === chunk.byteLength) {
-        callback();
+        if (chunk.byteLength >= this.writableHighWaterMark) {
+          queueMicrotask(callback);
+        } else {
+          callback();
+        }
         return;
       }
       const remaining = written === TLS_NEED_FLUSH
