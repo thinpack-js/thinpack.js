@@ -184,6 +184,8 @@ pub struct Spawn {
     /// environment.
     inherit_env: bool,
     cwd: Option<String>,
+    #[cfg(windows)]
+    windows_verbatim_arguments: bool,
 }
 
 fn check_no_null_bytes(value: &str, field: &str) -> Result<(), ChildError> {
@@ -244,7 +246,38 @@ impl Spawn {
             env,
             inherit_env,
             cwd: (!cwd.is_empty()).then(|| cwd.to_owned()),
+            #[cfg(windows)]
+            windows_verbatim_arguments: false,
         })
+    }
+
+    /// Passes arguments verbatim on Windows (`CommandExt::raw_arg`) instead of
+    /// applying MSVCRT quoting, matching Node's `windowsVerbatimArguments` option
+    /// and `cmd.exe /d /s /c` invocation rules.
+    #[cfg(windows)]
+    #[must_use]
+    pub const fn with_windows_verbatim_arguments(mut self, verbatim: bool) -> Self {
+        self.windows_verbatim_arguments = verbatim;
+        self
+    }
+
+    /// No-op on non-Windows targets; see the Windows variant for semantics.
+    #[cfg(not(windows))]
+    #[must_use]
+    pub const fn with_windows_verbatim_arguments(self, _verbatim: bool) -> Self {
+        self
+    }
+
+    fn apply_args(&self, command: &mut std::process::Command) {
+        #[cfg(windows)]
+        if self.windows_verbatim_arguments {
+            use std::os::windows::process::CommandExt;
+            for arg in &self.args {
+                command.raw_arg(arg);
+            }
+            return;
+        }
+        command.args(&self.args);
     }
 
     fn with_payload_program(
@@ -263,6 +296,8 @@ impl Spawn {
             env: self.env.clone(),
             inherit_env: self.inherit_env,
             cwd: self.cwd.clone(),
+            #[cfg(windows)]
+            windows_verbatim_arguments: self.windows_verbatim_arguments,
         }))
     }
 
@@ -290,8 +325,8 @@ impl Spawn {
         if let Some(arg0) = &self.arg0 {
             command.arg0(arg0);
         }
+        self.apply_args(&mut command);
         command
-            .args(&self.args)
             .stdin(stdio.stdin.process()?)
             .stdout(stdio.stdout.process()?)
             .stderr(stdio.stderr.process()?);

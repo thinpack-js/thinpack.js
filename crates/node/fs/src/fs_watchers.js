@@ -74,6 +74,7 @@
     #deliver(payload) {
       const parts = payload.split("\0");
       for (let index = 0; index + 1 < parts.length; index += 2) {
+        if (this.#closed) break;
         const eventType = parts[index];
         const filename = this.#encoding === "buffer"
           ? Buffer.from(parts[index + 1])
@@ -82,7 +83,7 @@
             : parts[index + 1];
         if (this.#ignoreMatcher?.(filename)) continue;
         this.emit("change", eventType, filename);
-        if (this.#iterating || this.#waiterHead < this.#waiters.length) {
+        if (!this.#closed && (this.#iterating || this.#waiterHead < this.#waiters.length)) {
           this.#queue.push({ eventType, filename });
         }
       }

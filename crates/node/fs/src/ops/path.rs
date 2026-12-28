@@ -13,6 +13,8 @@ use std::os::unix::fs::{DirBuilderExt, FileTypeExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+#[cfg(windows)]
+use thinpack_core::uv::UV_EPERM;
 use thinpack_core::uv::{
     UV_EEXIST, UV_EINVAL, UV_EIO, UV_EISDIR, UV_ENOENT, UV_ENOTDIR, UV_ENOTSUP, UV_EROFS,
 };
@@ -214,13 +216,22 @@ fn directory_builder(_mode: u32) -> DirBuilder {
     DirBuilder::new()
 }
 
+fn mkdir_error(error: io::Error) -> JsErrorBox {
+    #[cfg(windows)]
+    if error.raw_os_error() == Some(5) {
+        // libuv maps Win32 `ERROR_ACCESS_DENIED` (5) on `mkdir` to `EPERM`.
+        return errno_error(UV_EPERM);
+    }
+    fs_error(error)
+}
+
 fn make_directory(path: &str, mode: u32) -> Result<String, JsErrorBox> {
     let target = Path::new(path);
     match std::fs::metadata(target) {
         Ok(metadata) if metadata.is_dir() => return Ok(String::new()),
         Ok(_) => return Err(errno_error(UV_EEXIST)),
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(fs_error(error)),
+        Err(error) => return Err(mkdir_error(error)),
     }
 
     let mut missing: Vec<&Path> = target
@@ -241,7 +252,15 @@ fn make_directory(path: &str, mode: u32) -> Result<String, JsErrorBox> {
                 }
             }
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(error) => return Err(fs_error(error)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                if directory.parent().is_some_and(|parent| {
+                    std::fs::metadata(parent).is_ok_and(|meta| !meta.is_dir())
+                }) {
+                    return Err(errno_error(UV_ENOTDIR));
+                }
+                return Err(mkdir_error(error));
+            }
+            Err(error) => return Err(mkdir_error(error)),
         }
     }
     Ok(first_created.map_or_default(|directory| directory.to_string_lossy().into_owned()))
@@ -267,7 +286,7 @@ fn mkdir(path: &str, mode: u32, recursive: bool) -> Result<String, JsErrorBox> {
     directory_builder(mode)
         .create(path)
         .map(|()| String::new())
-        .map_err(fs_error)
+        .map_err(mkdir_error)
 }
 
 #[op2]
@@ -334,18 +353,33 @@ fn host_path_pair_io_async(
     }))
 }
 
+fn remove_dir_host(path: &str) -> Result<(), JsErrorBox> {
+    std::fs::remove_dir(path).map_err(|error| {
+        #[cfg(windows)]
+        if error.raw_os_error() == Some(267) {
+            // libuv's `uv_fs_rmdir` maps Win32 `ERROR_DIRECTORY` (267) to `ENOENT`
+            // when called on a non-directory file.
+            return errno_error(UV_ENOENT);
+        }
+        fs_error(error)
+    })
+}
+
 #[op2]
 pub(super) fn op_fs_rmdir(state: &OpState, #[string] path: &str) -> Result<(), JsErrorBox> {
     if is_virtual_path(state, path) {
         return Err(errno_error(UV_EROFS));
     }
-    std::fs::remove_dir(path).map_err(fs_error)
+    remove_dir_host(path)
 }
 
 pub(super) const fn op_fs_rmdir_async() -> OpDecl {
     OpDecl::direct_async_with_shared_state(
         "op_fs_rmdir_async",
-        |ctx, state, args| host_path_io_async(ctx, state, args, |path| std::fs::remove_dir(path)),
+        |ctx, state, args| {
+            let path = String::from_qjs(ctx, qjs_arg(args, 0))?;
+            Ok(host_path_unit(state, path, |path| remove_dir_host(&path)))
+        },
         true,
     )
 }
@@ -393,18 +427,43 @@ pub(super) const fn op_fs_rm_async() -> OpDecl {
     )
 }
 
+#[cfg(not(windows))]
+fn unlink_host(path: &str) -> io::Result<()> {
+    std::fs::remove_file(path)
+}
+
+#[cfg(windows)]
+fn unlink_host(path: &str) -> io::Result<()> {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    const DIR_REPARSE_MASK: u32 = FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT;
+
+    match std::fs::remove_file(path) {
+        Err(error)
+            if error.kind() == io::ErrorKind::PermissionDenied
+                && std::fs::symlink_metadata(path).is_ok_and(|meta| {
+                    (meta.file_attributes() & DIR_REPARSE_MASK) == DIR_REPARSE_MASK
+                }) =>
+        {
+            std::fs::remove_dir(path)
+        }
+        other => other,
+    }
+}
+
 #[op2]
 pub(super) fn op_fs_unlink(state: &OpState, #[string] path: &str) -> Result<(), JsErrorBox> {
     if is_virtual_path(state, path) {
         return Err(errno_error(UV_EROFS));
     }
-    std::fs::remove_file(path).map_err(fs_error)
+    unlink_host(path).map_err(fs_error)
 }
 
 pub(super) const fn op_fs_unlink_async() -> OpDecl {
     OpDecl::direct_async_with_shared_state(
         "op_fs_unlink_async",
-        |ctx, state, args| host_path_io_async(ctx, state, args, |path| std::fs::remove_file(path)),
+        |ctx, state, args| host_path_io_async(ctx, state, args, unlink_host),
         true,
     )
 }
@@ -853,25 +912,58 @@ fn symlink(target: &str, path: &str, target_is_dir: bool) -> io::Result<()> {
     }
 }
 
+#[cfg(windows)]
+fn symlink_target_is_dir(
+    target: &str,
+    path: &str,
+    flags: Option<u32>,
+    virtual_dir: Option<bool>,
+) -> bool {
+    const UV_FS_SYMLINK_DIR: u32 = 1;
+    const UV_FS_SYMLINK_JUNCTION: u32 = 2;
+
+    if let Some(flags) = flags {
+        return (flags & (UV_FS_SYMLINK_DIR | UV_FS_SYMLINK_JUNCTION)) != 0;
+    }
+    virtual_dir.unwrap_or_else(|| {
+        let target_path = Path::new(target);
+        if target_path.is_absolute() {
+            target_path.is_dir()
+        } else {
+            Path::new(path)
+                .parent()
+                .map_or_else(
+                    || target_path.to_path_buf(),
+                    |parent| parent.join(target_path),
+                )
+                .is_dir()
+        }
+    })
+}
+
 #[op2]
 pub(super) fn op_fs_symlink(
     state: &OpState,
     #[string] target: &str,
     #[string] path: &str,
+    flags: Option<u32>,
 ) -> Result<(), JsErrorBox> {
     if is_virtual_path(state, path) {
         return Err(errno_error(UV_EROFS));
     }
     #[cfg(windows)]
     {
-        let target_is_dir = payload_mount(state, target).map_or_else(
-            || Path::new(target).is_dir(),
-            |(mount, virtual_target)| mount.stat(&virtual_target).is_some_and(|stat| stat.is_dir),
-        );
+        let virtual_dir = payload_mount(state, target).map(|(mount, virtual_target)| {
+            mount.stat(&virtual_target).is_some_and(|stat| stat.is_dir)
+        });
+        let target_is_dir = symlink_target_is_dir(target, path, flags, virtual_dir);
         symlink(target, path, target_is_dir).map_err(fs_error)
     }
     #[cfg(not(windows))]
-    symlink(target, path).map_err(fs_error)
+    {
+        let _ = flags;
+        symlink(target, path).map_err(fs_error)
+    }
 }
 
 pub(super) const fn op_fs_symlink_async() -> OpDecl {
@@ -880,6 +972,7 @@ pub(super) const fn op_fs_symlink_async() -> OpDecl {
         |ctx, state, args| {
             let target = String::from_qjs(ctx, qjs_arg(args, 0))?;
             let path = String::from_qjs(ctx, qjs_arg(args, 1))?;
+            let flags = Option::<u32>::from_qjs(ctx, qjs_arg(args, 2))?;
             Ok(lazy_op(state, move |state| {
                 if is_virtual_path(state, &path) {
                     return Err(errno_error(UV_EROFS));
@@ -892,11 +985,14 @@ pub(super) const fn op_fs_symlink_async() -> OpDecl {
                     #[cfg(windows)]
                     {
                         let target_is_dir =
-                            virtual_dir.unwrap_or_else(|| Path::new(&target).is_dir());
+                            symlink_target_is_dir(&target, &path, flags, virtual_dir);
                         symlink(&target, &path, target_is_dir).map_err(fs_error)
                     }
                     #[cfg(not(windows))]
-                    symlink(&target, &path).map_err(fs_error)
+                    {
+                        let _ = flags;
+                        symlink(&target, &path).map_err(fs_error)
+                    }
                 }))
             }))
         },
@@ -924,7 +1020,7 @@ fn mkdtemp(prefix: &str) -> Result<String, JsErrorBox> {
         match directory_builder(0o700).create(&candidate) {
             Ok(()) => return Ok(candidate),
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(error) => return Err(fs_error(error)),
+            Err(error) => return Err(mkdir_error(error)),
         }
     }
     Err(errno_error(UV_EEXIST))
@@ -1246,20 +1342,23 @@ pub(super) const fn op_fs_fchown_async() -> OpDecl {
 }
 
 #[cfg(windows)]
-fn unsupported_path_chown_async(
+fn noop_path_chown_async(
     ctx: &Ctx<'_>,
     state: SharedOpState,
     args: &[qjs::JSValue],
+    follow_links: bool,
 ) -> Result<DirectOpFuture, JsError> {
     let path = String::from_qjs(ctx, qjs_arg(args, 0))?;
     let _uid = i32::from_qjs(ctx, qjs_arg(args, 1))?;
     let _gid = i32::from_qjs(ctx, qjs_arg(args, 2))?;
-    Ok(lazy_op(state, move |state| {
-        Err(errno_error(if is_virtual_path(state, &path) {
-            UV_EROFS
+    Ok(host_path_unit(state, path, move |path| {
+        if follow_links {
+            std::fs::metadata(&path).map(|_| ()).map_err(fs_error)
         } else {
-            UV_ENOTSUP
-        }))
+            std::fs::symlink_metadata(&path)
+                .map(|_| ())
+                .map_err(fs_error)
+        }
     }))
 }
 
@@ -1274,12 +1373,16 @@ pub(super) fn op_fs_chown(
     if is_virtual_path(state, path) {
         return Err(errno_error(UV_EROFS));
     }
-    Err(errno_error(UV_ENOTSUP))
+    std::fs::metadata(path).map(|_| ()).map_err(fs_error)
 }
 
 #[cfg(windows)]
 pub(super) const fn op_fs_chown_async() -> OpDecl {
-    OpDecl::direct_async_with_shared_state("op_fs_chown_async", unsupported_path_chown_async, true)
+    OpDecl::direct_async_with_shared_state(
+        "op_fs_chown_async",
+        |ctx, state, args| noop_path_chown_async(ctx, state, args, true),
+        true,
+    )
 }
 
 #[cfg(windows)]
@@ -1293,17 +1396,24 @@ pub(super) fn op_fs_lchown(
     if is_virtual_path(state, path) {
         return Err(errno_error(UV_EROFS));
     }
-    Err(errno_error(UV_ENOTSUP))
+    std::fs::symlink_metadata(path)
+        .map(|_| ())
+        .map_err(fs_error)
 }
 
 #[cfg(windows)]
 pub(super) const fn op_fs_lchown_async() -> OpDecl {
-    OpDecl::direct_async_with_shared_state("op_fs_lchown_async", unsupported_path_chown_async, true)
+    OpDecl::direct_async_with_shared_state(
+        "op_fs_lchown_async",
+        |ctx, state, args| noop_path_chown_async(ctx, state, args, false),
+        true,
+    )
 }
 
 #[cfg(windows)]
 #[op2]
 pub(super) fn op_fs_fchown(
+    state: &OpState,
     #[smi] fd: i32,
     #[smi] _uid: i32,
     #[smi] _gid: i32,
@@ -1311,7 +1421,8 @@ pub(super) fn op_fs_fchown(
     if VirtualMount::is_virtual_fd(fd) {
         return Err(errno_error(UV_EROFS));
     }
-    Err(errno_error(UV_ENOTSUP))
+    let _file = borrowed_checked(state, fd)?;
+    Ok(())
 }
 
 #[cfg(windows)]
@@ -1322,13 +1433,7 @@ pub(super) const fn op_fs_fchown_async() -> OpDecl {
             let fd = i32::from_qjs(ctx, qjs_arg(args, 0))?;
             let _uid = i32::from_qjs(ctx, qjs_arg(args, 1))?;
             let _gid = i32::from_qjs(ctx, qjs_arg(args, 2))?;
-            Ok(lazy_op(state, move |_state| {
-                Err(errno_error(if VirtualMount::is_virtual_fd(fd) {
-                    UV_EROFS
-                } else {
-                    UV_ENOTSUP
-                }))
-            }))
+            Ok(host_fd_unit(state, fd, false, |_file| Ok(())))
         },
         true,
     )

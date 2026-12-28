@@ -87,6 +87,11 @@
     }
 
     listen(...args) {
+      let callback;
+      if (args.length > 0 && typeof args[args.length - 1] === "function") {
+        callback = args.pop();
+        this.once("listening", callback);
+      }
       this.#secure.listen(...args);
       return this;
     }
@@ -417,10 +422,14 @@
     return req;
   };
 
+  const ServerExport = new Proxy(Server, {
+    apply: (target, _thisArg, args) => new target(...args),
+  });
+
   module.exports = {
     ...http,
     Agent,
-    Server,
+    Server: ServerExport,
     get globalAgent() {
       return globalAgent;
     },

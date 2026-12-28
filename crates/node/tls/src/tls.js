@@ -530,7 +530,11 @@
         return;
       }
       if (written === chunk.byteLength) {
-        callback();
+        if (chunk.byteLength >= this.writableHighWaterMark) {
+          queueMicrotask(callback);
+        } else {
+          callback();
+        }
         return;
       }
       const remaining = written === TLS_NEED_FLUSH
@@ -1392,7 +1396,7 @@
           this.#path = path ?? null;
           this.listening = true;
           this.emit("listening");
-          if (callback) callback();
+          if (callback) callback.call(this);
           this.#accept();
         })
         .catch((error) => {
@@ -1666,9 +1670,14 @@
     return certificates;
   };
 
+  const callable = (Ctor) =>
+    new Proxy(Ctor, {
+      apply: (target, _thisArg, args) => new target(...args),
+    });
+
   module.exports = {
-    TLSSocket,
-    Server,
+    TLSSocket: callable(TLSSocket),
+    Server: callable(Server),
     SecureContext,
     createServer: (options, listener) => new Server(options, listener),
     connect,

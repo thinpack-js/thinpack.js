@@ -1,7 +1,9 @@
 /target
 
-# Node fixture dependencies stay out of the repository
+# Node fixture dependencies stay out of the repository, except vendored
+# upstream Node.js compat fixtures under tests/node/compat/test/fixtures/.
 tests/**/node_modules/
+!tests/node/compat/test/fixtures/**/node_modules/
 /target-http2/
 /target-core/
 

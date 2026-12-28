@@ -44,9 +44,8 @@ Keeping the `compat/test/...` prefix is not cosmetic:
 Test files are byte-for-byte copies from Node.js. Never edit a copied test to
 make it pass; either fix the runtime or add an `ignore` reason to the manifest.
 
-Source checkout: Node.js, commit `1c90519c1a8` (Node 27.0.0-dev), e.g.
-`git clone https://github.com/nodejs/node` at that commit. That is also the
-version the vendored cluster-adjacent modules are patched from.
+Source checkout: Node.js **`v26.15.1`** (commit `941629326e97`), e.g.
+`git clone --depth 1 --branch v26.15.1 https://github.com/nodejs/node`.
 
 ## Manifest
 
@@ -65,8 +64,9 @@ timeout_ms = 120000
 
 - `module` groups tests for filtering and reporting. Use the built-in module
   name (`string_decoder`, not `string-decoder`).
-- `ignore` skips the test by default and must contain a concrete reason. It is
-  printed by `--list` and the test can be run with `--ignored`.
+- `ignore` (or platform-specific `ignore_windows`, `ignore_macos`, `ignore_linux`)
+  skips the test by default and must contain a concrete reason. It is printed by
+  `--list` and the test can be run with `--ignored`.
 - `timeout_ms` overrides the 30 second default.
 - `env` adds environment variables for one test.
 - Every `parallel/test-*.{js,mjs,cjs}` file in the tree must have an entry. The
@@ -135,38 +135,47 @@ behavior thinpack does not provide, Node's `internal/*` modules, or
 
 | Module | Passing | Ignored | Ported |
 | --- | ---: | ---: | ---: |
-| cluster | 46 | 37 | 83 |
+| assert | 4 | 0 | 4 |
+| async_hooks | 18 | 0 | 18 |
+| buffer | 56 | 19 | 75 |
+| child_process | 47 | 0 | 47 |
+| cluster | 63 | 21 | 84 |
+| console | 10 | 12 | 22 |
+| crypto | 18 | 0 | 18 |
+| dgram | 32 | 0 | 32 |
+| diagnostics_channel | 28 | 0 | 28 |
+| dns | 1 | 0 | 1 |
+| events | 43 | 8 | 51 |
+| fs | 278 | 0 | 278 |
+| http | 187 | 0 | 187 |
+| http2 | 14 | 0 | 14 |
+| https | 14 | 0 | 14 |
+| intl | 2 | 0 | 2 |
+| module | 20 | 0 | 20 |
+| net | 56 | 0 | 56 |
+| os | 3 | 5 | 8 |
 | path | 17 | 0 | 17 |
-| querystring | 3 | 1 | 4 |
-| events | 34 | 12 | 46 |
-| os | 2 | 6 | 8 |
-| string_decoder | 1 | 3 | 4 |
-| buffer | 51 | 23 | 74 |
-| url | 6 | 12 | 18 |
-| util | 13 | 23 | 36 |
-| timers | 28 | 31 | 59 |
-| console | 8 | 14 | 22 |
-| tty | 2 | 3 | 5 |
-| test | 1 | 0 | 1 |
+| perf_hooks | 8 | 0 | 8 |
+| process | 25 | 0 | 25 |
+| punycode | 1 | 0 | 1 |
+| querystring | 4 | 0 | 4 |
+| readline | 4 | 0 | 4 |
+| sqlite | 5 | 0 | 5 |
+| stream | 202 | 0 | 202 |
+| string_decoder | 3 | 1 | 4 |
+| test | 2 | 0 | 2 |
+| timers | 38 | 21 | 59 |
+| tls | 33 | 0 | 33 |
+| tty | 4 | 2 | 6 |
+| url | 9 | 9 | 18 |
+| util | 17 | 20 | 37 |
+| worker_threads | 38 | 0 | 38 |
+| zlib | 25 | 0 | 25 |
+| **Total** | **1329** | **118** | **1447** |
 
-Every upstream `test/parallel` file for these module families is present; the
-skipped cluster files are the handle-passing, dgram, round-robin and UNIX-socket
-shapes listed below.
-
-`dgram` is a focused port of 29 upstream `test/parallel/test-dgram-*.js` files plus one local
-close/rebind lifecycle case, covering bind, send, connect, close, multicast and ref/unref. Its
-descriptor-adoption, cluster, blocklist, synchronous-variant and internal-binding tests are not
-copied; `docs/gaps.md` records the corresponding limits.
-
-Not ported yet: `assert`, `async_hooks`, `child_process`, `constants`,
-`crypto`, `diagnostics_channel`, `dns`, `ffi`, `fs`, `http`, `http2`, `https`,
-`inspector`, `module`, `net`, `perf_hooks`, `process`, `readline`, `sea`,
-`sqlite`, `stream`, `tls`, `v8`, `vm`, `worker_threads`, and `zlib`. For
-`async_hooks`, the local `test-thinpack-async-local-storage.js` and
-`test-thinpack-async-resource.js` cases cover async-local propagation through
-promises and timers and `AsyncResource` scoping. They are not upstream ports,
-and the upstream files remain unported.
-SQLite has one local resource-lifecycle regression; its upstream suite is not ported.
+All upstream `test/parallel` files are synced to Node.js `v26.15.1` (`941629326e97`).
+Not ported yet: `constants`, `ffi`, `inspector`, `sea`, `v8`, `vm` (plus remaining
+unimplemented or V8/internal-only upstream cases across the modules above).
 
 ## Cluster notes
 

@@ -157,10 +157,26 @@
     return { ...options, env };
   };
 
+  const isWindowsBatchFile = (file, options) =>
+    process.platform === "win32" &&
+    !options.shell &&
+    /\.(?:bat|cmd)[ .]*$/i.test(file);
+
+  const batchFileError = (file, args, sync) => {
+    const syscall = (sync ? "spawnSync " : "spawn ") + file;
+    const error = new ErrnoException(-4071, syscall);
+    error.path = file;
+    error.spawnargs = [file, ...args];
+    return error;
+  };
+
   // Node's `shell` spawn option: run the command line through the platform
-  // shell. String shells use `-c` on POSIX; Windows follows cmd.exe's `/d /s /c`.
+  // shell. String shells use `-c` on POSIX; Windows cmd.exe uses `/d /s /c`
+  // with outer quotes and verbatim arguments (no MSVCRT backslash escaping).
   const shellCommand = (command, args, options) => {
-    if (!options.shell) return [command, args];
+    if (!options.shell) {
+      return [command, args, Boolean(options.windowsVerbatimArguments)];
+    }
     const windows = process.platform === "win32";
     const shell = typeof options.shell === "string"
       ? options.shell
@@ -168,10 +184,10 @@
         ? ((options.env || process.env).ComSpec ?? process.env.ComSpec ?? "cmd.exe")
         : "/bin/sh";
     const commandLine = [command, ...args].join(" ");
-    return [
-      shell,
-      windows ? ["/d", "/s", "/c", commandLine] : ["-c", commandLine],
-    ];
+    if (windows && /^(?:.*[\\/])?cmd(?:\.exe)?$/i.test(shell)) {
+      return [shell, ["/d", "/s", "/c", `"${commandLine}"`], true];
+    }
+    return [shell, ["-c", commandLine], Boolean(options.windowsVerbatimArguments)];
   };
 
   const spawnError = (error, command, spawnargs, sync = false) => {
@@ -218,11 +234,19 @@
   };
 
   // `exec` runs the command through the platform shell; Windows resolves the shell the
-  // way Node does, through ComSpec.
-  const shell = () =>
-    process.platform === "win32"
-      ? [process.env.ComSpec ?? "cmd.exe", "/d", "/s", "/c"]
-      : ["/bin/sh", "-c"];
+  // way Node does, through ComSpec, with verbatim quoting for cmd.exe `/d /s /c`.
+  const shellForExec = (command, options) => {
+    const windows = process.platform === "win32";
+    const shellPath = typeof options?.shell === "string"
+      ? options.shell
+      : windows
+        ? ((options?.env || process.env).ComSpec ?? process.env.ComSpec ?? "cmd.exe")
+        : "/bin/sh";
+    if (windows && /^(?:.*[\\/])?cmd(?:\.exe)?$/i.test(shellPath)) {
+      return [shellPath, ["/d", "/s", "/c", `"${command}"`], true];
+    }
+    return [shellPath, ["-c", command], Boolean(options?.windowsVerbatimArguments)];
+  };
 
   // Node passes a child environment as `KEY=value` entries. The op receives them as
   // separate strings so a NUL byte cannot split one entry into two; skipping
@@ -353,6 +377,7 @@
           streams.join("\0"),
           ipcSlot,
           advanced ? "advanced" : "json",
+          Boolean(this.#options.windowsVerbatimArguments),
         );
       } catch (error) {
         queueMicrotask(() =>
@@ -381,14 +406,26 @@
     const normalizedArgv = normalizedArgs.map(String);
     validateArgumentsNullCheck(normalizedArgv, "args");
     validateSpawnOptions(normalizedOptions);
-    const [program, programArgs] = shellCommand(file, normalizedArgv, normalizedOptions);
+    if (isWindowsBatchFile(file, normalizedOptions)) {
+      throw batchFileError(file, normalizedArgv, false);
+    }
+    const [program, programArgs, verbatim] = shellCommand(
+      file,
+      normalizedArgv,
+      normalizedOptions,
+    );
     const query = nodeQuery(command, normalizedArgs, normalizedOptions);
     const depth = selfExecDepth(command, normalizedArgs, normalizedOptions);
     const script = selfScript(command, normalizedArgs, normalizedOptions);
     const child = new ChildProcess(
       program,
       programArgs,
-      withInternalEnv(normalizedOptions, query, depth, script),
+      withInternalEnv(
+        { ...normalizedOptions, windowsVerbatimArguments: verbatim },
+        query,
+        depth,
+        script,
+      ),
     );
     child.start();
     return child;
@@ -558,8 +595,13 @@
     }
     const text = String(command);
     validateArgumentNullCheck(text, "command");
-    const [file, ...flags] = shell();
-    return execFile(file, [...flags, text], options, callback);
+    const [file, args, verbatim] = shellForExec(text, options);
+    return execFile(
+      file,
+      args,
+      { ...options, shell: false, windowsVerbatimArguments: verbatim },
+      callback,
+    );
   };
 
   const runSync = (file, args, options = {}) => {
@@ -569,7 +611,18 @@
     validateArgumentsNullCheck(normalizedArgs, "args");
     validateSpawnOptions(options);
     const { streams } = stdioOf(options, true);
-    const [program, programArgs] = shellCommand(fileText, normalizedArgs, options);
+    if (isWindowsBatchFile(fileText, options)) {
+      return {
+        error: batchFileError(fileText, normalizedArgs, true),
+        status: null,
+        signal: null,
+        stdout: null,
+        stderr: null,
+        output: null,
+        pid: 0,
+      };
+    }
+    const [program, programArgs, verbatim] = shellCommand(fileText, normalizedArgs, options);
     const argv = [program, ...programArgs];
     const query = nodeQuery(file, normalizedArgs, options);
     const depth = selfExecDepth(file, normalizedArgs, options);
@@ -584,6 +637,7 @@
         options.cwd ? String(options.cwd) : "",
         streams.join("\0"),
         options.input === undefined ? new Uint8Array() : toBytes(options.input),
+        verbatim,
       );
     } catch (error) {
       return {
@@ -641,8 +695,11 @@
   const execSync = (command, options = {}) => {
     const text = String(command);
     validateArgumentNullCheck(text, "command");
-    const [file, ...flags] = shell();
-    return unwrapSync(runSync(file, [...flags, text], options), text);
+    const [file, args, verbatim] = shellForExec(text, options);
+    return unwrapSync(
+      runSync(file, args, { ...options, shell: false, windowsVerbatimArguments: verbatim }),
+      text,
+    );
   };
 
   module.exports = {

@@ -126,6 +126,10 @@ fn trace_spawn_executable(program: Option<&str>, cwd: &str) {
 /// Spawns the child and returns `[id, pid, channel, fd]`.
 ///
 /// `channel` and `fd` are `-1` when the stdio array has no IPC slot.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "op2 binds JS spawn arguments positionally without extra wrapper object allocation"
+)]
 #[op2]
 fn op_child_spawn(
     state: &OpState,
@@ -135,11 +139,12 @@ fn op_child_spawn(
     #[string] stdio: &str,
     ipc: i32,
     #[string] serialization: &str,
+    verbatim: bool,
 ) -> Result<OpValue, ChildError> {
     let traced_program = thinpack_core::trace::is_enabled()
         .then(|| argv.first().cloned())
         .flatten();
-    let request = Spawn::parse(argv, env, cwd)?;
+    let request = Spawn::parse(argv, env, cwd)?.with_windows_verbatim_arguments(verbatim);
     let stdio = Stdio::parse(stdio)?;
     if ipc < 0 {
         let spawned = thinpack_child::spawn(state, &request, &stdio, None)?;
@@ -172,11 +177,12 @@ fn op_child_spawn_sync(
     #[string] cwd: &str,
     #[string] stdio: &str,
     #[buffer(copy)] input: Vec<u8>,
+    verbatim: bool,
 ) -> Result<OpValue, ChildError> {
     let traced_program = thinpack_core::trace::is_enabled()
         .then(|| argv.first().cloned())
         .flatten();
-    let request = Spawn::parse(argv, env, cwd)?;
+    let request = Spawn::parse(argv, env, cwd)?.with_windows_verbatim_arguments(verbatim);
     let stdio = Stdio::parse(stdio)?;
     let completed = run_to_completion(state, &request, &stdio, input)?;
     trace_spawn_executable(traced_program.as_deref(), cwd);

@@ -2,6 +2,7 @@
 
 use std::io;
 use std::process::{Child, ExitStatus};
+use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -14,8 +15,8 @@ pub(super) struct CapturedRun {
 
 pub(super) fn wait_for_output(
     mut child: Child,
-    stdout: thread::JoinHandle<io::Result<String>>,
-    stderr: thread::JoinHandle<io::Result<String>>,
+    stdout: &mpsc::Receiver<io::Result<String>>,
+    stderr: &mpsc::Receiver<io::Result<String>>,
     timeout: Duration,
     label: &str,
 ) -> Result<CapturedRun, String> {
@@ -40,9 +41,7 @@ pub(super) fn wait_for_output(
         if Instant::now() >= deadline {
             timed_out = true;
             super::kill_process_group(pid);
-            if let Err(error) = child.kill() {
-                return Err(format!("cannot kill timed-out {label}: {error}"));
-            }
+            let _ = child.kill();
             match child.wait() {
                 Ok(status) => break status,
                 Err(error) => return Err(format!("cannot reap timed-out {label}: {error}")),

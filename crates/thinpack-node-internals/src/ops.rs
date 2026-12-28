@@ -817,9 +817,11 @@ fn signals() -> Vec<(&'static str, i32)> {
         ("SIGABRT", 22),
         ("SIGBUS", 7),
         ("SIGFPE", 8),
+        ("SIGKILL", 9),
         ("SIGSEGV", 11),
         ("SIGTERM", 15),
         ("SIGBREAK", 21),
+        ("SIGWINCH", 28),
     ]
 }
 

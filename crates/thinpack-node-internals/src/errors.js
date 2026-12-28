@@ -90,8 +90,11 @@
       if (other.length > 1) {
         message += "one of " + formatList(other, "or");
       } else {
-        if (String(other[0]).toLowerCase() !== other[0]) message += "an ";
-        message += String(other[0]);
+        const text = String(other[0]);
+        if (text.toLowerCase() !== text) {
+          message += /^[aeiou]/i.test(text) ? "an " : "a ";
+        }
+        message += text;
       }
     }
     return message;
@@ -901,4 +904,18 @@
       ERR_UNKNOWN_SIGNAL,
     },
   };
+
+  // Match Node's NodeError.prototype.toString (`${name} [${code}]: ${message}`)
+  // so String(err) and assert.throws(fn, /ERR_.../) include the error code.
+  for (const [code, ErrClass] of Object.entries(module.exports.codes)) {
+    if (
+      typeof ErrClass === "function" &&
+      ErrClass.prototype &&
+      !Object.hasOwn(ErrClass.prototype, "toString")
+    ) {
+      ErrClass.prototype.toString = function toString() {
+        return `${this.name} [${this.code ?? code}]: ${this.message}`;
+      };
+    }
+  }
 })();

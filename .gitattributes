@@ -1,0 +1,3 @@
+# Keep vendored upstream Node.js compatibility tests and fixtures byte-for-byte
+# identical on Windows checkouts (prevent Git autocrlf from converting LF to CRLF).
+tests/node/compat/** -text

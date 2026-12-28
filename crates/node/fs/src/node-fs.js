@@ -2352,10 +2352,16 @@ function symlinkSync(target, path, type) {
     if (result !== undefined) return;
   }
   validateOneOf(type, 'type', ['dir', 'file', 'junction', null, undefined]);
+  target = getValidatedPath(target, 'target');
+  path = getValidatedPath(path);
   if (isWindows && type == null) {
-    const absoluteTarget = lazyLoadPath().resolve(`${path}`, '..', `${target}`);
-    if (statSync(absoluteTarget, { throwIfNoEntry: false })?.isDirectory()) {
-      type = 'dir';
+    try {
+      const absoluteTarget = lazyLoadPath().resolve(`${path}`, '..', `${target}`);
+      if (statSync(absoluteTarget, { throwIfNoEntry: false })?.isDirectory()) {
+        type = 'dir';
+      }
+    } catch {
+      // Continue regardless of error.
     }
   }
 
@@ -2366,9 +2372,6 @@ function symlinkSync(target, path, type) {
       !permission.isAuditMode()) {
     throw new ERR_ACCESS_DENIED('fs.symlink API requires full fs.read and fs.write permissions.');
   }
-
-  target = getValidatedPath(target, 'target');
-  path = getValidatedPath(path);
 
   binding.symlink(
     preprocessSymlinkDestination(target, type, path),

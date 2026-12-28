@@ -115,10 +115,12 @@
       : op_binding_utf8_decode(isSharedBuffer(view.buffer) ? view.slice() : view, false);
   };
 
-  const bytes = (buffer) =>
-    buffer instanceof Uint8Array
+  const bytes = (buffer) => {
+    const view = buffer instanceof Uint8Array
       ? buffer
       : new Uint8Array(buffer.buffer, buffer.byteOffset, buffer.byteLength);
+    return isSharedBuffer(view.buffer) ? view.slice() : view;
+  };
 
   const sliceBuffer = (buffer, offset, length) => {
     if (buffer instanceof Uint8Array) {
@@ -307,7 +309,7 @@
     run(path) {
       const request = typeof path === "number"
         ? writeAll(path, this.data)
-        : op_fs_write_file_async(toPath(path), this.flags, this.mode, this.data);
+        : op_fs_write_file_async(toPath(path), this.flags, this.mode, bytes(this.data));
       request.then(
         () => this.ondone(null),
         (error) => this.ondone(uvError(error, "write", path)),
@@ -665,10 +667,15 @@
     mkdir(path, mode_, recursive, req) {
       const target = toPath(path);
       const rec = Boolean(recursive);
+      const formatCreated = (created) => {
+        if (created === "") return undefined;
+        return process.platform === "win32"
+          ? require("node:path").toNamespacedPath(created)
+          : created;
+      };
       if (req === undefined) {
         try {
-          const created = op_fs_mkdir(target, mode_, rec);
-          return created === "" ? undefined : created;
+          return formatCreated(op_fs_mkdir(target, mode_, rec));
         } catch (error) {
           throw uvError(error, "mkdir", path);
         }
@@ -679,7 +686,7 @@
         "mkdir",
         path,
         undefined,
-        (created) => (created === "" ? undefined : created),
+        formatCreated,
       );
     },
 
@@ -802,14 +809,21 @@
     symlink(target, path, flags, req) {
       const src = toPath(target);
       const dst = toPath(path);
+      const typeFlags = flags | 0;
       if (req === undefined) {
         try {
-          return op_fs_symlink(src, dst);
+          return op_fs_symlink(src, dst, typeFlags);
         } catch (error) {
           throw uvError(error, "symlink", target, path);
         }
       }
-      return finishAsync(req, op_fs_symlink_async(src, dst), "symlink", target, path);
+      return finishAsync(
+        req,
+        op_fs_symlink_async(src, dst, typeFlags),
+        "symlink",
+        target,
+        path,
+      );
     },
 
     mkdtemp(prefix, encoding, req) {
@@ -865,7 +879,8 @@
       const destPath = path.resolve(dest);
       const srcIsDir = srcStat.isDirectory() || (dereference && srcStat.isSymbolicLink());
       const sameFile = (left, right) =>
-        left !== undefined && right.dev === left.dev && right.ino === left.ino;
+        left !== undefined &&
+        Boolean(left.dev && left.ino && right.dev === left.dev && right.ino === left.ino);
 
       if (destStat !== undefined) {
         if (sameFile(srcStat, destStat)) {
@@ -930,9 +945,9 @@
     },
 
     internalModuleStat(path) {
-      const { lstatSync } = require("node:fs");
+      const { statSync } = require("node:fs");
       try {
-        return lstatSync(path).isDirectory() ? 1 : 0;
+        return statSync(path).isDirectory() ? 1 : 0;
       } catch (error) {
         // `UVException.errno` is already the signed libuv value, matching
         // Node's negative return convention.

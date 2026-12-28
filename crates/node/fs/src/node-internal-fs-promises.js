@@ -1124,6 +1124,8 @@ async function symlink(target, path, type) {
     if (promise !== undefined) { await promise; return; }
   }
   validateOneOf(type, 'type', ['dir', 'file', 'junction', null, undefined]);
+  target = getValidatedPath(target, 'target');
+  path = getValidatedPath(path);
   if (isWindows && type == null) {
     try {
       const absoluteTarget = lazyLoadPath().resolve(`${path}`, '..', `${target}`);
@@ -1142,8 +1144,6 @@ async function symlink(target, path, type) {
     throw new ERR_ACCESS_DENIED('fs.symlink API requires full fs.read and fs.write permissions.');
   }
 
-  target = getValidatedPath(target, 'target');
-  path = getValidatedPath(path);
   return await PromisePrototypeThen(
     binding.symlink(
       preprocessSymlinkDestination(target, type, path),

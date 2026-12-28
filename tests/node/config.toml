@@ -1,427 +1,90 @@
 # Node.js compatibility suite manifest.
 #
 # Each key is a file under `tests/node/compat/test`, copied from Node.js'
-# `test/` directory. `module` groups the test for filtering and reporting;
-# `ignore` records why a ported test does not run yet. An ignored test is still
-# part of the suite: `cargo test ... -- --ignored` runs it, and the reason is
-# printed by `--list`.
+# `test/` directory (upstream baseline: Node.js v26.15.1). `module` groups
+# the test for filtering and reporting; `ignore` (or platform-specific
+# `ignore_windows` / `ignore_macos` / `ignore_linux`) records why a ported
+# test does not run yet. An ignored test is still part of the suite:
+# `cargo test ... -- --ignored` runs it, and the reason is printed by `--list`.
 #
 # The runner refuses to start when a `test-*` file under `parallel/` is missing
 # here, so copying a test is never enough on its own.
 
 
-# --- cluster ---
+# --- assert ---
 
-[tests."parallel/test-cluster-basic.js"]
-module = "cluster"
+[tests."parallel/test-assert-checktag.js"]
+module = "assert"
 
-[tests."parallel/test-cluster-bind-privileged-port.js"]
-module = "cluster"
+[tests."parallel/test-assert-class-destructuring.js"]
+module = "assert"
 
-[tests."parallel/test-cluster-call-and-destroy.js"]
-module = "cluster"
+[tests."parallel/test-assert-esm-cjs-message-verify.js"]
+module = "assert"
 
-[tests."parallel/test-cluster-child-index-net.js"]
-module = "cluster"
+[tests."parallel/test-assert-if-error.js"]
+module = "assert"
 
-[tests."parallel/test-cluster-concurrent-disconnect.js"]
-module = "cluster"
 
-[tests."parallel/test-cluster-cwd.js"]
-module = "cluster"
+# --- async_hooks ---
 
-[tests."parallel/test-cluster-disconnect-before-exit.js"]
-module = "cluster"
+[tests."parallel/test-async-hooks-enable-disable.js"]
+module = "async_hooks"
 
-[tests."parallel/test-cluster-disconnect-exitedAfterDisconnect-race.js"]
-module = "cluster"
+[tests."parallel/test-async-hooks-promise-enable-disable.js"]
+module = "async_hooks"
 
-[tests."parallel/test-cluster-disconnect-idle-worker.js"]
-module = "cluster"
+[tests."parallel/test-async-hooks-promise.js"]
+module = "async_hooks"
 
-[tests."parallel/test-cluster-disconnect-leak.js"]
-module = "cluster"
+[tests."parallel/test-async-hooks-recursive-stack-runInAsyncScope.js"]
+module = "async_hooks"
+ignore_windows = "Windows default 1 MiB debug thread stack overflows on deep QuickJS recursion"
 
-[tests."parallel/test-cluster-disconnect-race.js"]
-module = "cluster"
+[tests."parallel/test-async-hooks-run-in-async-scope-caught-exception.js"]
+module = "async_hooks"
 
-[tests."parallel/test-cluster-disconnect-unshared-tcp.js"]
-module = "cluster"
+[tests."parallel/test-async-hooks-run-in-async-scope-this-arg.js"]
+module = "async_hooks"
 
-[tests."parallel/test-cluster-disconnect-with-no-workers.js"]
-module = "cluster"
+[tests."parallel/test-async-hooks-stack-overflow-nested-async.js"]
+module = "async_hooks"
 
-[tests."parallel/test-cluster-disconnect.js"]
-module = "cluster"
+[tests."parallel/test-async-hooks-stack-overflow-try-catch.js"]
+module = "async_hooks"
 
-[tests."parallel/test-cluster-fork-env.js"]
-module = "cluster"
+[tests."parallel/test-async-hooks-worker-asyncfn-terminate-1.js"]
+module = "async_hooks"
 
-[tests."parallel/test-cluster-invalid-message.js"]
-module = "cluster"
+[tests."parallel/test-async-hooks-worker-asyncfn-terminate-2.js"]
+module = "async_hooks"
 
-[tests."parallel/test-cluster-ipc-throw.js"]
-module = "cluster"
+[tests."parallel/test-async-hooks-worker-asyncfn-terminate-3.js"]
+module = "async_hooks"
 
-[tests."parallel/test-cluster-kill-disconnect.js"]
-module = "cluster"
+[tests."parallel/test-async-hooks-worker-asyncfn-terminate-4.js"]
+module = "async_hooks"
 
-[tests."parallel/test-cluster-kill-infinite-loop.js"]
-module = "cluster"
+[tests."parallel/test-async-local-storage-contexts.js"]
+module = "async_hooks"
 
-[tests."parallel/test-cluster-listening-port.js"]
-module = "cluster"
+[tests."parallel/test-async-local-storage-deep-stack.js"]
+module = "async_hooks"
+ignore_windows = "Windows default 1 MiB debug thread stack overflows on deep QuickJS recursion"
 
-[tests."parallel/test-cluster-message.js"]
-module = "cluster"
+[tests."parallel/test-async-local-storage-exit-does-not-leak.js"]
+module = "async_hooks"
+ignore_windows = "Windows default 1 MiB debug thread stack overflows on deep QuickJS recursion"
 
-[tests."parallel/test-cluster-net-listen-ipv6only-false.js"]
-module = "cluster"
+[tests."parallel/test-async-local-storage-http-multiclients.js"]
+module = "async_hooks"
 
-[tests."parallel/test-cluster-net-listen.js"]
-module = "cluster"
+[tests."parallel/test-thinpack-async-local-storage.js"]
+module = "async_hooks"
 
-[tests."parallel/test-cluster-process-disconnect.js"]
-module = "cluster"
+[tests."parallel/test-thinpack-async-resource.js"]
+module = "async_hooks"
 
-[tests."parallel/test-cluster-server-restart-none.js"]
-module = "cluster"
-
-[tests."parallel/test-cluster-setup-primary-argv.js"]
-module = "cluster"
-
-[tests."parallel/test-cluster-setup-primary-cumulative.js"]
-module = "cluster"
-
-[tests."parallel/test-cluster-setup-primary-emit.js"]
-module = "cluster"
-
-[tests."parallel/test-cluster-setup-primary-multiple.js"]
-module = "cluster"
-
-[tests."parallel/test-cluster-setup-primary.js"]
-module = "cluster"
-
-[tests."parallel/test-cluster-shared-handle-bind-privileged-port.js"]
-module = "cluster"
-
-[tests."parallel/test-cluster-worker-constructor.js"]
-module = "cluster"
-
-[tests."parallel/test-cluster-worker-death.js"]
-module = "cluster"
-
-[tests."parallel/test-cluster-worker-destroy.js"]
-module = "cluster"
-
-[tests."parallel/test-cluster-worker-disconnect-on-error.js"]
-module = "cluster"
-
-[tests."parallel/test-cluster-worker-disconnect.js"]
-module = "cluster"
-
-[tests."parallel/test-cluster-worker-events.js"]
-module = "cluster"
-
-[tests."parallel/test-cluster-worker-exit.js"]
-module = "cluster"
-
-[tests."parallel/test-cluster-worker-forced-exit.js"]
-module = "cluster"
-
-[tests."parallel/test-cluster-worker-init.js"]
-module = "cluster"
-
-[tests."parallel/test-cluster-worker-isconnected.js"]
-module = "cluster"
-
-[tests."parallel/test-cluster-worker-isdead.js"]
-module = "cluster"
-
-[tests."parallel/test-cluster-worker-kill-signal.js"]
-module = "cluster"
-
-[tests."parallel/test-cluster-worker-kill.js"]
-module = "cluster"
-
-[tests."parallel/test-cluster-worker-no-exit.js"]
-module = "cluster"
-
-[tests."parallel/test-cluster-worker-wait-server-close.js"]
-module = "cluster"
-
-# --- path ---
-
-[tests."parallel/test-path-basename.js"]
-module = "path"
-
-[tests."parallel/test-path-dirname.js"]
-module = "path"
-
-[tests."parallel/test-path-extname.js"]
-module = "path"
-
-[tests."parallel/test-path-glob.js"]
-module = "path"
-
-[tests."parallel/test-path-isabsolute.js"]
-module = "path"
-
-[tests."parallel/test-path-join.js"]
-module = "path"
-
-[tests."parallel/test-path-makelong.js"]
-module = "path"
-
-[tests."parallel/test-path-normalize.js"]
-module = "path"
-
-[tests."parallel/test-path-parse-format.js"]
-module = "path"
-
-[tests."parallel/test-path-posix-exists.js"]
-module = "path"
-
-[tests."parallel/test-path-posix-relative-on-windows.js"]
-module = "path"
-
-[tests."parallel/test-path-relative.js"]
-module = "path"
-
-[tests."parallel/test-path-resolve.js"]
-module = "path"
-
-[tests."parallel/test-path-win32-exists.js"]
-module = "path"
-
-[tests."parallel/test-path-win32-normalize-device-names.js"]
-module = "path"
-
-[tests."parallel/test-path-zero-length-strings.js"]
-module = "path"
-
-[tests."parallel/test-path.js"]
-module = "path"
-
-# --- querystring ---
-
-[tests."parallel/test-querystring-escape.js"]
-module = "querystring"
-
-[tests."parallel/test-querystring-maxKeys-non-finite.js"]
-module = "querystring"
-
-[tests."parallel/test-querystring-multichar-separator.js"]
-module = "querystring"
-
-[tests."parallel/test-querystring.js"]
-module = "querystring"
-
-# --- punycode ---
-
-[tests."parallel/test-punycode.js"]
-module = "punycode"
-
-# --- events ---
-
-[tests."parallel/test-event-capture-rejections.js"]
-module = "events"
-
-[tests."parallel/test-event-emitter-add-listeners.js"]
-module = "events"
-
-[tests."parallel/test-event-emitter-check-listener-leaks.js"]
-module = "events"
-
-[tests."parallel/test-event-emitter-emit-context.js"]
-module = "events"
-
-[tests."parallel/test-event-emitter-error-monitor.js"]
-module = "events"
-
-[tests."parallel/test-event-emitter-errors.js"]
-module = "events"
-
-[tests."parallel/test-event-emitter-get-max-listeners.js"]
-module = "events"
-
-[tests."parallel/test-event-emitter-invalid-listener.js"]
-module = "events"
-
-[tests."parallel/test-event-emitter-listener-count.js"]
-module = "events"
-
-[tests."parallel/test-event-emitter-listeners-side-effects.js"]
-module = "events"
-
-[tests."parallel/test-event-emitter-listeners.js"]
-module = "events"
-
-[tests."parallel/test-event-emitter-max-listeners-warning-for-null.js"]
-module = "events"
-
-[tests."parallel/test-event-emitter-max-listeners-warning-for-symbol.js"]
-module = "events"
-
-[tests."parallel/test-event-emitter-max-listeners-warning.js"]
-module = "events"
-
-[tests."parallel/test-event-emitter-max-listeners.js"]
-module = "events"
-
-[tests."parallel/test-event-emitter-method-names.js"]
-module = "events"
-
-[tests."parallel/test-event-emitter-modify-in-emit.js"]
-module = "events"
-
-[tests."parallel/test-event-emitter-no-error-provided-to-error-event.js"]
-module = "events"
-ignore = "emitting 'error' with no argument inside a domain passes undefined instead of creating an Error"
-
-[tests."parallel/test-event-emitter-num-args.js"]
-module = "events"
-
-[tests."parallel/test-event-emitter-once.js"]
-module = "events"
-
-[tests."parallel/test-event-emitter-prepend.js"]
-module = "events"
-
-[tests."parallel/test-event-emitter-remove-all-listeners.js"]
-module = "events"
-
-[tests."parallel/test-event-emitter-remove-listeners.js"]
-module = "events"
-
-[tests."parallel/test-event-emitter-set-max-listeners-side-effects.js"]
-module = "events"
-
-[tests."parallel/test-event-emitter-special-event-names.js"]
-module = "events"
-
-[tests."parallel/test-event-emitter-subclass.js"]
-module = "events"
-
-[tests."parallel/test-event-emitter-symbols.js"]
-module = "events"
-
-[tests."parallel/test-event-target.js"]
-module = "events"
-
-[tests."parallel/test-eventemitter-asyncresource.js"]
-module = "events"
-ignore = "asserts V8's private-field error message; QuickJS reports a different one"
-
-[tests."parallel/test-events-add-abort-listener.mjs"]
-module = "events"
-
-[tests."parallel/test-node-test.mjs"]
-module = "test"
-
-[tests."parallel/test-thinpack-node-test-runner.js"]
-module = "test"
-
-[tests."parallel/test-events-customevent.js"]
-module = "events"
-ignore = "requires Node's internal event_target module"
-
-[tests."parallel/test-events-getmaxlisteners.js"]
-module = "events"
-
-[tests."parallel/test-events-list.js"]
-module = "events"
-
-[tests."parallel/test-events-listener-count-with-listener.js"]
-module = "events"
-
-[tests."parallel/test-events-on-async-iterator.js"]
-module = "events"
-ignore = "requires Node's internal event_target module"
-
-[tests."parallel/test-events-once.js"]
-module = "events"
-
-[tests."parallel/test-events-static-geteventlisteners.js"]
-module = "events"
-ignore = "requires Node's internal event_target module"
-
-[tests."parallel/test-events-uncaught-exception-stack.js"]
-module = "events"
-
-[tests."parallel/test-eventsource-disabled.js"]
-module = "events"
-
-[tests."parallel/test-eventsource.js"]
-module = "events"
-env = { NODE_OPTIONS = "--experimental-eventsource" }
-
-[tests."parallel/test-eventtarget-brandcheck.js"]
-module = "events"
-ignore = "requires Node's internal event_target module"
-
-[tests."parallel/test-eventtarget-custom-inspect-does-not-throw.js"]
-module = "events"
-
-[tests."parallel/test-eventtarget-memoryleakwarning.js"]
-module = "events"
-ignore = "requires Node's internal event_target module"
-
-[tests."parallel/test-eventtarget-once-twice.js"]
-module = "events"
-
-[tests."parallel/test-eventtarget.js"]
-module = "events"
-ignore = "requires Node's internal event_target module"
-
-# --- os ---
-
-[tests."parallel/test-os-checked-function.js"]
-module = "os"
-ignore = "requires Node's internal test binding"
-
-[tests."parallel/test-os-constants-signals.js"]
-module = "os"
-ignore = "thinpack's os.constants.signals is mutable"
-
-[tests."parallel/test-os-eol.js"]
-module = "os"
-
-[tests."parallel/test-os-fast.js"]
-module = "os"
-ignore = "requires Node's internal test binding"
-
-[tests."parallel/test-os-homedir-no-envvar.js"]
-module = "os"
-
-[tests."parallel/test-os-process-priority.js"]
-module = "os"
-
-[tests."parallel/test-os-userinfo-handles-getter-errors.js"]
-module = "os"
-ignore = "os.userInfo ignores its options, so the getter-error path is unreachable"
-
-[tests."parallel/test-os.js"]
-module = "os"
-ignore = "os.hostname and other os helpers do not expose custom Symbol.toPrimitive returning their value"
-
-# --- string_decoder ---
-
-[tests."parallel/test-string-decoder-end.js"]
-module = "string_decoder"
-
-[tests."parallel/test-string-decoder-fuzz.js"]
-module = "string_decoder"
-
-[tests."parallel/test-string-decoder-utf8-large.js"]
-module = "string_decoder"
-# 1 MiB inputs across every chunking and byte class; a debug QuickJS build
-# needs more than the suite's 30 s default on a busy CI runner.
-timeout_ms = 120_000
-
-[tests."parallel/test-string-decoder.js"]
-module = "string_decoder"
-ignore = "StringDecoder does not report lastNeed/lastTotal while buffering an incomplete UTF-8 sequence"
 
 # --- buffer ---
 
@@ -641,9 +304,7 @@ ignore = "requires Node's internal test binding"
 
 [tests."parallel/test-buffer-write-utf8-two-byte.js"]
 module = "buffer"
-# Strings up to 12000 repeats encoded by a byte-at-a-time JS reference encoder;
-# a debug QuickJS build needs more than the suite's 30 s default on a busy runner.
-timeout_ms = 120_000
+timeout_ms = 120000
 
 [tests."parallel/test-buffer-write.js"]
 module = "buffer"
@@ -669,195 +330,163 @@ module = "buffer"
 [tests."parallel/test-buffer-zero-fill.js"]
 module = "buffer"
 
-# --- url ---
+[tests."parallel/test-thinpack-blob-wakeup.js"]
+module = "buffer"
 
-[tests."parallel/test-url-domain-ascii-unicode.js"]
-module = "url"
-ignore = "url.domainToUnicode needs ICU, which is not implemented"
 
-[tests."parallel/test-url-fileurltopath.js"]
-module = "url"
+# --- child_process ---
 
-[tests."parallel/test-url-format-invalid-input.js"]
-module = "url"
+[tests."parallel/test-child-process-advanced-serialization-splitted-length-field.js"]
+module = "child_process"
 
-[tests."parallel/test-url-format-whatwg.js"]
-module = "url"
-ignore = "url.format does not treat falsy non-undefined option values as false"
+[tests."parallel/test-child-process-can-write-to-stdout.js"]
+module = "child_process"
 
-[tests."parallel/test-url-format.js"]
-module = "url"
+[tests."parallel/test-child-process-default-env.js"]
+module = "child_process"
 
-[tests."parallel/test-url-invalid-file-url-path-input.js"]
-module = "url"
+[tests."parallel/test-child-process-default-options.js"]
+module = "child_process"
 
-[tests."parallel/test-url-is-url-internal.js"]
-module = "url"
-ignore = "requires Node's internal url module"
+[tests."parallel/test-child-process-disconnect.js"]
+module = "child_process"
 
-[tests."parallel/test-url-parse-deprecation.js"]
-module = "url"
-ignore = "Node suppresses deprecation warnings raised inside node_modules; thinpack does not"
+[tests."parallel/test-child-process-double-pipe.js"]
+module = "child_process"
 
-[tests."parallel/test-url-parse-format.js"]
-module = "url"
-ignore = "legacy url.parse throws TypeError: not a function"
+[tests."parallel/test-child-process-exec-cwd.js"]
+module = "child_process"
 
-[tests."parallel/test-url-parse-invalid-input.js"]
-module = "url"
-ignore = "url.parse accepts input that Node rejects with ERR_INVALID_URL"
+[tests."parallel/test-child-process-exec-env.js"]
+module = "child_process"
 
-[tests."parallel/test-url-parse-query.js"]
-module = "url"
+[tests."parallel/test-child-process-exec-std-encoding.js"]
+module = "child_process"
 
-[tests."parallel/test-url-pathtofileurl.js"]
-module = "url"
-ignore = "pathToFileURL drops a trailing slash"
+[tests."parallel/test-child-process-exec-stdout-stderr-data-string.js"]
+module = "child_process"
 
-[tests."parallel/test-url-relative.js"]
-module = "url"
+[tests."parallel/test-child-process-exit-code.js"]
+module = "child_process"
 
-[tests."parallel/test-url-revokeobjecturl.js"]
-module = "url"
-ignore = "URL.revokeObjectURL is not implemented"
+[tests."parallel/test-child-process-flush-stdio.js"]
+module = "child_process"
 
-[tests."parallel/test-url-urltooptions.js"]
-module = "url"
-ignore = "urlToHttpOptions reports a different ERR_INVALID_ARG_TYPE message"
+[tests."parallel/test-child-process-fork-advanced-header-serialization.js"]
+module = "child_process"
+ignore_windows = "Windows IPC channel uses loopback TCP rather than an inherited CRT NODE_CHANNEL_FD"
 
-[tests."parallel/test-urlpattern-invalidthis.js"]
-module = "url"
+[tests."parallel/test-child-process-fork-and-spawn.js"]
+module = "child_process"
 
-[tests."parallel/test-urlpattern-types.js"]
-module = "url"
+[tests."parallel/test-child-process-fork-close.js"]
+module = "child_process"
 
-[tests."parallel/test-urlpattern.js"]
-module = "url"
+[tests."parallel/test-child-process-fork-detached.js"]
+module = "child_process"
+ignore_windows = "Windows child_process detached spawning and cross-process kill lifecycle are not implemented"
 
-# --- util ---
+[tests."parallel/test-child-process-fork-ref.js"]
+module = "child_process"
 
-[tests."parallel/test-util-callbackify.js"]
-module = "util"
-ignore = "stack frames from child processes do not match Node's format"
+[tests."parallel/test-child-process-fork-ref2.js"]
+module = "child_process"
 
-[tests."parallel/test-util-convert-signal-to-exit-code.mjs"]
-module = "util"
-ignore = "convertProcessSignalToExitCode throws ERR_UNKNOWN_SIGNAL where Node throws ERR_INVALID_ARG_VALUE"
+[tests."parallel/test-child-process-fork-stdio-string-variant.js"]
+module = "child_process"
 
-[tests."parallel/test-util-debounce.js"]
-module = "util"
-ignore = "requires Node's internal timers module"
+[tests."parallel/test-child-process-fork-stdio.js"]
+module = "child_process"
+ignore_windows = "extra child_process stdio slots beyond stderr are Unix-only"
 
-[tests."parallel/test-util-deprecate-invalid-code.js"]
-module = "util"
+[tests."parallel/test-child-process-fork-url.mjs"]
+module = "child_process"
 
-[tests."parallel/test-util-deprecate.js"]
-module = "util"
-ignore = "requires Node's internal util module"
+[tests."parallel/test-child-process-fork.js"]
+module = "child_process"
 
-[tests."parallel/test-util-emit-experimental-warning.js"]
-module = "util"
-ignore = "requires Node's internal util module"
+[tests."parallel/test-child-process-fork3.js"]
+module = "child_process"
 
-[tests."parallel/test-util-exception-with-host-port.js"]
-module = "util"
+[tests."parallel/test-child-process-internal.js"]
+module = "child_process"
 
-[tests."parallel/test-util-format.js"]
-module = "util"
-ignore = "util.format output differs from Node"
+[tests."parallel/test-child-process-ipc-next-tick.js"]
+module = "child_process"
 
-[tests."parallel/test-util-getcallsites-preparestacktrace.js"]
-module = "util"
-ignore = "util.getCallSites does not honor prepareStackTrace the way Node does"
+[tests."parallel/test-child-process-kill-spawn-error.js"]
+module = "child_process"
 
-[tests."parallel/test-util-getcallsites-sourcemap.js"]
-module = "util"
-ignore = "spawns thinpack-rt with --enable-source-maps CLI flag that it does not parse"
+[tests."parallel/test-child-process-net-reuseport.js"]
+module = "child_process"
+ignore_windows = "SO_REUSEPORT is not supported on Windows"
 
-[tests."parallel/test-util-getcallsites.js"]
-module = "util"
+[tests."parallel/test-child-process-send-cb.js"]
+module = "child_process"
 
-[tests."parallel/test-util-inherits.js"]
-module = "util"
+[tests."parallel/test-child-process-send-utf8.js"]
+module = "child_process"
 
-[tests."parallel/test-util-inspect-getters-accessing-this.js"]
-module = "util"
+[tests."parallel/test-child-process-set-blocking.js"]
+module = "child_process"
 
-[tests."parallel/test-util-inspect-long-running.js"]
-module = "util"
+[tests."parallel/test-child-process-silent.js"]
+module = "child_process"
 
-[tests."parallel/test-util-inspect-namespace.js"]
-module = "util"
-ignore = "requires vm.Module, which is not implemented"
+[tests."parallel/test-child-process-spawn-event.js"]
+module = "child_process"
 
-[tests."parallel/test-util-inspect-proxy.js"]
-module = "util"
-ignore = "requires Node's internal test binding"
+[tests."parallel/test-child-process-spawn-timeout-clear-on-error.js"]
+module = "child_process"
 
-[tests."parallel/test-util-inspect-regexp.js"]
-module = "util"
+[tests."parallel/test-child-process-spawn-windows-batch-file.js"]
+module = "child_process"
 
-[tests."parallel/test-util-inspect.js"]
-module = "util"
-ignore = "requires Node's internal test binding"
+[tests."parallel/test-child-process-spawnsync-env.js"]
+module = "child_process"
 
-[tests."parallel/test-util-internal.js"]
-module = "util"
-ignore = "requires Node's internal test binding"
+[tests."parallel/test-child-process-spawnsync-non-string-args.js"]
+module = "child_process"
 
-[tests."parallel/test-util-isDeepStrictEqual.js"]
-module = "util"
-ignore = "util.isDeepStrictEqual TypedArray fast path ignores own enumerable symbol properties"
+[tests."parallel/test-child-process-stdin-ipc.js"]
+module = "child_process"
 
-[tests."parallel/test-util-isPartialDeepStrictEqual.js"]
-module = "util"
+[tests."parallel/test-child-process-stdio-big-write-end.js"]
+module = "child_process"
 
-[tests."parallel/test-util-parse-env.js"]
-module = "util"
+[tests."parallel/test-child-process-stdio-inherit.js"]
+module = "child_process"
 
-[tests."parallel/test-util-primordial-monkeypatching.js"]
-module = "util"
+[tests."parallel/test-child-process-stdio.js"]
+module = "child_process"
 
-[tests."parallel/test-util-promisify-custom-names.mjs"]
-module = "util"
-ignore = "promisified functions do not preserve the custom name"
+[tests."parallel/test-child-process-stdout-flush-exit.js"]
+module = "child_process"
 
-[tests."parallel/test-util-promisify.js"]
-module = "util"
-ignore = "requires Node's internal util module"
+[tests."parallel/test-child-process-stdout-flush.js"]
+module = "child_process"
 
-[tests."parallel/test-util-sleep.js"]
-module = "util"
-ignore = "requires Node's internal util module"
+[tests."parallel/test-child-process-stdout-ipc.js"]
+module = "child_process"
 
-[tests."parallel/test-util-stripvtcontrolcharacters.js"]
-module = "util"
+[tests."parallel/test-thinpack-child-process-env.js"]
+module = "child_process"
+timeout_ms = 10000
 
-[tests."parallel/test-util-styletext-hex.js"]
-module = "util"
+[tests."parallel/test-thinpack-child-process-nul-bytes.js"]
+module = "child_process"
+timeout_ms = 10000
 
-[tests."parallel/test-util-styletext.js"]
-module = "util"
+[tests."parallel/test-thinpack-child-process-spawn-sync-large-io.js"]
+module = "child_process"
+timeout_ms = 10000
 
-[tests."parallel/test-util-text-decoder.js"]
-module = "util"
+[tests."parallel/test-thinpack-child-process-stdio.js"]
+module = "child_process"
+timeout_ms = 10000
 
-[tests."parallel/test-util-throttle-timing.js"]
-module = "util"
-ignore = "requires Node's internal test binding"
 
-[tests."parallel/test-util-throttle.js"]
-module = "util"
-ignore = "requires Node's internal util and timers modules"
-
-[tests."parallel/test-util-types-exists.js"]
-module = "util"
-
-[tests."parallel/test-util-types.js"]
-module = "util"
-ignore = "requires Node's internal test binding"
-
-# --- cluster (unsupported shapes) ---
+# --- cluster ---
 
 [tests."parallel/test-cluster-accept-fail.js"]
 module = "cluster"
@@ -867,11 +496,29 @@ ignore = "uses cluster internals and primary-side handle distribution"
 module = "cluster"
 ignore = "only serialization: 'json' is supported"
 
+[tests."parallel/test-cluster-basic.js"]
+module = "cluster"
+
+[tests."parallel/test-cluster-bind-privileged-port.js"]
+module = "cluster"
+
 [tests."parallel/test-cluster-bind-twice.js"]
 module = "cluster"
 ignore = "second worker listening on the same port succeeds via SO_REUSEPORT instead of failing with EADDRINUSE"
 
+[tests."parallel/test-cluster-call-and-destroy.js"]
+module = "cluster"
+
 [tests."parallel/test-cluster-child-index-dgram.js"]
+module = "cluster"
+
+[tests."parallel/test-cluster-child-index-net.js"]
+module = "cluster"
+
+[tests."parallel/test-cluster-concurrent-disconnect.js"]
+module = "cluster"
+
+[tests."parallel/test-cluster-cwd.js"]
 module = "cluster"
 
 [tests."parallel/test-cluster-dgram-1.js"]
@@ -896,15 +543,42 @@ module = "cluster"
 module = "cluster"
 ignore = "requires Node's test/common/udp helper (not ported) and cluster UDP reusePort support"
 
+[tests."parallel/test-cluster-disconnect-before-exit.js"]
+module = "cluster"
+
+[tests."parallel/test-cluster-disconnect-exitedAfterDisconnect-race.js"]
+module = "cluster"
+
+[tests."parallel/test-cluster-disconnect-idle-worker.js"]
+module = "cluster"
+
+[tests."parallel/test-cluster-disconnect-leak.js"]
+module = "cluster"
+
+[tests."parallel/test-cluster-disconnect-race.js"]
+module = "cluster"
+
+[tests."parallel/test-cluster-disconnect-unshared-tcp.js"]
+module = "cluster"
+
 [tests."parallel/test-cluster-disconnect-unshared-udp.js"]
 module = "cluster"
 ignore = "cluster UDP handle sharing across workers is not supported"
+
+[tests."parallel/test-cluster-disconnect-with-no-workers.js"]
+module = "cluster"
+
+[tests."parallel/test-cluster-disconnect.js"]
+module = "cluster"
 
 [tests."parallel/test-cluster-eaccess.js"]
 module = "cluster"
 ignore = "UNIX-domain socket sharing is not supported"
 
 [tests."parallel/test-cluster-eaddrinuse.js"]
+module = "cluster"
+
+[tests."parallel/test-cluster-fork-env.js"]
 module = "cluster"
 
 [tests."parallel/test-cluster-fork-stdio.js"]
@@ -918,17 +592,41 @@ module = "cluster"
 module = "cluster"
 ignore = "UNIX-domain socket sharing is not supported"
 
+[tests."parallel/test-cluster-invalid-message.js"]
+module = "cluster"
+
+[tests."parallel/test-cluster-ipc-throw.js"]
+module = "cluster"
+
+[tests."parallel/test-cluster-kill-disconnect.js"]
+module = "cluster"
+
+[tests."parallel/test-cluster-kill-infinite-loop.js"]
+module = "cluster"
+
 [tests."parallel/test-cluster-listen-pipe-readable-writable.js"]
 module = "cluster"
 ignore = "UNIX-domain socket sharing is not supported"
+
+[tests."parallel/test-cluster-listening-port.js"]
+module = "cluster"
+
+[tests."parallel/test-cluster-message.js"]
+module = "cluster"
 
 [tests."parallel/test-cluster-net-listen-backlog.js"]
 module = "cluster"
 ignore = "round-robin scheduling and primary-side handle distribution are not supported"
 
+[tests."parallel/test-cluster-net-listen-ipv6only-false.js"]
+module = "cluster"
+
 [tests."parallel/test-cluster-net-listen-relative-path.js"]
 module = "cluster"
 ignore = "UNIX-domain socket sharing is not supported"
+
+[tests."parallel/test-cluster-net-listen.js"]
+module = "cluster"
 
 [tests."parallel/test-cluster-net-reuseport.js"]
 module = "cluster"
@@ -946,6 +644,9 @@ ignore = "UNIX-domain socket sharing is not supported"
 module = "cluster"
 
 [tests."parallel/test-cluster-primary-kill.js"]
+module = "cluster"
+
+[tests."parallel/test-cluster-process-disconnect.js"]
 module = "cluster"
 
 [tests."parallel/test-cluster-rr-domain-listen.js"]
@@ -975,10 +676,31 @@ ignore = "handle passing and shared server handles are not supported"
 module = "cluster"
 ignore = "handle passing and shared server handles are not supported"
 
+[tests."parallel/test-cluster-server-restart-none.js"]
+module = "cluster"
+
 [tests."parallel/test-cluster-server-restart-rr.js"]
 module = "cluster"
 
+[tests."parallel/test-cluster-setup-primary-argv.js"]
+module = "cluster"
+
+[tests."parallel/test-cluster-setup-primary-cumulative.js"]
+module = "cluster"
+
+[tests."parallel/test-cluster-setup-primary-emit.js"]
+module = "cluster"
+
+[tests."parallel/test-cluster-setup-primary-multiple.js"]
+module = "cluster"
+
+[tests."parallel/test-cluster-setup-primary.js"]
+module = "cluster"
+
 [tests."parallel/test-cluster-shared-handle-bind-error.js"]
+module = "cluster"
+
+[tests."parallel/test-cluster-shared-handle-bind-privileged-port.js"]
 module = "cluster"
 
 [tests."parallel/test-cluster-shared-leak.js"]
@@ -986,15 +708,3209 @@ module = "cluster"
 
 [tests."parallel/test-cluster-uncaught-exception.js"]
 module = "cluster"
-ignore = "worker hits EPIPE on cluster IPC channel when primary exits on uncaught exception"
+
+[tests."parallel/test-cluster-worker-constructor.js"]
+module = "cluster"
+
+[tests."parallel/test-cluster-worker-death.js"]
+module = "cluster"
+
+[tests."parallel/test-cluster-worker-destroy.js"]
+module = "cluster"
+
+[tests."parallel/test-cluster-worker-disconnect-on-error.js"]
+module = "cluster"
+
+[tests."parallel/test-cluster-worker-disconnect.js"]
+module = "cluster"
+
+[tests."parallel/test-cluster-worker-events.js"]
+module = "cluster"
+
+[tests."parallel/test-cluster-worker-exit.js"]
+module = "cluster"
+
+[tests."parallel/test-cluster-worker-forced-exit.js"]
+module = "cluster"
 
 [tests."parallel/test-cluster-worker-handle-close.js"]
 module = "cluster"
 ignore = "handle passing and shared server handles are not supported"
 
-[tests."parallel/test-util.js"]
-module = "util"
-ignore = "requires Node's internal errors module"
+[tests."parallel/test-cluster-worker-init.js"]
+module = "cluster"
+
+[tests."parallel/test-cluster-worker-isconnected.js"]
+module = "cluster"
+
+[tests."parallel/test-cluster-worker-isdead.js"]
+module = "cluster"
+
+[tests."parallel/test-cluster-worker-kill-signal.js"]
+module = "cluster"
+
+[tests."parallel/test-cluster-worker-kill.js"]
+module = "cluster"
+
+[tests."parallel/test-cluster-worker-no-exit.js"]
+module = "cluster"
+
+[tests."parallel/test-cluster-worker-wait-server-close.js"]
+module = "cluster"
+
+[tests."parallel/test-thinpack-cluster-fork-stdio.js"]
+module = "cluster"
+timeout_ms = 10000
+
+
+# --- console ---
+
+[tests."parallel/test-console-assign-undefined.js"]
+module = "console"
+
+[tests."parallel/test-console-async-write-error.js"]
+module = "console"
+
+[tests."parallel/test-console-clear.js"]
+module = "console"
+ignore = "console.clear emits \\x1b[2J\\x1b[H instead of Node's \\x1b[1;1H\\x1b[0J when TERM !== 'dumb'"
+
+[tests."parallel/test-console-count.js"]
+module = "console"
+ignore = "console.count output differs from Node"
+
+[tests."parallel/test-console-diagnostics-channels.js"]
+module = "console"
+
+[tests."parallel/test-console-formatTime.js"]
+module = "console"
+ignore = "requires Node's internal debuglog module"
+
+[tests."parallel/test-console-group.js"]
+module = "console"
+ignore = "console.group output differs from Node"
+
+[tests."parallel/test-console-instance.js"]
+module = "console"
+ignore = "the Console constructor does not throw for invalid options"
+
+[tests."parallel/test-console-issue-43095.js"]
+module = "console"
+ignore = "console does not handle revoked proxies like Node"
+
+[tests."parallel/test-console-log-stdio-broken-dest.js"]
+module = "console"
+
+[tests."parallel/test-console-log-throw-primitive.js"]
+module = "console"
+
+[tests."parallel/test-console-methods.js"]
+module = "console"
+ignore = "console formatting differs from Node"
+
+[tests."parallel/test-console-no-swallow-stack-overflow.js"]
+module = "console"
+
+[tests."parallel/test-console-not-call-toString.js"]
+module = "console"
+
+[tests."parallel/test-console-self-assign.js"]
+module = "console"
+
+[tests."parallel/test-console-stdio-setters.js"]
+module = "console"
+
+[tests."parallel/test-console-sync-write-error.js"]
+module = "console"
+
+[tests."parallel/test-console-table.js"]
+module = "console"
+ignore = "console.table does not validate its arguments like Node"
+
+[tests."parallel/test-console-tty-colors-per-stream.js"]
+module = "console"
+ignore = "console color detection differs from Node"
+
+[tests."parallel/test-console-tty-colors.js"]
+module = "console"
+ignore = "console color detection differs from Node"
+
+[tests."parallel/test-console-with-frozen-intrinsics.js"]
+module = "console"
+ignore = "console.dirxml is not implemented"
+
+[tests."parallel/test-console.js"]
+module = "console"
+ignore = "console formatting differs from Node"
+
+
+# --- crypto ---
+
+[tests."parallel/test-crypto-domain.js"]
+module = "crypto"
+
+[tests."parallel/test-crypto-domains.js"]
+module = "crypto"
+
+[tests."parallel/test-crypto-from-binary.js"]
+module = "crypto"
+
+[tests."parallel/test-crypto-hmac-independent-contexts.js"]
+module = "crypto"
+
+[tests."parallel/test-crypto-keygen-async-explicit-elliptic-curve.js"]
+module = "crypto"
+
+[tests."parallel/test-crypto-keygen-async-named-elliptic-curve.js"]
+module = "crypto"
+
+[tests."parallel/test-crypto-keygen-missing-oid.js"]
+module = "crypto"
+
+[tests."parallel/test-crypto-lazy-transform-writable.js"]
+module = "crypto"
+
+[tests."parallel/test-crypto-off-thread-first-use.js"]
+module = "crypto"
+
+[tests."parallel/test-crypto-op-during-process-exit.js"]
+module = "crypto"
+
+[tests."parallel/test-crypto-public-pem-no-prompt.js"]
+module = "crypto"
+
+[tests."parallel/test-crypto-randomfillsync-regression.js"]
+module = "crypto"
+
+[tests."parallel/test-crypto-rsa-pss-default-salt-length.js"]
+module = "crypto"
+
+[tests."parallel/test-crypto-subtle-zero-length.js"]
+module = "crypto"
+
+[tests."parallel/test-crypto-update-encoding.js"]
+module = "crypto"
+
+[tests."parallel/test-crypto-verify-failure.js"]
+module = "crypto"
+
+[tests."parallel/test-crypto-webcrypto-aes-decrypt-tag-too-small.js"]
+module = "crypto"
+
+[tests."parallel/test-thinpack-crypto-x509-certificate.js"]
+module = "crypto"
+timeout_ms = 10000
+
+
+# --- dgram ---
+
+[tests."parallel/test-dgram-address.js"]
+module = "dgram"
+
+[tests."parallel/test-dgram-bind-default-address.js"]
+module = "dgram"
+
+[tests."parallel/test-dgram-bind-error-repeat.js"]
+module = "dgram"
+
+[tests."parallel/test-dgram-bind.js"]
+module = "dgram"
+
+[tests."parallel/test-dgram-close-in-listening.js"]
+module = "dgram"
+
+[tests."parallel/test-dgram-close-is-not-callback.js"]
+module = "dgram"
+
+[tests."parallel/test-dgram-connect-send-callback-buffer.js"]
+module = "dgram"
+
+[tests."parallel/test-dgram-connect-send-default-host.js"]
+module = "dgram"
+
+[tests."parallel/test-dgram-connect.js"]
+module = "dgram"
+
+[tests."parallel/test-dgram-createSocket-type.js"]
+module = "dgram"
+
+[tests."parallel/test-dgram-implicit-bind.js"]
+module = "dgram"
+
+[tests."parallel/test-dgram-ipv6only.js"]
+module = "dgram"
+
+[tests."parallel/test-dgram-membership.js"]
+module = "dgram"
+
+[tests."parallel/test-dgram-msgsize.js"]
+module = "dgram"
+
+[tests."parallel/test-dgram-multicast-loopback.js"]
+module = "dgram"
+
+[tests."parallel/test-dgram-multicast-set-interface.js"]
+module = "dgram"
+
+[tests."parallel/test-dgram-multicast-setTTL.js"]
+module = "dgram"
+
+[tests."parallel/test-dgram-ref.js"]
+module = "dgram"
+
+[tests."parallel/test-dgram-send-callback-buffer.js"]
+module = "dgram"
+
+[tests."parallel/test-dgram-send-callback-multi-buffer.js"]
+module = "dgram"
+
+[tests."parallel/test-dgram-send-callback-recursive.js"]
+module = "dgram"
+
+[tests."parallel/test-dgram-send-default-host.js"]
+module = "dgram"
+
+[tests."parallel/test-dgram-send-empty-array.js"]
+module = "dgram"
+
+[tests."parallel/test-dgram-send-empty-packet.js"]
+module = "dgram"
+
+[tests."parallel/test-dgram-sendto.js"]
+module = "dgram"
+
+[tests."parallel/test-dgram-setBroadcast.js"]
+module = "dgram"
+
+[tests."parallel/test-dgram-setTTL.js"]
+module = "dgram"
+
+[tests."parallel/test-dgram-udp4.js"]
+module = "dgram"
+
+[tests."parallel/test-dgram-unref.js"]
+module = "dgram"
+
+[tests."parallel/test-thinpack-dgram-close-rebind.js"]
+module = "dgram"
+
+[tests."parallel/test-thinpack-dgram-connect-callback-once.js"]
+module = "dgram"
+
+[tests."parallel/test-thinpack-dgram-reconnect-payload.js"]
+module = "dgram"
+
+
+# --- diagnostics_channel ---
+
+[tests."parallel/test-diagnostics-channel-bounded-channel-run-transform-error.js"]
+module = "diagnostics_channel"
+
+[tests."parallel/test-diagnostics-channel-bounded-channel-scope-transform-error.js"]
+module = "diagnostics_channel"
+
+[tests."parallel/test-diagnostics-channel-bounded-channel.js"]
+module = "diagnostics_channel"
+
+[tests."parallel/test-diagnostics-channel-has-subscribers.js"]
+module = "diagnostics_channel"
+
+[tests."parallel/test-diagnostics-channel-many-channels.js"]
+module = "diagnostics_channel"
+
+[tests."parallel/test-diagnostics-channel-object-channel-pub-sub.js"]
+module = "diagnostics_channel"
+
+[tests."parallel/test-diagnostics-channel-pub-sub.js"]
+module = "diagnostics_channel"
+
+[tests."parallel/test-diagnostics-channel-run-stores-scope-transform-error.js"]
+module = "diagnostics_channel"
+
+[tests."parallel/test-diagnostics-channel-safe-subscriber-errors.js"]
+module = "diagnostics_channel"
+
+[tests."parallel/test-diagnostics-channel-symbol-named.js"]
+module = "diagnostics_channel"
+
+[tests."parallel/test-diagnostics-channel-sync-unsubscribe.js"]
+module = "diagnostics_channel"
+
+[tests."parallel/test-diagnostics-channel-tracing-channel-callback-default-context.js"]
+module = "diagnostics_channel"
+
+[tests."parallel/test-diagnostics-channel-tracing-channel-callback-early-exit.js"]
+module = "diagnostics_channel"
+
+[tests."parallel/test-diagnostics-channel-tracing-channel-callback-error.js"]
+module = "diagnostics_channel"
+
+[tests."parallel/test-diagnostics-channel-tracing-channel-callback.js"]
+module = "diagnostics_channel"
+
+[tests."parallel/test-diagnostics-channel-tracing-channel-context.js"]
+module = "diagnostics_channel"
+
+[tests."parallel/test-diagnostics-channel-tracing-channel-has-subscribers.js"]
+module = "diagnostics_channel"
+
+[tests."parallel/test-diagnostics-channel-tracing-channel-promise-early-exit.js"]
+module = "diagnostics_channel"
+
+[tests."parallel/test-diagnostics-channel-tracing-channel-promise-error.js"]
+module = "diagnostics_channel"
+
+[tests."parallel/test-diagnostics-channel-tracing-channel-promise-non-thenable.js"]
+module = "diagnostics_channel"
+
+[tests."parallel/test-diagnostics-channel-tracing-channel-promise-spoofed-constructor.js"]
+module = "diagnostics_channel"
+
+[tests."parallel/test-diagnostics-channel-tracing-channel-promise-thenable.js"]
+module = "diagnostics_channel"
+
+[tests."parallel/test-diagnostics-channel-tracing-channel-promise-unhandled.js"]
+module = "diagnostics_channel"
+
+[tests."parallel/test-diagnostics-channel-tracing-channel-promise.js"]
+module = "diagnostics_channel"
+
+[tests."parallel/test-diagnostics-channel-tracing-channel-sync-early-exit.js"]
+module = "diagnostics_channel"
+
+[tests."parallel/test-diagnostics-channel-tracing-channel-sync-error.js"]
+module = "diagnostics_channel"
+
+[tests."parallel/test-diagnostics-channel-tracing-channel-sync.js"]
+module = "diagnostics_channel"
+
+[tests."parallel/test-diagnostics-channel-udp.js"]
+module = "diagnostics_channel"
+
+
+# --- dns ---
+
+[tests."parallel/test-dns-promises-exists.js"]
+module = "dns"
+
+
+# --- events ---
+
+[tests."parallel/test-event-capture-rejections.js"]
+module = "events"
+
+[tests."parallel/test-event-emitter-add-listeners.js"]
+module = "events"
+
+[tests."parallel/test-event-emitter-check-listener-leaks.js"]
+module = "events"
+
+[tests."parallel/test-event-emitter-emit-context.js"]
+module = "events"
+
+[tests."parallel/test-event-emitter-error-monitor.js"]
+module = "events"
+
+[tests."parallel/test-event-emitter-errors.js"]
+module = "events"
+
+[tests."parallel/test-event-emitter-get-max-listeners.js"]
+module = "events"
+
+[tests."parallel/test-event-emitter-invalid-listener.js"]
+module = "events"
+
+[tests."parallel/test-event-emitter-listener-count.js"]
+module = "events"
+
+[tests."parallel/test-event-emitter-listeners-side-effects.js"]
+module = "events"
+
+[tests."parallel/test-event-emitter-listeners.js"]
+module = "events"
+
+[tests."parallel/test-event-emitter-max-listeners-warning-for-null.js"]
+module = "events"
+
+[tests."parallel/test-event-emitter-max-listeners-warning-for-symbol.js"]
+module = "events"
+
+[tests."parallel/test-event-emitter-max-listeners-warning.js"]
+module = "events"
+
+[tests."parallel/test-event-emitter-max-listeners.js"]
+module = "events"
+
+[tests."parallel/test-event-emitter-method-names.js"]
+module = "events"
+
+[tests."parallel/test-event-emitter-modify-in-emit.js"]
+module = "events"
+
+[tests."parallel/test-event-emitter-no-error-provided-to-error-event.js"]
+module = "events"
+ignore = "emitting 'error' with no argument inside a domain passes undefined instead of creating an Error"
+
+[tests."parallel/test-event-emitter-num-args.js"]
+module = "events"
+
+[tests."parallel/test-event-emitter-once.js"]
+module = "events"
+
+[tests."parallel/test-event-emitter-prepend.js"]
+module = "events"
+
+[tests."parallel/test-event-emitter-remove-all-listeners.js"]
+module = "events"
+
+[tests."parallel/test-event-emitter-remove-listeners.js"]
+module = "events"
+
+[tests."parallel/test-event-emitter-set-max-listeners-side-effects.js"]
+module = "events"
+
+[tests."parallel/test-event-emitter-special-event-names.js"]
+module = "events"
+
+[tests."parallel/test-event-emitter-subclass.js"]
+module = "events"
+
+[tests."parallel/test-event-emitter-symbols.js"]
+module = "events"
+
+[tests."parallel/test-event-target.js"]
+module = "events"
+
+[tests."parallel/test-eventemitter-asyncresource.js"]
+module = "events"
+ignore = "asserts V8's private-field error message; QuickJS reports a different one"
+
+[tests."parallel/test-events-add-abort-listener.mjs"]
+module = "events"
+
+[tests."parallel/test-events-customevent.js"]
+module = "events"
+ignore = "requires Node's internal event_target module"
+
+[tests."parallel/test-events-getmaxlisteners.js"]
+module = "events"
+
+[tests."parallel/test-events-list.js"]
+module = "events"
+
+[tests."parallel/test-events-listener-count-with-listener.js"]
+module = "events"
+
+[tests."parallel/test-events-on-async-iterator.js"]
+module = "events"
+ignore = "requires Node's internal event_target module"
+
+[tests."parallel/test-events-once.js"]
+module = "events"
+
+[tests."parallel/test-events-static-geteventlisteners.js"]
+module = "events"
+ignore = "requires Node's internal event_target module"
+
+[tests."parallel/test-events-uncaught-exception-stack.js"]
+module = "events"
+
+[tests."parallel/test-eventsource-disabled.js"]
+module = "events"
+
+[tests."parallel/test-eventsource.js"]
+module = "events"
+env = { "NODE_OPTIONS" = "--experimental-eventsource" }
+
+[tests."parallel/test-eventtarget-brandcheck.js"]
+module = "events"
+ignore = "requires Node's internal event_target module"
+
+[tests."parallel/test-eventtarget-custom-inspect-does-not-throw.js"]
+module = "events"
+
+[tests."parallel/test-eventtarget-memoryleakwarning.js"]
+module = "events"
+ignore = "requires Node's internal event_target module"
+
+[tests."parallel/test-eventtarget-once-twice.js"]
+module = "events"
+
+[tests."parallel/test-eventtarget.js"]
+module = "events"
+ignore = "requires Node's internal event_target module"
+
+[tests."parallel/test-thinpack-event-target-dispatch.js"]
+module = "events"
+
+[tests."parallel/test-thinpack-event-target-warnings.js"]
+module = "events"
+
+[tests."parallel/test-thinpack-event-target.js"]
+module = "events"
+
+[tests."parallel/test-thinpack-eventsource-gate.js"]
+module = "events"
+env = { "NODE_OPTIONS" = "--experimental-eventsource" }
+
+[tests."parallel/test-thinpack-report-error.js"]
+module = "events"
+
+[tests."parallel/test-thinpack-web-event-globals.js"]
+module = "events"
+
+
+# --- fs ---
+
+[tests."parallel/test-fs-append-file-flush.js"]
+module = "fs"
+
+[tests."parallel/test-fs-append-file-sync.js"]
+module = "fs"
+
+[tests."parallel/test-fs-append-file.js"]
+module = "fs"
+
+[tests."parallel/test-fs-buffer.js"]
+module = "fs"
+
+[tests."parallel/test-fs-buffertype-writesync.js"]
+module = "fs"
+
+[tests."parallel/test-fs-chmod-mask.js"]
+module = "fs"
+
+[tests."parallel/test-fs-chmod.js"]
+module = "fs"
+
+[tests."parallel/test-fs-chown-negative-one.js"]
+module = "fs"
+
+[tests."parallel/test-fs-chown-type-check.js"]
+module = "fs"
+
+[tests."parallel/test-fs-copyfile-respect-permissions.js"]
+module = "fs"
+
+[tests."parallel/test-fs-cp-async-async-filter-function.mjs"]
+module = "fs"
+
+[tests."parallel/test-fs-cp-async-copy-non-directory-symlink.mjs"]
+module = "fs"
+
+[tests."parallel/test-fs-cp-async-dereference-force-false-silent-fail.mjs"]
+module = "fs"
+
+[tests."parallel/test-fs-cp-async-dereference-symlink.mjs"]
+module = "fs"
+
+[tests."parallel/test-fs-cp-async-dest-symlink-points-to-src-error.mjs"]
+module = "fs"
+
+[tests."parallel/test-fs-cp-async-dir-exists-error-on-exist.mjs"]
+module = "fs"
+
+[tests."parallel/test-fs-cp-async-dir-to-file.mjs"]
+module = "fs"
+
+[tests."parallel/test-fs-cp-async-error-on-exist.mjs"]
+module = "fs"
+
+[tests."parallel/test-fs-cp-async-file-modes.mjs"]
+module = "fs"
+
+[tests."parallel/test-fs-cp-async-file-to-dir.mjs"]
+module = "fs"
+
+[tests."parallel/test-fs-cp-async-file-to-file.mjs"]
+module = "fs"
+
+[tests."parallel/test-fs-cp-async-file-url.mjs"]
+module = "fs"
+
+[tests."parallel/test-fs-cp-async-filter-child-folder.mjs"]
+module = "fs"
+
+[tests."parallel/test-fs-cp-async-filter-function.mjs"]
+module = "fs"
+
+[tests."parallel/test-fs-cp-async-identical-src-dest.mjs"]
+module = "fs"
+
+[tests."parallel/test-fs-cp-async-invalid-mode-range.mjs"]
+module = "fs"
+
+[tests."parallel/test-fs-cp-async-invalid-options-type.mjs"]
+module = "fs"
+
+[tests."parallel/test-fs-cp-async-nested-files-folders.mjs"]
+module = "fs"
+
+[tests."parallel/test-fs-cp-async-no-errors-force-false.mjs"]
+module = "fs"
+
+[tests."parallel/test-fs-cp-async-no-recursive.mjs"]
+module = "fs"
+
+[tests."parallel/test-fs-cp-async-overwrites-force-true.mjs"]
+module = "fs"
+
+[tests."parallel/test-fs-cp-async-preserve-timestamps-dir.mjs"]
+module = "fs"
+
+[tests."parallel/test-fs-cp-async-preserve-timestamps-readonly-file.mjs"]
+module = "fs"
+
+[tests."parallel/test-fs-cp-async-preserve-timestamps.mjs"]
+module = "fs"
+
+[tests."parallel/test-fs-cp-async-same-dir-twice.mjs"]
+module = "fs"
+
+[tests."parallel/test-fs-cp-async-skip-validation-when-filtered.mjs"]
+module = "fs"
+
+[tests."parallel/test-fs-cp-async-socket.mjs"]
+module = "fs"
+
+[tests."parallel/test-fs-cp-async-subdirectory-of-self.mjs"]
+module = "fs"
+
+[tests."parallel/test-fs-cp-async-symlink-dest-points-to-src.mjs"]
+module = "fs"
+
+[tests."parallel/test-fs-cp-async-symlink-over-file.mjs"]
+module = "fs"
+
+[tests."parallel/test-fs-cp-async-symlink-targets.mjs"]
+module = "fs"
+
+[tests."parallel/test-fs-cp-async-verbatim-dir-symlinks-with-filter.mjs"]
+module = "fs"
+
+[tests."parallel/test-fs-cp-dereference-symlink-to-file.mjs"]
+module = "fs"
+
+[tests."parallel/test-fs-cp-promises-async-error.mjs"]
+module = "fs"
+
+[tests."parallel/test-fs-cp-promises-file-url.mjs"]
+module = "fs"
+
+[tests."parallel/test-fs-cp-promises-invalid-mode.mjs"]
+module = "fs"
+
+[tests."parallel/test-fs-cp-promises-mode-flags.mjs"]
+module = "fs"
+
+[tests."parallel/test-fs-cp-promises-nested-folder-recursive.mjs"]
+module = "fs"
+
+[tests."parallel/test-fs-cp-promises-options-validation.mjs"]
+module = "fs"
+
+[tests."parallel/test-fs-cp-sync-apply-filter-function.mjs"]
+module = "fs"
+
+[tests."parallel/test-fs-cp-sync-async-filter-error.mjs"]
+module = "fs"
+
+[tests."parallel/test-fs-cp-sync-copy-directory-to-file-error.mjs"]
+module = "fs"
+
+[tests."parallel/test-fs-cp-sync-copy-directory-without-recursive-error.mjs"]
+module = "fs"
+
+[tests."parallel/test-fs-cp-sync-copy-file-to-directory-error.mjs"]
+module = "fs"
+
+[tests."parallel/test-fs-cp-sync-copy-file-to-file-path.mjs"]
+module = "fs"
+
+[tests."parallel/test-fs-cp-sync-copy-symlink-not-pointing-to-folder.mjs"]
+module = "fs"
+
+[tests."parallel/test-fs-cp-sync-copy-symlink-over-file-error.mjs"]
+module = "fs"
+
+[tests."parallel/test-fs-cp-sync-copy-symlinks-to-existing-symlinks.mjs"]
+module = "fs"
+
+[tests."parallel/test-fs-cp-sync-copy-to-subdirectory-error.mjs"]
+module = "fs"
+
+[tests."parallel/test-fs-cp-sync-dereference-directory.mjs"]
+module = "fs"
+
+[tests."parallel/test-fs-cp-sync-dereference-file.mjs"]
+module = "fs"
+
+[tests."parallel/test-fs-cp-sync-dereference-twice.mjs"]
+module = "fs"
+
+[tests."parallel/test-fs-cp-sync-dest-name-prefix-match.mjs"]
+module = "fs"
+
+[tests."parallel/test-fs-cp-sync-dest-parent-name-prefix-match.mjs"]
+module = "fs"
+
+[tests."parallel/test-fs-cp-sync-dir-exists-error-on-exist.mjs"]
+module = "fs"
+
+[tests."parallel/test-fs-cp-sync-directory-mode.mjs"]
+module = "fs"
+
+[tests."parallel/test-fs-cp-sync-directory-not-exist-error.mjs"]
+module = "fs"
+
+[tests."parallel/test-fs-cp-sync-error-on-exist.mjs"]
+module = "fs"
+
+[tests."parallel/test-fs-cp-sync-file-url.mjs"]
+module = "fs"
+
+[tests."parallel/test-fs-cp-sync-filename-too-long-error.mjs"]
+module = "fs"
+
+[tests."parallel/test-fs-cp-sync-incompatible-options-error.mjs"]
+module = "fs"
+
+[tests."parallel/test-fs-cp-sync-mode-flags.mjs"]
+module = "fs"
+
+[tests."parallel/test-fs-cp-sync-mode-invalid.mjs"]
+module = "fs"
+
+[tests."parallel/test-fs-cp-sync-nested-files-folders.mjs"]
+module = "fs"
+
+[tests."parallel/test-fs-cp-sync-no-overwrite-force-false.mjs"]
+module = "fs"
+
+[tests."parallel/test-fs-cp-sync-options-invalid-type-error.mjs"]
+module = "fs"
+
+[tests."parallel/test-fs-cp-sync-overwrite-force-true.mjs"]
+module = "fs"
+
+[tests."parallel/test-fs-cp-sync-preserve-timestamps-dir.mjs"]
+module = "fs"
+
+[tests."parallel/test-fs-cp-sync-preserve-timestamps-force-false.mjs"]
+module = "fs"
+
+[tests."parallel/test-fs-cp-sync-preserve-timestamps-readonly.mjs"]
+module = "fs"
+
+[tests."parallel/test-fs-cp-sync-preserve-timestamps.mjs"]
+module = "fs"
+
+[tests."parallel/test-fs-cp-sync-resolve-relative-symlinks-default.mjs"]
+module = "fs"
+
+[tests."parallel/test-fs-cp-sync-resolve-relative-symlinks-false.mjs"]
+module = "fs"
+
+[tests."parallel/test-fs-cp-sync-src-dest-identical-error.mjs"]
+module = "fs"
+
+[tests."parallel/test-fs-cp-sync-src-parent-of-dest-error.mjs"]
+module = "fs"
+
+[tests."parallel/test-fs-cp-sync-symlink-dest-points-to-src-error.mjs"]
+module = "fs"
+
+[tests."parallel/test-fs-cp-sync-unicode-dest.mjs"]
+module = "fs"
+
+[tests."parallel/test-fs-cp-sync-unicode-folder-names.mjs"]
+module = "fs"
+
+[tests."parallel/test-fs-cp-sync-verbatim-dir-symlinks-with-filter.mjs"]
+module = "fs"
+
+[tests."parallel/test-fs-cp-sync-verbatim-symlinks-invalid.mjs"]
+module = "fs"
+
+[tests."parallel/test-fs-cp-sync-verbatim-symlinks-true.mjs"]
+module = "fs"
+
+[tests."parallel/test-fs-cp-unreadable-directory.mjs"]
+module = "fs"
+
+[tests."parallel/test-fs-empty-readStream.js"]
+module = "fs"
+
+[tests."parallel/test-fs-exists.js"]
+module = "fs"
+
+[tests."parallel/test-fs-existssync-false.js"]
+module = "fs"
+
+[tests."parallel/test-fs-fchown-negative-one.js"]
+module = "fs"
+
+[tests."parallel/test-fs-filehandle-use-after-close.js"]
+module = "fs"
+
+[tests."parallel/test-fs-fmap.js"]
+module = "fs"
+
+[tests."parallel/test-fs-internal-assertencoding.js"]
+module = "fs"
+
+[tests."parallel/test-fs-lchown-negative-one.js"]
+module = "fs"
+
+[tests."parallel/test-fs-lchown.js"]
+module = "fs"
+
+[tests."parallel/test-fs-link.js"]
+module = "fs"
+
+[tests."parallel/test-fs-make-callback.js"]
+module = "fs"
+
+[tests."parallel/test-fs-makeStatsCallback.js"]
+module = "fs"
+
+[tests."parallel/test-fs-mkdir-mode-mask.js"]
+module = "fs"
+
+[tests."parallel/test-fs-mkdir-recursive-eaccess.js"]
+module = "fs"
+
+[tests."parallel/test-fs-mkdir-recursive-enoent.js"]
+module = "fs"
+
+[tests."parallel/test-fs-mkdir-rmdir.js"]
+module = "fs"
+
+[tests."parallel/test-fs-mkdir.js"]
+module = "fs"
+
+[tests."parallel/test-fs-mkdtemp-prefix-check.js"]
+module = "fs"
+
+[tests."parallel/test-fs-mkdtempDisposableSync.js"]
+module = "fs"
+
+[tests."parallel/test-fs-negative-zero.js"]
+module = "fs"
+
+[tests."parallel/test-fs-non-number-arguments-throw.js"]
+module = "fs"
+
+[tests."parallel/test-fs-null-bytes.js"]
+module = "fs"
+
+[tests."parallel/test-fs-open-mode-mask.js"]
+module = "fs"
+
+[tests."parallel/test-fs-open-no-close.js"]
+module = "fs"
+
+[tests."parallel/test-fs-open-numeric-flags.js"]
+module = "fs"
+
+[tests."parallel/test-fs-open.js"]
+module = "fs"
+
+[tests."parallel/test-fs-openAsBlobSync.js"]
+module = "fs"
+
+[tests."parallel/test-fs-operations-with-surrogate-pairs.js"]
+module = "fs"
+
+[tests."parallel/test-fs-promises-appendfile.js"]
+module = "fs"
+
+[tests."parallel/test-fs-promises-exists.js"]
+module = "fs"
+
+[tests."parallel/test-fs-promises-file-handle-append-file.js"]
+module = "fs"
+
+[tests."parallel/test-fs-promises-file-handle-chmod.js"]
+module = "fs"
+
+[tests."parallel/test-fs-promises-file-handle-dispose.js"]
+module = "fs"
+
+[tests."parallel/test-fs-promises-file-handle-read.js"]
+module = "fs"
+
+[tests."parallel/test-fs-promises-file-handle-readFile.js"]
+module = "fs"
+
+[tests."parallel/test-fs-promises-file-handle-readLines.mjs"]
+module = "fs"
+
+[tests."parallel/test-fs-promises-file-handle-stat.js"]
+module = "fs"
+
+[tests."parallel/test-fs-promises-file-handle-truncate.js"]
+module = "fs"
+
+[tests."parallel/test-fs-promises-file-handle-write.js"]
+module = "fs"
+
+[tests."parallel/test-fs-promises-file-handle-writeFile.js"]
+module = "fs"
+
+[tests."parallel/test-fs-promises-mkdtempDisposable.js"]
+module = "fs"
+
+[tests."parallel/test-fs-promises-readfile-empty.js"]
+module = "fs"
+
+[tests."parallel/test-fs-promises-readfile-with-fd.js"]
+module = "fs"
+
+[tests."parallel/test-fs-promises-statfs-validate-path.js"]
+module = "fs"
+
+[tests."parallel/test-fs-promises-watch-ignore-function.mjs"]
+module = "fs"
+
+[tests."parallel/test-fs-promises-watch-ignore-glob.mjs"]
+module = "fs"
+
+[tests."parallel/test-fs-promises-watch-ignore-invalid.mjs"]
+module = "fs"
+
+[tests."parallel/test-fs-promises-watch-ignore-mixed.mjs"]
+module = "fs"
+
+[tests."parallel/test-fs-promises-watch-ignore-regexp.mjs"]
+module = "fs"
+
+[tests."parallel/test-fs-promises-watch-iterator.js"]
+module = "fs"
+
+[tests."parallel/test-fs-promises-write-optional-params.js"]
+module = "fs"
+
+[tests."parallel/test-fs-promises-writefile.js"]
+module = "fs"
+
+[tests."parallel/test-fs-promisified.js"]
+module = "fs"
+
+[tests."parallel/test-fs-read-empty-buffer.js"]
+module = "fs"
+
+[tests."parallel/test-fs-read-file-assert-encoding.js"]
+module = "fs"
+
+[tests."parallel/test-fs-read-file-sync-hostname.js"]
+module = "fs"
+
+[tests."parallel/test-fs-read-file-sync.js"]
+module = "fs"
+
+[tests."parallel/test-fs-read-offset-null.js"]
+module = "fs"
+
+[tests."parallel/test-fs-read-optional-params.js"]
+module = "fs"
+
+[tests."parallel/test-fs-read-promises-optional-params.js"]
+module = "fs"
+
+[tests."parallel/test-fs-read-stream-autoClose.js"]
+module = "fs"
+
+[tests."parallel/test-fs-read-stream-concurrent-reads.js"]
+module = "fs"
+
+[tests."parallel/test-fs-read-stream-double-close.js"]
+module = "fs"
+
+[tests."parallel/test-fs-read-stream-encoding.js"]
+module = "fs"
+
+[tests."parallel/test-fs-read-stream-err.js"]
+module = "fs"
+
+[tests."parallel/test-fs-read-stream-fd-leak.js"]
+module = "fs"
+
+[tests."parallel/test-fs-read-stream-fd.js"]
+module = "fs"
+
+[tests."parallel/test-fs-read-stream-file-handle.js"]
+module = "fs"
+
+[tests."parallel/test-fs-read-stream-patch-open.js"]
+module = "fs"
+
+[tests."parallel/test-fs-read-stream-pos.js"]
+module = "fs"
+
+[tests."parallel/test-fs-read-stream-resume.js"]
+module = "fs"
+
+[tests."parallel/test-fs-read-stream-throw-type-error.js"]
+module = "fs"
+
+[tests."parallel/test-fs-read-stream.js"]
+module = "fs"
+
+[tests."parallel/test-fs-read-zero-length.js"]
+module = "fs"
+
+[tests."parallel/test-fs-readdir-promise-recursive-with-buffer.js"]
+module = "fs"
+
+[tests."parallel/test-fs-readdir-recursive-with-buffer.js"]
+module = "fs"
+
+[tests."parallel/test-fs-readdir-recursive.js"]
+module = "fs"
+
+[tests."parallel/test-fs-readdir-stack-overflow.js"]
+module = "fs"
+
+[tests."parallel/test-fs-readdir-sync-recursive-with-buffer.js"]
+module = "fs"
+
+[tests."parallel/test-fs-readdir-types-symlinks.js"]
+module = "fs"
+
+[tests."parallel/test-fs-readdir.js"]
+module = "fs"
+
+[tests."parallel/test-fs-readfile-empty.js"]
+module = "fs"
+
+[tests."parallel/test-fs-readfile-eof.js"]
+module = "fs"
+
+[tests."parallel/test-fs-readfile-error.js"]
+module = "fs"
+
+[tests."parallel/test-fs-readfile-fd.js"]
+module = "fs"
+
+[tests."parallel/test-fs-readfile-flags.js"]
+module = "fs"
+
+[tests."parallel/test-fs-readfile-pipe-large.js"]
+module = "fs"
+
+[tests."parallel/test-fs-readfile-pipe.js"]
+module = "fs"
+
+[tests."parallel/test-fs-readfile-unlink.js"]
+module = "fs"
+
+[tests."parallel/test-fs-readfile-utf8-fast-path.js"]
+module = "fs"
+
+[tests."parallel/test-fs-readfile-zero-byte-liar.js"]
+module = "fs"
+
+[tests."parallel/test-fs-readfilesync-pipe-large.js"]
+module = "fs"
+
+[tests."parallel/test-fs-readfilesync-pipe-short-reads.js"]
+module = "fs"
+
+[tests."parallel/test-fs-readfilesync-utf8-sizes.js"]
+module = "fs"
+
+[tests."parallel/test-fs-readlink-type-check.js"]
+module = "fs"
+
+[tests."parallel/test-fs-readv-promises.js"]
+module = "fs"
+
+[tests."parallel/test-fs-readv-promisify.js"]
+module = "fs"
+
+[tests."parallel/test-fs-readv-sync.js"]
+module = "fs"
+
+[tests."parallel/test-fs-readv.js"]
+module = "fs"
+
+[tests."parallel/test-fs-ready-event-stream.js"]
+module = "fs"
+
+[tests."parallel/test-fs-realpath-async-stale-stat-values.js"]
+module = "fs"
+
+[tests."parallel/test-fs-realpath-buffer-encoding.js"]
+module = "fs"
+
+[tests."parallel/test-fs-realpath-native.js"]
+module = "fs"
+
+[tests."parallel/test-fs-realpath-pipe.js"]
+module = "fs"
+
+[tests."parallel/test-fs-rename-type-check.js"]
+module = "fs"
+
+[tests."parallel/test-fs-rmSync-special-char-additional-error.js"]
+module = "fs"
+ignore_windows = "Windows std::fs::remove_dir_all deletes child files when parent holds FILE_DELETE_CHILD despite child DENY(D) ACL"
+
+[tests."parallel/test-fs-rmSync-special-char.js"]
+module = "fs"
+
+[tests."parallel/test-fs-rmdir-recursive-error.js"]
+module = "fs"
+
+[tests."parallel/test-fs-rmdir-throws-not-found.js"]
+module = "fs"
+
+[tests."parallel/test-fs-rmdir-throws-on-file.js"]
+module = "fs"
+
+[tests."parallel/test-fs-rmdir-type-check.js"]
+module = "fs"
+
+[tests."parallel/test-fs-sir-writes-alot.js"]
+module = "fs"
+
+[tests."parallel/test-fs-stat-bigint.js"]
+module = "fs"
+
+[tests."parallel/test-fs-stat-date.mjs"]
+module = "fs"
+
+[tests."parallel/test-fs-statfs.js"]
+module = "fs"
+
+[tests."parallel/test-fs-stream-construct-compat-error-read.js"]
+module = "fs"
+
+[tests."parallel/test-fs-stream-construct-compat-error-write.js"]
+module = "fs"
+
+[tests."parallel/test-fs-stream-construct-compat-graceful-fs.js"]
+module = "fs"
+
+[tests."parallel/test-fs-stream-construct-compat-old-node.js"]
+module = "fs"
+
+[tests."parallel/test-fs-stream-destroy-emit-error.js"]
+module = "fs"
+
+[tests."parallel/test-fs-stream-double-close.js"]
+module = "fs"
+
+[tests."parallel/test-fs-stream-fs-options.js"]
+module = "fs"
+
+[tests."parallel/test-fs-stream-options.js"]
+module = "fs"
+
+[tests."parallel/test-fs-symlink-buffer-path.js"]
+module = "fs"
+
+[tests."parallel/test-fs-symlink-dir-junction-relative.js"]
+module = "fs"
+
+[tests."parallel/test-fs-symlink-dir-junction.js"]
+module = "fs"
+
+[tests."parallel/test-fs-symlink-dir.js"]
+module = "fs"
+
+[tests."parallel/test-fs-symlink-longpath.js"]
+module = "fs"
+
+[tests."parallel/test-fs-symlink.js"]
+module = "fs"
+
+[tests."parallel/test-fs-timestamp-parsing-error.js"]
+module = "fs"
+
+[tests."parallel/test-fs-truncate-clear-file-zero.js"]
+module = "fs"
+
+[tests."parallel/test-fs-truncate-sync.js"]
+module = "fs"
+
+[tests."parallel/test-fs-unlink-type-check.js"]
+module = "fs"
+
+[tests."parallel/test-fs-utimes-y2K38.js"]
+module = "fs"
+
+[tests."parallel/test-fs-watch-close-when-destroyed.js"]
+module = "fs"
+
+[tests."parallel/test-fs-watch-file-enoent-after-deletion.js"]
+module = "fs"
+
+[tests."parallel/test-fs-watch-ignore-function.js"]
+module = "fs"
+
+[tests."parallel/test-fs-watch-ignore-glob.js"]
+module = "fs"
+
+[tests."parallel/test-fs-watch-ignore-invalid.js"]
+module = "fs"
+
+[tests."parallel/test-fs-watch-ignore-mixed.js"]
+module = "fs"
+
+[tests."parallel/test-fs-watch-ignore-recursive-glob-subdirectories.js"]
+module = "fs"
+
+[tests."parallel/test-fs-watch-ignore-recursive-glob.js"]
+module = "fs"
+
+[tests."parallel/test-fs-watch-ignore-recursive-mixed.js"]
+module = "fs"
+
+[tests."parallel/test-fs-watch-ignore-recursive-regexp.js"]
+module = "fs"
+
+[tests."parallel/test-fs-watch-ignore-regexp.js"]
+module = "fs"
+
+[tests."parallel/test-fs-watch-recursive-add-file-to-existing-subfolder.js"]
+module = "fs"
+
+[tests."parallel/test-fs-watch-recursive-add-file.js"]
+module = "fs"
+
+[tests."parallel/test-fs-watch-recursive-add-folder.js"]
+module = "fs"
+
+[tests."parallel/test-fs-watch-recursive-delete.js"]
+module = "fs"
+
+[tests."parallel/test-fs-watch-recursive-linux-parallel-remove.js"]
+module = "fs"
+
+[tests."parallel/test-fs-watch-recursive-prefix-sibling.js"]
+module = "fs"
+
+[tests."parallel/test-fs-watch-recursive-promise.js"]
+module = "fs"
+
+[tests."parallel/test-fs-watch-recursive-update-file.js"]
+module = "fs"
+
+[tests."parallel/test-fs-watch-recursive-watch-file.js"]
+module = "fs"
+
+[tests."parallel/test-fs-watch-ref-unref.js"]
+module = "fs"
+
+[tests."parallel/test-fs-watchfile-ref-unref.js"]
+module = "fs"
+
+[tests."parallel/test-fs-whatwg-url.js"]
+module = "fs"
+
+[tests."parallel/test-fs-write-buffer.js"]
+module = "fs"
+
+[tests."parallel/test-fs-write-file-buffer.js"]
+module = "fs"
+
+[tests."parallel/test-fs-write-file-flush.js"]
+module = "fs"
+
+[tests."parallel/test-fs-write-file-sync.js"]
+module = "fs"
+
+[tests."parallel/test-fs-write-file-typedarrays.js"]
+module = "fs"
+
+[tests."parallel/test-fs-write-file.js"]
+module = "fs"
+
+[tests."parallel/test-fs-write-negativeoffset.js"]
+module = "fs"
+
+[tests."parallel/test-fs-write-no-fd.js"]
+module = "fs"
+
+[tests."parallel/test-fs-write-optional-params.js"]
+module = "fs"
+
+[tests."parallel/test-fs-write-stream-change-open.js"]
+module = "fs"
+
+[tests."parallel/test-fs-write-stream-eagain.mjs"]
+module = "fs"
+
+[tests."parallel/test-fs-write-stream-encoding.js"]
+module = "fs"
+
+[tests."parallel/test-fs-write-stream-end.js"]
+module = "fs"
+
+[tests."parallel/test-fs-write-stream-err.js"]
+module = "fs"
+
+[tests."parallel/test-fs-write-stream-fs.js"]
+module = "fs"
+
+[tests."parallel/test-fs-write-stream-patch-open.js"]
+module = "fs"
+
+[tests."parallel/test-fs-write-stream-throw-type-error.js"]
+module = "fs"
+
+[tests."parallel/test-fs-write-stream.js"]
+module = "fs"
+
+[tests."parallel/test-fs-write-sync-optional-params.js"]
+module = "fs"
+
+[tests."parallel/test-fs-write-sync.js"]
+module = "fs"
+
+[tests."parallel/test-fs-writefile-with-fd.js"]
+module = "fs"
+
+[tests."parallel/test-fs-writestream-open-write.js"]
+module = "fs"
+
+[tests."parallel/test-fs-writesync-crash.js"]
+module = "fs"
+
+[tests."parallel/test-fs-writev-promises.js"]
+module = "fs"
+
+[tests."parallel/test-fs-writev-sync.js"]
+module = "fs"
+
+[tests."parallel/test-fs-writev.js"]
+module = "fs"
+
+[tests."parallel/test-thinpack-fs-open-as-blob.js"]
+module = "fs"
+timeout_ms = 10000
+
+[tests."parallel/test-thinpack-fs-rm-retries.js"]
+module = "fs"
+timeout_ms = 10000
+
+[tests."parallel/test-thinpack-fs-watch.js"]
+module = "fs"
+timeout_ms = 15000
+
+
+# --- http ---
+
+[tests."parallel/test-http-abort-before-end.js"]
+module = "http"
+
+[tests."parallel/test-http-abort-queued.js"]
+module = "http"
+
+[tests."parallel/test-http-addrequest-localaddress.js"]
+module = "http"
+
+[tests."parallel/test-http-agent-error-on-idle.js"]
+module = "http"
+
+[tests."parallel/test-http-agent-false.js"]
+module = "http"
+
+[tests."parallel/test-http-agent-getname.js"]
+module = "http"
+
+[tests."parallel/test-http-agent-highwatermark-reuse.js"]
+module = "http"
+
+[tests."parallel/test-http-agent-keep-alive-timeout-buffer.js"]
+module = "http"
+
+[tests."parallel/test-http-agent-keylog-existing-sockets.js"]
+module = "http"
+
+[tests."parallel/test-http-agent-maxsockets-respected.js"]
+module = "http"
+
+[tests."parallel/test-http-agent-maxsockets.js"]
+module = "http"
+
+[tests."parallel/test-http-agent-maxtotalsockets.js"]
+module = "http"
+
+[tests."parallel/test-http-agent-no-protocol.js"]
+module = "http"
+
+[tests."parallel/test-http-agent-null.js"]
+module = "http"
+
+[tests."parallel/test-http-agent-remove.js"]
+module = "http"
+
+[tests."parallel/test-http-agent-scheduling.js"]
+module = "http"
+
+[tests."parallel/test-http-agent-timeout.js"]
+module = "http"
+
+[tests."parallel/test-http-allow-content-length-304.js"]
+module = "http"
+
+[tests."parallel/test-http-automatic-headers.js"]
+module = "http"
+
+[tests."parallel/test-http-bind-twice.js"]
+module = "http"
+
+[tests."parallel/test-http-buffer-sanity.js"]
+module = "http"
+ignore_windows = "exceeds 30s timeout under unoptimized Windows debug CI build"
+
+[tests."parallel/test-http-byteswritten.js"]
+module = "http"
+
+[tests."parallel/test-http-chunked-smuggling.js"]
+module = "http"
+
+[tests."parallel/test-http-chunked.js"]
+module = "http"
+
+[tests."parallel/test-http-client-abort-completed-keepalive.js"]
+module = "http"
+
+[tests."parallel/test-http-client-abort-event.js"]
+module = "http"
+
+[tests."parallel/test-http-client-abort-keep-alive-destroy-res.js"]
+module = "http"
+
+[tests."parallel/test-http-client-abort-no-agent.js"]
+module = "http"
+
+[tests."parallel/test-http-client-abort-response-event.js"]
+module = "http"
+
+[tests."parallel/test-http-client-abort-unix-socket.js"]
+module = "http"
+
+[tests."parallel/test-http-client-abort2.js"]
+module = "http"
+
+[tests."parallel/test-http-client-agent-abort-close-event.js"]
+module = "http"
+
+[tests."parallel/test-http-client-agent-end-close-event.js"]
+module = "http"
+
+[tests."parallel/test-http-client-agent.js"]
+module = "http"
+
+[tests."parallel/test-http-client-close-with-default-agent.js"]
+module = "http"
+
+[tests."parallel/test-http-client-default-headers-exist.js"]
+module = "http"
+
+[tests."parallel/test-http-client-encoding.js"]
+module = "http"
+
+[tests."parallel/test-http-client-finished.js"]
+module = "http"
+
+[tests."parallel/test-http-client-get-url.js"]
+module = "http"
+
+[tests."parallel/test-http-client-incomingmessage-destroy.js"]
+module = "http"
+
+[tests."parallel/test-http-client-input-function.js"]
+module = "http"
+
+[tests."parallel/test-http-client-keep-alive-hint.js"]
+module = "http"
+
+[tests."parallel/test-http-client-keep-alive-release-before-finish.js"]
+module = "http"
+
+[tests."parallel/test-http-client-override-global-agent.js"]
+module = "http"
+
+[tests."parallel/test-http-client-race-2.js"]
+module = "http"
+
+[tests."parallel/test-http-client-race.js"]
+module = "http"
+
+[tests."parallel/test-http-client-read-in-error.js"]
+module = "http"
+
+[tests."parallel/test-http-client-readable.js"]
+module = "http"
+
+[tests."parallel/test-http-client-reject-unexpected-agent.js"]
+module = "http"
+
+[tests."parallel/test-http-client-res-destroyed.js"]
+module = "http"
+
+[tests."parallel/test-http-client-response-domain.js"]
+module = "http"
+
+[tests."parallel/test-http-client-set-timeout-after-end.js"]
+module = "http"
+
+[tests."parallel/test-http-client-timeout-agent.js"]
+module = "http"
+
+[tests."parallel/test-http-client-timeout-connect-listener.js"]
+module = "http"
+
+[tests."parallel/test-http-client-timeout-event.js"]
+module = "http"
+
+[tests."parallel/test-http-client-timeout.js"]
+module = "http"
+
+[tests."parallel/test-http-client-upload-buf.js"]
+module = "http"
+
+[tests."parallel/test-http-client-upload.js"]
+module = "http"
+
+[tests."parallel/test-http-client-with-create-connection.js"]
+module = "http"
+
+[tests."parallel/test-http-common.js"]
+module = "http"
+
+[tests."parallel/test-http-contentLength0.js"]
+module = "http"
+
+[tests."parallel/test-http-createConnection.js"]
+module = "http"
+
+[tests."parallel/test-http-date-header.js"]
+module = "http"
+
+[tests."parallel/test-http-eof-on-connect.js"]
+module = "http"
+
+[tests."parallel/test-http-exceptions.js"]
+module = "http"
+
+[tests."parallel/test-http-expect-continue-reuse-race.js"]
+module = "http"
+
+[tests."parallel/test-http-flush-response-headers.js"]
+module = "http"
+
+[tests."parallel/test-http-get-pipeline-problem.js"]
+module = "http"
+
+[tests."parallel/test-http-head-request.js"]
+module = "http"
+
+[tests."parallel/test-http-head-response-has-no-body-end-implicit-headers.js"]
+module = "http"
+
+[tests."parallel/test-http-head-response-has-no-body-end.js"]
+module = "http"
+
+[tests."parallel/test-http-head-response-has-no-body.js"]
+module = "http"
+
+[tests."parallel/test-http-header-badrequest.js"]
+module = "http"
+
+[tests."parallel/test-http-header-obstext.js"]
+module = "http"
+
+[tests."parallel/test-http-header-owstext.js"]
+module = "http"
+
+[tests."parallel/test-http-header-read.js"]
+module = "http"
+
+[tests."parallel/test-http-header-validators.js"]
+module = "http"
+
+[tests."parallel/test-http-headers-distinct-proto.js"]
+module = "http"
+
+[tests."parallel/test-http-hex-write.js"]
+module = "http"
+
+[tests."parallel/test-http-highwatermark.js"]
+module = "http"
+
+[tests."parallel/test-http-host-header-ipv6-fail.js"]
+module = "http"
+
+[tests."parallel/test-http-host-headers.js"]
+module = "http"
+
+[tests."parallel/test-http-import-websocket.js"]
+module = "http"
+
+[tests."parallel/test-http-invalid-urls.js"]
+module = "http"
+
+[tests."parallel/test-http-invalidheaderfield2.js"]
+module = "http"
+
+[tests."parallel/test-http-is-valid-header.js"]
+module = "http"
+
+[tests."parallel/test-http-keep-alive-drop-requests.js"]
+module = "http"
+
+[tests."parallel/test-http-keep-alive-empty-line.mjs"]
+module = "http"
+
+[tests."parallel/test-http-keep-alive-timeout-buffer.js"]
+module = "http"
+
+[tests."parallel/test-http-keep-alive-timeout-custom.js"]
+module = "http"
+
+[tests."parallel/test-http-keep-alive-timeout-race-condition.js"]
+module = "http"
+
+[tests."parallel/test-http-keep-alive-timeout.js"]
+module = "http"
+
+[tests."parallel/test-http-keep-alive.js"]
+module = "http"
+
+[tests."parallel/test-http-keepalive-client.js"]
+module = "http"
+
+[tests."parallel/test-http-keepalive-free.js"]
+module = "http"
+
+[tests."parallel/test-http-keepalive-override.js"]
+module = "http"
+
+[tests."parallel/test-http-keepalive-request.js"]
+module = "http"
+
+[tests."parallel/test-http-listening.js"]
+module = "http"
+
+[tests."parallel/test-http-localaddress-bind-error.js"]
+module = "http"
+
+[tests."parallel/test-http-malformed-request.js"]
+module = "http"
+
+[tests."parallel/test-http-many-ended-pipelines.js"]
+module = "http"
+
+[tests."parallel/test-http-max-sockets.js"]
+module = "http"
+
+[tests."parallel/test-http-no-content-length.js"]
+module = "http"
+
+[tests."parallel/test-http-outgoing-destroy.js"]
+module = "http"
+
+[tests."parallel/test-http-outgoing-end-types.js"]
+module = "http"
+
+[tests."parallel/test-http-outgoing-finished.js"]
+module = "http"
+
+[tests."parallel/test-http-outgoing-first-chunk-singlebyte-encoding.js"]
+module = "http"
+
+[tests."parallel/test-http-outgoing-message-write-callback.js"]
+module = "http"
+
+[tests."parallel/test-http-outgoing-write-types.js"]
+module = "http"
+
+[tests."parallel/test-http-parser-free.js"]
+module = "http"
+
+[tests."parallel/test-http-parser-freed-during-execute.js"]
+module = "http"
+
+[tests."parallel/test-http-pause-no-dump.js"]
+module = "http"
+
+[tests."parallel/test-http-pause-resume-one-end.js"]
+module = "http"
+
+[tests."parallel/test-http-pause.js"]
+module = "http"
+
+[tests."parallel/test-http-pipe-fs.js"]
+module = "http"
+
+[tests."parallel/test-http-pipeline-assertionerror-finish.js"]
+module = "http"
+
+[tests."parallel/test-http-pipeline-requests-connection-leak.js"]
+module = "http"
+
+[tests."parallel/test-http-proxy.js"]
+module = "http"
+
+[tests."parallel/test-http-readable-data-event.js"]
+module = "http"
+
+[tests."parallel/test-http-req-close-robust-from-tampering.js"]
+module = "http"
+
+[tests."parallel/test-http-request-agent.js"]
+module = "http"
+
+[tests."parallel/test-http-request-arguments.js"]
+module = "http"
+
+[tests."parallel/test-http-request-dont-override-options.js"]
+module = "http"
+
+[tests."parallel/test-http-request-end-twice.js"]
+module = "http"
+
+[tests."parallel/test-http-request-large-payload.js"]
+module = "http"
+
+[tests."parallel/test-http-request-methods.js"]
+module = "http"
+
+[tests."parallel/test-http-res-write-end-dont-take-array.js"]
+module = "http"
+
+[tests."parallel/test-http-response-add-header-after-sent.js"]
+module = "http"
+
+[tests."parallel/test-http-response-close.js"]
+module = "http"
+
+[tests."parallel/test-http-response-readable.js"]
+module = "http"
+
+[tests."parallel/test-http-response-remove-header-after-sent.js"]
+module = "http"
+
+[tests."parallel/test-http-response-status-message.js"]
+module = "http"
+
+[tests."parallel/test-http-response-writehead-returns-this.js"]
+module = "http"
+
+[tests."parallel/test-http-server-delete-parser.js"]
+module = "http"
+
+[tests."parallel/test-http-server-destroy-pipelined-request.js"]
+module = "http"
+
+[tests."parallel/test-http-server-drop-connections-in-cluster.js"]
+module = "http"
+
+[tests."parallel/test-http-server-headers-timeout-delayed-headers.js"]
+module = "http"
+
+[tests."parallel/test-http-server-headers-timeout-interrupted-headers.js"]
+module = "http"
+
+[tests."parallel/test-http-server-headers-timeout-pipelining.js"]
+module = "http"
+
+[tests."parallel/test-http-server-incomingmessage-destroy.js"]
+module = "http"
+
+[tests."parallel/test-http-server-invalid-headers-timeout-no-abort.js"]
+module = "http"
+
+[tests."parallel/test-http-server-method.query.js"]
+module = "http"
+
+[tests."parallel/test-http-server-parser-reuse-after-destroy.js"]
+module = "http"
+
+[tests."parallel/test-http-server-request-timeout-delayed-body.js"]
+module = "http"
+
+[tests."parallel/test-http-server-request-timeout-delayed-headers.js"]
+module = "http"
+
+[tests."parallel/test-http-server-request-timeout-interrupted-body.js"]
+module = "http"
+
+[tests."parallel/test-http-server-request-timeout-interrupted-headers.js"]
+module = "http"
+
+[tests."parallel/test-http-server-request-timeout-pipelining.js"]
+module = "http"
+
+[tests."parallel/test-http-server-response-standalone.js"]
+module = "http"
+
+[tests."parallel/test-http-server-timeouts-validation.js"]
+module = "http"
+
+[tests."parallel/test-http-server-unconsume.js"]
+module = "http"
+
+[tests."parallel/test-http-set-cookies.js"]
+module = "http"
+
+[tests."parallel/test-http-set-header-chain.js"]
+module = "http"
+
+[tests."parallel/test-http-set-timeout.js"]
+module = "http"
+
+[tests."parallel/test-http-should-keep-alive.js"]
+module = "http"
+
+[tests."parallel/test-http-status-code.js"]
+module = "http"
+
+[tests."parallel/test-http-status-message.js"]
+module = "http"
+
+[tests."parallel/test-http-uncaught-from-request-callback.js"]
+module = "http"
+
+[tests."parallel/test-http-unix-socket-keep-alive.js"]
+module = "http"
+
+[tests."parallel/test-http-upgrade-binary.js"]
+module = "http"
+
+[tests."parallel/test-http-upgrade-reconsume-stream.js"]
+module = "http"
+
+[tests."parallel/test-http-url.parse-auth-with-header-in-request.js"]
+module = "http"
+
+[tests."parallel/test-http-url.parse-basic.js"]
+module = "http"
+
+[tests."parallel/test-http-url.parse-only-support-http-https-protocol.js"]
+module = "http"
+
+[tests."parallel/test-http-url.parse-path.js"]
+module = "http"
+
+[tests."parallel/test-http-url.parse-post.js"]
+module = "http"
+
+[tests."parallel/test-http-url.parse-search.js"]
+module = "http"
+
+[tests."parallel/test-http-write-empty-string.js"]
+module = "http"
+
+[tests."parallel/test-http-write-head-2.js"]
+module = "http"
+
+[tests."parallel/test-http-write-head-after-set-header.js"]
+module = "http"
+
+[tests."parallel/test-http-zero-length-write.js"]
+module = "http"
+
+[tests."parallel/test-http-zerolengthbuffer.js"]
+module = "http"
+
+[tests."parallel/test-thinpack-fetch-abort.js"]
+module = "http"
+timeout_ms = 10000
+
+[tests."parallel/test-thinpack-fetch-body-used.js"]
+module = "http"
+timeout_ms = 10000
+
+[tests."parallel/test-thinpack-fetch-formdata-multipart.js"]
+module = "http"
+timeout_ms = 10000
+
+[tests."parallel/test-thinpack-fetch-get-json.js"]
+module = "http"
+timeout_ms = 10000
+
+[tests."parallel/test-thinpack-fetch-gzip.js"]
+module = "http"
+timeout_ms = 10000
+
+[tests."parallel/test-thinpack-fetch-headers.js"]
+module = "http"
+timeout_ms = 10000
+
+[tests."parallel/test-thinpack-fetch-post-string.js"]
+module = "http"
+timeout_ms = 10000
+
+[tests."parallel/test-thinpack-fetch-redirect.js"]
+module = "http"
+timeout_ms = 10000
+
+[tests."parallel/test-thinpack-fetch-status-404.js"]
+module = "http"
+timeout_ms = 10000
+
+[tests."parallel/test-thinpack-http-empty-response.js"]
+module = "http"
+timeout_ms = 5000
+
+[tests."parallel/test-thinpack-http-exports.js"]
+module = "http"
+timeout_ms = 5000
+
+[tests."parallel/test-thinpack-http-keepalive-trailers.js"]
+module = "http"
+timeout_ms = 5000
+
+[tests."parallel/test-thinpack-http-response-timeouts.js"]
+module = "http"
+timeout_ms = 5000
+
+[tests."parallel/test-thinpack-http-roundtrip.js"]
+module = "http"
+timeout_ms = 5000
+
+[tests."parallel/test-thinpack-http-server-timeouts.js"]
+module = "http"
+timeout_ms = 10000
+
+
+# --- http2 ---
+
+[tests."parallel/test-http2-client-shutdown-before-connect.js"]
+module = "http2"
+
+[tests."parallel/test-http2-client-write-empty-string.js"]
+module = "http2"
+
+[tests."parallel/test-http2-dont-override.js"]
+module = "http2"
+
+[tests."parallel/test-http2-large-write-multiple-requests.js"]
+module = "http2"
+timeout_ms = 60000
+
+[tests."parallel/test-http2-malformed-altsvc.js"]
+module = "http2"
+
+[tests."parallel/test-http2-methods.js"]
+module = "http2"
+
+[tests."parallel/test-http2-request-response-proto.js"]
+module = "http2"
+
+[tests."parallel/test-http2-rst-stream-reentrancy.js"]
+module = "http2"
+
+[tests."parallel/test-http2-server-close-callback.js"]
+module = "http2"
+
+[tests."parallel/test-http2-session-destroy-stream-handler.js"]
+module = "http2"
+
+[tests."parallel/test-http2-status-code.js"]
+module = "http2"
+
+[tests."parallel/test-thinpack-http2-reset-stream.js"]
+module = "http2"
+timeout_ms = 5000
+
+[tests."parallel/test-thinpack-http2-typed-events.js"]
+module = "http2"
+timeout_ms = 5000
+
+[tests."parallel/test-thinpack-http2-unix.js"]
+module = "http2"
+timeout_ms = 10000
+
+
+# --- https ---
+
+[tests."parallel/test-https-agent-constructor.js"]
+module = "https"
+
+[tests."parallel/test-https-agent-getname.js"]
+module = "https"
+
+[tests."parallel/test-https-agent-unref-socket.js"]
+module = "https"
+
+[tests."parallel/test-https-connecting-to-http.js"]
+module = "https"
+
+[tests."parallel/test-https-eof-for-eom.js"]
+module = "https"
+
+[tests."parallel/test-https-expect-continue-reuse-race.js"]
+module = "https"
+
+[tests."parallel/test-https-localaddress-bind-error.js"]
+module = "https"
+
+[tests."parallel/test-https-request-arguments.js"]
+module = "https"
+
+[tests."parallel/test-https-server-headers-timeout.js"]
+module = "https"
+
+[tests."parallel/test-https-server-request-timeout.js"]
+module = "https"
+
+[tests."parallel/test-https-truncate.js"]
+module = "https"
+
+[tests."parallel/test-https-unix-socket-self-signed.js"]
+module = "https"
+ignore_windows = "TLS over Windows named pipes is not implemented"
+
+[tests."parallel/test-thinpack-https-agent.js"]
+module = "https"
+timeout_ms = 10000
+
+[tests."parallel/test-thinpack-https-request-isolation.js"]
+module = "https"
+timeout_ms = 10000
+
+
+# --- intl ---
+
+[tests."parallel/test-thinpack-intl-datetimeformat.js"]
+module = "intl"
+
+[tests."parallel/test-thinpack-intl-fallback.js"]
+module = "intl"
+
+
+# --- module ---
+
+[tests."parallel/test-module-cache.js"]
+module = "module"
+
+[tests."parallel/test-module-circular-symlinks.js"]
+module = "module"
+
+[tests."parallel/test-module-create-require-multibyte.js"]
+module = "module"
+
+[tests."parallel/test-module-main-extension-lookup.js"]
+module = "module"
+
+[tests."parallel/test-module-nodemodulepaths.js"]
+module = "module"
+
+[tests."parallel/test-module-setsourcemapssupport.js"]
+module = "module"
+
+[tests."parallel/test-require-dot.js"]
+module = "module"
+
+[tests."parallel/test-require-enoent-dir.js"]
+module = "module"
+
+[tests."parallel/test-require-exceptions.js"]
+module = "module"
+
+[tests."parallel/test-require-extension-over-directory.js"]
+module = "module"
+
+[tests."parallel/test-require-extensions-main.js"]
+module = "module"
+
+[tests."parallel/test-require-invalid-main-no-exports.js"]
+module = "module"
+
+[tests."parallel/test-require-invalid-package.js"]
+module = "module"
+
+[tests."parallel/test-require-nul.js"]
+module = "module"
+
+[tests."parallel/test-require-process.js"]
+module = "module"
+
+[tests."parallel/test-require-resolve-invalid-paths.js"]
+module = "module"
+
+[tests."parallel/test-require-resolve-opts-paths-relative.js"]
+module = "module"
+
+[tests."parallel/test-require-unicode.js"]
+module = "module"
+
+[tests."parallel/test-thinpack-cjs-reexport-alias-cycle.mjs"]
+module = "module"
+timeout_ms = 5000
+
+[tests."parallel/test-thinpack-function-import.js"]
+module = "module"
+timeout_ms = 5000
+
+
+# --- net ---
+
+[tests."parallel/test-net-allow-half-open-async-iter-destroy.js"]
+module = "net"
+
+[tests."parallel/test-net-allow-half-open-async-iter.js"]
+module = "net"
+
+[tests."parallel/test-net-binary.js"]
+module = "net"
+
+[tests."parallel/test-net-bind-twice.js"]
+module = "net"
+
+[tests."parallel/test-net-bytes-read.js"]
+module = "net"
+
+[tests."parallel/test-net-can-reset-timeout.js"]
+module = "net"
+
+[tests."parallel/test-net-child-process-connect-reset.js"]
+module = "net"
+
+[tests."parallel/test-net-connect-after-destroy.js"]
+module = "net"
+
+[tests."parallel/test-net-connect-destroy.js"]
+module = "net"
+
+[tests."parallel/test-net-connect-options-path.js"]
+module = "net"
+ignore_windows = "Windows named pipes close both directions on socket.end() without half-close"
+
+[tests."parallel/test-net-dns-lookup-skip.js"]
+module = "net"
+
+[tests."parallel/test-net-during-close.js"]
+module = "net"
+
+[tests."parallel/test-net-eaddrinuse.js"]
+module = "net"
+
+[tests."parallel/test-net-error-twice.js"]
+module = "net"
+
+[tests."parallel/test-net-isipv4.js"]
+module = "net"
+
+[tests."parallel/test-net-isipv6.js"]
+module = "net"
+
+[tests."parallel/test-net-listen-after-destroying-stdin.js"]
+module = "net"
+
+[tests."parallel/test-net-listen-error.js"]
+module = "net"
+
+[tests."parallel/test-net-listen-exclusive-random-ports.js"]
+module = "net"
+
+[tests."parallel/test-net-listening.js"]
+module = "net"
+
+[tests."parallel/test-net-negative-zero.js"]
+module = "net"
+
+[tests."parallel/test-net-pause-resume-connecting.js"]
+module = "net"
+
+[tests."parallel/test-net-persistent-keepalive.js"]
+module = "net"
+
+[tests."parallel/test-net-pipe-connect-errors.js"]
+module = "net"
+
+[tests."parallel/test-net-pipe-with-long-path.js"]
+module = "net"
+
+[tests."parallel/test-net-remote-address-port.js"]
+module = "net"
+
+[tests."parallel/test-net-reuseport.js"]
+module = "net"
+ignore_windows = "SO_REUSEPORT is not supported on Windows"
+
+[tests."parallel/test-net-server-close-before-ipc-response.js"]
+module = "net"
+
+[tests."parallel/test-net-server-close.js"]
+module = "net"
+
+[tests."parallel/test-net-server-drop-connections.js"]
+module = "net"
+
+[tests."parallel/test-net-server-listen-remove-callback.js"]
+module = "net"
+
+[tests."parallel/test-net-server-max-connections.js"]
+module = "net"
+
+[tests."parallel/test-net-server-options.js"]
+module = "net"
+
+[tests."parallel/test-net-server-try-ports.js"]
+module = "net"
+
+[tests."parallel/test-net-server-unref-persistent.js"]
+module = "net"
+
+[tests."parallel/test-net-server-unref.js"]
+module = "net"
+
+[tests."parallel/test-net-settimeout.js"]
+module = "net"
+
+[tests."parallel/test-net-socket-connect-without-cb.js"]
+module = "net"
+
+[tests."parallel/test-net-socket-destroy-send.js"]
+module = "net"
+
+[tests."parallel/test-net-socket-end-before-connect.js"]
+module = "net"
+
+[tests."parallel/test-net-socket-end-callback.js"]
+module = "net"
+
+[tests."parallel/test-net-socket-ready-without-cb.js"]
+module = "net"
+
+[tests."parallel/test-net-socket-write-error.js"]
+module = "net"
+
+[tests."parallel/test-net-stream.js"]
+module = "net"
+
+[tests."parallel/test-net-sync-cork.js"]
+module = "net"
+
+[tests."parallel/test-net-unref-timer-parent-undefined.js"]
+module = "net"
+
+[tests."parallel/test-net-write-arguments.js"]
+module = "net"
+
+[tests."parallel/test-net-write-cb-on-destroy-before-connect.js"]
+module = "net"
+
+[tests."parallel/test-net-write-concatenated-string.js"]
+module = "net"
+
+[tests."parallel/test-net-write-connect-write.js"]
+module = "net"
+
+[tests."parallel/test-net-write-slow.js"]
+module = "net"
+
+[tests."parallel/test-net-writev-concatenated-string.js"]
+module = "net"
+
+[tests."parallel/test-thinpack-net-early-write.js"]
+module = "net"
+timeout_ms = 10000
+
+[tests."parallel/test-thinpack-net-listen-default-address.js"]
+module = "net"
+timeout_ms = 10000
+
+[tests."parallel/test-thinpack-net-socket-address.js"]
+module = "net"
+timeout_ms = 10000
+
+[tests."parallel/test-thinpack-net-unix-stdio-pipe-destroy.js"]
+module = "net"
+timeout_ms = 5000
+stdin_pipe = true
+
+
+# --- os ---
+
+[tests."parallel/test-os-checked-function.js"]
+module = "os"
+ignore = "requires Node's internal test binding"
+
+[tests."parallel/test-os-constants-signals.js"]
+module = "os"
+ignore = "thinpack's os.constants.signals is mutable"
+
+[tests."parallel/test-os-eol.js"]
+module = "os"
+
+[tests."parallel/test-os-fast.js"]
+module = "os"
+ignore = "requires Node's internal test binding"
+
+[tests."parallel/test-os-homedir-no-envvar.js"]
+module = "os"
+
+[tests."parallel/test-os-process-priority.js"]
+module = "os"
+
+[tests."parallel/test-os-userinfo-handles-getter-errors.js"]
+module = "os"
+ignore = "os.userInfo ignores its options, so the getter-error path is unreachable"
+
+[tests."parallel/test-os.js"]
+module = "os"
+ignore = "os.hostname and other os helpers do not expose custom Symbol.toPrimitive returning their value"
+
+
+# --- path ---
+
+[tests."parallel/test-path-basename.js"]
+module = "path"
+
+[tests."parallel/test-path-dirname.js"]
+module = "path"
+
+[tests."parallel/test-path-extname.js"]
+module = "path"
+
+[tests."parallel/test-path-glob.js"]
+module = "path"
+
+[tests."parallel/test-path-isabsolute.js"]
+module = "path"
+
+[tests."parallel/test-path-join.js"]
+module = "path"
+
+[tests."parallel/test-path-makelong.js"]
+module = "path"
+
+[tests."parallel/test-path-normalize.js"]
+module = "path"
+
+[tests."parallel/test-path-parse-format.js"]
+module = "path"
+
+[tests."parallel/test-path-posix-exists.js"]
+module = "path"
+
+[tests."parallel/test-path-posix-relative-on-windows.js"]
+module = "path"
+
+[tests."parallel/test-path-relative.js"]
+module = "path"
+
+[tests."parallel/test-path-resolve.js"]
+module = "path"
+
+[tests."parallel/test-path-win32-exists.js"]
+module = "path"
+
+[tests."parallel/test-path-win32-normalize-device-names.js"]
+module = "path"
+
+[tests."parallel/test-path-zero-length-strings.js"]
+module = "path"
+
+[tests."parallel/test-path.js"]
+module = "path"
+
+
+# --- perf_hooks ---
+
+[tests."parallel/test-perf-hooks-timerify-error.js"]
+module = "perf_hooks"
+
+[tests."parallel/test-perf-hooks-timerify-histogram-async.mjs"]
+module = "perf_hooks"
+
+[tests."parallel/test-perf-hooks-timerify-histogram-sync.mjs"]
+module = "perf_hooks"
+
+[tests."parallel/test-perf-hooks-worker-timeorigin.js"]
+module = "perf_hooks"
+
+[tests."parallel/test-performance-global.js"]
+module = "perf_hooks"
+
+[tests."parallel/test-performance-many-marks.js"]
+module = "perf_hooks"
+ignore_windows = "exceeds 30s timeout under unoptimized Windows debug CI build"
+
+[tests."parallel/test-performance-measure-detail.js"]
+module = "perf_hooks"
+
+[tests."parallel/test-performance-measure.js"]
+module = "perf_hooks"
+
+
+# --- process ---
+
+[tests."parallel/test-process-argv-0.js"]
+module = "process"
+
+[tests."parallel/test-process-beforeexit.js"]
+module = "process"
+
+[tests."parallel/test-process-constants-noatime.js"]
+module = "process"
+
+[tests."parallel/test-process-default.js"]
+module = "process"
+
+[tests."parallel/test-process-dlopen-undefined-exports.js"]
+module = "process"
+
+[tests."parallel/test-process-domain-segfault.js"]
+module = "process"
+
+[tests."parallel/test-process-emit.js"]
+module = "process"
+
+[tests."parallel/test-process-env-windows-error-reset.js"]
+module = "process"
+
+[tests."parallel/test-process-execpath.js"]
+module = "process"
+
+[tests."parallel/test-process-exit-after-fetch-throw.js"]
+module = "process"
+
+[tests."parallel/test-process-exit-from-before-exit.js"]
+module = "process"
+
+[tests."parallel/test-process-exit-handler.js"]
+module = "process"
+
+[tests."parallel/test-process-exit-recursive.js"]
+module = "process"
+
+[tests."parallel/test-process-exit.js"]
+module = "process"
+
+[tests."parallel/test-process-external-stdio-close-spawn.js"]
+module = "process"
+
+[tests."parallel/test-process-external-stdio-close.js"]
+module = "process"
+
+[tests."parallel/test-process-getgroups.js"]
+module = "process"
+
+[tests."parallel/test-process-kill-null.js"]
+module = "process"
+
+[tests."parallel/test-process-next-tick.js"]
+module = "process"
+
+[tests."parallel/test-process-prototype.js"]
+module = "process"
+
+[tests."parallel/test-process-remove-all-signal-listeners.js"]
+module = "process"
+
+[tests."parallel/test-process-setsourcemapsenabled.js"]
+module = "process"
+
+[tests."parallel/test-process-uptime.js"]
+module = "process"
+
+[tests."parallel/test-thinpack-process-binding-tty-wrap.js"]
+module = "process"
+
+[tests."parallel/test-thinpack-process-max-listeners.js"]
+module = "process"
+
+
+# --- punycode ---
+
+[tests."parallel/test-punycode.js"]
+module = "punycode"
+
+
+# --- querystring ---
+
+[tests."parallel/test-querystring-escape.js"]
+module = "querystring"
+
+[tests."parallel/test-querystring-maxKeys-non-finite.js"]
+module = "querystring"
+
+[tests."parallel/test-querystring-multichar-separator.js"]
+module = "querystring"
+
+[tests."parallel/test-querystring.js"]
+module = "querystring"
+
+
+# --- readline ---
+
+[tests."parallel/test-readline-carriage-return-between-chunks.js"]
+module = "readline"
+
+[tests."parallel/test-readline-emit-keypress-events.js"]
+module = "readline"
+
+[tests."parallel/test-readline-interface-escapecodetimeout.js"]
+module = "readline"
+
+[tests."parallel/test-thinpack-readline-emit-keypress-events.js"]
+module = "readline"
+timeout_ms = 5000
+
+
+# --- sqlite ---
+
+[tests."parallel/test-sqlite-diagnostic-channel-exit.js"]
+module = "sqlite"
+
+[tests."parallel/test-sqlite-error-setter-reentry.js"]
+module = "sqlite"
+
+[tests."parallel/test-sqlite-statement-columns.js"]
+module = "sqlite"
+
+[tests."parallel/test-sqlite-typed-array-and-data-view.js"]
+module = "sqlite"
+
+[tests."parallel/test-thinpack-sqlite-resource-lifecycle.mjs"]
+module = "sqlite"
+
+
+# --- stream ---
+
+[tests."parallel/test-readable-from-iterator-closing.js"]
+module = "stream"
+
+[tests."parallel/test-readable-from-web-enqueue-then-close.js"]
+module = "stream"
+
+[tests."parallel/test-readable-from.js"]
+module = "stream"
+
+[tests."parallel/test-readable-large-hwm.js"]
+module = "stream"
+
+[tests."parallel/test-readable-single-end.js"]
+module = "stream"
+
+[tests."parallel/test-stream-auto-destroy.js"]
+module = "stream"
+
+[tests."parallel/test-stream-await-drain-writers-in-synchronously-recursion-write.js"]
+module = "stream"
+
+[tests."parallel/test-stream-backpressure.js"]
+module = "stream"
+
+[tests."parallel/test-stream-big-packet.js"]
+module = "stream"
+
+[tests."parallel/test-stream-big-push.js"]
+module = "stream"
+
+[tests."parallel/test-stream-catch-rejections.js"]
+module = "stream"
+
+[tests."parallel/test-stream-compose.js"]
+module = "stream"
+
+[tests."parallel/test-stream-construct.js"]
+module = "stream"
+
+[tests."parallel/test-stream-decoder-objectmode.js"]
+module = "stream"
+
+[tests."parallel/test-stream-destroy-event-order.js"]
+module = "stream"
+
+[tests."parallel/test-stream-drop-take.js"]
+module = "stream"
+
+[tests."parallel/test-stream-duplex-destroy.js"]
+module = "stream"
+
+[tests."parallel/test-stream-duplex-end.js"]
+module = "stream"
+
+[tests."parallel/test-stream-duplex-from.js"]
+module = "stream"
+
+[tests."parallel/test-stream-duplex-props.js"]
+module = "stream"
+
+[tests."parallel/test-stream-duplex-readable-end.js"]
+module = "stream"
+
+[tests."parallel/test-stream-duplex-readable-writable.js"]
+module = "stream"
+
+[tests."parallel/test-stream-duplex-writable-finished.js"]
+module = "stream"
+
+[tests."parallel/test-stream-duplex.js"]
+module = "stream"
+
+[tests."parallel/test-stream-duplexpair.js"]
+module = "stream"
+
+[tests."parallel/test-stream-end-of-streams.js"]
+module = "stream"
+
+[tests."parallel/test-stream-end-paused.js"]
+module = "stream"
+
+[tests."parallel/test-stream-err-multiple-callback-construction.js"]
+module = "stream"
+
+[tests."parallel/test-stream-error-once.js"]
+module = "stream"
+
+[tests."parallel/test-stream-event-names.js"]
+module = "stream"
+
+[tests."parallel/test-stream-events-prepend.js"]
+module = "stream"
+
+[tests."parallel/test-stream-inheritance.js"]
+module = "stream"
+
+[tests."parallel/test-stream-ispaused.js"]
+module = "stream"
+
+[tests."parallel/test-stream-iterator-helpers-test262-tests.mjs"]
+module = "stream"
+
+[tests."parallel/test-stream-objectmode-undefined.js"]
+module = "stream"
+
+[tests."parallel/test-stream-once-readable-pipe.js"]
+module = "stream"
+
+[tests."parallel/test-stream-passthrough-drain.js"]
+module = "stream"
+
+[tests."parallel/test-stream-pipe-after-end.js"]
+module = "stream"
+
+[tests."parallel/test-stream-pipe-await-drain-manual-resume.js"]
+module = "stream"
+
+[tests."parallel/test-stream-pipe-await-drain-push-while-write.js"]
+module = "stream"
+
+[tests."parallel/test-stream-pipe-await-drain.js"]
+module = "stream"
+
+[tests."parallel/test-stream-pipe-cleanup-pause.js"]
+module = "stream"
+
+[tests."parallel/test-stream-pipe-cleanup.js"]
+module = "stream"
+
+[tests."parallel/test-stream-pipe-deadlock.js"]
+module = "stream"
+
+[tests."parallel/test-stream-pipe-error-handling.js"]
+module = "stream"
+
+[tests."parallel/test-stream-pipe-error-unhandled.js"]
+module = "stream"
+
+[tests."parallel/test-stream-pipe-event.js"]
+module = "stream"
+
+[tests."parallel/test-stream-pipe-flow-after-unpipe.js"]
+module = "stream"
+
+[tests."parallel/test-stream-pipe-flow.js"]
+module = "stream"
+
+[tests."parallel/test-stream-pipe-manual-resume.js"]
+module = "stream"
+
+[tests."parallel/test-stream-pipe-multiple-destinations-error.js"]
+module = "stream"
+
+[tests."parallel/test-stream-pipe-multiple-pipes.js"]
+module = "stream"
+
+[tests."parallel/test-stream-pipe-needDrain.js"]
+module = "stream"
+
+[tests."parallel/test-stream-pipe-objectmode-to-non-objectmode.js"]
+module = "stream"
+
+[tests."parallel/test-stream-pipe-same-destination-twice.js"]
+module = "stream"
+
+[tests."parallel/test-stream-pipe-unpipe-streams.js"]
+module = "stream"
+
+[tests."parallel/test-stream-pipe-without-listenerCount.js"]
+module = "stream"
+
+[tests."parallel/test-stream-pipeline-async-iterator.js"]
+module = "stream"
+
+[tests."parallel/test-stream-pipeline-duplex.js"]
+module = "stream"
+
+[tests."parallel/test-stream-pipeline-listeners.js"]
+module = "stream"
+
+[tests."parallel/test-stream-pipeline-queued-end-in-destroy.js"]
+module = "stream"
+
+[tests."parallel/test-stream-pipeline-uncaught.js"]
+module = "stream"
+
+[tests."parallel/test-stream-pipeline-with-empty-string.js"]
+module = "stream"
+
+[tests."parallel/test-stream-preprocess.js"]
+module = "stream"
+
+[tests."parallel/test-stream-promises.js"]
+module = "stream"
+
+[tests."parallel/test-stream-push-order.js"]
+module = "stream"
+
+[tests."parallel/test-stream-push-strings.js"]
+module = "stream"
+
+[tests."parallel/test-stream-readable-aborted.js"]
+module = "stream"
+
+[tests."parallel/test-stream-readable-add-chunk-during-data.js"]
+module = "stream"
+
+[tests."parallel/test-stream-readable-async-iter-half-open-duplex.js"]
+module = "stream"
+
+[tests."parallel/test-stream-readable-compose.js"]
+module = "stream"
+
+[tests."parallel/test-stream-readable-constructor-set-methods.js"]
+module = "stream"
+
+[tests."parallel/test-stream-readable-data.js"]
+module = "stream"
+
+[tests."parallel/test-stream-readable-default-encoding.js"]
+module = "stream"
+
+[tests."parallel/test-stream-readable-destroy.js"]
+module = "stream"
+
+[tests."parallel/test-stream-readable-didRead.js"]
+module = "stream"
+
+[tests."parallel/test-stream-readable-dispose.js"]
+module = "stream"
+
+[tests."parallel/test-stream-readable-emit-readable-short-stream.js"]
+module = "stream"
+
+[tests."parallel/test-stream-readable-emittedReadable.js"]
+module = "stream"
+
+[tests."parallel/test-stream-readable-end-destroyed.js"]
+module = "stream"
+
+[tests."parallel/test-stream-readable-ended.js"]
+module = "stream"
+
+[tests."parallel/test-stream-readable-error-end.js"]
+module = "stream"
+
+[tests."parallel/test-stream-readable-event.js"]
+module = "stream"
+
+[tests."parallel/test-stream-readable-flow-recursion.js"]
+module = "stream"
+
+[tests."parallel/test-stream-readable-from-web-termination.js"]
+module = "stream"
+
+[tests."parallel/test-stream-readable-hwm-0-async.js"]
+module = "stream"
+
+[tests."parallel/test-stream-readable-hwm-0-no-flow-data.js"]
+module = "stream"
+
+[tests."parallel/test-stream-readable-hwm-0.js"]
+module = "stream"
+
+[tests."parallel/test-stream-readable-infinite-read.js"]
+module = "stream"
+
+[tests."parallel/test-stream-readable-invalid-chunk.js"]
+module = "stream"
+
+[tests."parallel/test-stream-readable-needReadable.js"]
+module = "stream"
+
+[tests."parallel/test-stream-readable-next-no-null.js"]
+module = "stream"
+
+[tests."parallel/test-stream-readable-no-unneeded-readable.js"]
+module = "stream"
+
+[tests."parallel/test-stream-readable-object-multi-push-async.js"]
+module = "stream"
+
+[tests."parallel/test-stream-readable-pause-and-resume.js"]
+module = "stream"
+
+[tests."parallel/test-stream-readable-readable-one.js"]
+module = "stream"
+
+[tests."parallel/test-stream-readable-readable-then-resume.js"]
+module = "stream"
+
+[tests."parallel/test-stream-readable-readable.js"]
+module = "stream"
+
+[tests."parallel/test-stream-readable-reading-readingMore.js"]
+module = "stream"
+
+[tests."parallel/test-stream-readable-resume-hwm.js"]
+module = "stream"
+
+[tests."parallel/test-stream-readable-resumeScheduled.js"]
+module = "stream"
+
+[tests."parallel/test-stream-readable-setEncoding-existing-buffers.js"]
+module = "stream"
+
+[tests."parallel/test-stream-readable-setEncoding-null.js"]
+module = "stream"
+
+[tests."parallel/test-stream-readable-strategy-option.js"]
+module = "stream"
+
+[tests."parallel/test-stream-readable-to-web-byob.js"]
+module = "stream"
+
+[tests."parallel/test-stream-readable-to-web-termination-byob.js"]
+module = "stream"
+
+[tests."parallel/test-stream-readable-to-web-termination.js"]
+module = "stream"
+
+[tests."parallel/test-stream-readable-to-web.mjs"]
+module = "stream"
+
+[tests."parallel/test-stream-readable-unobserved-eof-readable.js"]
+module = "stream"
+
+[tests."parallel/test-stream-readable-unpipe-resume.js"]
+module = "stream"
+
+[tests."parallel/test-stream-readable-unshift.js"]
+module = "stream"
+
+[tests."parallel/test-stream-readable-with-unimplemented-_read.js"]
+module = "stream"
+
+[tests."parallel/test-stream-readableListening-state.js"]
+module = "stream"
+
+[tests."parallel/test-stream-reduce.js"]
+module = "stream"
+
+[tests."parallel/test-stream-set-default-hwm.js"]
+module = "stream"
+
+[tests."parallel/test-stream-toWeb-allows-server-response.js"]
+module = "stream"
+
+[tests."parallel/test-stream-transform-callback-twice.js"]
+module = "stream"
+
+[tests."parallel/test-stream-transform-constructor-set-methods.js"]
+module = "stream"
+
+[tests."parallel/test-stream-transform-destroy.js"]
+module = "stream"
+
+[tests."parallel/test-stream-transform-final-sync.js"]
+module = "stream"
+
+[tests."parallel/test-stream-transform-final.js"]
+module = "stream"
+
+[tests."parallel/test-stream-transform-flush-data.js"]
+module = "stream"
+
+[tests."parallel/test-stream-transform-hwm0.js"]
+module = "stream"
+
+[tests."parallel/test-stream-transform-objectmode-falsey-value.js"]
+module = "stream"
+
+[tests."parallel/test-stream-transform-split-highwatermark.js"]
+module = "stream"
+
+[tests."parallel/test-stream-transform-split-objectmode.js"]
+module = "stream"
+
+[tests."parallel/test-stream-typedarray.js"]
+module = "stream"
+
+[tests."parallel/test-stream-uint8array.js"]
+module = "stream"
+
+[tests."parallel/test-stream-unpipe-event.js"]
+module = "stream"
+
+[tests."parallel/test-stream-unshift-empty-chunk.js"]
+module = "stream"
+
+[tests."parallel/test-stream-unshift-read-race.js"]
+module = "stream"
+
+[tests."parallel/test-stream-writable-aborted.js"]
+module = "stream"
+
+[tests."parallel/test-stream-writable-clear-buffer.js"]
+module = "stream"
+
+[tests."parallel/test-stream-writable-constructor-set-methods.js"]
+module = "stream"
+
+[tests."parallel/test-stream-writable-decoded-encoding.js"]
+module = "stream"
+
+[tests."parallel/test-stream-writable-destroy.js"]
+module = "stream"
+
+[tests."parallel/test-stream-writable-end-cb-error.js"]
+module = "stream"
+
+[tests."parallel/test-stream-writable-end-cb-uncaught.js"]
+module = "stream"
+
+[tests."parallel/test-stream-writable-end-multiple.js"]
+module = "stream"
+
+[tests."parallel/test-stream-writable-ended-state.js"]
+module = "stream"
+
+[tests."parallel/test-stream-writable-final-async.js"]
+module = "stream"
+
+[tests."parallel/test-stream-writable-final-destroy.js"]
+module = "stream"
+
+[tests."parallel/test-stream-writable-final-throw.js"]
+module = "stream"
+
+[tests."parallel/test-stream-writable-finish-destroyed.js"]
+module = "stream"
+
+[tests."parallel/test-stream-writable-finished-state.js"]
+module = "stream"
+
+[tests."parallel/test-stream-writable-finished.js"]
+module = "stream"
+
+[tests."parallel/test-stream-writable-invalid-chunk.js"]
+module = "stream"
+
+[tests."parallel/test-stream-writable-needdrain-state.js"]
+module = "stream"
+
+[tests."parallel/test-stream-writable-null.js"]
+module = "stream"
+
+[tests."parallel/test-stream-writable-properties.js"]
+module = "stream"
+
+[tests."parallel/test-stream-writable-writable.js"]
+module = "stream"
+
+[tests."parallel/test-stream-writable-write-cb-error.js"]
+module = "stream"
+
+[tests."parallel/test-stream-writable-write-cb-twice.js"]
+module = "stream"
+
+[tests."parallel/test-stream-writable-write-error.js"]
+module = "stream"
+
+[tests."parallel/test-stream-writable-write-writev-finish.js"]
+module = "stream"
+
+[tests."parallel/test-stream-writableState-ending.js"]
+module = "stream"
+
+[tests."parallel/test-stream-writableState-uncorked-bufferedRequestCount.js"]
+module = "stream"
+
+[tests."parallel/test-stream-write-destroy.js"]
+module = "stream"
+
+[tests."parallel/test-stream-write-drain.js"]
+module = "stream"
+
+[tests."parallel/test-stream-write-final.js"]
+module = "stream"
+
+[tests."parallel/test-stream-writev.js"]
+module = "stream"
+
+[tests."parallel/test-stream2-base64-single-char-read-end.js"]
+module = "stream"
+
+[tests."parallel/test-stream2-basic.js"]
+module = "stream"
+
+[tests."parallel/test-stream2-compatibility.js"]
+module = "stream"
+
+[tests."parallel/test-stream2-decode-partial.js"]
+module = "stream"
+
+[tests."parallel/test-stream2-finish-pipe-error.js"]
+module = "stream"
+
+[tests."parallel/test-stream2-finish-pipe.js"]
+module = "stream"
+
+[tests."parallel/test-stream2-httpclient-response-end.js"]
+module = "stream"
+
+[tests."parallel/test-stream2-large-read-stall.js"]
+module = "stream"
+
+[tests."parallel/test-stream2-objects.js"]
+module = "stream"
+
+[tests."parallel/test-stream2-pipe-error-handling.js"]
+module = "stream"
+
+[tests."parallel/test-stream2-pipe-error-once-listener.js"]
+module = "stream"
+
+[tests."parallel/test-stream2-push.js"]
+module = "stream"
+
+[tests."parallel/test-stream2-read-correct-num-bytes-in-utf8.js"]
+module = "stream"
+
+[tests."parallel/test-stream2-read-sync-stack.js"]
+module = "stream"
+
+[tests."parallel/test-stream2-readable-empty-buffer-no-eof.js"]
+module = "stream"
+
+[tests."parallel/test-stream2-readable-legacy-drain.js"]
+module = "stream"
+
+[tests."parallel/test-stream2-readable-non-empty-end.js"]
+module = "stream"
+
+[tests."parallel/test-stream2-readable-wrap-destroy.js"]
+module = "stream"
+
+[tests."parallel/test-stream2-readable-wrap-empty.js"]
+module = "stream"
+
+[tests."parallel/test-stream2-readable-wrap-error.js"]
+module = "stream"
+
+[tests."parallel/test-stream2-readable-wrap-proxy-methods.js"]
+module = "stream"
+
+[tests."parallel/test-stream2-readable-wrap.js"]
+module = "stream"
+
+[tests."parallel/test-stream2-set-encoding.js"]
+module = "stream"
+
+[tests."parallel/test-stream2-transform.js"]
+module = "stream"
+
+[tests."parallel/test-stream2-unpipe-drain.js"]
+module = "stream"
+
+[tests."parallel/test-stream2-unpipe-leak.js"]
+module = "stream"
+
+[tests."parallel/test-stream2-writable.js"]
+module = "stream"
+
+[tests."parallel/test-stream3-cork-end.js"]
+module = "stream"
+
+[tests."parallel/test-stream3-cork-uncork.js"]
+module = "stream"
+
+[tests."parallel/test-stream3-pause-then-read.js"]
+module = "stream"
+
+[tests."parallel/test-stream3-pipeline-async-iterator.js"]
+module = "stream"
+
+[tests."parallel/test-webstreams-abort-controller.js"]
+module = "stream"
+
+[tests."parallel/test-webstreams-adapters-writable-buffer-sources.js"]
+module = "stream"
+
+[tests."parallel/test-webstreams-compose.js"]
+module = "stream"
+
+[tests."parallel/test-webstreams-compression-buffer-source.js"]
+module = "stream"
+
+[tests."parallel/test-webstreams-decompression-reject-trailing.js"]
+module = "stream"
+
+[tests."parallel/test-webstreams-duplex-fromweb-writev-unhandled-rejection.js"]
+module = "stream"
+
+[tests."parallel/test-webstreams-finished.js"]
+module = "stream"
+
+[tests."parallel/test-webstreams-pipeline.js"]
+module = "stream"
+
+[tests."parallel/test-webstreams-queue-wraparound.js"]
+module = "stream"
+
+[tests."parallel/test-webstreams-writer-closed-abort-pending.js"]
+module = "stream"
+
+
+# --- string_decoder ---
+
+[tests."parallel/test-string-decoder-end.js"]
+module = "string_decoder"
+
+[tests."parallel/test-string-decoder-fuzz.js"]
+module = "string_decoder"
+
+[tests."parallel/test-string-decoder-utf8-large.js"]
+module = "string_decoder"
+timeout_ms = 120000
+
+[tests."parallel/test-string-decoder.js"]
+module = "string_decoder"
+ignore = "StringDecoder does not report lastNeed/lastTotal while buffering an incomplete UTF-8 sequence"
+
+
+# --- test ---
+
+[tests."parallel/test-node-test.mjs"]
+module = "test"
+
+[tests."parallel/test-thinpack-node-test-runner.js"]
+module = "test"
+
 
 # --- timers ---
 
@@ -1196,87 +4112,117 @@ module = "timers"
 module = "timers"
 ignore = "setTimeout(..., 2) fires before all 1ms-clamped timers have run"
 
-# --- console ---
 
-[tests."parallel/test-console-assign-undefined.js"]
-module = "console"
+# --- tls ---
 
-[tests."parallel/test-console-async-write-error.js"]
-module = "console"
+[tests."parallel/test-thinpack-tls-certificates.js"]
+module = "tls"
+timeout_ms = 10000
 
-[tests."parallel/test-console-clear.js"]
-module = "console"
-ignore = "console.clear emits \\x1b[2J\\x1b[H instead of Node's \\x1b[1;1H\\x1b[0J when TERM !== 'dumb'"
+[tests."parallel/test-thinpack-tls-unix-duplex.js"]
+module = "tls"
+timeout_ms = 10000
 
-[tests."parallel/test-console-count.js"]
-module = "console"
-ignore = "console.count output differs from Node"
+[tests."parallel/test-tls-cert-regression.js"]
+module = "tls"
 
-[tests."parallel/test-console-diagnostics-channels.js"]
-module = "console"
+[tests."parallel/test-tls-client-abort.js"]
+module = "tls"
 
-[tests."parallel/test-console-formatTime.js"]
-module = "console"
-ignore = "requires Node's internal debuglog module"
+[tests."parallel/test-tls-client-abort2.js"]
+module = "tls"
 
-[tests."parallel/test-console-group.js"]
-module = "console"
-ignore = "console.group output differs from Node"
+[tests."parallel/test-tls-connect-given-socket.js"]
+module = "tls"
 
-[tests."parallel/test-console-instance.js"]
-module = "console"
-ignore = "the Console constructor does not throw for invalid options"
+[tests."parallel/test-tls-destroy-whilst-write.js"]
+module = "tls"
 
-[tests."parallel/test-console-issue-43095.js"]
-module = "console"
-ignore = "console does not handle revoked proxies like Node"
+[tests."parallel/test-tls-env-extra-ca-no-crypto.js"]
+module = "tls"
 
-[tests."parallel/test-console-log-stdio-broken-dest.js"]
-module = "console"
+[tests."parallel/test-tls-env-extra-ca.js"]
+module = "tls"
 
-[tests."parallel/test-console-log-throw-primitive.js"]
-module = "console"
+[tests."parallel/test-tls-fast-writing.js"]
+module = "tls"
+ignore_windows = "Windows loopback delivers multiple TLS data chunks before client drain fires"
 
-[tests."parallel/test-console-methods.js"]
-module = "console"
-ignore = "console formatting differs from Node"
+[tests."parallel/test-tls-get-ca-certificates-bundled.js"]
+module = "tls"
 
-[tests."parallel/test-console-no-swallow-stack-overflow.js"]
-module = "console"
+[tests."parallel/test-tls-get-ca-certificates-default.js"]
+module = "tls"
 
-[tests."parallel/test-console-not-call-toString.js"]
-module = "console"
+[tests."parallel/test-tls-get-ca-certificates-error.js"]
+module = "tls"
 
-[tests."parallel/test-console-self-assign.js"]
-module = "console"
+[tests."parallel/test-tls-get-ca-certificates-extra-empty.js"]
+module = "tls"
 
-[tests."parallel/test-console-stdio-setters.js"]
-module = "console"
+[tests."parallel/test-tls-get-ca-certificates-extra-subset.js"]
+module = "tls"
 
-[tests."parallel/test-console-sync-write-error.js"]
-module = "console"
+[tests."parallel/test-tls-inception.js"]
+module = "tls"
 
-[tests."parallel/test-console-table.js"]
-module = "console"
-ignore = "console.table does not validate its arguments like Node"
+[tests."parallel/test-tls-js-stream.js"]
+module = "tls"
 
-[tests."parallel/test-console-tty-colors-per-stream.js"]
-module = "console"
-ignore = "console color detection differs from Node"
+[tests."parallel/test-tls-negative-zero.js"]
+module = "tls"
 
-[tests."parallel/test-console-tty-colors.js"]
-module = "console"
-ignore = "console color detection differs from Node"
+[tests."parallel/test-tls-net-connect-prefer-path.js"]
+module = "tls"
+ignore_windows = "TLS over Windows named pipes is not implemented"
 
-[tests."parallel/test-console-with-frozen-intrinsics.js"]
-module = "console"
-ignore = "console.dirxml is not implemented"
+[tests."parallel/test-tls-net-socket-keepalive-12.js"]
+module = "tls"
 
-[tests."parallel/test-console.js"]
-module = "console"
-ignore = "console formatting differs from Node"
+[tests."parallel/test-tls-net-socket-keepalive.js"]
+module = "tls"
+
+[tests."parallel/test-tls-on-empty-socket.js"]
+module = "tls"
+
+[tests."parallel/test-tls-pause.js"]
+module = "tls"
+
+[tests."parallel/test-tls-peer-certificate-encoding.js"]
+module = "tls"
+
+[tests."parallel/test-tls-reuse-host-from-socket.js"]
+module = "tls"
+
+[tests."parallel/test-tls-root-certificates.js"]
+module = "tls"
+
+[tests."parallel/test-tls-small-read-own-buffer.js"]
+module = "tls"
+
+[tests."parallel/test-tls-socket-constructor-alpn-options-parsing.js"]
+module = "tls"
+
+[tests."parallel/test-tls-socket-invalid-session.js"]
+module = "tls"
+
+[tests."parallel/test-tls-timeout-server-2.js"]
+module = "tls"
+
+[tests."parallel/test-tls-tlswrap-segfault-2.js"]
+module = "tls"
+
+[tests."parallel/test-tls-tlswrap-segfault.js"]
+module = "tls"
+
+[tests."parallel/test-tls-zero-clear-in.js"]
+module = "tls"
+
 
 # --- tty ---
+
+[tests."parallel/test-thinpack-tty-color-methods.js"]
+module = "tty"
 
 [tests."parallel/test-tty-backwards-api.js"]
 module = "tty"
@@ -1295,54 +4241,223 @@ ignore = "requires Node's internal test binding"
 [tests."parallel/test-ttywrap-stack.js"]
 module = "tty"
 
-# --- thinpack runtime regressions ---
 
-[tests."parallel/test-thinpack-fs-rm-retries.js"]
-module = "fs"
-timeout_ms = 10000
+# --- url ---
 
-[tests."parallel/test-thinpack-fs-watch.js"]
-module = "fs"
-timeout_ms = 15000
+[tests."parallel/test-url-domain-ascii-unicode.js"]
+module = "url"
+ignore = "url.domainToUnicode needs ICU, which is not implemented"
 
-[tests."parallel/test-thinpack-fs-open-as-blob.js"]
-module = "fs"
-timeout_ms = 10000
+[tests."parallel/test-url-fileurltopath.js"]
+module = "url"
 
-[tests."parallel/test-thinpack-async-local-storage.js"]
-module = "async_hooks"
+[tests."parallel/test-url-format-invalid-input.js"]
+module = "url"
 
-[tests."parallel/test-thinpack-async-resource.js"]
-module = "async_hooks"
+[tests."parallel/test-url-format-whatwg.js"]
+module = "url"
+ignore = "url.format does not treat falsy non-undefined option values as false"
 
-[tests."parallel/test-thinpack-process-max-listeners.js"]
-module = "process"
+[tests."parallel/test-url-format.js"]
+module = "url"
 
-[tests."parallel/test-thinpack-process-binding-tty-wrap.js"]
-module = "process"
+[tests."parallel/test-url-invalid-file-url-path-input.js"]
+module = "url"
 
-[tests."parallel/test-thinpack-readline-emit-keypress-events.js"]
-module = "readline"
-timeout_ms = 5000
+[tests."parallel/test-url-is-url-internal.js"]
+module = "url"
+ignore = "requires Node's internal url module"
 
-[tests."parallel/test-thinpack-tty-color-methods.js"]
-module = "tty"
+[tests."parallel/test-url-parse-deprecation.js"]
+module = "url"
+ignore = "Node suppresses deprecation warnings raised inside node_modules; thinpack does not"
+
+[tests."parallel/test-url-parse-format.js"]
+module = "url"
+ignore = "legacy url.parse throws TypeError: not a function"
+
+[tests."parallel/test-url-parse-invalid-input.js"]
+module = "url"
+ignore = "url.parse accepts input that Node rejects with ERR_INVALID_URL"
+
+[tests."parallel/test-url-parse-query.js"]
+module = "url"
+
+[tests."parallel/test-url-pathtofileurl.js"]
+module = "url"
+ignore = "pathToFileURL drops a trailing slash"
+
+[tests."parallel/test-url-relative.js"]
+module = "url"
+
+[tests."parallel/test-url-revokeobjecturl.js"]
+module = "url"
+ignore = "URL.revokeObjectURL is not implemented"
+
+[tests."parallel/test-url-urltooptions.js"]
+module = "url"
+ignore = "urlToHttpOptions reports a different ERR_INVALID_ARG_TYPE message"
+
+[tests."parallel/test-urlpattern-invalidthis.js"]
+module = "url"
+
+[tests."parallel/test-urlpattern-types.js"]
+module = "url"
+
+[tests."parallel/test-urlpattern.js"]
+module = "url"
+
+
+# --- util ---
+
+[tests."parallel/test-thinpack-textdecoder-streaming-utf8.js"]
+module = "util"
+
+[tests."parallel/test-thinpack-util-system-error-map.js"]
+module = "util"
+
+[tests."parallel/test-util-callbackify.js"]
+module = "util"
+ignore = "stack frames from child processes do not match Node's format"
+
+[tests."parallel/test-util-convert-signal-to-exit-code.mjs"]
+module = "util"
+ignore = "convertProcessSignalToExitCode throws ERR_UNKNOWN_SIGNAL where Node throws ERR_INVALID_ARG_VALUE"
+
+[tests."parallel/test-util-debounce.js"]
+module = "util"
+ignore = "requires Node's internal timers module"
+
+[tests."parallel/test-util-deprecate-invalid-code.js"]
+module = "util"
+
+[tests."parallel/test-util-deprecate.js"]
+module = "util"
+ignore = "requires Node's internal util module"
+
+[tests."parallel/test-util-emit-experimental-warning.js"]
+module = "util"
+ignore = "requires Node's internal util module"
+
+[tests."parallel/test-util-exception-with-host-port.js"]
+module = "util"
+
+[tests."parallel/test-util-format.js"]
+module = "util"
+ignore = "util.format output differs from Node"
+
+[tests."parallel/test-util-getcallsites-preparestacktrace.js"]
+module = "util"
+ignore = "util.getCallSites does not honor prepareStackTrace the way Node does"
+
+[tests."parallel/test-util-getcallsites-sourcemap.js"]
+module = "util"
+ignore = "spawns thinpack-rt with --enable-source-maps CLI flag that it does not parse"
+
+[tests."parallel/test-util-getcallsites.js"]
+module = "util"
+
+[tests."parallel/test-util-inherits.js"]
+module = "util"
+
+[tests."parallel/test-util-inspect-getters-accessing-this.js"]
+module = "util"
+
+[tests."parallel/test-util-inspect-long-running.js"]
+module = "util"
+
+[tests."parallel/test-util-inspect-namespace.js"]
+module = "util"
+ignore = "requires vm.Module, which is not implemented"
+
+[tests."parallel/test-util-inspect-proxy.js"]
+module = "util"
+ignore = "requires Node's internal test binding"
+
+[tests."parallel/test-util-inspect-regexp.js"]
+module = "util"
+
+[tests."parallel/test-util-inspect.js"]
+module = "util"
+ignore = "requires Node's internal test binding"
+
+[tests."parallel/test-util-internal.js"]
+module = "util"
+ignore = "requires Node's internal test binding"
+
+[tests."parallel/test-util-isDeepStrictEqual.js"]
+module = "util"
+ignore = "util.isDeepStrictEqual TypedArray fast path ignores own enumerable symbol properties"
+
+[tests."parallel/test-util-isPartialDeepStrictEqual.js"]
+module = "util"
+
+[tests."parallel/test-util-parse-env.js"]
+module = "util"
+
+[tests."parallel/test-util-primordial-monkeypatching.js"]
+module = "util"
+
+[tests."parallel/test-util-promisify-custom-names.mjs"]
+module = "util"
+ignore = "promisified functions do not preserve the custom name"
+
+[tests."parallel/test-util-promisify.js"]
+module = "util"
+ignore = "requires Node's internal util module"
+
+[tests."parallel/test-util-sleep.js"]
+module = "util"
+ignore = "requires Node's internal util module"
+
+[tests."parallel/test-util-stripvtcontrolcharacters.js"]
+module = "util"
+
+[tests."parallel/test-util-styletext-hex.js"]
+module = "util"
+
+[tests."parallel/test-util-styletext.js"]
+module = "util"
+
+[tests."parallel/test-util-text-decoder.js"]
+module = "util"
+
+[tests."parallel/test-util-throttle-timing.js"]
+module = "util"
+ignore = "requires Node's internal test binding"
+
+[tests."parallel/test-util-throttle.js"]
+module = "util"
+ignore = "requires Node's internal util and timers modules"
+
+[tests."parallel/test-util-types-exists.js"]
+module = "util"
+
+[tests."parallel/test-util-types.js"]
+module = "util"
+ignore = "requires Node's internal test binding"
+
+[tests."parallel/test-util.js"]
+module = "util"
+ignore = "requires Node's internal errors module"
+
+
+# --- worker_threads ---
+
+[tests."parallel/test-thinpack-atomics-wait-async.js"]
+module = "worker_threads"
 
 [tests."parallel/test-thinpack-broadcast-channel.js"]
 module = "worker_threads"
 timeout_ms = 10000
 
-[tests."parallel/test-thinpack-worker-env-snapshot.js"]
+[tests."parallel/test-thinpack-messageport-peer-close.js"]
 module = "worker_threads"
 timeout_ms = 5000
 
-[tests."parallel/test-thinpack-worker-eval.js"]
+[tests."parallel/test-thinpack-worker-env-snapshot.js"]
 module = "worker_threads"
-timeout_ms = 10000
-
-[tests."parallel/test-thinpack-worker-uncloneable.js"]
-module = "worker_threads"
-timeout_ms = 10000
+timeout_ms = 5000
 
 [tests."parallel/test-thinpack-worker-environment-data.js"]
 module = "worker_threads"
@@ -1352,286 +4467,179 @@ timeout_ms = 10000
 module = "worker_threads"
 timeout_ms = 10000
 
+[tests."parallel/test-thinpack-worker-eval.js"]
+module = "worker_threads"
+timeout_ms = 10000
+
 [tests."parallel/test-thinpack-worker-path.js"]
 module = "worker_threads"
 timeout_ms = 5000
 
-[tests."parallel/test-thinpack-messageport-peer-close.js"]
+[tests."parallel/test-thinpack-worker-uncloneable.js"]
 module = "worker_threads"
-timeout_ms = 5000
-
-[tests."parallel/test-thinpack-http2-reset-stream.js"]
-module = "http2"
-timeout_ms = 5000
-
-[tests."parallel/test-thinpack-http2-typed-events.js"]
-module = "http2"
-timeout_ms = 5000
-
-[tests."parallel/test-thinpack-http2-unix.js"]
-module = "http2"
 timeout_ms = 10000
 
-[tests."parallel/test-thinpack-tls-certificates.js"]
-module = "tls"
-timeout_ms = 10000
-
-[tests."parallel/test-thinpack-crypto-x509-certificate.js"]
-module = "crypto"
-timeout_ms = 10000
-
-[tests."parallel/test-thinpack-tls-unix-duplex.js"]
-module = "tls"
-timeout_ms = 10000
-
-[tests."parallel/test-thinpack-http-empty-response.js"]
-module = "http"
-timeout_ms = 5000
-
-[tests."parallel/test-thinpack-http-exports.js"]
-module = "http"
-timeout_ms = 5000
-
-[tests."parallel/test-thinpack-http-keepalive-trailers.js"]
-module = "http"
-timeout_ms = 5000
-
-[tests."parallel/test-thinpack-http-roundtrip.js"]
-module = "http"
-timeout_ms = 5000
-
-[tests."parallel/test-thinpack-http-response-timeouts.js"]
-module = "http"
-timeout_ms = 5000
-
-[tests."parallel/test-thinpack-http-server-timeouts.js"]
-module = "http"
-timeout_ms = 10000
-
-[tests."parallel/test-thinpack-https-agent.js"]
-module = "https"
-timeout_ms = 10000
-
-[tests."parallel/test-thinpack-https-request-isolation.js"]
-module = "https"
-timeout_ms = 10000
-
-[tests."parallel/test-thinpack-net-unix-stdio-pipe-destroy.js"]
-module = "net"
-timeout_ms = 5000
-stdin_pipe = true
-
-[tests."parallel/test-thinpack-net-early-write.js"]
-module = "net"
-timeout_ms = 10000
-
-[tests."parallel/test-thinpack-net-listen-default-address.js"]
-module = "net"
-timeout_ms = 10000
-
-[tests."parallel/test-thinpack-net-socket-address.js"]
-module = "net"
-timeout_ms = 10000
-
-[tests."parallel/test-thinpack-child-process-env.js"]
-module = "child_process"
-timeout_ms = 10000
-
-[tests."parallel/test-thinpack-child-process-nul-bytes.js"]
-module = "child_process"
-timeout_ms = 10000
-
-[tests."parallel/test-thinpack-child-process-spawn-sync-large-io.js"]
-module = "child_process"
-timeout_ms = 10000
-
-[tests."parallel/test-thinpack-child-process-stdio.js"]
-module = "child_process"
-timeout_ms = 10000
-
-[tests."parallel/test-thinpack-cluster-fork-stdio.js"]
-module = "cluster"
-timeout_ms = 10000
-
-[tests."parallel/test-thinpack-textdecoder-streaming-utf8.js"]
-module = "util"
-
-[tests."parallel/test-thinpack-util-system-error-map.js"]
-module = "util"
-
-[tests."parallel/test-thinpack-event-target.js"]
-module = "events"
-
-[tests."parallel/test-thinpack-event-target-dispatch.js"]
-module = "events"
-
-[tests."parallel/test-thinpack-event-target-warnings.js"]
-module = "events"
-
-[tests."parallel/test-thinpack-web-event-globals.js"]
-module = "events"
-
-[tests."parallel/test-thinpack-report-error.js"]
-module = "events"
-
-[tests."parallel/test-thinpack-eventsource-gate.js"]
-module = "events"
-env = { NODE_OPTIONS = "--experimental-eventsource" }
-
-[tests."parallel/test-thinpack-blob-wakeup.js"]
-module = "buffer"
-
-[tests."parallel/test-thinpack-sqlite-resource-lifecycle.mjs"]
-module = "sqlite"
-
-[tests."parallel/test-thinpack-cjs-reexport-alias-cycle.mjs"]
-module = "module"
-timeout_ms = 5000
-
-[tests."parallel/test-thinpack-function-import.js"]
-module = "module"
-timeout_ms = 5000
-
-[tests."parallel/test-thinpack-fetch-get-json.js"]
-module = "http"
-timeout_ms = 10000
-
-[tests."parallel/test-thinpack-fetch-post-string.js"]
-module = "http"
-timeout_ms = 10000
-
-[tests."parallel/test-thinpack-fetch-status-404.js"]
-module = "http"
-timeout_ms = 10000
-
-[tests."parallel/test-thinpack-fetch-redirect.js"]
-module = "http"
-timeout_ms = 10000
-
-[tests."parallel/test-thinpack-fetch-headers.js"]
-module = "http"
-timeout_ms = 10000
-
-[tests."parallel/test-thinpack-fetch-formdata-multipart.js"]
-module = "http"
-timeout_ms = 10000
-
-[tests."parallel/test-thinpack-fetch-gzip.js"]
-module = "http"
-timeout_ms = 10000
-
-[tests."parallel/test-thinpack-fetch-abort.js"]
-module = "http"
-timeout_ms = 10000
-
-[tests."parallel/test-thinpack-fetch-body-used.js"]
-module = "http"
-timeout_ms = 10000
-
-# --- dgram ---
-
-[tests."parallel/test-dgram-address.js"]
-module = "dgram"
-
-[tests."parallel/test-dgram-bind-default-address.js"]
-module = "dgram"
-
-[tests."parallel/test-dgram-bind-error-repeat.js"]
-module = "dgram"
-
-[tests."parallel/test-dgram-bind.js"]
-module = "dgram"
-
-[tests."parallel/test-dgram-close-in-listening.js"]
-module = "dgram"
-
-[tests."parallel/test-dgram-close-is-not-callback.js"]
-module = "dgram"
-
-[tests."parallel/test-thinpack-dgram-close-rebind.js"]
-module = "dgram"
-
-[tests."parallel/test-thinpack-dgram-connect-callback-once.js"]
-module = "dgram"
-
-[tests."parallel/test-thinpack-intl-fallback.js"]
-module = "intl"
-
-[tests."parallel/test-thinpack-intl-datetimeformat.js"]
-module = "intl"
-
-[tests."parallel/test-thinpack-atomics-wait-async.js"]
+[tests."parallel/test-worker-cjs-workerdata.js"]
 module = "worker_threads"
 
-[tests."parallel/test-thinpack-dgram-reconnect-payload.js"]
-module = "dgram"
+[tests."parallel/test-worker-cleanexit-with-moduleload.js"]
+module = "worker_threads"
 
-[tests."parallel/test-dgram-connect-send-callback-buffer.js"]
-module = "dgram"
+[tests."parallel/test-worker-console-listeners.js"]
+module = "worker_threads"
 
-[tests."parallel/test-dgram-connect-send-default-host.js"]
-module = "dgram"
+[tests."parallel/test-worker-crypto-sign-transfer-result.js"]
+module = "worker_threads"
 
-[tests."parallel/test-dgram-connect.js"]
-module = "dgram"
+[tests."parallel/test-worker-dns-terminate-during-query.js"]
+module = "worker_threads"
 
-[tests."parallel/test-dgram-createSocket-type.js"]
-module = "dgram"
+[tests."parallel/test-worker-dns-terminate.js"]
+module = "worker_threads"
 
-[tests."parallel/test-dgram-implicit-bind.js"]
-module = "dgram"
+[tests."parallel/test-worker-esm-missing-main.js"]
+module = "worker_threads"
 
-[tests."parallel/test-dgram-ipv6only.js"]
-module = "dgram"
+[tests."parallel/test-worker-esmodule.js"]
+module = "worker_threads"
 
-[tests."parallel/test-dgram-membership.js"]
-module = "dgram"
+[tests."parallel/test-worker-exit-heapsnapshot.js"]
+module = "worker_threads"
 
-[tests."parallel/test-dgram-msgsize.js"]
-module = "dgram"
+[tests."parallel/test-worker-invalid-workerdata.js"]
+module = "worker_threads"
 
-[tests."parallel/test-dgram-multicast-loopback.js"]
-module = "dgram"
+[tests."parallel/test-worker-load-file-with-extension-other-than-js.js"]
+module = "worker_threads"
 
-[tests."parallel/test-dgram-multicast-set-interface.js"]
-module = "dgram"
+[tests."parallel/test-worker-memory.js"]
+module = "worker_threads"
 
-[tests."parallel/test-dgram-multicast-setTTL.js"]
-module = "dgram"
+[tests."parallel/test-worker-message-event.js"]
+module = "worker_threads"
 
-[tests."parallel/test-dgram-ref.js"]
-module = "dgram"
+[tests."parallel/test-worker-message-port-infinite-message-loop.js"]
+module = "worker_threads"
 
-[tests."parallel/test-dgram-send-callback-buffer.js"]
-module = "dgram"
+[tests."parallel/test-worker-message-port-message-before-close.js"]
+module = "worker_threads"
 
-[tests."parallel/test-dgram-send-callback-multi-buffer.js"]
-module = "dgram"
+[tests."parallel/test-worker-message-port-transfer-terminate.js"]
+module = "worker_threads"
 
-[tests."parallel/test-dgram-send-callback-recursive.js"]
-module = "dgram"
+[tests."parallel/test-worker-mjs-workerdata.js"]
+module = "worker_threads"
 
-[tests."parallel/test-dgram-send-default-host.js"]
-module = "dgram"
+[tests."parallel/test-worker-non-fatal-uncaught-exception.js"]
+module = "worker_threads"
 
-[tests."parallel/test-dgram-send-empty-array.js"]
-module = "dgram"
+[tests."parallel/test-worker-onmessage-not-a-function.js"]
+module = "worker_threads"
 
-[tests."parallel/test-dgram-send-empty-packet.js"]
-module = "dgram"
+[tests."parallel/test-worker-process-argv.js"]
+module = "worker_threads"
 
-[tests."parallel/test-dgram-sendto.js"]
-module = "dgram"
+[tests."parallel/test-worker-ref-onexit.js"]
+module = "worker_threads"
 
-[tests."parallel/test-dgram-setBroadcast.js"]
-module = "dgram"
+[tests."parallel/test-worker-relative-path-double-dot.js"]
+module = "worker_threads"
 
-[tests."parallel/test-dgram-setTTL.js"]
-module = "dgram"
+[tests."parallel/test-worker-relative-path.js"]
+module = "worker_threads"
 
-[tests."parallel/test-dgram-udp4.js"]
-module = "dgram"
+[tests."parallel/test-worker-type-check.js"]
+module = "worker_threads"
 
-[tests."parallel/test-dgram-unref.js"]
-module = "dgram"
+[tests."parallel/test-worker-unref-from-message-during-exit.js"]
+module = "worker_threads"
 
+[tests."parallel/test-worker-unsupported-eval-on-url.mjs"]
+module = "worker_threads"
+
+[tests."parallel/test-worker-unsupported-path.js"]
+module = "worker_threads"
+
+[tests."parallel/test-worker-voluntarily-exit-followed-by-addition.js"]
+module = "worker_threads"
+
+[tests."parallel/test-worker-voluntarily-exit-followed-by-throw.js"]
+module = "worker_threads"
+
+
+# --- zlib ---
+
+[tests."parallel/test-zlib-brotli-flush.js"]
+module = "zlib"
+
+[tests."parallel/test-zlib-brotli-from-brotli.js"]
+module = "zlib"
+
+[tests."parallel/test-zlib-brotli-from-string.js"]
+module = "zlib"
+
+[tests."parallel/test-zlib-brotli-reset.js"]
+module = "zlib"
+
+[tests."parallel/test-zlib-create-raw.js"]
+module = "zlib"
+
+[tests."parallel/test-zlib-decode-strings.js"]
+module = "zlib"
+
+[tests."parallel/test-zlib-destroy-pipe.js"]
+module = "zlib"
+
+[tests."parallel/test-zlib-dictionary.js"]
+module = "zlib"
+
+[tests."parallel/test-zlib-empty-buffer.js"]
+module = "zlib"
+
+[tests."parallel/test-zlib-flush.js"]
+module = "zlib"
+
+[tests."parallel/test-zlib-from-concatenated-gzip.js"]
+module = "zlib"
+
+[tests."parallel/test-zlib-from-gzip.js"]
+module = "zlib"
+
+[tests."parallel/test-zlib-from-string.js"]
+module = "zlib"
+
+[tests."parallel/test-zlib-negative-zero.js"]
+module = "zlib"
+
+[tests."parallel/test-zlib-no-stream.js"]
+module = "zlib"
+
+[tests."parallel/test-zlib-object-write.js"]
+module = "zlib"
+
+[tests."parallel/test-zlib-random-byte-pipes.js"]
+module = "zlib"
+
+[tests."parallel/test-zlib-reset-unzip.js"]
+module = "zlib"
+
+[tests."parallel/test-zlib-sync-no-event.js"]
+module = "zlib"
+
+[tests."parallel/test-zlib-unzip-one-byte-chunks.js"]
+module = "zlib"
+
+[tests."parallel/test-zlib-write-after-flush.js"]
+module = "zlib"
+
+[tests."parallel/test-zlib-zero-byte.js"]
+module = "zlib"
+
+[tests."parallel/test-zlib-zstd-flush.js"]
+module = "zlib"
+
+[tests."parallel/test-zlib-zstd-from-string.js"]
+module = "zlib"
+
+[tests."parallel/test-zlib-zstd-from-zstd.js"]
+module = "zlib"
