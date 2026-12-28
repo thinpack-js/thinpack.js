@@ -2645,6 +2645,10 @@
     return globalThis.__thinpack_require__(builtin).WebSocket;
   };
 
+  const ServerExport = new Proxy(Server, {
+    apply: (target, _thisArg, args) => new target(...args),
+  });
+
   const http = {
     STATUS_CODES,
     METHODS,
@@ -2653,7 +2657,7 @@
     OutgoingMessage,
     ClientRequest,
     ServerResponse,
-    Server,
+    Server: ServerExport,
     Agent,
     get globalAgent() {
       return globalAgent;

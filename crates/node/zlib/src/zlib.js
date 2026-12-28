@@ -496,23 +496,28 @@
     );
   };
 
+  const callable = (Ctor) =>
+    new Proxy(Ctor, {
+      apply: (target, _thisArg, args) => new target(...args),
+    });
+
   const stream = (Ctor) => (options) => new Ctor(options);
 
   const crc32 = (data, value = 0) => ops.op_zlib_crc32(toNativeBytes(data), Number(value) >>> 0);
 
   module.exports = {
     constants,
-    Gzip,
-    Gunzip,
-    Deflate,
-    Inflate,
-    DeflateRaw,
-    InflateRaw,
-    Unzip,
-    BrotliCompress,
-    BrotliDecompress,
-    ZstdCompress,
-    ZstdDecompress,
+    Gzip: callable(Gzip),
+    Gunzip: callable(Gunzip),
+    Deflate: callable(Deflate),
+    Inflate: callable(Inflate),
+    DeflateRaw: callable(DeflateRaw),
+    InflateRaw: callable(InflateRaw),
+    Unzip: callable(Unzip),
+    BrotliCompress: callable(BrotliCompress),
+    BrotliDecompress: callable(BrotliDecompress),
+    ZstdCompress: callable(ZstdCompress),
+    ZstdDecompress: callable(ZstdDecompress),
     createGzip: stream(Gzip),
     createGunzip: stream(Gunzip),
     createDeflate: stream(Deflate),

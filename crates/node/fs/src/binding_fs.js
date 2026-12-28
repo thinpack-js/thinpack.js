@@ -115,10 +115,12 @@
       : op_binding_utf8_decode(isSharedBuffer(view.buffer) ? view.slice() : view, false);
   };
 
-  const bytes = (buffer) =>
-    buffer instanceof Uint8Array
+  const bytes = (buffer) => {
+    const view = buffer instanceof Uint8Array
       ? buffer
       : new Uint8Array(buffer.buffer, buffer.byteOffset, buffer.byteLength);
+    return isSharedBuffer(view.buffer) ? view.slice() : view;
+  };
 
   const sliceBuffer = (buffer, offset, length) => {
     if (buffer instanceof Uint8Array) {
@@ -307,7 +309,7 @@
     run(path) {
       const request = typeof path === "number"
         ? writeAll(path, this.data)
-        : op_fs_write_file_async(toPath(path), this.flags, this.mode, this.data);
+        : op_fs_write_file_async(toPath(path), this.flags, this.mode, bytes(this.data));
       request.then(
         () => this.ondone(null),
         (error) => this.ondone(uvError(error, "write", path)),

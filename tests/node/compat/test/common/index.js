@@ -8,7 +8,10 @@
 // instead of silently evaluating to `undefined`.
 
 const assert = require('assert');
+const fs = require('fs');
+const path = require('path');
 const { inspect } = require('util');
+const tmpdir = require('./tmpdir');
 
 const platform = process.platform;
 const isWindows = platform === 'win32';
@@ -44,7 +47,7 @@ const hasTemporal = typeof Temporal !== 'undefined';
 const hasInspector = Boolean(process.features?.inspector);
 const hasSQLite = (() => {
   try {
-    require('sqlite');
+    require('node:sqlite');
     return true;
   } catch {
     return false;
@@ -52,12 +55,29 @@ const hasSQLite = (() => {
 })();
 const hasFFI = (() => {
   try {
-    require('ffi');
+    require('node:ffi');
     return true;
   } catch {
     return false;
   }
 })();
+const hasDtls = hasCrypto && Boolean(process.features?.dtls);
+const hasQuic = hasCrypto && Boolean(process.features?.quic);
+const hasV8Sandbox = false;
+const hasPerfetto = false;
+const hasLocalStorage = false;
+const isASan = false;
+const isRiscv64 = process.arch === 'riscv64';
+const isDumbTerminal = process.env.TERM === 'dumb';
+const isMainThread = (() => {
+  try {
+    return require('worker_threads').isMainThread;
+  } catch {
+    return true;
+  }
+})();
+const pwdCommand = isWindows ? ['cmd.exe', ['/d', '/c', 'cd']] : ['pwd', []];
+const buildType = 'Release';
 
 const mustCallChecks = [];
 
@@ -311,7 +331,145 @@ function skipIf32Bits() {
   }
 }
 
+function skipIfInspectorDisabled() {
+  if (!hasInspector) {
+    skip('V8 inspector is disabled');
+  }
+}
+
+function skipIfSQLiteMissing() {
+  if (!hasSQLite) {
+    skip('missing SQLite');
+  }
+}
+
+function skipIfFFIMissing() {
+  if (!hasFFI) {
+    skip('missing FFI');
+  }
+}
+
+function skipIfPerfettoEnabled() {
+  if (hasPerfetto) {
+    skip('Perfetto is enabled');
+  }
+}
+
+function skipIfPerfettoDisabled() {
+  if (!hasPerfetto) {
+    skip('Perfetto is disabled');
+  }
+}
+
+function skipIfWorker() {
+  if (!isMainThread) {
+    skip('test does not apply to worker threads');
+  }
+}
+
+function skipIfDumbTerminal() {
+  if (isDumbTerminal) {
+    skip('skipping - dumb terminal');
+  }
+}
+
+function escapePOSIXShell(cmdParts, ...args) {
+  if (isWindows) {
+    return [String.raw({ raw: cmdParts }, ...args)];
+  }
+  const env = { ...process.env };
+  let cmd = cmdParts[0];
+  for (let i = 0; i < args.length; i++) {
+    const envVarName = `ESCAPED_${i}`;
+    env[envVarName] = args[i];
+    cmd += '${' + envVarName + '}' + cmdParts[i + 1];
+  }
+  return [cmd, { env }];
+}
+
+function runWithInvalidFD(func) {
+  let fd = 1 << 30;
+  try {
+    while (fs.fstatSync(fd--) && fd > 0);
+  } catch {
+    return func(fd);
+  }
+}
+
+function expectRequiredModule(mod, expectation, checkESModule = true) {
+  const { isModuleNamespaceObject } = require('util/types');
+  const clone = { ...mod };
+  if (Object.hasOwn(mod, 'default') && checkESModule) {
+    assert.strictEqual(mod.__esModule, true);
+    delete clone.__esModule;
+  }
+  assert(isModuleNamespaceObject(mod));
+  assert.deepStrictEqual(clone, { ...expectation });
+}
+
+function expectRequireStack(output, expected) {
+  const lines = output.replace(/\r/g, '').split('\n');
+  const start = lines.indexOf('Require stack:');
+  if (start === -1) {
+    assert.deepStrictEqual([], expected);
+    return;
+  }
+  const stack = [];
+  for (let i = start + 1; i < lines.length && lines[i].startsWith('- '); i++) {
+    stack.push(lines[i].slice(2));
+  }
+  assert.deepStrictEqual(stack, expected);
+}
+
+function expectRequiredTLAError(err, stack) {
+  const message = /require\(\) cannot be used on an ESM graph with top-level await/;
+  if (typeof err === 'string') {
+    assert.match(err, /ERR_REQUIRE_ASYNC_MODULE/);
+    assert.match(err, message);
+    if (stack) {
+      expectRequireStack(err, stack);
+    }
+  } else {
+    assert.strictEqual(err.code, 'ERR_REQUIRE_ASYNC_MODULE');
+    assert.match(err.message, message);
+    if (stack) {
+      assert.deepStrictEqual(err.requireStack, stack);
+    }
+  }
+}
+
+function sleepSync(ms) {
+  if (typeof SharedArrayBuffer !== 'undefined' && typeof Atomics?.wait === 'function') {
+    const sab = new SharedArrayBuffer(4);
+    const i32 = new Int32Array(sab);
+    Atomics.wait(i32, 0, 0, ms);
+    return;
+  }
+  const end = Date.now() + ms;
+  while (Date.now() < end) {
+    // busy wait fallback
+  }
+}
+
+function isPi() {
+  return false;
+}
+
 function canCreateSymLink() {
+  if (isWindows) {
+    const whoamiPath = path.join(
+      process.env.SystemRoot || 'C:\\Windows',
+      'System32',
+      'whoami.exe',
+    );
+    try {
+      const { execSync } = require('child_process');
+      const output = execSync(`${whoamiPath} /priv`, { timeout: 1000 });
+      return output.includes('SeCreateSymbolicLinkPrivilege');
+    } catch {
+      return false;
+    }
+  }
   return true;
 }
 
@@ -369,6 +527,12 @@ const common = {
   isOpenBSD,
   isSunOS,
   isDebug: false,
+  isASan,
+  isRiscv64,
+  isDumbTerminal,
+  isMainThread,
+  isPi,
+  buildType,
   hasCrypto,
   hasIntl,
   hasFullICU,
@@ -376,21 +540,46 @@ const common = {
   hasInspector,
   hasSQLite,
   hasFFI,
+  hasDtls,
+  hasQuic,
+  hasV8Sandbox,
+  hasPerfetto,
+  hasLocalStorage,
   localhostIPv4: '127.0.0.1',
   localIPv6Hosts: ['::1'],
   PORT: 12346,
+  get PIPE() {
+    const localRelative = path.relative(process.cwd(), `${tmpdir.path}/`);
+    const pipePrefix = isWindows ? '\\\\.\\pipe\\' : localRelative;
+    const pipeName = `node-test.${process.pid}.sock`;
+    return path.join(pipePrefix, pipeName);
+  },
+  pwdCommand,
   mustCall,
   mustCallAtLeast,
   mustNotCall,
   mustSucceed,
   expectsError,
   expectWarning,
+  expectRequiredModule,
+  expectRequireStack,
+  expectRequiredTLAError,
   spawnPromisified,
+  escapePOSIXShell,
   invalidArgTypeHelper,
   mustNotMutateObjectDeep,
   isAlive,
+  runWithInvalidFD,
+  sleepSync,
   skip,
   skipIf32Bits,
+  skipIfInspectorDisabled,
+  skipIfSQLiteMissing,
+  skipIfFFIMissing,
+  skipIfPerfettoEnabled,
+  skipIfPerfettoDisabled,
+  skipIfWorker,
+  skipIfDumbTerminal,
   canCreateSymLink,
   allowGlobals,
   platformTimeout,
@@ -399,6 +588,15 @@ const common = {
   getBufferSources,
   printSkipMessage,
   enoughTestMem: () => true,
+
+  get isInsideDirWithUnusualChars() {
+    return __dirname.includes('%') ||
+      (!isWindows && __dirname.includes('\\')) ||
+      __dirname.includes('$') ||
+      __dirname.includes('\n') ||
+      __dirname.includes('\r') ||
+      __dirname.includes('\'');
+  },
 
   get hasIPv6() {
     const interfaces = require('os').networkInterfaces();

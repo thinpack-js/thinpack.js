@@ -847,15 +847,18 @@
     }
   }
 
-  // Node's net.Server is callable without `new`; keep that shape while retaining the class
-  // internals that private fields need.
-  const ServerExport = new Proxy(Server, {
-    apply: (target, thisArg, args) => new target(...args),
-  });
+  // Node's net.Server and net.Socket are callable without `new`; keep that shape while
+  // retaining the class internals that private fields need.
+  const callable = (Ctor) =>
+    new Proxy(Ctor, {
+      apply: (target, _thisArg, args) => new target(...args),
+    });
+  const SocketExport = callable(Socket);
+  const ServerExport = callable(Server);
 
   module.exports = {
-    Socket,
-    Stream: Socket,
+    Socket: SocketExport,
+    Stream: SocketExport,
     Server: ServerExport,
     BlockList,
     SocketAddress,

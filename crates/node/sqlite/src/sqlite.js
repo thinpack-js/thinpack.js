@@ -112,7 +112,10 @@
   const databasePath = (path) => {
     const value = toPathIfFileURL(path);
     if (typeof value === "string" && !value.includes("\0")) return value;
-    if (ArrayBuffer.isView(value)) return decoder.decode(value);
+    if (ArrayBuffer.isView(value)) {
+      const decoded = decoder.decode(value);
+      if (!decoded.includes("\0")) return decoded;
+    }
     throw new codes.ERR_INVALID_ARG_TYPE(
       "path",
       "string, Uint8Array, or URL without null bytes",

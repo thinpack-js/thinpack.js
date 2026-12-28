@@ -20,8 +20,32 @@ let tmpPath = path.join(testRoot, tmpdirName);
 
 let firstRefresh = true;
 
+function makeWritable(dir) {
+  try {
+    fs.chmodSync(dir, 0o700);
+  } catch {
+    // Ignore permission errors on non-writable entries.
+  }
+  let entries;
+  try {
+    entries = fs.readdirSync(dir, { withFileTypes: true });
+  } catch {
+    return;
+  }
+  for (const entry of entries) {
+    if (entry.isDirectory()) {
+      makeWritable(path.join(dir, entry.name));
+    }
+  }
+}
+
 function rmSync() {
-  fs.rmSync(tmpPath, { maxRetries: 3, recursive: true, force: true });
+  try {
+    fs.rmSync(tmpPath, { maxRetries: 3, recursive: true, force: true });
+  } catch {
+    makeWritable(tmpPath);
+    fs.rmSync(tmpPath, { maxRetries: 3, recursive: true, force: true });
+  }
 }
 
 function refresh() {

@@ -211,10 +211,18 @@ impl Suite {
             if test.module.is_empty() {
                 return Err(format!("manifest entry has no module: {relative}"));
             }
-            if let Some(reason) = &test.ignore
-                && reason.trim().is_empty()
+            for reason in [
+                test.ignore.as_deref(),
+                test.ignore_windows.as_deref(),
+                test.ignore_macos.as_deref(),
+                test.ignore_linux.as_deref(),
+            ]
+            .into_iter()
+            .flatten()
             {
-                return Err(format!("ignored entry has no reason: {relative}"));
+                if reason.trim().is_empty() {
+                    return Err(format!("ignored entry has no reason: {relative}"));
+                }
             }
             if test.timeout_ms == Some(0) {
                 return Err(format!("timeout_ms must be positive: {relative}"));
@@ -230,7 +238,7 @@ impl Suite {
             }
 
             #[cfg(windows)]
-            let ignore = test.ignore.or_else(|| {
+            let platform_ignore = test.ignore_windows.or_else(|| {
                 if test.module == "cluster" {
                     Some(
                         "cluster shared server handles are not implemented on Windows yet"
@@ -257,8 +265,14 @@ impl Suite {
                     None
                 }
             });
-            #[cfg(not(windows))]
-            let ignore = test.ignore;
+            #[cfg(target_os = "macos")]
+            let platform_ignore = test.ignore_macos;
+            #[cfg(target_os = "linux")]
+            let platform_ignore = test.ignore_linux;
+            #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+            let platform_ignore: Option<String> = None;
+
+            let ignore = test.ignore.or(platform_ignore);
 
             tests.push(Test {
                 name,
@@ -441,6 +455,12 @@ struct TestConfig {
     module: String,
     #[serde(default)]
     ignore: Option<String>,
+    #[serde(default)]
+    ignore_windows: Option<String>,
+    #[serde(default)]
+    ignore_macos: Option<String>,
+    #[serde(default)]
+    ignore_linux: Option<String>,
     #[serde(default)]
     timeout_ms: Option<u64>,
     #[serde(default)]
