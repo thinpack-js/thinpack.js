@@ -292,6 +292,7 @@ fn install(ctx: &Ctx<'_>, state: &Rc<RefCell<WasmState>>) -> rquickjs::Result<()
 }
 
 fn install_eager(ctx: &Ctx<'_>, state: &Rc<RefCell<WasmState>>) -> rquickjs::Result<()> {
+    crate::trace_capability("wasm");
     let native = Object::new(ctx.clone())?;
     install_module_native(ctx, &native, state)?;
     install_instance_native(ctx, &native, state)?;

@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::io;
 use std::path::{Component, Path, PathBuf};
@@ -7,8 +7,8 @@ use std::path::{Component, Path, PathBuf};
 use anyhow::{Context as _, Result, anyhow, bail};
 use globset::GlobBuilder;
 use thinpack_analyze::{
-    Analysis, AnalyzeOptions, DirectoryExpansion, StaticDir, StaticDirPolicy, TargetPlatform,
-    Warning, WarningHint, analyze_with, discover_babel_config_packages,
+    Analysis, AnalyzeOptions, CapabilityReason, DirectoryExpansion, FileProvenance, StaticDir,
+    StaticDirPolicy, TargetPlatform, Warning, WarningHint, analyze_with,
 };
 use thinpack_caps::Module;
 use thinpack_link::Target;
@@ -27,10 +27,7 @@ pub(crate) struct Analyzed {
     pub capabilities: Vec<&'static Module>,
 }
 
-pub(crate) fn analyze_entry(
-    common: &CommonOptions,
-    pack: Option<&PackOptions>,
-) -> Result<Analyzed> {
+pub(crate) fn resolve_entry_and_root(common: &CommonOptions) -> Result<(PathBuf, PathBuf)> {
     let raw_entry = common.entry.as_deref().ok_or_else(|| {
         anyhow!(
             "missing entry file; pass `<entry>` or set `\"entry\"` in thinpack.json / package.json"
@@ -54,10 +51,31 @@ pub(crate) fn analyze_entry(
         }
     }
     let root = project_root(&entry, common.root.as_deref())?;
+    Ok((entry, root))
+}
+
+pub(crate) fn analyze_entry(
+    common: &CommonOptions,
+    pack: Option<&PackOptions>,
+) -> Result<Analyzed> {
+    let (entry, root) = resolve_entry_and_root(common)?;
     let allow_missing: BTreeSet<String> = common.allow_missing.iter().cloned().collect();
-    let mut include_roots = pack.map(|pack| pack.include.clone()).unwrap_or_default();
-    include_roots.extend(discover_babel_config_packages(&root));
+    let include_roots = pack.map(|pack| pack.include.clone()).unwrap_or_default();
     let included = expand_includes(&root, &include_roots)?;
+    let resolved_trace = if let Some(pack) = pack
+        && !pack.trace_files.is_empty()
+    {
+        let resolved = crate::trace::resolve_trace_files(&pack.trace_files, &root)?;
+        for warning in &resolved.warnings {
+            report_warning(warning, false)?;
+        }
+        Some(resolved)
+    } else {
+        None
+    };
+    let trace_roots = resolved_trace
+        .as_ref()
+        .map_or(&[][..], |resolved| resolved.roots.as_slice());
     let canonical_root =
         thinpack_resolve::FileSystem::realpath(&HostFs, &root).unwrap_or_else(|_| root.clone());
     let directories = ProjectDirectories {
@@ -76,12 +94,27 @@ pub(crate) fn analyze_entry(
     };
     let analyze_options = AnalyzeOptions::new()
         .with_roots(&included)
+        .with_trace_roots(trace_roots)
         .with_allow_missing(&allow_missing)
         .with_conditions(&common.conditions)
         .with_static_dirs(&directories)
         .with_target(platform);
     let mut analysis = analyze_with(&entry, &HostFs, &analyze_options)
         .map_err(|error| anyhow!(format_analysis_error(&error)))?;
+    if let Some(resolved_trace) = &resolved_trace {
+        for cap in &resolved_trace.capabilities {
+            analysis.global_modules.insert(cap.clone());
+            let entry_sources = analysis
+                .capability_reasons
+                .entry(cap.clone())
+                .or_default()
+                .entry(CapabilityReason::TraceManifest)
+                .or_default();
+            if let Some(sources) = resolved_trace.capability_sources.get(cap) {
+                entry_sources.extend(sources.iter().cloned());
+            }
+        }
+    }
     if pack.is_some() {
         // A module outside the root (and not reached through an in-root
         // symbolic link) cannot be reached from the payload. Pack leaves
@@ -151,7 +184,7 @@ pub(crate) fn format_warning(warning: &Warning) -> Cow<'_, str> {
             path.display()
         )),
         Some(WarningHint::IncludeDynamicFiles) => Cow::Owned(format!(
-            "{}; add computed local files with `--include <path>` (relative to the project root)",
+            "{}; add computed local files with `--include <path>` (relative to the project root) or record them with `thinpack trace`",
             warning.message
         )),
         Some(WarningHint::IncludeOrAsset) => Cow::Owned(format!(
@@ -164,7 +197,7 @@ pub(crate) fn format_warning(warning: &Warning) -> Cow<'_, str> {
             path.display()
         )),
         Some(WarningHint::WithBuiltinAndInclude) => Cow::Owned(format!(
-            "{}; add required built-ins with `--with <module>`, and computed local files with `--include <path>` (relative to the project root)",
+            "{}; add required built-ins with `--with <module>`, add computed local files with `--include <path>` (relative to the project root), or record both with `thinpack trace`",
             warning.message
         )),
         Some(WarningHint::InstallOrInclude) => Cow::Owned(format!(
@@ -686,6 +719,231 @@ fn module_provenance(
     }
 }
 
+struct PackedFileEntry<'a> {
+    path: &'a Path,
+    relative: String,
+    kind: &'static str,
+    required: bool,
+}
+
+fn relative_posix(path: &Path, root: &Path, canonical_root: &Path) -> String {
+    let stripped = path
+        .strip_prefix(canonical_root)
+        .or_else(|_| path.strip_prefix(root))
+        .unwrap_or(path);
+    normalize(stripped).to_string_lossy().replace('\\', "/")
+}
+
+fn describe_provenance(prov: &FileProvenance, root: &Path, canonical_root: &Path) -> String {
+    let via_canonical = prov.describe(canonical_root);
+    if canonical_root == root {
+        return via_canonical;
+    }
+    let root_str = root.display().to_string();
+    if via_canonical.contains(&root_str) {
+        prov.describe(root)
+    } else {
+        via_canonical
+    }
+}
+
+fn collect_packed_files<'a>(
+    analysis: &'a Analysis,
+    root: &Path,
+    canonical_root: &Path,
+) -> Vec<PackedFileEntry<'a>> {
+    let mut by_path: BTreeMap<&'a Path, (&'static str, bool)> = BTreeMap::new();
+    for path in &analysis.data_files {
+        by_path.insert(path.as_path(), ("data", true));
+    }
+    for path in &analysis.manifests {
+        by_path.insert(path.as_path(), ("manifest", true));
+    }
+    for path in &analysis.files {
+        let is_module = path == &analysis.entry
+            || analysis.contents.contains_key(path)
+            || analysis.stripped.contains_key(path)
+            || thinpack_resolve::is_javascript(path)
+            || path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| {
+                    ext.eq_ignore_ascii_case("json") || ext.eq_ignore_ascii_case("node")
+                });
+        let kind = if is_module { "module" } else { "data" };
+        by_path.insert(path.as_path(), (kind, analysis.required.contains(path)));
+    }
+    let mut entries: Vec<_> = by_path
+        .into_iter()
+        .map(|(path, (kind, required))| PackedFileEntry {
+            path,
+            relative: relative_posix(path, root, canonical_root),
+            kind,
+            required,
+        })
+        .collect();
+    entries.sort_by(|left, right| {
+        left.relative
+            .cmp(&right.relative)
+            .then_with(|| left.kind.cmp(right.kind))
+    });
+    entries
+}
+
+fn file_provenance_reasons(
+    analysis: &Analysis,
+    entry: &PackedFileEntry<'_>,
+    root: &Path,
+    canonical_root: &Path,
+) -> Vec<String> {
+    let mut reasons: Vec<String> = analysis
+        .file_provenance
+        .get(entry.path)
+        .into_iter()
+        .flatten()
+        .map(|prov| describe_provenance(prov, root, canonical_root))
+        .collect();
+    if reasons.is_empty() && entry.kind == "manifest" {
+        reasons.push(FileProvenance::PackageMetadata.describe(canonical_root));
+    }
+    reasons
+}
+
+pub(crate) fn print_files(analysis: &Analysis, root: &Path) {
+    print!("{}", format_files_table(analysis, root));
+}
+
+pub(crate) fn format_files_table(analysis: &Analysis, root: &Path) -> String {
+    let canonical_root = thinpack_resolve::FileSystem::realpath(&HostFs, root)
+        .unwrap_or_else(|_| root.to_path_buf());
+    let entries = collect_packed_files(analysis, root, &canonical_root);
+    let rows: Vec<_> = entries
+        .iter()
+        .map(|entry| {
+            let reasons = file_provenance_reasons(analysis, entry, root, &canonical_root);
+            let prov = if reasons.is_empty() {
+                "-".to_owned()
+            } else {
+                reasons.join("; ")
+            };
+            (entry.kind, entry.relative.as_str(), prov)
+        })
+        .collect();
+    let kw = rows.iter().fold("kind".len(), |w, r| w.max(r.0.len()));
+    let pw = rows.iter().fold("path".len(), |w, r| w.max(r.1.len()));
+
+    let mut out = String::new();
+    let _ = writeln!(out, "{:<kw$}  {:<pw$}  included by", "kind", "path");
+    for (kind, path, prov) in rows {
+        let _ = writeln!(out, "{kind:<kw$}  {path:<pw$}  {prov}");
+    }
+    out
+}
+
+pub(crate) fn print_explain(
+    analysis: &Analysis,
+    capabilities: &[&'static Module],
+    with_overrides: &[String],
+    full: bool,
+    root: &Path,
+    query: &str,
+) {
+    print!(
+        "{}",
+        format_explain(analysis, capabilities, with_overrides, full, root, query)
+    );
+}
+
+pub(crate) fn format_explain(
+    analysis: &Analysis,
+    capabilities: &[&'static Module],
+    with_overrides: &[String],
+    full: bool,
+    root: &Path,
+    query: &str,
+) -> String {
+    let canonical_root = thinpack_resolve::FileSystem::realpath(&HostFs, root)
+        .unwrap_or_else(|_| root.to_path_buf());
+    let mut sections = Vec::new();
+
+    if let Some(module) = capabilities.iter().copied().find(|module| {
+        module.name == query
+            || thinpack_caps::module_for_builtin(query).is_some_and(|m| m.name == module.name)
+    }) {
+        let mut section = String::new();
+        let builtins = if module.builtins.is_empty() {
+            "-".to_owned()
+        } else {
+            module.builtins.join(", ")
+        };
+        let deps = if module.deps.is_empty() {
+            "-".to_owned()
+        } else {
+            module.deps.join(", ")
+        };
+        let prov = module_provenance(
+            analysis,
+            capabilities,
+            with_overrides,
+            full,
+            root,
+            &canonical_root,
+            module,
+        );
+        let _ = writeln!(section, "capability: {}", module.name);
+        let _ = writeln!(section, "  builtins: {builtins}");
+        let _ = writeln!(section, "  dependencies: {deps}");
+        let _ = writeln!(section, "  required by: {prov}");
+        let dependents: Vec<&str> = capabilities
+            .iter()
+            .filter(|other| other.name != module.name && other.deps.contains(&module.name))
+            .map(|other| other.name)
+            .collect();
+        if !dependents.is_empty() {
+            let _ = writeln!(section, "  depended on by: {}", dependents.join(", "));
+        }
+        sections.push(section);
+    }
+
+    let normalized_query = query.replace('\\', "/");
+    let query_path = normalized_query
+        .strip_prefix("./")
+        .unwrap_or(&normalized_query);
+    if !query_path.is_empty() {
+        let entries = collect_packed_files(analysis, root, &canonical_root);
+        for entry in entries
+            .iter()
+            .filter(|entry| entry.relative == query_path || entry.relative.contains(query_path))
+        {
+            let mut section = String::new();
+            let reach = if entry.required {
+                "required"
+            } else {
+                "optional"
+            };
+            let _ = writeln!(section, "file: {}", entry.relative);
+            let _ = writeln!(section, "  kind: {}", entry.kind);
+            let _ = writeln!(section, "  status: {reach}");
+            let reasons = file_provenance_reasons(analysis, entry, root, &canonical_root);
+            let _ = writeln!(section, "  provenance:");
+            if reasons.is_empty() {
+                let _ = writeln!(section, "    - -");
+            } else {
+                for reason in reasons {
+                    let _ = writeln!(section, "    - {reason}");
+                }
+            }
+            sections.push(section);
+        }
+    }
+
+    if sections.is_empty() {
+        format!("no packed file or capability matching `{query}`\n")
+    } else {
+        sections.join("\n")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -810,7 +1068,7 @@ mod tests {
         );
         check(
             Some(WarningHint::IncludeDynamicFiles),
-            &["--include <path>"],
+            &["--include <path>", "thinpack trace"],
             &["--asset"],
         );
         check(
@@ -829,7 +1087,7 @@ mod tests {
         );
         check(
             Some(WarningHint::WithBuiltinAndInclude),
-            &["--with <module>", "--include <path>"],
+            &["--with <module>", "--include <path>", "thinpack trace"],
             &[],
         );
         check(
@@ -1109,5 +1367,113 @@ mod tests {
             .expect("fs capability row");
         assert!(fs_row.ends_with("src/cli.js"), "{fs_row}");
         assert!(!fs_row.contains("private/var"), "{fs_row}");
+    }
+
+    #[test]
+    fn files_table_and_explain_report_provenance_for_files_and_capabilities() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        write(&r.join("package.json"), r#"{"name":"demo"}"#);
+        let entry = r.join("src/cli.js");
+        write(
+            &entry,
+            "const fs = require('node:fs');\n\
+             const path = require('node:path');\n\
+             const helper = require('./helper.js');\n\
+             try { require('./optional.js'); } catch {}\n\
+             const cfg = fs.readFileSync(path.join(__dirname, '../data/cfg.json'), 'utf8');\n\
+             console.log(helper, cfg);\n",
+        );
+        write(&r.join("src/helper.js"), "module.exports = 1;\n");
+        write(&r.join("src/optional.js"), "module.exports = 2;\n");
+        write(&r.join("data/cfg.json"), r#"{"ok":true}"#);
+        write(&r.join("plugins/traced.js"), "module.exports = 3;\n");
+
+        let trace_file = r.join("thinpack.trace.json");
+        crate::trace::write_trace_file(
+            &trace_file,
+            &crate::trace::TraceManifest {
+                version: crate::trace::TRACE_FORMAT_VERSION,
+                modules: BTreeSet::from(["plugins/traced.js".to_owned()]),
+                assets: BTreeSet::new(),
+                capabilities: BTreeSet::from(["zlib".to_owned()]),
+            },
+        )
+        .unwrap();
+
+        let pack = PackOptions {
+            common: CommonOptions {
+                entry: Some(entry),
+                root: Some(r.to_path_buf()),
+                no_config: true,
+                ..Default::default()
+            },
+            trace_files: vec![trace_file],
+            ..Default::default()
+        };
+        let a = analyze_entry(&pack.common, Some(&pack)).unwrap();
+
+        let files_table = format_files_table(&a.analysis, &a.root);
+        assert!(files_table.contains("data/cfg.json"), "{files_table}");
+        assert!(files_table.contains("package.json"), "{files_table}");
+        assert!(files_table.contains("plugins/traced.js"), "{files_table}");
+        assert!(files_table.contains("runtime trace"), "{files_table}");
+        assert!(files_table.contains("src/cli.js"), "{files_table}");
+        assert!(files_table.contains("entry"), "{files_table}");
+        assert!(files_table.contains("src/helper.js"), "{files_table}");
+        assert!(
+            files_table.contains("require `./helper.js` from src/cli.js"),
+            "{files_table}"
+        );
+
+        let explain_cap = format_explain(&a.analysis, &a.capabilities, &[], false, &a.root, "zlib");
+        assert!(
+            explain_cap.contains("capability: zlib")
+                && explain_cap.contains("runtime trace (thinpack.trace.json)")
+                && explain_cap.contains("dependencies:"),
+            "{explain_cap}"
+        );
+
+        let explain_builtin = format_explain(
+            &a.analysis,
+            &a.capabilities,
+            &[],
+            false,
+            &a.root,
+            "node:fs/promises",
+        );
+        assert!(
+            explain_builtin.contains("capability: fs") && explain_builtin.contains("src/cli.js"),
+            "{explain_builtin}"
+        );
+
+        let explain_opt = format_explain(
+            &a.analysis,
+            &a.capabilities,
+            &[],
+            false,
+            &a.root,
+            "optional.js",
+        );
+        assert!(
+            explain_opt.contains("file: src/optional.js")
+                && explain_opt.contains("kind: module")
+                && explain_opt.contains("status: optional")
+                && explain_opt.contains("require `./optional.js` from src/cli.js"),
+            "{explain_opt}"
+        );
+
+        let explain_none = format_explain(
+            &a.analysis,
+            &a.capabilities,
+            &[],
+            false,
+            &a.root,
+            "nonexistent-item",
+        );
+        assert_eq!(
+            explain_none,
+            "no packed file or capability matching `nonexistent-item`\n"
+        );
     }
 }

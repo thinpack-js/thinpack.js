@@ -12,8 +12,8 @@ use std::path::{Path, PathBuf};
 use object::{Architecture, BinaryFormat, Object as _, ReadCache, ReadRef};
 use thinpack_resolve::FileSystem;
 
+use super::manifest::NodePreGypBinary;
 use crate::TargetPlatform;
-use crate::manifest::NodePreGypBinary;
 
 // Keep in sync with process.versions in crates/node/process/src/process.js.
 const NODE_VERSION: &str = "26.13.1";
@@ -561,8 +561,8 @@ fn expected_arch(target: TargetPlatform) -> Architecture {
 mod tests {
     use std::path::{Path, PathBuf};
 
+    use super::super::manifest::NodePreGypBinary;
     use crate::TargetPlatform;
-    use crate::manifest::NodePreGypBinary;
 
     use super::{
         select_bindings_addon, select_node_pre_gyp_addon, select_prebuild_directory,

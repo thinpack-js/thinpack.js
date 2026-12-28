@@ -92,6 +92,22 @@ struct DirectSyncSharedRefData {
     op_state: SharedOpState,
 }
 
+#[derive(Clone, Copy)]
+enum SyncTraceCondition {
+    /// Trace when the op returns a non-null/non-undefined value (e.g. `op_legacy_decoder_label`).
+    NonNullResult,
+    /// Trace only when the public JS API passes `true` as the 3rd argument
+    /// (distinguishing `Module.stripTypeScriptTypes` from host `.ts` loading,
+    /// which `thinpack pack` pre-strips at pack time).
+    ThirdArgTrue,
+}
+
+struct DirectSyncTracedData {
+    call: DirectSyncHandler,
+    capability: &'static str,
+    condition: SyncTraceCondition,
+}
+
 struct DirectAsyncData {
     call: DirectAsyncHandler,
     state: Rc<RefCell<CoreState>>,
@@ -269,6 +285,51 @@ unsafe extern "C" fn direct_sync_trampoline(
     }
 }
 
+unsafe extern "C" fn direct_sync_traced_trampoline(
+    ctx_ptr: *mut qjs::JSContext,
+    _this_val: qjs::JSValue,
+    arg_count: c_int,
+    arg_values: *mut qjs::JSValue,
+    _magic: c_int,
+    opaque: *mut c_void,
+) -> qjs::JSValue {
+    let Some(ctx_nn) = NonNull::new(ctx_ptr) else {
+        return qjs::JS_EXCEPTION;
+    };
+    // SAFETY: QuickJS holds the runtime lock during C callbacks; `Ctx::from_raw`
+    // duplicates the context refcount and drops it when `ctx` leaves scope.
+    let ctx = unsafe { Ctx::from_raw(ctx_nn) };
+    if opaque.is_null() {
+        let _ = Exception::throw_internal(&ctx, "missing op trampoline state");
+        return qjs::JS_EXCEPTION;
+    }
+    // SAFETY: `opaque` points to a `DirectSyncTracedData` owned by the closure.
+    let data = unsafe { &*opaque.cast::<DirectSyncTracedData>() };
+    // SAFETY: `arg_values` is valid for `arg_count` elements during this call.
+    let args = unsafe { call_args(arg_count, arg_values) };
+    if matches!(data.condition, SyncTraceCondition::ThirdArgTrue)
+        && args.get(2).is_some_and(|&arg| {
+            // SAFETY: `ctx_ptr` and `arg` are live during this synchronous C callback.
+            unsafe { qjs::JS_ToBool(ctx_ptr, arg) > 0 }
+        })
+    {
+        crate::trace_capability(data.capability);
+    }
+    match (data.call)(&ctx, args) {
+        Ok(raw) => {
+            if matches!(data.condition, SyncTraceCondition::NonNullResult) {
+                // SAFETY: `JS_IsNull` and `JS_IsUndefined` only inspect the value tag.
+                let non_null = unsafe { !qjs::JS_IsNull(raw) && !qjs::JS_IsUndefined(raw) };
+                if non_null {
+                    crate::trace_capability(data.capability);
+                }
+            }
+            raw
+        }
+        Err(error) => throw_direct_error(&ctx, &error),
+    }
+}
+
 unsafe extern "C" fn direct_sync_shared_ref_trampoline(
     ctx_ptr: *mut qjs::JSContext,
     _this_val: qjs::JSValue,
@@ -427,13 +488,37 @@ fn make_direct_sync_function<'js>(
     value.into_function().ok_or(rquickjs::Error::Unknown)
 }
 
+fn traced_sync_capability(name: &str) -> Option<(&'static str, SyncTraceCondition)> {
+    match name {
+        "op_module_strip_typescript_types" => Some(("ts_strip", SyncTraceCondition::ThirdArgTrue)),
+        "op_legacy_decoder_label" => Some(("encoding", SyncTraceCondition::NonNullResult)),
+        _ => None,
+    }
+}
+
 fn make_direct_op_function<'js>(
     ctx: &Ctx<'js>,
     binding: &InstalledOp,
     bridge: &Rc<RefCell<BridgeHelpers>>,
 ) -> rquickjs::Result<Function<'js>> {
     match binding.handler() {
-        OpHandler::Sync(call) => make_direct_sync_function(ctx, call),
+        OpHandler::Sync(call) => {
+            if crate::is_tracing_enabled()
+                && let Some((capability, condition)) = traced_sync_capability(binding.name())
+            {
+                return new_c_closure_boxed(
+                    ctx,
+                    Some(direct_sync_traced_trampoline),
+                    0,
+                    DirectSyncTracedData {
+                        call,
+                        capability,
+                        condition,
+                    },
+                );
+            }
+            make_direct_sync_function(ctx, call)
+        }
         OpHandler::SyncWithSharedStateRef(call) => {
             let state = binding.dispatcher().core_state();
             let op_state = Rc::clone(&state.borrow().op_state);

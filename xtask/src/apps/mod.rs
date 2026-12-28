@@ -62,7 +62,7 @@ const APPS: &[App] = &[
         name: "tsc",
         package: "typescript",
         entry: None,
-        includes: &[],
+        includes: &["node_modules/typescript/lib/lib.*.d.ts"],
         compile: Some("input.ts"),
     },
     App {

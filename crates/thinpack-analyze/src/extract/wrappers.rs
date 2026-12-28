@@ -1,25 +1,153 @@
-//! Detection of bundler, UMD, `createRequire`, `import-lazy`, and
+//! Detection of bundler, UMD, `createRequire`, browserify, and
 //! `new Function("...", "return import(...)")` module-loading wrappers.
 
 use oxc_ast::AstKind;
 use oxc_ast::ast::{
-    Argument, ArrayExpression, BinaryOperator, BindingPattern, CallExpression, Expression,
-    FormalParameters, LogicalOperator, ObjectExpression, ObjectPropertyKind, Program, PropertyKey,
-    Statement, UnaryOperator,
+    Argument, ArrayExpression, AssignmentTarget, BinaryOperator, BindingPattern, CallExpression,
+    Expression, FormalParameters, IdentifierReference, LogicalOperator, ObjectExpression,
+    ObjectPropertyKind, Program, PropertyKey, Statement, UnaryOperator,
 };
-use oxc_semantic::{NodeId, Semantic, SymbolId};
+use oxc_semantic::{NodeId, Scoping, Semantic, SymbolId};
 use oxc_span::{GetSpan, Span};
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use super::{is_runtime_require, is_runtime_require_reference, module_source};
 use crate::ast_util::{
-    call_argument, factory_return, is_import_meta_url, plain_object_expression, property_key,
-    string_literal,
+    call_argument, factory_return, is_import_meta_url, literal_string, plain_object_expression,
+    property_key, string_literal,
 };
-use crate::semantic_util::{
+use crate::eval::semantic::{
     direct_call_arguments, initializer, is_direct_call_callee, is_exported,
-    is_function_constructor, is_nullish, named_import, referenced_symbol,
+    is_function_constructor, is_nullish, module_source_initializer, named_import,
+    referenced_symbol,
 };
+
+/// A stable binding created by a `Function`-built import factory.
+pub(crate) struct LateImport {
+    /// The argument index the factory body imports.
+    pub(crate) argument: usize,
+    /// The constructor expression span, so its generic warning can be suppressed.
+    pub(crate) span: Span,
+}
+
+/// Per-module wrapper bindings discovered in one semantic pass before
+/// constructing [`crate::eval::Evaluator`].
+pub(crate) struct WrapperInfo<'a> {
+    pub(crate) require_bindings: FxHashSet<SymbolId>,
+    pub(crate) module_wrapper_requires: FxHashMap<SymbolId, &'a ObjectExpression<'a>>,
+    pub(crate) late_import_bindings: FxHashMap<SymbolId, LateImport>,
+    pub(crate) late_import_factories: FxHashSet<Span>,
+    pub(crate) require_addon_assigned: bool,
+}
+
+pub(crate) fn analyze_wrappers<'a>(semantic: &Semantic<'a>) -> WrapperInfo<'a> {
+    let nodes = semantic.nodes();
+    let scoping = semantic.scoping();
+    let mut require_bindings = FxHashSet::default();
+    let mut module_wrapper_requires = FxHashMap::default();
+    let mut require_addon_assigned = false;
+
+    for node in nodes.iter() {
+        match node.kind() {
+            AstKind::ArrayExpression(entry) => {
+                if let Some((symbol, dependencies)) =
+                    module_wrapper_require(node.id(), entry, semantic)
+                {
+                    module_wrapper_requires.insert(symbol, dependencies);
+                }
+            }
+            AstKind::CallExpression(call) => {
+                collect_umd_require_bindings(call, semantic, &mut require_bindings);
+            }
+            AstKind::AssignmentExpression(assignment) if !require_addon_assigned => {
+                if let AssignmentTarget::StaticMemberExpression(member) = &assignment.left
+                    && member.property.name == "addon"
+                    && is_runtime_require(&member.object, semantic)
+                    && static_require_source(&assignment.right, semantic) == Some("require-addon")
+                {
+                    require_addon_assigned = true;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    require_bindings.extend(scoping.symbol_ids().filter(|&symbol| {
+        initializer(symbol, semantic).is_some_and(|init| {
+            is_runtime_require(init, semantic)
+                || is_create_require_result(init, semantic)
+                || is_esbuild_wrapper(init, semantic)
+                || is_require_fallback(init)
+        })
+    }));
+
+    // Stable local aliases of a browserify wrapper's `require`.
+    let aliases: Vec<_> = scoping
+        .symbol_ids()
+        .filter_map(|symbol| {
+            let Expression::Identifier(identifier) = initializer(symbol, semantic)? else {
+                return None;
+            };
+            let target = referenced_symbol(identifier, scoping)?;
+            Some((symbol, *module_wrapper_requires.get(&target)?))
+        })
+        .collect();
+    module_wrapper_requires.extend(aliases);
+
+    let late_import_bindings = late_import_bindings(semantic);
+    let late_import_factories = late_import_bindings
+        .values()
+        .map(|entry| entry.span)
+        .collect();
+
+    WrapperInfo {
+        require_bindings,
+        module_wrapper_requires,
+        late_import_bindings,
+        late_import_factories,
+        require_addon_assigned,
+    }
+}
+
+pub(crate) fn is_require_binding(
+    identifier: &IdentifierReference<'_>,
+    scoping: &Scoping,
+    bindings: &FxHashSet<SymbolId>,
+) -> bool {
+    let Some(reference) = identifier.reference_id.get() else {
+        return false;
+    };
+    scoping.get_reference(reference).symbol_id().map_or_else(
+        || identifier.name == "require",
+        |sym| bindings.contains(&sym),
+    )
+}
+
+pub(crate) fn is_runtime_require(expression: &Expression<'_>, semantic: &Semantic<'_>) -> bool {
+    expression
+        .without_parentheses()
+        .get_identifier_reference()
+        .is_some_and(|identifier| is_runtime_require_reference(identifier, semantic))
+}
+
+fn is_runtime_require_reference(
+    identifier: &IdentifierReference<'_>,
+    semantic: &Semantic<'_>,
+) -> bool {
+    if identifier.name != "require" {
+        return false;
+    }
+    let Some(reference) = identifier.reference_id.get() else {
+        return false;
+    };
+    semantic
+        .scoping()
+        .get_reference(reference)
+        .symbol_id()
+        .is_none_or(|symbol| {
+            initializer(symbol, semantic)
+                .is_some_and(|init| is_create_require_result(init, semantic))
+        })
+}
 
 fn wrapper_params<'a>(expression: &'a Expression<'a>) -> Option<&'a FormalParameters<'a>> {
     match expression.without_parentheses() {
@@ -33,7 +161,7 @@ fn wrapper_params<'a>(expression: &'a Expression<'a>) -> Option<&'a FormalParame
 
 /// Dependency map entry of a browserify-style module wrapper:
 /// `[function (require, module, exports) { ... }, { "./dep": 2, "fs": undefined }]`.
-pub(super) fn module_wrapper_require<'a>(
+fn module_wrapper_require<'a>(
     node_id: NodeId,
     entry: &'a ArrayExpression<'a>,
     semantic: &Semantic<'a>,
@@ -73,7 +201,6 @@ pub(super) fn module_wrapper_require<'a>(
     Some((symbol, dependencies))
 }
 
-/// Browserify's module table keys are numeric module IDs.
 fn is_module_table_key(key: &PropertyKey<'_>) -> bool {
     match key {
         PropertyKey::StaticNumericLiteral(_) => true,
@@ -107,70 +234,21 @@ pub(crate) fn module_wrapper_external_specifier(
     false
 }
 
-/// Bindings created by the `import-lazy` factory around the runtime `require`,
-/// such as `const importLazy = require('import-lazy')(require)`. Calling such a
-/// binding with a literal specifier is a deferred `require` of that module.
-pub(crate) fn lazy_require_bindings(semantic: &Semantic<'_>) -> FxHashSet<SymbolId> {
-    semantic
-        .scoping()
-        .symbol_ids()
-        .filter(|&symbol| {
-            initializer(symbol, semantic)
-                .is_some_and(|init| is_lazy_require_factory(init, semantic))
-        })
-        .collect()
-}
-
-fn is_lazy_require_factory(expression: &Expression<'_>, semantic: &Semantic<'_>) -> bool {
-    let Expression::CallExpression(call) = expression.without_parentheses() else {
-        return false;
-    };
-    let Expression::CallExpression(factory) = call.callee.without_parentheses() else {
-        return false;
-    };
-    let Expression::Identifier(require_identifier) = factory.callee.without_parentheses() else {
-        return false;
-    };
-    if !is_runtime_require_reference(require_identifier, semantic) {
-        return false;
-    }
-    let Some(Expression::StringLiteral(specifier)) = factory
-        .arguments
-        .first()
-        .and_then(Argument::as_expression)
-        .map(Expression::without_parentheses)
-    else {
-        return false;
-    };
-    if specifier.value.as_str() != Some("import-lazy") {
-        return false;
-    }
-    call.arguments
-        .first()
-        .and_then(Argument::as_expression)
-        .is_some_and(|argument| is_runtime_require(argument, semantic))
-}
-
-/// `var require = require || fallback` guards seen in old `CommonJS` bundles
-/// (such as JSV's `jsv.js`): the initializer keeps the real wrapper `require`
-/// when one is present, so its literal calls remain module dependencies.
-pub(super) fn is_require_fallback(expression: &Expression<'_>) -> bool {
+/// `var require = require || fallback` guards seen in legacy `CommonJS` bundles.
+fn is_require_fallback(expression: &Expression<'_>) -> bool {
     let Expression::LogicalExpression(logical) = expression.without_parentheses() else {
         return false;
     };
-    if logical.operator != LogicalOperator::Or {
-        return false;
-    }
-    matches!(
-        logical.left.without_parentheses(),
-        Expression::Identifier(identifier) if identifier.name == "require"
-    )
+    logical.operator == LogicalOperator::Or
+        && matches!(
+            logical.left.without_parentheses(),
+            Expression::Identifier(identifier) if identifier.name == "require"
+        )
 }
 
 /// Parameters of an inline wrapper or factory function that receive the
-/// `CommonJS` runtime `require`, covering both UMD IIFEs and TypeScript's
-/// `factory(require, exports)` wrappers.
-pub(super) fn collect_umd_require_bindings(
+/// `CommonJS` runtime `require` (UMD IIFEs and TypeScript `factory(require, exports)`).
+fn collect_umd_require_bindings(
     call: &CallExpression<'_>,
     semantic: &Semantic<'_>,
     bindings: &mut FxHashSet<SymbolId>,
@@ -191,14 +269,12 @@ pub(super) fn collect_umd_require_bindings(
         let Some(argument) = call_argument(call, index) else {
             continue;
         };
-        // Direct UMD wrapper: `(function (require, ...) { ... })(typeof require === ... ? require : null)`
         if wrapper_require_parameter_is_stable(symbol, semantic)
             && (is_conditional_runtime_require(argument, semantic)
                 || is_runtime_require(argument, semantic))
         {
             bindings.insert(symbol);
         }
-        // Factory UMD wrapper: `(function (factory) { factory(require, exports); })(function (require, exports) { ... })`
         if semantic.scoping().symbol_is_mutated(symbol) {
             continue;
         }
@@ -212,27 +288,27 @@ pub(super) fn collect_umd_require_bindings(
             let BindingPattern::BindingIdentifier(binding) = &factory_parameter.pattern else {
                 continue;
             };
-            let Some(factory_parameter) = binding.symbol_id.get() else {
+            let Some(factory_symbol) = binding.symbol_id.get() else {
                 continue;
             };
-            if semantic.scoping().symbol_is_mutated(factory_parameter) {
+            if semantic.scoping().symbol_is_mutated(factory_symbol) {
                 continue;
             }
             let arguments = direct_call_arguments(symbol, factory_index, semantic);
             if !arguments.is_empty()
                 && arguments
                     .iter()
-                    .all(|argument| is_runtime_require(argument, semantic))
+                    .all(|arg| is_runtime_require(arg, semantic))
             {
-                bindings.insert(factory_parameter);
+                bindings.insert(factory_symbol);
             }
         }
     }
 }
 
 /// The wrapper parameter may only be reassigned in a guarded `if (!require)`
-/// fallback, as in minimatch 0.2: the real runtime `require` is truthy, so the
-/// fallback branch cannot replace it.
+/// fallback; the real runtime `require` is truthy so the fallback cannot
+/// replace it.
 fn wrapper_require_parameter_is_stable(symbol: SymbolId, semantic: &Semantic<'_>) -> bool {
     if !semantic.scoping().symbol_redeclarations(symbol).is_empty() {
         return false;
@@ -284,9 +360,6 @@ fn is_negated_symbol_test(
             == Some(symbol)
 }
 
-/// `typeof require === "function" ? require : null` (and the equivalent
-/// `typeof require !== "undefined"` / minified `typeof require < "u"` guards)
-/// receives the module wrapper's real `require` in `CommonJS` contexts.
 fn is_conditional_runtime_require(expression: &Expression<'_>, semantic: &Semantic<'_>) -> bool {
     let Expression::ConditionalExpression(branch) = expression.without_parentheses() else {
         return false;
@@ -317,6 +390,8 @@ fn is_conditional_runtime_require(expression: &Expression<'_>, semantic: &Semant
         )
 }
 
+/// Export names of `createRequire` / esbuild `__require` wrappers exported by
+/// this module (used by split bundles importing a shared builtin wrapper).
 pub(crate) fn exported_require_wrappers(
     program: &Program<'_>,
     semantic: &Semantic<'_>,
@@ -369,14 +444,7 @@ fn is_create_require_call(expression: &Expression<'_>, semantic: &Semantic<'_>) 
     is_create_require(&call.callee, semantic)
 }
 
-/// Whether `expression` evaluates to a `createRequire` function for this
-/// module: a direct `createRequire(<base>)` call, or a zero-argument factory
-/// that returns one, as esbuild emits
-/// `(() => createRequire(import.meta.url))()`.
-pub(super) fn is_create_require_result(
-    expression: &Expression<'_>,
-    semantic: &Semantic<'_>,
-) -> bool {
+fn is_create_require_result(expression: &Expression<'_>, semantic: &Semantic<'_>) -> bool {
     if is_create_require_call(expression, semantic) {
         return true;
     }
@@ -392,9 +460,6 @@ pub(super) fn is_create_require_result(
     is_create_require_call(returned.without_parentheses(), semantic)
 }
 
-/// Whether `callee` is `createRequire` from `node:module`, either imported as
-/// a named binding or read from an awaited dynamic import:
-/// `(await import('node:module')).createRequire`.
 fn is_create_require(callee: &Expression<'_>, semantic: &Semantic<'_>) -> bool {
     if named_import(
         callee,
@@ -411,7 +476,7 @@ fn is_create_require(callee: &Expression<'_>, semantic: &Semantic<'_>) -> bool {
         return false;
     }
     if matches!(
-        module_source(&member.object, semantic),
+        static_require_source(&member.object, semantic),
         Some("node:module" | "module")
     ) {
         return true;
@@ -429,26 +494,17 @@ fn is_create_require(callee: &Expression<'_>, semantic: &Semantic<'_>) -> bool {
     )
 }
 
-/// Whether `call` is a direct call of the named `createRequire` import with the
-/// importing module's own URL as its base:
-/// `createRequire(import.meta.url)(<specifier>)`.
-///
-/// A relative specifier resolves against the file `createRequire` names, so the
-/// call is a dependency edge of this module only when the base is this module's
-/// `import.meta.url`. Another base, or a same-name helper, is never a direct
-/// require; `importer_url_is_stable` decides whether that URL is provably
-/// unchanged.
+/// Direct `createRequire(import.meta.url)` call.
 pub(crate) fn is_importer_require_call(call: &CallExpression<'_>, semantic: &Semantic<'_>) -> bool {
-    if !is_create_require(&call.callee, semantic) {
-        return false;
-    }
-    let Some(argument) = call.arguments.first().and_then(Argument::as_expression) else {
-        return false;
-    };
-    is_import_meta_url(argument)
+    is_create_require(&call.callee, semantic)
+        && call
+            .arguments
+            .first()
+            .and_then(Argument::as_expression)
+            .is_some_and(is_import_meta_url)
 }
 
-pub(super) fn is_esbuild_wrapper(expression: &Expression<'_>, semantic: &Semantic<'_>) -> bool {
+fn is_esbuild_wrapper(expression: &Expression<'_>, semantic: &Semantic<'_>) -> bool {
     let Expression::CallExpression(call) = expression else {
         return false;
     };
@@ -479,7 +535,6 @@ pub(super) fn is_esbuild_wrapper(expression: &Expression<'_>, semantic: &Semanti
     let Expression::StringLiteral(right) = test.right.without_parentheses() else {
         return false;
     };
-    // esbuild minifies `typeof require !== "undefined"` to `typeof require < "u"`.
     left.operator.is_typeof()
         && matches!(
             (test.operator, right.value.as_str()),
@@ -490,12 +545,8 @@ pub(super) fn is_esbuild_wrapper(expression: &Expression<'_>, semantic: &Semanti
         && is_runtime_require(&branch.consequent, semantic)
 }
 
-/// The argument index a `Function`-built import factory reads its specifier from.
-///
-/// `new Function("module", "return import(module)")` creates a function that imports
-/// its argument in the module that created it, so a literal call names a module the
-/// analyzer can follow. Only the literal body `return import(<parameter>)` is
-/// recognized; nothing in it is evaluated.
+/// The argument index a `Function`-built import factory reads its specifier from
+/// (e.g. `new Function("m", "return import(m)")`).
 pub(crate) fn late_import(
     callee: &Expression<'_>,
     arguments: &[Argument<'_>],
@@ -523,25 +574,11 @@ pub(crate) fn late_import(
     matched
 }
 
-/// A stable binding created by a `Function`-built import factory.
-pub(crate) struct LateImport {
-    /// The argument index the factory body imports.
-    pub(crate) argument: usize,
-    /// The constructor expression, so its generic warning can be suppressed.
-    pub(crate) span: Span,
-}
-
-/// The stable bindings (`const load = new Function(...)`) that late-import their
-/// argument, with the argument index the body reads.
-pub(crate) fn late_import_bindings(semantic: &Semantic<'_>) -> FxHashMap<SymbolId, LateImport> {
+fn late_import_bindings(semantic: &Semantic<'_>) -> FxHashMap<SymbolId, LateImport> {
     semantic
         .scoping()
         .symbol_ids()
         .filter_map(|symbol| {
-            // An exported binding can be called from a module this walk cannot see,
-            // so keep its construction warning instead of treating it as handled. Only
-            // a directly exported declaration qualifies; a factory inside an exported
-            // function stays local to its own call graph.
             if is_exported(symbol, semantic) {
                 return None;
             }
@@ -565,4 +602,60 @@ pub(crate) fn late_import_bindings(semantic: &Semantic<'_>) -> FxHashMap<SymbolI
             Some((symbol, LateImport { argument, span }))
         })
         .collect()
+}
+
+/// Minimal pre-evaluator module-source check for `require('...')` / ESM imports
+/// used during wrapper discovery.
+fn static_require_source<'a>(
+    expression: &'a Expression<'a>,
+    semantic: &Semantic<'a>,
+) -> Option<&'a str> {
+    static_require_source_with(expression, semantic, &mut FxHashSet::default())
+}
+
+fn static_require_source_with<'a>(
+    expression: &'a Expression<'a>,
+    semantic: &Semantic<'a>,
+    visiting: &mut FxHashSet<SymbolId>,
+) -> Option<&'a str> {
+    match expression.without_parentheses() {
+        Expression::CallExpression(call) => {
+            if is_runtime_require(&call.callee, semantic) {
+                return literal_string(call.arguments.first()?.as_expression()?);
+            }
+            if crate::eval::semantic::is_interop_helper(&call.callee) {
+                return static_require_source_with(
+                    call.arguments.first()?.as_expression()?,
+                    semantic,
+                    visiting,
+                );
+            }
+            None
+        }
+        Expression::Identifier(identifier) => {
+            let symbol = referenced_symbol(identifier, semantic.scoping())?;
+            if !visiting.insert(symbol) {
+                return None;
+            }
+            let declaration = semantic.symbol_declaration(symbol);
+            let source = match declaration.kind() {
+                AstKind::ImportSpecifier(_)
+                | AstKind::ImportDefaultSpecifier(_)
+                | AstKind::ImportNamespaceSpecifier(_) => {
+                    match semantic.nodes().parent_kind(declaration.id()) {
+                        AstKind::ImportDeclaration(import) => import.source.value.as_str(),
+                        _ => None,
+                    }
+                }
+                _ => module_source_initializer(symbol, semantic)
+                    .and_then(|init| static_require_source_with(init, semantic, visiting)),
+            };
+            visiting.remove(&symbol);
+            source
+        }
+        Expression::StaticMemberExpression(member) if member.property.name == "default" => {
+            static_require_source_with(&member.object, semantic, visiting)
+        }
+        _ => None,
+    }
 }

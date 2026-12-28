@@ -12,6 +12,7 @@ backend-quickjs = []
 [dependencies]
 rustc-hash.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 thinpack-engine.workspace = true
 thinpack-ops.workspace = true
 thinpack-pack.workspace = true

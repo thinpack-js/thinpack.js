@@ -91,6 +91,51 @@ pub type TsStripper = fn(&str, &std::path::Path) -> Result<String, String>;
 
 static TS_STRIPPER: std::sync::OnceLock<TsStripper> = std::sync::OnceLock::new();
 
+/// Callback notified when an engine subsystem activates an optional capability.
+pub type CapabilityTraceHook = fn(&str);
+
+/// Callback notified when an engine subsystem loads a host module path.
+pub type ModuleTraceHook = fn(&std::path::Path);
+
+struct TraceHooks {
+    capability: CapabilityTraceHook,
+    #[cfg(feature = "napi")]
+    module: ModuleTraceHook,
+}
+
+static TRACE_HOOKS: std::sync::OnceLock<TraceHooks> = std::sync::OnceLock::new();
+
+/// Installs runtime trace callbacks invoked by engine subsystems when tracing is active.
+pub fn install_trace_hooks(capability: CapabilityTraceHook, module: ModuleTraceHook) {
+    #[cfg(not(feature = "napi"))]
+    let _ = module;
+    let _ = TRACE_HOOKS.set(TraceHooks {
+        capability,
+        #[cfg(feature = "napi")]
+        module,
+    });
+}
+
+#[inline]
+pub(crate) fn is_tracing_enabled() -> bool {
+    TRACE_HOOKS.get().is_some()
+}
+
+#[inline]
+pub(crate) fn trace_capability(capability: &str) {
+    if let Some(hooks) = TRACE_HOOKS.get() {
+        (hooks.capability)(capability);
+    }
+}
+
+#[cfg(feature = "napi")]
+#[inline]
+pub(crate) fn trace_module(path: &std::path::Path) {
+    if let Some(hooks) = TRACE_HOOKS.get() {
+        (hooks.module)(path);
+    }
+}
+
 /// Installs the optional TypeScript stripper used during host ESM syntax detection.
 pub fn install_ts_stripper(stripper: TsStripper) {
     let _ = TS_STRIPPER.set(stripper);
@@ -99,7 +144,8 @@ pub fn install_ts_stripper(stripper: TsStripper) {
 /// Strips TypeScript types using the installed host stripper, if available.
 #[must_use]
 pub fn strip_typescript_for_detection(source: &str, path: &std::path::Path) -> Option<String> {
-    TS_STRIPPER.get().and_then(|strip| strip(source, path).ok())
+    let strip = TS_STRIPPER.get()?;
+    strip(source, path).ok()
 }
 
 /// Converts WTF-8 bytes produced by `QuickJS` into UTF-8, replacing lone

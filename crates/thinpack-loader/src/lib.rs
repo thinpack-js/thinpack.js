@@ -34,6 +34,32 @@ fn missing_builtin_message(specifier: &str) -> String {
     }
 }
 
+pub(crate) fn record_builtin_trace(specifier: &str) {
+    if !thinpack_core::trace::is_enabled() {
+        return;
+    }
+    if let Some(module) = builtin_capability(specifier) {
+        thinpack_core::trace::record_capability(module);
+    }
+}
+
+fn builtin_capability(specifier: &str) -> Option<&'static str> {
+    if let Some(module) = thinpack_caps::module_of_builtin(specifier) {
+        return Some(module);
+    }
+    match specifier {
+        "node:thinpack/internal/event_source" => Some("fetch"),
+        "node:thinpack/internal/intl_fallback"
+        | "node:thinpack/internal/intl_cldr"
+        | "node:thinpack/internal/intl_display_names" => Some("intl"),
+        "node:thinpack/internal/webstreams/compression" => Some("zlib"),
+        "node:thinpack/internal/url_impl" | "node:thinpack/internal/binding/url_pattern" => {
+            Some("url")
+        }
+        _ => None,
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum Main {
     File(PathBuf),

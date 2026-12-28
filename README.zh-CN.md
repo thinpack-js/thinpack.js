@@ -126,7 +126,7 @@ thinpack pack app.js --target darwin-arm64 -o app-macos
   - **WebAssembly（WAMR 2.4.6）：** 仅在引用 `WebAssembly`（或传入 `--with wasm`）时从静态库 `libiwasm.a` 链接进运行时，未引用时由链接器 GC 完全裁掉（0 字节开销），运行时无需释放任何 `.so`/`.dylib`/`.dll`（支持静态 musl 与 `noexec` 挂载点）。
   - **原生 Rust `fetch`、独立 `WebSocket`、`Intl`、Node-API 与传统字符集 `encoding`：** 原生 Rust HTTP/1.1 + rustls `fetch`（`thinpack-node-fetch`，流式 gzip/deflate/br 解压）、独立 RFC 6455 `WebSocket`（`[modules.websocket]`）、可选 ECMA-402 `Intl`（`[modules.intl]`）、Node-API（`[modules.napi]`，未引用原生扩展或 `process.dlopen` 时导出 0 个动态 `napi_*` 符号）以及传统 `encoding_rs` 编码表均按能力门控，仅在被引用时打入。
 - **保留真实 Node.js 模块语义与零落盘启动：** 在只读 `/__thinpack__` 虚拟文件系统内保留逐文件 ESM/CJS 边界、`import.meta` 与 pnpm/monorepo 符号链接规范化（含 VFS 符号链接），在 `fast`/`balanced` 下默认内嵌打包期预编译的 QuickJS-NG 字节码实现零落盘热启动，隔离宿主机 `NODE_OPTIONS`，并提供 Node-API（`.node`）原生扩展桥接（Linux 运行时已验证）。
-- **可配置、可查看与可定制：** 支持 `thinpack.json` 与 `package.json#thinpack` 配置，用 `--list-capabilities` 查看能力来源，用 `--full` 或 `--with` / `--without` 控制能力集合，用 `--include <path|glob>` 打入运行时动态拼接的资源文件。
+- **可追踪、可解释、可校验一致性：** 支持 `thinpack.json` 与 `package.json#thinpack`（含依赖包自声明资源与能力），用 `--list-capabilities`、`--list-files`、`--explain <query>` 透明查看每个文件与能力的引入原因，用 `thinpack trace` + `--trace-file` 确定性采集动态模块/资源/能力，用 `thinpack run --check-pack` 校验开发与打包一致性，也可按需使用 `--full`、`--with`/`--without` 与 `--include <path|glob>`。
 
 ## 取舍与适用边界
 

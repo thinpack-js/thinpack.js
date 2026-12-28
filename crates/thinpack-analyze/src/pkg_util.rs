@@ -97,16 +97,6 @@ pub(crate) fn module_package_root(path: &Path, resolver: &Resolver<'_>) -> Optio
     )
 }
 
-/// The nearest package root containing `path`, falling back to its parent
-/// directory when no `package.json` exists.
-pub(crate) fn package_boundary(path: &Path, resolver: &Resolver<'_>) -> PathBuf {
-    module_package_root(path, resolver).unwrap_or_else(|| {
-        path.parent()
-            .unwrap_or_else(|| Path::new("/"))
-            .to_path_buf()
-    })
-}
-
 /// Resolve an installed dependency package root from `from`.
 pub(crate) fn resolve_package_root(
     name: &str,

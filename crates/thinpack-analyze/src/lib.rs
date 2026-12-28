@@ -1,22 +1,13 @@
+mod adapters;
 mod ast_util;
 mod cache;
-mod collector;
-mod const_eval;
-mod constants;
-mod discovery;
-mod manifest;
+mod eval;
+mod extract;
 mod native_addon;
-mod path_calls;
-mod path_util;
 mod payload;
 mod pkg_util;
-mod prebuild;
-mod require;
-mod semantic_util;
 mod session;
-mod static_path;
 mod typescript;
-mod worker;
 
 #[cfg(test)]
 mod tests;
@@ -27,7 +18,6 @@ use std::fmt;
 use std::io;
 use std::path::{Component, Path, PathBuf};
 
-pub use manifest::discover_babel_config_packages;
 pub use payload::{PayloadFile, PayloadLayout, PayloadSource, PayloadSymlink, virtual_path};
 
 use session::{AnalysisSession, NoStaticDirs};
@@ -173,7 +163,7 @@ pub enum WarningHint {
     IncludeOrAssetPath(PathBuf),
     /// Enable required built-ins explicitly and include computed local files.
     WithBuiltinAndInclude,
-    /// Install a missing package or transport, or include its path explicitly.
+    /// Install a missing package or include its path explicitly.
     InstallOrInclude,
     /// Dependency was omitted via the caller's allow-missing list.
     ExcludedMissing,
@@ -220,27 +210,18 @@ pub struct StaticDir {
     /// A dependency package's shipped runtime files, excluding tests, docs, and
     /// declarations. Only a fallback scan carries this flag.
     pub(crate) runtime_package: bool,
-    /// Match extensions without regard to case, like `require-directory`'s
-    /// `/i` regex and yargs' loader.
-    pub(crate) case_insensitive: bool,
 }
 
-pub(crate) fn path_matches_extensions<S: AsRef<str>>(
+fn path_matches_extensions<S: AsRef<str>>(
     path: &Path,
     extensions: impl IntoIterator<Item = S>,
-    case_insensitive: bool,
 ) -> bool {
     path.extension()
         .and_then(|extension| extension.to_str())
         .is_some_and(|extension| {
-            extensions.into_iter().any(|candidate| {
-                let candidate = candidate.as_ref();
-                if case_insensitive {
-                    candidate.eq_ignore_ascii_case(extension)
-                } else {
-                    candidate == extension
-                }
-            })
+            extensions
+                .into_iter()
+                .any(|candidate| candidate.as_ref() == extension)
         })
 }
 
@@ -250,7 +231,6 @@ impl StaticDir {
             enumerated: true,
             modules: None,
             runtime_package: false,
-            case_insensitive: false,
         }
     }
 
@@ -259,13 +239,7 @@ impl StaticDir {
             enumerated: false,
             modules: Some(extensions.into_iter().map(str::to_owned).collect()),
             runtime_package: false,
-            case_insensitive: false,
         }
-    }
-
-    pub(crate) const fn case_insensitive(mut self) -> Self {
-        self.case_insensitive = true;
-        self
     }
 
     pub(crate) fn modules() -> Self {
@@ -291,7 +265,6 @@ impl StaticDir {
                     .collect(),
             ),
             runtime_package: true,
-            case_insensitive: false,
         }
     }
 
@@ -303,14 +276,12 @@ impl StaticDir {
             enumerated: true,
             modules: None,
             runtime_package: true,
-            case_insensitive: false,
         }
     }
 
     pub(crate) fn merge(&mut self, other: &Self) {
         self.enumerated |= other.enumerated;
         self.runtime_package &= other.runtime_package;
-        self.case_insensitive |= other.case_insensitive;
         match (&mut self.modules, &other.modules) {
             (Some(left), Some(right)) => left.extend(right.iter().cloned()),
             (None, Some(right)) => self.modules = Some(right.clone()),
@@ -339,9 +310,9 @@ impl StaticDir {
     /// Whether a file in the directory is a computed module-load candidate.
     #[must_use]
     pub fn accepts(&self, path: &Path) -> bool {
-        self.modules.as_ref().is_some_and(|extensions| {
-            path_matches_extensions(path, extensions, self.case_insensitive)
-        })
+        self.modules
+            .as_ref()
+            .is_some_and(|extensions| path_matches_extensions(path, extensions))
     }
 
     /// Whether `path` inside `root` may join a package fallback scan.
@@ -465,10 +436,6 @@ impl DirectoryExpansion {
 }
 
 /// Expands a static directory during graph analysis.
-///
-/// The walk decides when a directory needs data files or new module extensions;
-/// the policy decides whether the directory is inside the payload and how to
-/// enumerate it.
 pub trait StaticDirPolicy {
     /// Scan `directory`. `data` asks for every payload file, and `modules` asks
     /// for the files `filter` accepts as module roots.
@@ -483,6 +450,123 @@ pub trait StaticDirPolicy {
         data: bool,
         modules: bool,
     ) -> io::Result<DirectoryExpansion>;
+}
+
+/// Structured attribution explaining why a file was included in an [`Analysis`].
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum FileProvenance {
+    Entry,
+    ExplicitInclude,
+    TraceManifest,
+    StaticImport {
+        from: PathBuf,
+        specifier: String,
+    },
+    StaticRequire {
+        from: PathBuf,
+        specifier: String,
+    },
+    DynamicImport {
+        from: PathBuf,
+        specifier: String,
+    },
+    ResolveOnly {
+        from: PathBuf,
+        specifier: String,
+    },
+    Worker {
+        from: PathBuf,
+    },
+    StaticAsset {
+        from: PathBuf,
+        api: &'static str,
+    },
+    StaticDir {
+        from: PathBuf,
+        dir: PathBuf,
+    },
+    PackageFallback {
+        from: PathBuf,
+        package_root: PathBuf,
+    },
+    NativeAddon {
+        from: PathBuf,
+        loader: &'static str,
+    },
+    PackageManifestAssets {
+        manifest: PathBuf,
+        field: &'static str,
+    },
+    PlatformOptionalPackage {
+        from: PathBuf,
+        package: String,
+    },
+    PackageMetadata,
+}
+
+fn display_rel(path: &Path, root: &Path) -> String {
+    if !root.as_os_str().is_empty()
+        && let Ok(relative) = path.strip_prefix(root)
+    {
+        let normalized = thinpack_resolve::normalize(relative);
+        if !normalized.as_os_str().is_empty() {
+            return normalized.to_string_lossy().replace('\\', "/");
+        }
+    }
+    path.display().to_string()
+}
+
+impl FileProvenance {
+    /// Render a concise, human-readable explanation relative to `root`.
+    #[must_use]
+    pub fn describe(&self, root: &Path) -> String {
+        match self {
+            Self::Entry => "entry".to_owned(),
+            Self::ExplicitInclude => "explicit include".to_owned(),
+            Self::TraceManifest => "runtime trace".to_owned(),
+            Self::StaticImport { from, specifier } => {
+                format!("import `{specifier}` from {}", display_rel(from, root))
+            }
+            Self::StaticRequire { from, specifier } => {
+                format!("require `{specifier}` from {}", display_rel(from, root))
+            }
+            Self::DynamicImport { from, specifier } => {
+                format!("import(`{specifier}`) from {}", display_rel(from, root))
+            }
+            Self::ResolveOnly { from, specifier } => {
+                format!("resolve `{specifier}` from {}", display_rel(from, root))
+            }
+            Self::Worker { from } => format!("worker from {}", display_rel(from, root)),
+            Self::StaticAsset { from, api } => format!("{api} in {}", display_rel(from, root)),
+            Self::StaticDir { from, dir } => format!(
+                "static directory {} from {}",
+                display_rel(dir, root),
+                display_rel(from, root)
+            ),
+            Self::PackageFallback { from, package_root } => format!(
+                "package fallback {} from {}",
+                display_rel(package_root, root),
+                display_rel(from, root)
+            ),
+            Self::NativeAddon { from, loader } => {
+                format!("{loader} addon from {}", display_rel(from, root))
+            }
+            Self::PackageManifestAssets { manifest, field } => {
+                format!("{field} in {}", display_rel(manifest, root))
+            }
+            Self::PlatformOptionalPackage { from, package } => format!(
+                "platform optional package `{package}` from {}",
+                display_rel(from, root)
+            ),
+            Self::PackageMetadata => "package metadata".to_owned(),
+        }
+    }
+}
+
+impl fmt::Display for FileProvenance {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.describe(Path::new("")))
+    }
 }
 
 /// Why static analysis selected a capability module outside direct builtin
@@ -502,6 +586,10 @@ pub enum CapabilityReason {
     NativeAddon,
     /// `CompressionStream` / `DecompressionStream` imported from `node:stream/web`.
     StreamWebCompression(&'static str),
+    /// Declared in a package's `package.json#thinpack.with` list.
+    PackageManifest,
+    /// Discovered from a runtime trace manifest.
+    TraceManifest,
 }
 
 impl fmt::Display for CapabilityReason {
@@ -514,6 +602,8 @@ impl fmt::Display for CapabilityReason {
             Self::StripTypeScriptTypes => formatter.write_str("stripTypeScriptTypes"),
             Self::NativeAddon => formatter.write_str("native addon"),
             Self::StreamWebCompression(name) => write!(formatter, "stream/web {name}"),
+            Self::PackageManifest => formatter.write_str("package.json#thinpack"),
+            Self::TraceManifest => formatter.write_str("runtime trace"),
         }
     }
 }
@@ -532,8 +622,7 @@ pub struct Analysis {
     /// subset of `files`.
     pub required: BTreeSet<PathBuf>,
     /// The `package.json` files the resolver and [`thinpack_resolve::format_of`] read
-    /// while analyzing. The loader reads the same ones at run time, so the payload
-    /// has to carry them.
+    /// while analyzing.
     pub manifests: BTreeSet<PathBuf>,
     /// Symbolic links traversed while resolving the module graph, mapping each
     /// link path (with a canonical parent directory) to its canonical target.
@@ -543,35 +632,25 @@ pub struct Analysis {
     /// unrelated host trees.
     pub(crate) direct_edges: BTreeSet<(PathBuf, PathBuf)>,
     pub builtins: BTreeMap<String, BTreeSet<PathBuf>>,
-    /// Capability modules selected by a global reference, including modules
-    /// that provide no Node builtin (`WebAssembly` selects `wasm`).
+    /// Capability modules selected by a global reference, manifest declaration,
+    /// or runtime feature, including modules with no Node builtin (`wasm`).
     pub global_modules: BTreeSet<String>,
-    /// Detailed provenance for each module in [`Self::global_modules`]: maps
-    /// capability module name -> selection reason -> requiring source files.
+    /// Detailed provenance for each module in [`Self::global_modules`].
     pub capability_reasons: CapabilityReasons,
     /// Files whose module format packing detected (a typeless `.js` or `.ts`
-    /// written as an ES module); the payload records them so the loader reads
-    /// the same format.
+    /// written as an ES module).
     pub formats: BTreeMap<PathBuf, Format>,
-    /// Files the payload carries as data instead of parsing: paths read through
-    /// `fs.readFileSync`/`readFile`/`createReadStream`, declaration files a module
-    /// names beside itself, targets named only by
-    /// `require.resolve`/`import.meta.resolve`, and every file of a directory
-    /// `fs.readdir` enumerated. Resolving or enumerating a path does not make it a
-    /// module, so the payload keeps its bytes and parses nothing.
+    /// Files carried as raw data bytes without JS parsing.
     pub data_files: BTreeSet<PathBuf>,
     /// Directories enumerated through `fs.readdir`/`readdirSync`, or named by a
-    /// literal prefix of a computed module load. The CLI packs every entry of an
-    /// enumerated directory as data; a computed load's candidates are module roots,
-    /// so packing analyzes their imports. The filter keeps a computed load to the
-    /// candidates its literal suffix names.
+    /// literal prefix of a computed module load.
     pub static_dirs: BTreeMap<PathBuf, StaticDir>,
-    /// TypeScript files replaced by the JavaScript packing stripped them to. The
-    /// payload stores this text under the original path, so neither the loader nor
-    /// the packed app ever evaluates TypeScript.
+    /// TypeScript files replaced by the JavaScript packing stripped them to.
     pub stripped: BTreeMap<PathBuf, String>,
     /// Original bytes already read for JavaScript modules and package manifests.
     pub contents: BTreeMap<PathBuf, Vec<u8>>,
+    /// Structured attribution recording why each file joined the analysis.
+    pub file_provenance: BTreeMap<PathBuf, BTreeSet<FileProvenance>>,
     pub warnings: Vec<Warning>,
 }
 
@@ -582,14 +661,11 @@ pub enum Error {
     #[error("{}: {message}", path.display())]
     Parse { path: PathBuf, message: String },
     /// The format the loader will read the file in cannot be decided, or the
-    /// source is written in the other format. Either way the file would fail
-    /// only once the artifact runs.
+    /// source is written in the other format.
     #[error("{}: {message}", path.display())]
     Format { path: PathBuf, message: String },
-    /// The file cannot be packed: TypeScript or JSX that packing cannot turn
-    /// into JavaScript (TypeScript under `node_modules`, `.tsx`/`.jsx`, or
-    /// syntax Node's strip-only mode rejects), or a legacy V8/NAN native addon
-    /// whose symbols the runtime's Node-API bridge does not export.
+    /// The file cannot be packed (unsupported TypeScript/JSX or legacy V8/NAN
+    /// native addon).
     #[error("{}: {message}", path.display())]
     Unsupported { path: PathBuf, message: String },
     #[error("cannot resolve `{specifier}` from {}: {message}", from.display())]
@@ -634,6 +710,8 @@ static NO_STATIC_DIRS: NoStaticDirs = NoStaticDirs;
 pub struct AnalyzeOptions<'a> {
     /// Additional explicit include roots analyzed as required alongside `entry`.
     pub roots: &'a [PathBuf],
+    /// Additional roots recorded by a runtime trace manifest.
+    pub trace_roots: &'a [PathBuf],
     /// Package names whose missing dependencies are allowed with a warning.
     pub allow_missing: &'a BTreeSet<String>,
     /// Custom package `exports`/`imports` conditions.
@@ -650,6 +728,7 @@ impl fmt::Debug for AnalyzeOptions<'_> {
         formatter
             .debug_struct("AnalyzeOptions")
             .field("roots", &self.roots)
+            .field("trace_roots", &self.trace_roots)
             .field("allow_missing", &self.allow_missing)
             .field("custom_conditions", &self.custom_conditions)
             .field("target", &self.target)
@@ -670,6 +749,7 @@ impl<'a> AnalyzeOptions<'a> {
     pub const fn new() -> Self {
         Self {
             roots: &[],
+            trace_roots: &[],
             allow_missing: &EMPTY_ALLOW_MISSING,
             custom_conditions: &[],
             static_dirs: &NO_STATIC_DIRS,
@@ -680,6 +760,12 @@ impl<'a> AnalyzeOptions<'a> {
     #[must_use]
     pub const fn with_roots(mut self, roots: &'a [PathBuf]) -> Self {
         self.roots = roots;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_trace_roots(mut self, trace_roots: &'a [PathBuf]) -> Self {
+        self.trace_roots = trace_roots;
         self
     }
 
@@ -722,7 +808,7 @@ pub fn analyze(entry: &Path, fs: &(impl FileSystem + 'static)) -> Result<Analysi
     analyze_with(entry, fs, &AnalyzeOptions::new())
 }
 
-/// Analyze `entry` and any explicit include roots with [`AnalyzeOptions`].
+/// Analyze `entry` and any explicit or traced roots with [`AnalyzeOptions`].
 ///
 /// # Errors
 ///
@@ -744,37 +830,53 @@ pub fn analyze_with<F: FileSystem + 'static>(
     reason = "independent module edge properties"
 )]
 pub(crate) struct Usage {
-    /// The app owns a failed lookup: every reference is guarded (a `try` block or
-    /// `process.getBuiltinModule`), or the edge is optional by dependency or subtree.
     pub(crate) optional: bool,
-    /// Every reference only locates the target, so it joins the payload as data
-    /// instead of being parsed as a module.
     pub(crate) resolve_only: bool,
-    /// Every reference sits in a branch (`if`/`?:`/`&&`/`||`/`??`) that may not run
-    /// during this app's lifetime. A missing target is a runtime error only if that
-    /// branch executes, so pack warns instead of failing.
     pub(crate) conditional: bool,
-    /// Every reference sits inside a function body or catch handler rather than at
-    /// module initialization. An undeclared missing dependency is resolved lazily
-    /// there, so it only warns like a conditional dependency.
     pub(crate) deferred: bool,
 }
 
 impl Usage {
-    /// The same usage for an edge that is optional because of a guard, an optional
-    /// dependency, or an optional subtree.
     pub(crate) const fn with_optional(self, optional: bool) -> Self {
         Self { optional, ..self }
     }
 }
 
-pub(crate) type Specifiers = BTreeMap<(String, bool), Usage>;
+/// How a module edge was discovered in a source file, used to construct
+/// [`FileProvenance`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum EdgeOrigin {
+    StaticImport,
+    StaticRequire,
+    DynamicImport,
+    ResolveOnly,
+    Worker,
+    NativeAddon(&'static str),
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct SpecifierEntry {
+    pub(crate) usage: Usage,
+    pub(crate) origins: BTreeSet<EdgeOrigin>,
+}
+
+pub(crate) type Specifiers = BTreeMap<(String, bool), SpecifierEntry>;
+
+/// Why a static directory was recorded by a module, used to construct
+/// [`FileProvenance`] for files expanded from it.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum StaticDirOrigin {
+    Directory,
+    PackageFallback(PathBuf),
+    PlatformOptional(String),
+}
 
 /// What the walk collects besides the module edges themselves.
 #[derive(Default)]
 pub(crate) struct WalkOutput {
     pub(crate) warnings: Vec<Warning>,
     pub(crate) missing_assets: Vec<(PathBuf, PathBuf)>,
+    pub(crate) data_assets: BTreeMap<PathBuf, BTreeSet<&'static str>>,
     pub(crate) data_files: BTreeSet<PathBuf>,
     pub(crate) global_modules: BTreeSet<String>,
     pub(crate) capability_reasons: CapabilityReasons,
@@ -785,8 +887,7 @@ pub(crate) struct ParsedModule {
     pub(crate) detected: Option<Format>,
     pub(crate) static_dirs: BTreeMap<PathBuf, StaticDir>,
     pub(crate) guarded_dirs: BTreeMap<PathBuf, StaticDir>,
-    // Manifest specifiers resolve relative to this module, not the whole graph.
-    pub(crate) bin_selections: BTreeMap<String, BTreeSet<String>>,
+    pub(crate) dir_origins: BTreeMap<PathBuf, BTreeSet<StaticDirOrigin>>,
 }
 
 pub(crate) struct FileOutcome {

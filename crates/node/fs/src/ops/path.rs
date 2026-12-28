@@ -146,6 +146,9 @@ fn read_directory(path: &str, with_types: bool) -> Result<String, JsErrorBox> {
             write!(encoded, "\0{kind}").expect("writing into a String");
         }
     }
+    if thinpack_core::trace::is_enabled() {
+        thinpack_core::trace::record_asset(Path::new(path));
+    }
     Ok(encoded)
 }
 
@@ -492,13 +495,16 @@ fn copy_file_bytes(
     }
     // `std::fs::copy` leverages kernel fast paths (`copy_file_range`, `clonefile`, `CopyFileExW`).
     if mode & COPYFILE_EXCL == 0 {
-        return std::fs::copy(source, destination)
-            .map(|_| ())
-            .map_err(fs_error);
+        std::fs::copy(source, destination).map_err(fs_error)?;
+    } else {
+        let mut src = File::open(source).map_err(fs_error)?;
+        let mut dest = open_copy_destination(destination, mode)?;
+        copy_file_stream(&mut src, &mut dest).map_err(fs_error)?;
     }
-    let mut src = File::open(source).map_err(fs_error)?;
-    let mut dest = open_copy_destination(destination, mode)?;
-    copy_file_stream(&mut src, &mut dest).map_err(fs_error)
+    if thinpack_core::trace::is_enabled() {
+        thinpack_core::trace::record_asset(Path::new(source));
+    }
+    Ok(())
 }
 
 #[op2]
@@ -1014,15 +1020,20 @@ fn access_virtual(state: &OpState, path: &str, mode: u32) -> Option<Result<(), J
 
 #[cfg(unix)]
 fn check_access(path: &str, mode: u32) -> Result<(), JsErrorBox> {
-    let path = CString::new(path).map_err(|_| errno_error(UV_EINVAL))?;
+    let c_path = CString::new(path).map_err(|_| errno_error(UV_EINVAL))?;
     #[expect(
         clippy::cast_possible_wrap,
         reason = "access(2) takes the R_OK|W_OK|X_OK|F_OK bitmask, which never comes close to i32::MAX"
     )]
     let mode = mode as libc::c_int;
-    // SAFETY: `path` is NUL-terminated; access(2) reads only it and the mode bitmask.
-    if unsafe { libc::access(path.as_ptr(), mode) } == -1 {
+    // SAFETY: `c_path` is NUL-terminated; access(2) reads only it and the mode bitmask.
+    if unsafe { libc::access(c_path.as_ptr(), mode) } == -1 {
         return Err(fs_error(io::Error::last_os_error()));
+    }
+    if thinpack_core::trace::is_enabled()
+        && std::fs::metadata(path).is_ok_and(|meta| meta.is_file())
+    {
+        thinpack_core::trace::record_asset(Path::new(path));
     }
     Ok(())
 }
@@ -1032,6 +1043,9 @@ fn check_access(path: &str, mode: u32) -> Result<(), JsErrorBox> {
     let metadata = std::fs::metadata(path).map_err(fs_error)?;
     if mode & W_OK != 0 && metadata.permissions().readonly() {
         return Err(fs_error(io::Error::from(io::ErrorKind::PermissionDenied)));
+    }
+    if thinpack_core::trace::is_enabled() && metadata.is_file() {
+        thinpack_core::trace::record_asset(Path::new(path));
     }
     Ok(())
 }
@@ -1071,7 +1085,17 @@ pub(super) fn op_fs_exists(state: &OpState, #[string] path: &str) -> bool {
     if let Some((mount, virtual_path)) = payload_mount(state, path) {
         return mount.stat(&virtual_path).is_some();
     }
-    Path::new(path).exists()
+    let target = Path::new(path);
+    if thinpack_core::trace::is_enabled() {
+        if let Ok(meta) = std::fs::metadata(target) {
+            if meta.is_file() {
+                thinpack_core::trace::record_asset(target);
+            }
+            return true;
+        }
+        return false;
+    }
+    target.exists()
 }
 
 #[op2]

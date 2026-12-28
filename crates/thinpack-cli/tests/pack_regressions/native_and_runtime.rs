@@ -147,7 +147,7 @@ fn quickjs_runtime() -> PathBuf {
 }
 
 #[cfg(target_os = "linux")]
-fn install_quickjs_link_kit(root: &Path) {
+pub(super) fn install_quickjs_link_kit(root: &Path) {
     let quickjs = quickjs_runtime();
     let kit = root.join("link-kit");
     fake_link_kit(&kit, env!("CARGO_PKG_VERSION"));
@@ -954,7 +954,13 @@ fn run_packed_with_cache(binary: &Path, cwd: &Path, cache: &Path) -> std::proces
 }
 
 #[cfg(target_os = "linux")]
-fn pack_all_caps(cli: &Path, root: &Path, entry: &Path, output: &Path, extra_args: &[&str]) {
+pub(super) fn pack_all_caps(
+    cli: &Path,
+    root: &Path,
+    entry: &Path,
+    output: &Path,
+    extra_args: &[&str],
+) {
     let output_arg = output.to_str().expect("output path is UTF-8");
     let mut args = vec!["--output", output_arg];
     args.extend_from_slice(extra_args);
@@ -1405,7 +1411,13 @@ if (process.argv[2] === 'exit') {
     .expect("write entry");
 
     let binary = root.join("cleanup-app-bin");
-    pack_all_caps(&cli, &app_dir, &entry, &binary, &[]);
+    pack_all_caps(
+        &cli,
+        &app_dir,
+        &entry,
+        &binary,
+        &["--include", "bin/helper.sh"],
+    );
 
     let private_tmp = root.join("private-tmp");
     fs::create_dir_all(&private_tmp).expect("create private tmp");

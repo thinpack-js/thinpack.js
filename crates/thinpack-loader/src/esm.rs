@@ -420,6 +420,7 @@ impl EsmLoader {
                 .contains_key(&resolved.specifier)
             && self.builtins.contains(&resolved.specifier)
         {
+            crate::record_builtin_trace(&resolved.specifier);
             let names = call_builtin_exports(host, &resolved.specifier)?;
             self.builtin_exports
                 .borrow_mut()
@@ -710,6 +711,9 @@ pub(crate) fn resolve(
     let parse_url =
         |url: &str| Url::parse(url).map_err(|error| JsError::generic(error.to_string()));
     if specifier.starts_with("node:") {
+        if builtins.contains(specifier) {
+            crate::record_builtin_trace(specifier);
+        }
         return parse_url(specifier).map(|url| (url, None));
     }
     if specifier.starts_with("file:") {
@@ -720,6 +724,9 @@ pub(crate) fn resolve(
         return Ok((canonicalize_file_url(fs, url), None));
     }
     if let Some(name) = node_builtin_name(builtins, specifier) {
+        if builtins.contains(name.as_ref()) {
+            crate::record_builtin_trace(name.as_ref());
+        }
         return parse_url(&name).map(|url| (url, None));
     }
 
@@ -799,6 +806,7 @@ pub(crate) fn resolve(
         url.set_query(query.as_deref());
         url.set_fragment(fragment.as_deref());
     }
+    thinpack_core::trace::record_module(&resolved.path);
     Ok((url, Some((format, resolved.path))))
 }
 
@@ -981,12 +989,15 @@ fn read_default_source(
     match specifier.scheme() {
         "node" => builtins
             .get(specifier.as_str())
-            .map(|source| LoadedSource {
-                format: "builtin",
-                source: source.to_owned(),
-                is_native: false,
-                cjs_fingerprint: None,
-                stripped_host_ts: false,
+            .map(|source| {
+                crate::record_builtin_trace(specifier.as_str());
+                LoadedSource {
+                    format: "builtin",
+                    source: source.to_owned(),
+                    is_native: false,
+                    cjs_fingerprint: None,
+                    stripped_host_ts: false,
+                }
             })
             .ok_or_else(|| {
                 LoaderError {
@@ -1027,6 +1038,9 @@ fn read_default_source(
                 .map_or_else(|| detect_format(path, fs), Ok)
                 .map_err(|error| JsError::generic(error.message(|path| fs.js_path(path))))?;
             if format == Format::Native {
+                if fs.is_file(path) {
+                    thinpack_core::trace::record_module(path);
+                }
                 return Ok(LoadedSource {
                     format: "commonjs",
                     source: String::new(),
@@ -1047,6 +1061,7 @@ fn read_default_source(
                     JsError::generic(format!("{}: {error}", fs.js_path(path)))
                 }
             })?;
+            thinpack_core::trace::record_module(path);
             let cjs_fingerprint = fingerprint.filter(|fp| fp.len == bytes.len() as u64);
             let mut source = decode_source_bytes(fs, path, bytes, stripped_host_ts)?;
             if stripped_host_ts {

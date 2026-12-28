@@ -728,7 +728,10 @@ fn run_worker(
 ) -> Result<(), Error> {
     let (entry, context) = spec.into_parts();
     let (input, entry_path, module_eval) = match entry {
-        WorkerEntry::File(path) => (Main::File(path.clone()), Some(path), None),
+        WorkerEntry::File(path) => {
+            thinpack_core::trace::record_module(&path);
+            (Main::File(path.clone()), Some(path), None)
+        }
         WorkerEntry::Eval(source) => (Main::WorkerEval(source), None, None),
         WorkerEntry::ModuleEval(source) => (Main::WorkerEval(source.clone()), None, Some(source)),
         WorkerEntry::AutoEval(source) => {

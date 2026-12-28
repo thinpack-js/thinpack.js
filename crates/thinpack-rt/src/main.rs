@@ -95,6 +95,7 @@ fn main() -> ExitCode {
     if let Some(pack) = packed {
         return runtime::run_packed(&pack);
     }
+    thinpack_core::trace::init_from_env();
     let args: Vec<OsString> = env::args_os().skip(1).collect();
     let command = if args.is_empty() {
         if std::io::stdin().is_terminal() {
@@ -112,7 +113,9 @@ fn main() -> ExitCode {
         }
     };
 
-    run_host_command(command)
+    let code = run_host_command(command);
+    thinpack_core::trace::flush();
+    code
 }
 
 fn run_host_command(command: Command) -> ExitCode {

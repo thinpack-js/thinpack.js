@@ -128,7 +128,11 @@ fn resolve_builtin(builtins: &BuiltinSources, specifier: &str) -> String {
 #[op2]
 #[string]
 fn op_loader_resolve_builtin(state: &OpState, #[string] specifier: &str) -> String {
-    resolve_builtin(state.borrow::<BuiltinSources>(), specifier)
+    let resolved = resolve_builtin(state.borrow::<BuiltinSources>(), specifier);
+    if !resolved.is_empty() {
+        crate::record_builtin_trace(&resolved);
+    }
+    resolved
 }
 
 thread_local! {
@@ -229,7 +233,10 @@ fn require_resolve(
     let op_state = state.borrow();
     let builtins = op_state.borrow::<BuiltinSources>();
     match classify_builtin(builtins, specifier) {
-        Builtin::Present(_) => return Ok(specifier.to_owned()),
+        Builtin::Present(name) => {
+            crate::record_builtin_trace(&name);
+            return Ok(specifier.to_owned());
+        }
         Builtin::Missing(_) | Builtin::UnknownNode => {
             return Err(JsErrorBox::from_err(LoaderError::new(
                 "ERR_UNKNOWN_BUILTIN_MODULE",
@@ -255,7 +262,10 @@ fn require_resolve(
         result => result,
     };
     match result {
-        Ok(resolved) => Ok(fs.js_path(&resolved.path)),
+        Ok(resolved) => {
+            thinpack_core::trace::record_module(&resolved.path);
+            Ok(fs.js_path(&resolved.path))
+        }
         Err(error) => {
             let message = if matches!(error, thinpack_resolve::Error::NotFound) {
                 format!("Cannot find module '{specifier}'\nRequire stack:\n- {parent}")
@@ -465,7 +475,10 @@ fn op_module_find_path(
         fs,
         fs.conditions(false),
     ) {
-        Ok(resolved) => Ok(fs.js_path(&resolved.path)),
+        Ok(resolved) => {
+            thinpack_core::trace::record_module(&resolved.path);
+            Ok(fs.js_path(&resolved.path))
+        }
         Err(thinpack_resolve::Error::NotFound) => Ok(String::new()),
         Err(error) => Err(JsErrorBox::from_err(LoaderError::new(
             resolve_code(&error),
@@ -619,6 +632,7 @@ fn op_esm_load_default_impl(
         let op_state = state.borrow();
         let builtins = op_state.borrow::<BuiltinSources>();
         if let Some(source) = builtins.get(specifier.as_str()) {
+            crate::record_builtin_trace(specifier.as_str());
             return load_result_into_qjs(ctx, "builtin", source);
         }
     }
@@ -674,7 +688,10 @@ fn op_require_target(
     let op_state = state.borrow();
     let builtins = op_state.borrow::<BuiltinSources>();
     match classify_builtin(builtins, specifier) {
-        Builtin::Present(name) => return format!("b\0{name}\0{name}\0"),
+        Builtin::Present(name) => {
+            crate::record_builtin_trace(&name);
+            return format!("b\0{name}\0{name}\0");
+        }
         Builtin::Missing(_) | Builtin::UnknownNode => {
             return format!(
                 "e\0ERR_UNKNOWN_BUILTIN_MODULE\0{}\0",
@@ -686,7 +703,10 @@ fn op_require_target(
     let fs = op_state.borrow::<ModuleFs>();
 
     match resolve_required_file(fs, specifier, parent, None) {
-        Ok(resolved) => require_target(&resolved, fs),
+        Ok(resolved) => {
+            thinpack_core::trace::record_module(&resolved.path);
+            require_target(&resolved, fs)
+        }
         Err(error) => resolve_error(&error, fs),
     }
 }
@@ -782,10 +802,13 @@ fn op_entry(state: Rc<RefCell<OpState>>) -> String {
     let op_state = state.borrow();
     let fs = op_state.borrow::<ModuleFs>();
     match op_state.borrow::<Main>() {
-        Main::File(path) => file_url(path).map_or_else(
-            || invalid_url(&fs.js_path(path)),
-            |url| format!("f\0{}\0{url}\0", fs.js_path(path)),
-        ),
+        Main::File(path) => {
+            thinpack_core::trace::record_module(path);
+            file_url(path).map_or_else(
+                || invalid_url(&fs.js_path(path)),
+                |url| format!("f\0{}\0{url}\0", fs.js_path(path)),
+            )
+        }
         Main::Eval(source) => {
             // Node names CommonJS `-e` scripts `[eval]` in `__filename` and stack
             // frames; relative requests still resolve from the cwd.
@@ -853,6 +876,7 @@ fn op_require_bytecode_impl(
         let Some(bytes) = builtins.get_bytecode(url) else {
             return Ok(rquickjs::qjs::JS_UNDEFINED);
         };
+        crate::record_builtin_trace(url);
         let factory = thinpack_engine::eval_bytecode_script(ctx, bytes).map_err(|error| {
             if matches!(error, rquickjs::Error::Exception) {
                 thinpack_engine::exception_details(&ctx.catch())
@@ -921,6 +945,7 @@ fn op_require_source_impl(
                 missing_builtin_message(url),
             ))
         })?;
+        crate::record_builtin_trace(url);
         return str_into_qjs(ctx, source);
     }
 
@@ -953,6 +978,7 @@ fn op_require_source_impl(
     let bytes = fs
         .read_cow(&path)
         .map_err(|error| read_error(error.to_string()))?;
+    thinpack_core::trace::record_module(&path);
     let skip_transform = json || crate::unstripped_typescript(fs, &path).is_some();
     match bytes {
         Cow::Borrowed(slice) => {
@@ -1005,12 +1031,14 @@ fn op_require_source_bytes(
         })?;
     let state = state.borrow();
     let fs = state.borrow::<ModuleFs>();
-    fs.read(&path).map_err(|error| {
+    let bytes = fs.read(&path).map_err(|error| {
         JsErrorBox::from_err(LoaderError::new(
             "ERR_MODULE_READ",
             format!("{}: {error}", fs.js_path(&path)),
         ))
-    })
+    })?;
+    thinpack_core::trace::record_module(&path);
+    Ok(bytes)
 }
 
 fn invalid_url(path: &str) -> String {

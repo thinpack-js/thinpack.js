@@ -6,13 +6,11 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-aho-corasick = { workspace = true }
 encoding_rs = { workspace = true }
 globset = { workspace = true }
 object = { workspace = true, features = ["read_core", "elf", "macho", "pe", "std"] }
 rayon = { workspace = true }
 rustc-hash = { workspace = true }
-serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 thinpack-caps = { workspace = true }

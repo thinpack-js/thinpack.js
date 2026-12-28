@@ -255,6 +255,8 @@ impl NativeAddonLoader for ThinpackNapiLoader {
             let slice = unsafe { bytes.as_bytes() }.unwrap_or(&[]);
             thinpack_napi::NativeAddonState::open_and_prepare(&self.state, ctx, filename, slice)?
         };
+        crate::trace_capability("napi");
+        crate::trace_module(std::path::Path::new(filename));
         // `RefCell<NativeAddonState>` and `bytes` are NOT borrowed during addon
         // registration so the addon may re-entrantly load another addon or mutate
         // the backing buffer.

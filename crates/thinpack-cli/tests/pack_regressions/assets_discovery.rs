@@ -499,36 +499,33 @@ fn a_scanned_root_or_unrelated_readdir_is_left_out() {
 }
 
 #[test]
-fn a_dependency_package_root_scan_is_packed_without_an_include() {
-    let directory = TempDir::new("dependency-package-scan");
+fn dependency_package_thinpack_manifest_includes_assets_and_capabilities() {
+    let directory = TempDir::new("dependency-thinpack-manifest");
     let root = directory.path();
     fs::write(
         root.join("package.json"),
-        r#"{ "name": "package-scan-app" }"#,
+        r#"{ "name": "thinpack-manifest-app" }"#,
     )
     .expect("write project manifest");
     let entry = root.join("main.cjs");
-    fs::write(
-        &entry,
-        "const fs = require('node:fs');\n\
-             const path = require('node:path');\n\
-             exports.packageDir = path.dirname(require.resolve('widget'));\n\
-             console.log(fs.readdirSync(path.join(exports.packageDir, 'examples')));\n",
-    )
-    .expect("write entry");
+    fs::write(&entry, "require('widget');\n").expect("write entry");
+
     let package = root.join("node_modules/widget");
-    fs::create_dir_all(package.join("examples")).expect("create examples directory");
+    fs::create_dir_all(package.join("templates")).expect("create templates directory");
     fs::write(
         package.join("package.json"),
-        r#"{ "name": "widget", "main": "index.cjs" }"#,
+        r#"{
+          "name": "widget",
+          "main": "index.cjs",
+          "thinpack": {
+            "include": ["templates/*.html"],
+            "with": ["zlib"]
+          }
+        }"#,
     )
     .expect("write widget manifest");
     fs::write(package.join("index.cjs"), "module.exports = 1;\n").expect("write widget entry");
-    fs::write(
-        package.join("examples/demo.cjs"),
-        "module.exports = 'demo';\n",
-    )
-    .expect("write example");
+    fs::write(package.join("templates/page.html"), "<h1>ok</h1>\n").expect("write template");
 
     fake_link_kit(&root.join("link-kit"), env!("CARGO_PKG_VERSION"));
     let output = root.join("packed-app");
@@ -553,176 +550,48 @@ fn a_dependency_package_root_scan_is_packed_without_an_include() {
         .map(|file| file.path.as_str())
         .collect();
     assert!(
-        paths.contains(&"/__thinpack__/node_modules/widget/examples/demo.cjs"),
+        paths.contains(&"/__thinpack__/node_modules/widget/templates/page.html"),
         "{paths:?}"
     );
     assert!(
-        paths.contains(&"/__thinpack__/node_modules/widget/package.json"),
-        "{paths:?}"
+        pack.manifest.capabilities.iter().any(|cap| cap == "zlib"),
+        "expected zlib capability from package.json#thinpack.with: {:?}",
+        pack.manifest.capabilities
     );
-}
 
-#[test]
-fn a_babel_config_preset_is_packed_without_an_include() {
-    let directory = TempDir::new("babel-config-preset");
-    let root = directory.path();
-    fs::write(root.join("package.json"), r#"{ "name": "babel-app" }"#)
-        .expect("write project manifest");
-    fs::write(
-        root.join(".babelrc"),
-        r#"{ "presets": ["@babel/preset-typescript"] }"#,
-    )
-    .expect("write babel config");
-    let tool = root.join("node_modules/@babel/cli");
-    let preset = root.join("node_modules/@babel/preset-typescript");
-    let plugin = root.join("node_modules/@babel/plugin-transform-typescript");
-    for directory in [&tool, &preset, &plugin] {
-        fs::create_dir_all(directory).expect("create package directory");
-    }
-    fs::write(
-        tool.join("package.json"),
-        r#"{ "name": "@babel/cli", "bin": "bin/babel.js" }"#,
-    )
-    .expect("write tool manifest");
-    fs::create_dir_all(tool.join("bin")).expect("create bin directory");
-    let entry = tool.join("bin/babel.js");
-    fs::write(&entry, "module.exports = 1;\n").expect("write tool entry");
-    fs::write(
-        preset.join("package.json"),
-        r#"{ "name": "@babel/preset-typescript", "main": "lib/index.js" }"#,
-    )
-    .expect("write preset manifest");
-    fs::create_dir_all(preset.join("lib")).expect("create preset lib");
-    fs::write(
-        preset.join("lib/index.js"),
-        "module.exports = require('@babel/plugin-transform-typescript');\n",
-    )
-    .expect("write preset entry");
-    fs::write(
-        plugin.join("package.json"),
-        r#"{ "name": "@babel/plugin-transform-typescript", "main": "index.js" }"#,
-    )
-    .expect("write plugin manifest");
-    fs::write(plugin.join("index.js"), "module.exports = 1;\n").expect("write plugin entry");
-
-    fake_link_kit(&root.join("link-kit"), env!("CARGO_PKG_VERSION"));
-    let output = root.join("packed-app");
-    let result = run_pack(
+    let listed = super::support::run_pack_raw(
         Path::new(env!("CARGO_BIN_EXE_thinpack")),
         root,
         &entry,
-        &["--output", output.to_str().expect("output path is UTF-8")],
+        &["--list-files"],
     );
     assert!(
-        result.status.success(),
-        "pack failed:\n{}",
-        String::from_utf8_lossy(&result.stderr)
+        listed.status.success(),
+        "list-files failed:\n{}",
+        String::from_utf8_lossy(&listed.stderr)
     );
-    let pack = thinpack_pack::read_from_executable(&output)
-        .expect("read packed executable")
-        .expect("packed payload");
-    let paths: Vec<&str> = pack
-        .manifest
-        .files
-        .iter()
-        .map(|file| file.path.as_str())
-        .collect();
+    let listed_out = String::from_utf8_lossy(&listed.stdout);
     assert!(
-        paths.contains(&"/__thinpack__/node_modules/@babel/preset-typescript/lib/index.js"),
-        "{paths:?}"
+        listed_out.contains("node_modules/widget/templates/page.html")
+            && listed_out.contains("thinpack.include"),
+        "{listed_out}"
     );
-    assert!(
-        paths.contains(&"/__thinpack__/node_modules/@babel/plugin-transform-typescript/index.js"),
-        "{paths:?}"
-    );
-}
 
-#[cfg(unix)]
-#[test]
-fn a_babel_config_preset_is_packed_under_a_symlinked_project_root() {
-    use std::os::unix::fs::symlink;
-
-    let directory = TempDir::new("babel-config-preset-symlink-root");
-    let real_parent = directory.path().join("private/var");
-    let real_root = real_parent.join("project");
-    fs::create_dir_all(&real_root).expect("create real project directory");
-    let link_parent = directory.path().join("var");
-    symlink(&real_parent, &link_parent).expect("create macOS-style /var -> /private/var symlink");
-    let root = link_parent.join("project");
-
-    fs::write(real_root.join("package.json"), r#"{ "name": "babel-app" }"#)
-        .expect("write project manifest");
-    fs::write(
-        real_root.join(".babelrc"),
-        r#"{ "presets": ["@babel/preset-typescript"] }"#,
-    )
-    .expect("write babel config");
-    let tool = real_root.join("node_modules/@babel/cli");
-    let preset = real_root.join("node_modules/@babel/preset-typescript");
-    let plugin = real_root.join("node_modules/@babel/plugin-transform-typescript");
-    for dir in [&tool, &preset, &plugin] {
-        fs::create_dir_all(dir).expect("create package directory");
-    }
-    fs::write(
-        tool.join("package.json"),
-        r#"{ "name": "@babel/cli", "bin": "bin/babel.js" }"#,
-    )
-    .expect("write tool manifest");
-    fs::create_dir_all(tool.join("bin")).expect("create bin directory");
-    fs::write(tool.join("bin/babel.js"), "module.exports = 1;\n").expect("write tool entry");
-    fs::write(
-        preset.join("package.json"),
-        r#"{ "name": "@babel/preset-typescript", "main": "lib/index.js" }"#,
-    )
-    .expect("write preset manifest");
-    fs::create_dir_all(preset.join("lib")).expect("create preset lib");
-    fs::write(
-        preset.join("lib/index.js"),
-        "module.exports = require('@babel/plugin-transform-typescript');\n",
-    )
-    .expect("write preset entry");
-    fs::write(
-        plugin.join("package.json"),
-        r#"{ "name": "@babel/plugin-transform-typescript", "main": "index.js" }"#,
-    )
-    .expect("write plugin manifest");
-    fs::write(plugin.join("index.js"), "module.exports = 1;\n").expect("write plugin entry");
-
-    fake_link_kit(&root.join("link-kit"), env!("CARGO_PKG_VERSION"));
-    let entry = root.join("node_modules/@babel/cli/bin/babel.js");
-    let output = root.join("packed-app");
-    let result = run_pack(
+    let explained = super::support::run_pack_raw(
         Path::new(env!("CARGO_BIN_EXE_thinpack")),
-        &root,
+        root,
         &entry,
-        &["--output", output.to_str().expect("output path is UTF-8")],
+        &["--explain", "zlib"],
     );
     assert!(
-        result.status.success(),
-        "pack failed under symlinked root:\n{}",
-        String::from_utf8_lossy(&result.stderr)
+        explained.status.success(),
+        "explain failed:\n{}",
+        String::from_utf8_lossy(&explained.stderr)
     );
-    let pack = thinpack_pack::read_from_executable(&output)
-        .expect("read packed executable")
-        .expect("packed payload");
-    let paths: Vec<&str> = pack
-        .manifest
-        .files
-        .iter()
-        .map(|file| file.path.as_str())
-        .collect();
+    let explain_out = String::from_utf8_lossy(&explained.stdout);
     assert!(
-        paths.contains(&"/__thinpack__/node_modules/@babel/preset-typescript/lib/index.js"),
-        "{paths:?}"
-    );
-    assert!(
-        paths.contains(&"/__thinpack__/node_modules/@babel/plugin-transform-typescript/index.js"),
-        "{paths:?}"
-    );
-    assert!(
-        pack.manifest.symlinks.is_empty(),
-        "parent root symlink must not leak into manifest symlinks: {:?}",
-        pack.manifest.symlinks
+        explain_out.contains("capability: zlib") && explain_out.contains("package.json#thinpack"),
+        "{explain_out}"
     );
 }
 

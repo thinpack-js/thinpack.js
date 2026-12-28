@@ -51,7 +51,7 @@ fn missing_optional_dependency_only_warns() {
 fn conditional_missing_dependency_only_warns() {
     let fs = MemoryFs::new(&[(
         "/app/main.js",
-        "const options = process.argv[2] ? {} : {};\nif (options.spdy) require('spdy');\nconst fallback = options.spdy ? require('spdy2') : null;\nconst chained = options.spdy && require('spdy3');\n",
+        "const options = globalThis.options || {};\nif (options.spdy) require('spdy');\nconst fallback = options.spdy ? require('spdy2') : null;\nconst chained = options.spdy && require('spdy3');\n",
     )]);
     let analysis = analyze(Path::new("/app/main.js"), &fs).unwrap();
     for specifier in ["spdy", "spdy2", "spdy3"] {
@@ -1112,53 +1112,6 @@ fn a_resolve_only_javascript_target_includes_its_dependencies() {
 }
 
 #[test]
-fn a_bin_selection_does_not_leak_to_another_importer() {
-    let fs = MemoryFs::new(&[
-        (
-            "/app/main.cjs",
-            r#"const path = require("node:path");
-               const name = require.resolve("tool/package.json");
-               const pkg = require(name);
-               require(path.resolve(path.dirname(name), pkg.bin.tool));
-               require("./viewer/view.cjs");"#,
-        ),
-        (
-            "/app/node_modules/tool/package.json",
-            r#"{"name":"tool","bin":{"tool":"entry.cjs"}}"#,
-        ),
-        ("/app/node_modules/tool/entry.cjs", "module.exports = 1;"),
-        (
-            "/app/viewer/view.cjs",
-            r#"require.resolve("tool/package.json");"#,
-        ),
-        (
-            "/app/viewer/node_modules/tool/package.json",
-            r#"{"name":"tool","bin":{"tool":"entry.cjs"}}"#,
-        ),
-        (
-            "/app/viewer/node_modules/tool/entry.cjs",
-            "module.exports = 2;",
-        ),
-    ]);
-    let result = analyze(Path::new("/app/main.cjs"), &fs).unwrap();
-    assert!(
-        result
-            .files
-            .contains(&PathBuf::from("/app/node_modules/tool/entry.cjs"))
-    );
-    assert!(
-        !result
-            .files
-            .contains(&PathBuf::from("/app/viewer/node_modules/tool/entry.cjs"))
-    );
-    assert!(
-        result
-            .data_files
-            .contains(Path::new("/app/viewer/node_modules/tool/package.json"))
-    );
-}
-
-#[test]
 fn follows_esbuild_require_wrapper() {
     let source = include_str!("../../../../tests/esbuild/require-wrapper.mjs");
     let fs = MemoryFs::new(&[("/app/main.mjs", source)]);
@@ -1414,43 +1367,6 @@ fn unproven_umd_require_parameters_are_not_followed() {
             "{source}"
         );
     }
-}
-
-#[test]
-fn follows_import_lazy_factory_requires() {
-    let fs = MemoryFs::new(&[
-        (
-            "/app/main.cjs",
-            "const importLazy = require('import-lazy')(require);\n\
-             const load = importLazy('configstore');\n\
-             module.exports = load;\n",
-        ),
-        (
-            "/app/node_modules/import-lazy/index.js",
-            "module.exports = (fn) => (id) => () => fn(id);\n",
-        ),
-        (
-            "/app/node_modules/configstore/index.js",
-            "module.exports = require('./dep.js');\n",
-        ),
-        (
-            "/app/node_modules/configstore/dep.js",
-            "module.exports = 1;\n",
-        ),
-    ]);
-    let analysis = analyze(Path::new("/app/main.cjs"), &fs).unwrap();
-    for path in [
-        "/app/node_modules/import-lazy/index.js",
-        "/app/node_modules/configstore/index.js",
-        "/app/node_modules/configstore/dep.js",
-    ] {
-        let path = PathBuf::from(path);
-        assert!(
-            analysis.files.contains(&path),
-            "missing {path:?}: {analysis:?}"
-        );
-    }
-    assert!(analysis.warnings.is_empty(), "{:?}", analysis.warnings);
 }
 
 #[test]
@@ -1739,14 +1655,14 @@ fn a_module_specifier_passed_through_a_same_file_call_is_followed() {
     }
     assert!(analysis.warnings.is_empty(), "{:?}", analysis.warnings);
 
-    let class = MemoryFs::new(&[
+    let private_class = MemoryFs::new(&[
         (
             "/app/main.cjs",
-            "class Loader {\n  load(module) { return require(module); }\n  run() { return this.load('./plugin.js'); }\n}\nnew Loader().run();\n",
+            "class Loader {\n  #load(module) { return require(module); }\n  run() { return this.#load('./plugin.js'); }\n}\nnew Loader().run();\n",
         ),
         ("/app/plugin.js", "module.exports = 1;\n"),
     ]);
-    let analysis = analyze(Path::new("/app/main.cjs"), &class).unwrap();
+    let analysis = analyze(Path::new("/app/main.cjs"), &private_class).unwrap();
     assert!(
         analysis
             .files
@@ -1754,6 +1670,32 @@ fn a_module_specifier_passed_through_a_same_file_call_is_followed() {
             .any(|path| path == Path::new("/app/plugin.js"))
     );
     assert!(analysis.warnings.is_empty(), "{:?}", analysis.warnings);
+
+    // Public methods on instantiated classes are not confined (callers could
+    // invoke `instance.load(dyn)`), so known internal calls are followed while
+    // keeping the strict dynamic warning.
+    let public_class = MemoryFs::new(&[
+        (
+            "/app/main.cjs",
+            "class Loader {\n  load(module) { return require(module); }\n  run() { return this.load('./plugin.js'); }\n}\nnew Loader().run();\n",
+        ),
+        ("/app/plugin.js", "module.exports = 1;\n"),
+    ]);
+    let analysis = analyze(Path::new("/app/main.cjs"), &public_class).unwrap();
+    assert!(
+        analysis
+            .files
+            .iter()
+            .any(|path| path == Path::new("/app/plugin.js"))
+    );
+    assert!(
+        analysis
+            .warnings
+            .iter()
+            .any(|warning| warning.strict && warning.message.contains("`require(...)`")),
+        "{:?}",
+        analysis.warnings
+    );
 }
 
 #[test]
@@ -1771,30 +1713,6 @@ fn an_escaping_wrapper_keeps_the_diagnostic() {
             .files
             .iter()
             .any(|path| path == Path::new("/app/plugin.js")),
-        "{analysis:?}"
-    );
-    assert!(
-        analysis
-            .warnings
-            .iter()
-            .any(|warning| warning.strict && warning.message.contains("`require(...)`")),
-        "{:?}",
-        analysis.warnings
-    );
-}
-
-#[test]
-fn a_missing_constant_path_does_not_fail_the_pack() {
-    let fs = MemoryFs::new(&[(
-        "/app/main.cjs",
-        "const path = require('path');\nconst constants = { entry: './missing.js' };\nrequire(path.join(__dirname, constants.entry));\n",
-    )]);
-    let analysis = analyze(Path::new("/app/main.cjs"), &fs).unwrap();
-    assert!(
-        analysis
-            .files
-            .iter()
-            .all(|path| path != Path::new("/app/missing.js")),
         "{analysis:?}"
     );
     assert!(
@@ -1833,7 +1751,7 @@ fn a_specifier_read_from_a_plain_object_is_followed() {
     let fs = MemoryFs::new(&[
         (
             "/app/main.cjs",
-            "const defaults = { testEnvironment: 'jest-environment-node', description: 'The test environment to use' };\nmodule.exports = defaults;\nrequire.resolve(defaults.testEnvironment);\n",
+            "const defaults = { testEnvironment: 'jest-environment-node', description: 'The test environment to use' };\nrequire.resolve(defaults.testEnvironment);\n",
         ),
         (
             "/app/node_modules/jest-environment-node/package.json",
@@ -1857,6 +1775,36 @@ fn a_specifier_read_from_a_plain_object_is_followed() {
             .chain(&analysis.data_files)
             .any(|path| path.ends_with("jest-environment-node")),
         "{analysis:?}"
+    );
+
+    // Exporting the object via `module.exports` lets callers mutate its
+    // properties, so the binding is no longer treated as read-only.
+    let exported = MemoryFs::new(&[
+        (
+            "/app/main.cjs",
+            "const defaults = { testEnvironment: 'jest-environment-node' };\nmodule.exports = defaults;\nrequire.resolve(defaults.testEnvironment);\n",
+        ),
+        (
+            "/app/node_modules/jest-environment-node/package.json",
+            "{\"name\":\"jest-environment-node\",\"main\":\"build/index.js\"}\n",
+        ),
+        (
+            "/app/node_modules/jest-environment-node/build/index.js",
+            "module.exports = 1;\n",
+        ),
+    ]);
+    let exported_analysis = analyze(Path::new("/app/main.cjs"), &exported).unwrap();
+    assert!(
+        !exported_analysis.files.contains(&entry),
+        "{exported_analysis:?}"
+    );
+    assert!(
+        exported_analysis
+            .warnings
+            .iter()
+            .any(|warning| warning.strict && warning.message.contains("`require.resolve(...)`")),
+        "{:?}",
+        exported_analysis.warnings
     );
 }
 
@@ -1925,75 +1873,6 @@ fn a_dynamic_call_keeps_the_parameter_diagnostic() {
 }
 
 #[test]
-fn a_required_factory_relative_path_packs_the_wrapped_entry() {
-    let fs = MemoryFs::new(&[
-        (
-            "/app/node_modules/pkg/package.json",
-            r#"{"name":"pkg","type":"module","main":"lib/cli.js"}"#,
-        ),
-        (
-            "/app/node_modules/pkg/bin/entry.cjs",
-            "require('wrapper')('../lib/cli.js', 12, 22);\n",
-        ),
-        (
-            "/app/node_modules/pkg/lib/cli.js",
-            "import './dep.js';\nexport const cli = 1;\n",
-        ),
-        (
-            "/app/node_modules/pkg/lib/dep.js",
-            "export const dep = 1;\n",
-        ),
-        (
-            "/app/node_modules/wrapper/package.json",
-            r#"{"name":"wrapper","main":"index.cjs"}"#,
-        ),
-        (
-            "/app/node_modules/wrapper/index.cjs",
-            "module.exports = (file) => file;\n",
-        ),
-    ]);
-    let analysis = analyze(Path::new("/app/node_modules/pkg/bin/entry.cjs"), &fs).unwrap();
-    for path in [
-        "/app/node_modules/pkg/lib/cli.js",
-        "/app/node_modules/pkg/lib/dep.js",
-    ] {
-        assert!(
-            analysis.files.contains(&PathBuf::from(path)),
-            "{path}: {:?}",
-            analysis.files
-        );
-    }
-}
-
-#[test]
-fn a_factory_relative_path_cannot_leave_the_package() {
-    let fs = MemoryFs::new(&[
-        ("/app/node_modules/pkg/package.json", r#"{"name":"pkg"}"#),
-        (
-            "/app/node_modules/pkg/bin/entry.cjs",
-            "require('wrapper')('../../escape.js', 1);\n",
-        ),
-        ("/app/node_modules/escape.js", "module.exports = 1;\n"),
-        (
-            "/app/node_modules/wrapper/package.json",
-            r#"{"name":"wrapper","main":"index.cjs"}"#,
-        ),
-        (
-            "/app/node_modules/wrapper/index.cjs",
-            "module.exports = (file) => file;\n",
-        ),
-    ]);
-    let analysis = analyze(Path::new("/app/node_modules/pkg/bin/entry.cjs"), &fs).unwrap();
-    assert!(
-        !analysis
-            .files
-            .contains(&PathBuf::from("/app/node_modules/escape.js")),
-        "{:?}",
-        analysis.files
-    );
-}
-
-#[test]
 fn deferred_require_of_a_binary_asset_is_packed_as_data() {
     for (source, asset) in [
         (
@@ -2056,63 +1935,6 @@ fn a_deferred_missing_relative_import_only_warns() {
     assert!(analysis.files.contains(&PathBuf::from(
         "/app/node_modules/@agent-tars/core/dist/index.js"
     )));
-}
-
-#[test]
-fn pino_literal_transport_targets_are_packed_or_warn_when_missing() {
-    let fs = MemoryFs::new(&[
-        (
-            "/app/main.mjs",
-            "import pino from 'pino';\nexport function createLogger() {\n  return pino({\n    transport: process.env.NODE_ENV !== 'production'\n      ? { target: 'pino-pretty', options: { colorize: true } }\n      : undefined,\n  });\n}\n",
-        ),
-        (
-            "/app/node_modules/pino/package.json",
-            r#"{"name":"pino","main":"pino.js"}"#,
-        ),
-        (
-            "/app/node_modules/pino/pino.js",
-            "module.exports = () => ({});\n",
-        ),
-        (
-            "/app/node_modules/pino-pretty/package.json",
-            r#"{"name":"pino-pretty","main":"index.js"}"#,
-        ),
-        (
-            "/app/node_modules/pino-pretty/index.js",
-            "module.exports = () => ({ write() {} });\n",
-        ),
-    ]);
-    let analysis = analyze(Path::new("/app/main.mjs"), &fs).unwrap();
-    let target = PathBuf::from("/app/node_modules/pino-pretty/index.js");
-    assert!(analysis.files.contains(&target), "{:?}", analysis.files);
-    assert!(analysis.required.contains(&target), "{analysis:?}");
-    assert!(analysis.warnings.is_empty(), "{:?}", analysis.warnings);
-
-    let missing = MemoryFs::new(&[
-        (
-            "/app/main.cjs",
-            "const pino = require('pino');\npino.transport({ targets: [{ target: 'pino-missing' }] });\n",
-        ),
-        (
-            "/app/node_modules/pino/package.json",
-            r#"{"name":"pino","main":"pino.js"}"#,
-        ),
-        (
-            "/app/node_modules/pino/pino.js",
-            "module.exports = () => ({});\n",
-        ),
-    ]);
-    let analysis = analyze(Path::new("/app/main.cjs"), &missing).unwrap();
-    assert!(
-        analysis.warnings.iter().any(|warning| {
-            !warning.strict
-                && warning
-                    .message
-                    .contains("pino transport target `pino-missing` is missing")
-        }),
-        "{:?}",
-        analysis.warnings
-    );
 }
 
 #[test]
@@ -2345,86 +2167,6 @@ fn folds_string_raw_requires_and_imports() {
 }
 
 #[test]
-fn a_resolved_package_manifest_bin_read_for_a_spawn_is_packed() {
-    let fs = MemoryFs::new(&[
-        ("/app/package.json", r#"{"name":"app","type":"module"}"#),
-        (
-            "/app/node_modules/@sentry/wizard/package.json",
-            r#"{"name":"@sentry/wizard","type":"module","bin":{"sentry-wizard":"./bin/sentry-wizard.js"}}"#,
-        ),
-        (
-            "/app/node_modules/@sentry/wizard/bin/sentry-wizard.js",
-            r#"import { existsSync, readFileSync } from "node:fs";
-import { createRequire } from "node:module";
-import { dirname, join, resolve } from "node:path";
-function findSentryBin() {
-  let dir;
-  try {
-    dir = dirname(createRequire(import.meta.url).resolve("sentry"));
-  } catch {
-    return undefined;
-  }
-  for (;;) {
-    const manifestPath = join(dir, "package.json");
-    if (existsSync(manifestPath)) {
-      const manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
-      if (manifest.name === "sentry") {
-        const bin = typeof manifest.bin === "string" ? manifest.bin : manifest.bin?.["sentry"];
-        return bin === undefined ? undefined : resolve(dir, bin);
-      }
-    }
-    const parent = dirname(dir);
-    if (parent === dir) return undefined;
-    dir = parent;
-  }
-}
-export const bin = findSentryBin();
-"#,
-        ),
-        (
-            "/app/node_modules/sentry/package.json",
-            r#"{"name":"sentry","type":"module","main":"./dist/index.mjs","bin":{"sentry":"./dist/bin.cjs","other":"./dist/other.cjs"}}"#,
-        ),
-        (
-            "/app/node_modules/sentry/dist/index.mjs",
-            "export default 1;\n",
-        ),
-        (
-            "/app/node_modules/sentry/dist/bin.cjs",
-            "module.exports = require('./helper.cjs');\n",
-        ),
-        (
-            "/app/node_modules/sentry/dist/helper.cjs",
-            "module.exports = 2;\n",
-        ),
-        (
-            "/app/node_modules/sentry/dist/other.cjs",
-            "module.exports = 3;\n",
-        ),
-    ]);
-    let entry = Path::new("/app/node_modules/@sentry/wizard/bin/sentry-wizard.js");
-    let analysis = analyze(entry, &fs).unwrap();
-    for path in [
-        "/app/node_modules/sentry/dist/bin.cjs",
-        "/app/node_modules/sentry/dist/helper.cjs",
-    ] {
-        assert!(
-            analysis.files.contains(&PathBuf::from(path)),
-            "missing {path}: {:?}",
-            analysis.files
-        );
-    }
-    assert!(
-        !analysis
-            .files
-            .contains(&PathBuf::from("/app/node_modules/sentry/dist/other.cjs")),
-        "{:?}",
-        analysis.files
-    );
-    assert!(analysis.warnings.is_empty(), "{:?}", analysis.warnings);
-}
-
-#[test]
 fn an_unreachable_unsupported_builtin_in_a_platform_optional_package_only_warns() {
     let fs = MemoryFs::new(&[
         (
@@ -2434,7 +2176,7 @@ fn an_unreachable_unsupported_builtin_in_a_platform_optional_package_only_warns(
         (
             "/app/launcher.mjs",
             r#"import { createRequire } from "node:module";
-const packageName = process.platform === "linux" ? "@scope/cli-linux-x64" : "other";
+const packageName = globalThis.overridePkg || `@scope/cli-${process.platform}-${process.arch}`;
 const require = createRequire(import.meta.url);
 try {
   console.log(require.resolve(`${packageName}/package.json`));
@@ -2495,34 +2237,14 @@ fn library_diagnostics_never_name_cli_flags() {
             r"
 const fs = require('node:fs');
 const path = require('node:path');
-const pino = require('pino');
-const { Worker } = require('threads');
 const loadGyp = require('node-gyp-build');
 require('allowed-pkg');
 require(process.argv[2]);
 import(process.argv[3]);
 fs.readFileSync('cwd-relative.txt');
 fs.readFileSync(path.join(__dirname, 'missing.txt'));
-pino({ transport: { target: 'pino-pretty-missing' } });
-new Worker('./missing-worker.js');
 loadGyp(path.join(__dirname, 'native'));
 ",
-        ),
-        (
-            "/app/node_modules/pino/package.json",
-            r#"{"name":"pino","main":"index.js"}"#,
-        ),
-        (
-            "/app/node_modules/pino/index.js",
-            "module.exports = () => {};\n",
-        ),
-        (
-            "/app/node_modules/threads/package.json",
-            r#"{"name":"threads","main":"index.js"}"#,
-        ),
-        (
-            "/app/node_modules/threads/index.js",
-            "module.exports = { Worker: class {} };\n",
         ),
         (
             "/app/node_modules/node-gyp-build/package.json",
@@ -2560,7 +2282,6 @@ loadGyp(path.join(__dirname, 'native'));
         WarningHint::WithBuiltinAndInclude,
         WarningHint::IncludeDynamicFiles,
         WarningHint::IncludePath,
-        WarningHint::InstallOrInclude,
     ] {
         assert!(hints.contains(&&expected), "{:?}", analysis.warnings);
     }

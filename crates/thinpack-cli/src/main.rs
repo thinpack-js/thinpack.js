@@ -8,6 +8,7 @@ mod options;
 mod root;
 mod secure_cache;
 mod templates;
+mod trace;
 
 use std::process::ExitCode;
 
@@ -40,6 +41,8 @@ fn main() -> ExitCode {
             commands::pack_command(args.into_options()).map(|()| ExitCode::SUCCESS)
         }
         Command::Run(args) => commands::run_command(args.into_options())
+            .map(|code| ExitCode::from(u8::try_from(code).unwrap_or(1))),
+        Command::Trace(args) => commands::trace_command(args.into_options())
             .map(|code| ExitCode::from(u8::try_from(code).unwrap_or(1))),
         Command::WarmCache(args) => commands::warm_cache_command(&args.packed)
             .map(|code| ExitCode::from(u8::try_from(code).unwrap_or(1))),

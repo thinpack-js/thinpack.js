@@ -8,6 +8,7 @@ license.workspace = true
 [dependencies]
 thinpack-js.workspace = true
 thinpack-child.workspace = true
+thinpack-core.workspace = true
 thinpack-engine.workspace = true
 thinpack-ops.workspace = true
 thinpack-vfs.workspace = true

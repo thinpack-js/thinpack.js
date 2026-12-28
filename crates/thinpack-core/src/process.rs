@@ -39,6 +39,12 @@ pub fn cleanup_exit_temp_dirs() {
     }
 }
 
+/// Runs process-exit cleanup hooks before abrupt termination (`process.exit()`).
+pub fn run_exit_hooks() {
+    cleanup_exit_temp_dirs();
+    crate::trace::flush();
+}
+
 /// Sends `signal` to the process (or process group on Unix) identified by `pid`.
 ///
 /// Passing `signal == 0` probes whether the target exists and is reachable

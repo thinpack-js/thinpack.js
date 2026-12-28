@@ -18,4 +18,6 @@ mod resolution;
 #[cfg(unix)]
 mod support;
 #[cfg(unix)]
+mod trace_and_parity;
+#[cfg(unix)]
 mod typescript_and_caps;

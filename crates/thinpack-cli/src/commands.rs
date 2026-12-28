@@ -9,11 +9,15 @@ use anyhow::{Context as _, Result, anyhow};
 
 use crate::bundle;
 use crate::cache;
-use crate::capabilities::{analyze_entry, print_capabilities, with_analysis_error_hint};
+use crate::capabilities::{
+    Analyzed, analyze_entry, print_capabilities, print_explain, print_files,
+    resolve_entry_and_root, with_analysis_error_hint,
+};
 use crate::config;
 use crate::link_kit::{self, Selection};
-use crate::options::{PackOptions, RunOptions, TargetArgs, TargetCommand};
+use crate::options::{PackOptions, RunOptions, TargetArgs, TargetCommand, TraceOptions};
 use crate::templates;
+use crate::trace;
 
 pub(crate) fn pack_command(mut options: PackOptions) -> Result<()> {
     if let Some(loaded) = config::load_config(&options.common)? {
@@ -22,14 +26,7 @@ pub(crate) fn pack_command(mut options: PackOptions) -> Result<()> {
 
     let analyzed = analyze_entry(&options.common, Some(&options))?;
 
-    if options.list_capabilities {
-        print_capabilities(
-            &analyzed.analysis,
-            &analyzed.capabilities,
-            &options.common.with,
-            options.full,
-            &analyzed.root,
-        );
+    if handle_pack_inspection(&options, &analyzed) {
         return Ok(());
     }
 
@@ -110,6 +107,43 @@ pub(crate) fn pack_command(mut options: PackOptions) -> Result<()> {
     Ok(())
 }
 
+fn handle_pack_inspection(options: &PackOptions, analyzed: &Analyzed) -> bool {
+    if !options.list_capabilities && !options.list_files && options.explain.is_none() {
+        return false;
+    }
+    let mut printed = options.list_capabilities;
+    if options.list_capabilities {
+        print_capabilities(
+            &analyzed.analysis,
+            &analyzed.capabilities,
+            &options.common.with,
+            options.full,
+            &analyzed.root,
+        );
+    }
+    if options.list_files {
+        if printed {
+            println!();
+        }
+        print_files(&analyzed.analysis, &analyzed.root);
+        printed = true;
+    }
+    if let Some(query) = &options.explain {
+        if printed {
+            println!();
+        }
+        print_explain(
+            &analyzed.analysis,
+            &analyzed.capabilities,
+            &options.common.with,
+            options.full,
+            &analyzed.root,
+            query,
+        );
+    }
+    true
+}
+
 pub(crate) fn warm_cache_command(packed: &Path) -> Result<i32> {
     let manifest = thinpack_pack::read_manifest_from_executable(packed)?
         .ok_or_else(|| anyhow!("{} is not a packed executable", packed.display()))?;
@@ -182,33 +216,93 @@ fn inline_run_capabilities(
     thinpack_caps::closure(&roots).map_err(|error| anyhow!(error))
 }
 
+fn configure_runtime_env(
+    command: &mut Command,
+    conditions: &[String],
+    wasm_library: Option<&Path>,
+    trace_output: Option<&Path>,
+) {
+    if conditions.is_empty() {
+        command.env_remove("THINPACK_INTERNAL_CONDITIONS");
+    } else {
+        command.env("THINPACK_INTERNAL_CONDITIONS", conditions.join(","));
+    }
+    if let Some(library) = wasm_library {
+        command.env("THINPACK_INTERNAL_WAMR_LIB", library);
+    }
+    if let Some(path) = trace_output {
+        command.env(trace::TRACE_OUTPUT_ENV, path.as_os_str());
+    } else {
+        command.env_remove(trace::TRACE_OUTPUT_ENV);
+    }
+}
+
 pub(crate) fn run_command(mut options: RunOptions) -> Result<i32> {
     let explicit_inline = options.eval.is_some() || options.print.is_some() || options.stdin;
-    if !explicit_inline && let Some(loaded) = config::load_config(&options.common)? {
-        config::apply_common_config(&mut options.common, &loaded);
-    }
+    let loaded_config = if explicit_inline {
+        None
+    } else {
+        config::load_config(&options.common)?
+    };
+    let check_pack_options = if options.check_pack {
+        let mut pack = PackOptions {
+            common: options.common.clone(),
+            ..PackOptions::default()
+        };
+        if let Some(loaded) = &loaded_config {
+            config::apply_pack_config(&mut pack, loaded);
+        }
+        options.common = pack.common.clone();
+        Some(pack)
+    } else {
+        if let Some(loaded) = &loaded_config {
+            config::apply_common_config(&mut options.common, loaded);
+        }
+        None
+    };
     let read_stdin = options.stdin
         || (options.eval.is_none()
             && options.print.is_none()
             && options.common.entry.is_none()
             && !std::io::stdin().is_terminal());
+    let is_inline = options.eval.is_some() || options.print.is_some() || read_stdin;
+    if options.check_pack && is_inline {
+        return Err(anyhow!("--check-pack requires an entry script file"));
+    }
 
     let use_exact = options.exact_capabilities || !options.common.without.is_empty();
-    let (runtime_path, wasm_library, entry) =
-        if options.eval.is_some() || options.print.is_some() || read_stdin {
-            let capabilities = inline_run_capabilities(&options.common)?;
-            let (runtime_path, wasm_library) = resolve_run_runtime(&capabilities, use_exact)?;
-            (runtime_path, wasm_library, None)
+    let (runtime_path, wasm_library, analyzed) = if is_inline {
+        let capabilities = inline_run_capabilities(&options.common)?;
+        let (runtime_path, wasm_library) = resolve_run_runtime(&capabilities, use_exact)?;
+        (runtime_path, wasm_library, None)
+    } else {
+        let analyzed = if let Some(pack) = &check_pack_options {
+            // `--check-pack --strict` enforces parity against what actually ran
+            // rather than aborting before execution on dynamic static warnings
+            // that `thinpack.json` (`include` / `traceFiles`) may already cover.
+            let mut analyze_common = options.common.clone();
+            analyze_common.strict = false;
+            analyze_entry(&analyze_common, Some(pack))?
         } else {
-            let analyzed = analyze_entry(&options.common, None)?;
-            let (runtime_path, wasm_library) =
-                resolve_run_runtime(&analyzed.capabilities, use_exact)?;
-            (runtime_path, wasm_library, Some(analyzed.entry))
+            analyze_entry(&options.common, None)?
         };
+        let (runtime_path, wasm_library) = resolve_run_runtime(&analyzed.capabilities, use_exact)?;
+        (runtime_path, wasm_library, Some(analyzed))
+    };
+
+    let trace_path = if options.check_pack {
+        Some(
+            tempfile::NamedTempFile::new()
+                .context("failed to create temporary trace file for --check-pack")?
+                .into_temp_path(),
+        )
+    } else {
+        None
+    };
 
     let mut command = Command::new(&runtime_path);
-    if let Some(entry) = entry {
-        command.arg(entry);
+    if let Some(analyzed) = &analyzed {
+        command.arg(&analyzed.entry);
     } else {
         if let Some(input_type) = options.input_type {
             command.arg(format!("--input-type={}", input_type.as_str()));
@@ -222,21 +316,78 @@ pub(crate) fn run_command(mut options: RunOptions) -> Result<i32> {
         }
     }
     command.args(&options.rest);
-    if options.common.conditions.is_empty() {
-        command.env_remove("THINPACK_INTERNAL_CONDITIONS");
-    } else {
-        command.env(
-            "THINPACK_INTERNAL_CONDITIONS",
-            options.common.conditions.join(","),
-        );
-    }
-    if let Some(library) = wasm_library {
-        command.env("THINPACK_INTERNAL_WAMR_LIB", library);
-    }
+    configure_runtime_env(
+        &mut command,
+        &options.common.conditions,
+        wasm_library.as_deref(),
+        trace_path.as_deref(),
+    );
     let status = command
         .status()
         .with_context(|| runtime_path.display().to_string())?;
-    Ok(exit_code(status))
+    let code = exit_code(status);
+    if let (Some(trace_path), Some(analyzed)) = (&trace_path, &analyzed) {
+        let raw = trace::load_raw_trace(trace_path)?;
+        let observed = trace::normalize_raw_trace(&raw, &analyzed.root);
+        let report = trace::check_pack_parity(
+            &analyzed.root,
+            &analyzed.analysis,
+            &analyzed.capabilities,
+            &observed,
+        );
+        eprint!("{}", report.format_report());
+        if code == 0 && options.common.strict && !report.is_clean() {
+            return Ok(1);
+        }
+    }
+    Ok(code)
+}
+
+pub(crate) fn trace_command(mut options: TraceOptions) -> Result<i32> {
+    if let Some(loaded) = config::load_config(&options.common)? {
+        config::apply_common_config(&mut options.common, &loaded);
+    }
+    let (entry, root) = resolve_entry_and_root(&options.common)?;
+    let all_caps = inline_run_capabilities(&options.common)?;
+    let use_exact = !options.common.without.is_empty();
+    let (runtime_path, wasm_library) = resolve_run_runtime(&all_caps, use_exact)?;
+
+    let raw_trace_path = tempfile::NamedTempFile::new()
+        .context("failed to create temporary trace file")?
+        .into_temp_path();
+
+    let mut command = Command::new(&runtime_path);
+    command.arg(&entry);
+    command.args(&options.rest);
+    configure_runtime_env(
+        &mut command,
+        &options.common.conditions,
+        wasm_library.as_deref(),
+        Some(&raw_trace_path),
+    );
+    let status = command
+        .status()
+        .with_context(|| runtime_path.display().to_string())?;
+    let code = exit_code(status);
+
+    let raw = trace::load_raw_trace(&raw_trace_path)?;
+    let normalized = trace::normalize_raw_trace(&raw, &root);
+    let manifest = if options.merge && options.output.exists() {
+        let mut existing = trace::load_trace_file(&options.output)?;
+        trace::merge_trace(&mut existing, normalized);
+        existing
+    } else {
+        normalized
+    };
+    trace::write_trace_file(&options.output, &manifest)?;
+    eprintln!(
+        "traced {} module(s), {} asset(s), {} capability(ies) -> {}",
+        manifest.modules.len(),
+        manifest.assets.len(),
+        manifest.capabilities.len(),
+        options.output.display()
+    );
+    Ok(code)
 }
 
 fn uses_wasm(capabilities: &[&thinpack_caps::Module]) -> bool {

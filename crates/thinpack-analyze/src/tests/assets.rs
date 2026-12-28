@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use crate::{AnalyzeOptions, Error, PayloadSource, StaticDir, analyze, analyze_with};
+use crate::{AnalyzeOptions, Error, StaticDir, analyze, analyze_with};
 
 use super::{MemoryFs, analyze_roots, analyze_with_dirs};
 
@@ -429,40 +429,6 @@ fn genuine_cwd_relative_asset_reads_still_warn_beside_unrelated_arguments() {
 }
 
 #[test]
-fn cwd_relative_path_helpers_are_not_anchored_at_the_helper_module() {
-    let fs = MemoryFs::new(&[
-        (
-            "/app/main.mjs",
-            "import { readFileSync } from 'node:fs';\n\
-             import { join } from 'node:path';\n\
-             import { getJoinedDir, getResolvedDir } from './config.mjs';\n\
-             readFileSync(join(getJoinedDir(), 'joined.html'));\n\
-             readFileSync(join(getResolvedDir(), 'resolved.html'));\n",
-        ),
-        (
-            "/app/config.mjs",
-            "import { join, resolve } from 'node:path';\n\
-             export function getJoinedDir() { return join('assets'); }\n\
-             export function getResolvedDir() { return resolve('assets'); }\n",
-        ),
-        ("/app/config/assets/joined.html", "wrong\n"),
-        ("/app/config/assets/resolved.html", "wrong\n"),
-        ("/app/assets/joined.html", "root\n"),
-        ("/app/assets/resolved.html", "root\n"),
-    ]);
-    let analysis = analyze(Path::new("/app/main.mjs"), &fs).unwrap();
-    assert!(analysis.data_files.is_empty(), "{:?}", analysis.data_files);
-    assert_eq!(analysis.warnings.len(), 2, "{:?}", analysis.warnings);
-    for warning in &analysis.warnings {
-        assert!(
-            warning.message.contains("process working directory (cwd)"),
-            "{}",
-            warning.message
-        );
-    }
-}
-
-#[test]
 fn records_assets_named_by_module_urls_and_ignores_unused_or_directory_urls() {
     let cases = [
         (
@@ -666,25 +632,6 @@ fn does_not_treat_other_sequences_or_dynamic_arguments_as_static_assets() {
 }
 
 #[test]
-fn records_a_declaration_file_named_beside_a_module() {
-    let fs = MemoryFs::new(&[
-        (
-            "/app/compiler.js",
-            "const fs = require('node:fs');\nconst libs = ['lib.d.ts', 'helper.js', 'data.json', 'nested/lib.d.ts'];\nfor (const lib of libs) fs.readFileSync(lib);\n",
-        ),
-        ("/app/lib.d.ts", "/// <reference lib=\"es2020\" />\n"),
-        ("/app/helper.js", "module.exports = 42;\n"),
-        ("/app/data.json", "{}\n"),
-        ("/app/nested/lib.d.ts", "declare const nested: number;\n"),
-    ]);
-    let analysis = analyze(Path::new("/app/compiler.js"), &fs).unwrap();
-    assert_eq!(
-        analysis.data_files,
-        BTreeSet::from([PathBuf::from("/app/lib.d.ts")])
-    );
-}
-
-#[test]
 fn resolve_only_and_extensionless_targets_behave_as_modules_or_data() {
     let resolve_only = MemoryFs::new(&[
         ("/app/package.json", r#"{"type":"commonjs"}"#),
@@ -830,13 +777,6 @@ fn static_manifest_names_need_plain_data_and_direct_calls() {
             true,
         ),
         (
-            "conflicting calls",
-            format!(
-                "const cli = {{ package: 'tool' }};\nconst other = {{ package: 'other' }};\n{load}\nload(cli);\nload(other);\n"
-            ),
-            true,
-        ),
-        (
             "escaped function",
             format!(
                 "const cli = {{ package: 'tool' }};\n{load}\nmodule.exports.load = load;\nload(cli);\n"
@@ -866,6 +806,41 @@ fn static_manifest_names_need_plain_data_and_direct_calls() {
             .any(|path| path.ends_with("tool/package.json"));
         assert_eq!(resolved, !rejected, "{name}: {:?}", analysis.data_files);
     }
+}
+
+#[test]
+fn multiple_direct_calls_to_a_confined_helper_resolve_every_manifest() {
+    let fs = MemoryFs::new(&[
+        ("/app/package.json", r#"{"type":"commonjs"}"#),
+        (
+            "/app/main.cjs",
+            "const cli = { package: 'tool' };\n\
+             const other = { package: 'other' };\n\
+             const load = (options) => require.resolve(`${options.package}/package.json`);\n\
+             load(cli);\n\
+             load(other);\n",
+        ),
+        (
+            "/app/node_modules/tool/package.json",
+            r#"{"name":"tool","version":"1.0.0"}"#,
+        ),
+        (
+            "/app/node_modules/other/package.json",
+            r#"{"name":"other","version":"1.0.0"}"#,
+        ),
+    ]);
+    let analysis = analyze(Path::new("/app/main.cjs"), &fs).unwrap();
+    assert!(analysis.warnings.is_empty(), "{:?}", analysis.warnings);
+    assert!(
+        analysis
+            .data_files
+            .contains(Path::new("/app/node_modules/tool/package.json"))
+    );
+    assert!(
+        analysis
+            .data_files
+            .contains(Path::new("/app/node_modules/other/package.json"))
+    );
 }
 
 #[test]
@@ -950,7 +925,7 @@ fn does_not_infer_assets_from_redeclared_functions_or_parameters() {
 }
 
 #[test]
-fn records_direct_asset_reads_without_a_proven_fs_binding() {
+fn records_direct_asset_reads_from_proven_or_opaque_receivers_and_ignores_local_objects() {
     let fs = MemoryFs::new(&[
         (
             "/app/main.cjs",
@@ -963,13 +938,19 @@ fn records_direct_asset_reads_without_a_proven_fs_binding() {
              require('node:fs').readFileSync(__dirname + '/inline.txt', 'utf8');\n\
              const chained = require('node:fs').promises;\n\
              chained.readFile(path.join(__dirname, 'chained.txt'));\n\
+             const bundledFs = webpackRequire(42);\n\
+             bundledFs.readFileSync(path.join(__dirname, 'bundled.txt'));\n\
+             bundledFs.readFileSync('missing-opaque.txt');\n\
+             bundledFs.readFileSync(path.join(__dirname, 'also-missing-opaque.txt'));\n\
              const reader = { readFileSync: () => 'x', promises: { readFile: async () => 'x' } };\n\
              reader.readFileSync(path.join(__dirname, 'reader.txt'));\n\
+             reader.readFileSync('missing-local.txt');\n\
              reader.promises.readFile(path.join(__dirname, 'promised.txt'));\n",
         ),
         ("/app/data.txt", "asset-visible\n"),
         ("/app/inline.txt", "inline\n"),
         ("/app/chained.txt", "chained\n"),
+        ("/app/bundled.txt", "bundled\n"),
         ("/app/reader.txt", "reader\n"),
         ("/app/promised.txt", "promised\n"),
     ]);
@@ -977,13 +958,13 @@ fn records_direct_asset_reads_without_a_proven_fs_binding() {
     assert_eq!(
         analysis.data_files,
         BTreeSet::from([
+            PathBuf::from("/app/bundled.txt"),
             PathBuf::from("/app/chained.txt"),
             PathBuf::from("/app/data.txt"),
             PathBuf::from("/app/inline.txt"),
-            PathBuf::from("/app/promised.txt"),
-            PathBuf::from("/app/reader.txt"),
         ])
     );
+    assert!(analysis.warnings.is_empty(), "{:?}", analysis.warnings);
 }
 
 #[test]
@@ -1025,120 +1006,6 @@ fn does_not_infer_assets_through_an_exported_function() {
     ]);
     let analysis = analyze(Path::new("/app/main.mjs"), &fs).unwrap();
     assert!(analysis.data_files.is_empty(), "{:?}", analysis.data_files);
-}
-
-#[test]
-fn package_root_from_require_resolve_records_package_directory() {
-    let fs = MemoryFs::new(&[
-        (
-            "/app/main.cjs",
-            "const path = require('node:path');\nmodule.exports = path.dirname(require.resolve('widget'));\n",
-        ),
-        (
-            "/app/node_modules/widget/package.json",
-            r#"{"name":"widget","main":"index.cjs"}"#,
-        ),
-        (
-            "/app/node_modules/widget/index.cjs",
-            "module.exports = require('fs').readdirSync(__dirname);\n",
-        ),
-        (
-            "/app/node_modules/widget/examples/demo.cjs",
-            "module.exports = 1;\n",
-        ),
-    ]);
-    let analysis = analyze(Path::new("/app/main.cjs"), &fs).unwrap();
-    let root = PathBuf::from("/app/node_modules/widget");
-    let filter = &analysis.static_dirs[&root];
-    assert!(filter.is_enumerated());
-    assert!(filter.accepts(&root.join("index.cjs")));
-}
-
-#[test]
-fn imported_path_helper_is_evaluated_for_static_reads() {
-    let fs = MemoryFs::new(&[
-        (
-            "/app/main.mjs",
-            "import { readFileSync } from 'node:fs';\n\
-             import { join } from 'node:path';\n\
-             import { getExportDir } from './config/config.mjs';\n\
-             const dir = getExportDir();\n\
-             console.log(readFileSync(join(dir, 'template.html'), 'utf8'));\n",
-        ),
-        (
-            "/app/config/config.mjs",
-            "import { existsSync } from 'node:fs';\n\
-             import { dirname, join } from 'node:path';\n\
-             import { fileURLToPath } from 'node:url';\n\
-             const __dirname = dirname(fileURLToPath(import.meta.url));\n\
-             export function getExportDir() {\n\
-               const base = join(__dirname, '..');\n\
-               const folder = existsSync(join(base, 'src')) ? 'src' : 'dist';\n\
-               return join(base, folder, 'template');\n\
-             }\n",
-        ),
-        ("/app/dist/template/template.html", "<h1>template</h1>\n"),
-    ]);
-    let analysis = analyze(Path::new("/app/main.mjs"), &fs).unwrap();
-    assert!(
-        analysis
-            .data_files
-            .contains(&PathBuf::from("/app/dist/template/template.html")),
-        "{:?}",
-        analysis.data_files
-    );
-}
-
-#[test]
-fn imported_path_helper_is_cached_and_shares_module_source() {
-    let fs = MemoryFs::new(&[
-        ("/app/main.mjs", "import './a.mjs';\nimport './b.mjs';\n"),
-        (
-            "/app/a.mjs",
-            "import { readFileSync } from 'node:fs';\n\
-             import { join } from 'node:path';\n\
-             import { getExportDir } from './config.mjs';\n\
-             readFileSync(join(getExportDir(), 'one.html'), 'utf8');\n\
-             readFileSync(join(getExportDir(), 'two.html'), 'utf8');\n",
-        ),
-        (
-            "/app/b.mjs",
-            "import { readFileSync } from 'node:fs';\n\
-             import { join } from 'node:path';\n\
-             import { getExportDir } from './config.mjs';\n\
-             readFileSync(join(getExportDir(), 'three.html'), 'utf8');\n",
-        ),
-        (
-            "/app/config.mjs",
-            "import { dirname, join } from 'node:path';\n\
-             import { fileURLToPath } from 'node:url';\n\
-             const __dirname = dirname(fileURLToPath(import.meta.url));\n\
-             function ignored({ destructured }) { return destructured; }\n\
-             function nested(sub) { return join(__dirname, sub); }\n\
-             export function getExportDir() {\n\
-               ignored({});\n\
-               return nested('assets');\n\
-             }\n",
-        ),
-        ("/app/assets/one.html", "1\n"),
-        ("/app/assets/two.html", "2\n"),
-        ("/app/assets/three.html", "3\n"),
-    ]);
-    let analysis = analyze(Path::new("/app/main.mjs"), &fs).unwrap();
-    assert_eq!(
-        analysis.data_files,
-        BTreeSet::from([
-            PathBuf::from("/app/assets/one.html"),
-            PathBuf::from("/app/assets/three.html"),
-            PathBuf::from("/app/assets/two.html"),
-        ])
-    );
-    // `config.mjs` is read once across both `imported_call` evaluations and its
-    // own graph visit.
-    assert_eq!(
-        fs.reads.lock().unwrap().get(Path::new("/app/config.mjs")),
-        Some(&1)
-    );
 }
 
 #[test]
@@ -1308,7 +1175,21 @@ fn guarded_file_url_import_keeps_bounded_candidates_optional() {
 
 #[test]
 fn a_concatenated_module_load_keeps_its_literal_extension() {
-    let fs = MemoryFs::new(&[
+    let dynamic_fs = MemoryFs::new(&[
+        (
+            "/app/main.cjs",
+            "const name = process.argv[2];\nrequire('./lib/formatters/' + name + '.cjs');\n",
+        ),
+        ("/app/lib/formatters/one.cjs", "module.exports = 1;\n"),
+        ("/app/lib/formatters/one.js", "module.exports = 2;\n"),
+    ]);
+    let analysis = analyze(Path::new("/app/main.cjs"), &dynamic_fs).unwrap();
+    let filter = &analysis.static_dirs[Path::new("/app/lib/formatters")];
+    assert!(filter.accepts(Path::new("/app/lib/formatters/one.cjs")));
+    assert!(!filter.accepts(Path::new("/app/lib/formatters/one.js")));
+
+    // Static candidate arrays in `for..of` fold directly to the exact specifier.
+    let static_fs = MemoryFs::new(&[
         (
             "/app/main.cjs",
             "const names = ['one'];\nfor (const name of names) require('./lib/formatters/' + name + '.cjs');\n",
@@ -1316,10 +1197,18 @@ fn a_concatenated_module_load_keeps_its_literal_extension() {
         ("/app/lib/formatters/one.cjs", "module.exports = 1;\n"),
         ("/app/lib/formatters/one.js", "module.exports = 2;\n"),
     ]);
-    let analysis = analyze(Path::new("/app/main.cjs"), &fs).unwrap();
-    let filter = &analysis.static_dirs[Path::new("/app/lib/formatters")];
-    assert!(filter.accepts(Path::new("/app/lib/formatters/one.cjs")));
-    assert!(!filter.accepts(Path::new("/app/lib/formatters/one.js")));
+    let analysis = analyze(Path::new("/app/main.cjs"), &static_fs).unwrap();
+    assert!(
+        analysis
+            .files
+            .contains(&PathBuf::from("/app/lib/formatters/one.cjs"))
+    );
+    assert!(
+        !analysis
+            .files
+            .contains(&PathBuf::from("/app/lib/formatters/one.js"))
+    );
+    assert!(analysis.static_dirs.is_empty());
 }
 
 #[test]
@@ -1671,105 +1560,11 @@ fn a_path_read_from_a_plain_object_is_an_asset() {
     );
 }
 
-#[test]
-fn a_path_read_from_a_relative_dependency_constant_is_an_asset() {
-    let fs = MemoryFs::new(&[
-        (
-            "/app/main.cjs",
-            "const fs = require('fs');\nconst path = require('path');\nconst options = require('./options.js');\nfs.readFileSync(path.join(__dirname, options.BANNER));\n",
-        ),
-        (
-            "/app/options.js",
-            "module.exports = { BANNER: './lib/motd' };\n",
-        ),
-        ("/app/lib/motd", "banner\n"),
-    ]);
-    let analysis = analyze(Path::new("/app/main.cjs"), &fs).unwrap();
-    assert!(
-        analysis.data_files.contains(Path::new("/app/lib/motd")),
-        "{analysis:?}"
-    );
-}
-
-#[test]
-fn shared_constants_reuse_sources_for_analysis_and_payload() {
-    let importer = "import { readFileSync } from 'node:fs';\n\
-                    import { join } from 'node:path';\n\
-                    import { text } from './options.ts';\n\
-                    import { json } from './options.js';\n\
-                    readFileSync(join(__dirname, text.TXT));\n\
-                    readFileSync(join(__dirname, json.JSON));\n";
-    let fs = MemoryFs::new(&[
-        ("/app/package.json", "{}\n"),
-        (
-            "/app/main.mjs",
-            "import './a.mjs';\nimport './b.mjs';\nimport './options.js';\n",
-        ),
-        ("/app/a.mjs", importer),
-        ("/app/b.mjs", importer),
-        (
-            "/app/options.ts",
-            "export const text: object = { TXT: 'data.txt' };\n",
-        ),
-        (
-            "/app/options.js",
-            "export const json = { JSON: 'data.json' };\n",
-        ),
-        ("/app/data.txt", "text\n"),
-        ("/app/data.json", "{}\n"),
-    ]);
-    let analysis = analyze(Path::new("/app/main.mjs"), &fs).unwrap();
-    let files = analysis
-        .payload_files(Path::new("/app"), &fs, |_| {})
-        .unwrap();
-    let source = |path| &files.iter().find(|file| file.path == path).unwrap().source;
-    assert!(matches!(
-        source("/__thinpack__/package.json"),
-        PayloadSource::Bytes(b"{}\n")
-    ));
-    assert!(
-        matches!(source("/__thinpack__/a.mjs"), PayloadSource::Bytes(bytes) if *bytes == importer.as_bytes())
-    );
-    assert!(
-        matches!(source("/__thinpack__/options.ts"), PayloadSource::JavaScript(js) if !js.contains(": object"))
-    );
-    assert!(matches!(
-        source("/__thinpack__/options.js"),
-        PayloadSource::Bytes(_)
-    ));
-    assert!(matches!(
-        source("/__thinpack__/data.txt"),
-        PayloadSource::Host(_)
-    ));
-    assert!(matches!(
-        source("/__thinpack__/data.json"),
-        PayloadSource::Host(_)
-    ));
-    for path in ["/app/options.ts", "/app/options.js", "/app/package.json"] {
-        assert_eq!(
-            fs.reads.lock().unwrap().get(Path::new(path)),
-            Some(&1),
-            "{path}"
-        );
-    }
-    for path in ["/app/options.ts", "/app/options.js"] {
-        assert_eq!(
-            fs.format_checks.lock().unwrap().get(Path::new(path)),
-            Some(&1),
-            "{path}"
-        );
-    }
-}
-
 fn dual_helper_fixture() -> MemoryFs {
     MemoryFs::new(&[
         (
             "/app/main.mjs",
-            "import { readFileSync } from 'node:fs';\n\
-             import { join } from 'node:path';\n\
-             import { getAssetDir } from 'dual-helper';\n\
-             import './cjs_user.cjs';\n\
-             readFileSync(join(getAssetDir(), 'template.html'), 'utf8');\n",
+            "import 'dual-helper';\nimport './cjs_user.cjs';\n",
         ),
         (
             "/app/cjs_user.cjs",
@@ -1784,21 +1579,17 @@ fn dual_helper_fixture() -> MemoryFs {
         ),
         (
             "/app/node_modules/dual-helper/esm/index.mjs",
-            "import { dirname, join } from 'node:path';\n\
-             import { fileURLToPath } from 'node:url';\n\
-             const __dirname = dirname(fileURLToPath(import.meta.url));\n\
-             export function getAssetDir() { return join(__dirname, '..', 'esm-assets'); }\n",
+            "import { readFileSync } from 'node:fs';\n\
+             readFileSync(new URL('../esm-assets/template.html', import.meta.url), 'utf8');\n",
         ),
         (
             "/app/node_modules/dual-helper/custom/index.mjs",
-            "import { dirname, join } from 'node:path';\n\
-             import { fileURLToPath } from 'node:url';\n\
-             const __dirname = dirname(fileURLToPath(import.meta.url));\n\
-             export function getAssetDir() { return join(__dirname, '..', 'custom-assets'); }\n",
+            "import { readFileSync } from 'node:fs';\n\
+             readFileSync(new URL('../custom-assets/template.html', import.meta.url), 'utf8');\n",
         ),
         (
             "/app/node_modules/dual-helper/cjs/index.cjs",
-            "module.exports = { getAssetDir: () => 'unused' };\n",
+            "module.exports = 1;\n",
         ),
         (
             "/app/node_modules/dual-helper/esm-assets/template.html",
@@ -1814,7 +1605,7 @@ fn dual_helper_fixture() -> MemoryFs {
 }
 
 #[test]
-fn imported_path_helper_and_require_resolve_respect_dual_exports_and_custom_conditions() {
+fn require_resolve_and_imports_respect_dual_exports_and_custom_conditions() {
     let fs = dual_helper_fixture();
 
     // Default conditions: ESM import picks "import", CJS require.resolve picks "require".
@@ -1836,7 +1627,7 @@ fn imported_path_helper_and_require_resolve_respect_dual_exports_and_custom_cond
         "/app/node_modules/dual-helper/custom-assets/template.html"
     )));
 
-    // Custom condition: imported path helper follows "custom" before "import".
+    // Custom condition: ESM import follows "custom" before "import".
     let conditions = ["custom".to_owned()];
     let custom = analyze_with(
         Path::new("/app/main.mjs"),
@@ -1850,113 +1641,6 @@ fn imported_path_helper_and_require_resolve_respect_dual_exports_and_custom_cond
     assert!(!custom.data_files.contains(Path::new(
         "/app/node_modules/dual-helper/esm-assets/template.html"
     )));
-}
-
-#[test]
-fn records_a_static_directory_passed_to_a_helper() {
-    let fs = MemoryFs::new(&[
-        (
-            "/app/main.cjs",
-            "const path = require('node:path');\nconst help = require('./helper.cjs');\nhelp({ dir: path.join(__dirname, 'help'), ext: '.txt' });\n",
-        ),
-        ("/app/helper.cjs", "module.exports = () => 1;\n"),
-        ("/app/help/help.txt", "help text\n"),
-    ]);
-    let analysis = analyze(Path::new("/app/main.cjs"), &fs).unwrap();
-    let filter = &analysis.static_dirs[Path::new("/app/help")];
-    assert!(filter.is_enumerated());
-    assert!(analysis.data_files.is_empty());
-}
-
-#[test]
-fn records_a_static_file_passed_to_a_helper() {
-    let fs = MemoryFs::new(&[
-        (
-            "/app/main.cjs",
-            "const path = require('node:path');\nrequire('./helper.cjs')(path.join(__dirname, 'config.json'));\n",
-        ),
-        ("/app/helper.cjs", "module.exports = () => 1;\n"),
-        ("/app/config.json", "{}\n"),
-    ]);
-    let analysis = analyze(Path::new("/app/main.cjs"), &fs).unwrap();
-    assert!(
-        analysis.data_files.contains(Path::new("/app/config.json")),
-        "{:?}",
-        analysis.data_files
-    );
-}
-
-#[test]
-fn path_component_arguments_do_not_record_intermediate_directories() {
-    let fs = MemoryFs::new(&[
-        (
-            "/app/main.mjs",
-            "import { join } from 'node:path';\n\
-             import { getDocsPath } from './config.mjs';\n\
-             export const guide = join(getDocsPath(), 'guide.md');\n\
-             export const url = import.meta.url;\n",
-        ),
-        (
-            "/app/config.mjs",
-            "import { dirname, join } from 'node:path';\n\
-             import { fileURLToPath } from 'node:url';\n\
-             const here = dirname(fileURLToPath(import.meta.url));\n\
-             export function getDocsPath() { return join(here, 'docs'); }\n",
-        ),
-        ("/app/docs/guide.md", "guide\n"),
-        ("/app/docs/image.png", "image\n"),
-    ]);
-    let analysis = analyze(Path::new("/app/main.mjs"), &fs).unwrap();
-    assert!(
-        !analysis.static_dirs.contains_key(Path::new("/app/docs")),
-        "{:?}",
-        analysis.static_dirs
-    );
-    assert!(analysis.data_files.is_empty(), "{:?}", analysis.data_files);
-}
-
-#[test]
-fn static_argument_paths_stay_inside_the_package_root() {
-    let fs = MemoryFs::new(&[
-        (
-            "/app/main.cjs",
-            "const path = require('node:path');\nrequire('./helper.cjs')(path.join(__dirname, '..', 'outside'));\n",
-        ),
-        ("/app/helper.cjs", "module.exports = () => 1;\n"),
-        ("/outside/file.txt", "outside\n"),
-    ]);
-    let analysis = analyze(Path::new("/app/main.cjs"), &fs).unwrap();
-    assert!(
-        analysis.static_dirs.is_empty(),
-        "{:?}",
-        analysis.static_dirs
-    );
-    assert!(analysis.data_files.is_empty(), "{:?}", analysis.data_files);
-
-    let dependency = MemoryFs::new(&[
-        ("/app/main.cjs", "require('widget');\n"),
-        (
-            "/app/node_modules/widget/package.json",
-            r#"{"name":"widget","main":"lib/index.cjs"}"#,
-        ),
-        (
-            "/app/node_modules/widget/lib/index.cjs",
-            "const path = require('node:path');\nmodule.exports = require('./helper.cjs')({ dir: path.join(__dirname, '../help') });\n",
-        ),
-        (
-            "/app/node_modules/widget/lib/helper.cjs",
-            "module.exports = () => 1;\n",
-        ),
-        ("/app/node_modules/widget/help/help.txt", "help\n"),
-    ]);
-    let analysis = analyze(Path::new("/app/main.cjs"), &dependency).unwrap();
-    assert!(
-        analysis
-            .static_dirs
-            .contains_key(Path::new("/app/node_modules/widget/help")),
-        "{:?}",
-        analysis.static_dirs
-    );
 }
 
 #[test]
@@ -2207,41 +1891,6 @@ fn package_manifest_assets_expand_recursive_and_single_segment_globs() {
 }
 
 #[test]
-fn a_package_root_member_path_is_followed_for_assets() {
-    let fs = MemoryFs::new(&[
-        (
-            "/app/node_modules/diva-explorer/package.json",
-            r#"{"name":"diva-explorer","main":"dist/main.js"}"#,
-        ),
-        (
-            "/app/node_modules/diva-explorer/dist/main.js",
-            "module.exports = new (require('./config').Config)();\n",
-        ),
-        (
-            "/app/node_modules/diva-explorer/dist/config.js",
-            "const fs = require('fs');\nconst path = require('path');\nclass Config {\n  constructor() {\n    this.path_app = path.join(__dirname, '/../');\n    this.version = fs.readFileSync(path.join(this.path_app, '/static/version')).toString();\n  }\n}\nmodule.exports = { Config };\n",
-        ),
-        (
-            "/app/node_modules/diva-explorer/static/version",
-            "3.4.4-0.34.1\n",
-        ),
-    ]);
-    let analysis = analyze(
-        Path::new("/app/node_modules/diva-explorer/dist/main.js"),
-        &fs,
-    )
-    .unwrap();
-    assert!(
-        analysis
-            .data_files
-            .contains(Path::new("/app/node_modules/diva-explorer/static/version")),
-        "{:?}",
-        analysis.data_files
-    );
-    assert!(analysis.warnings.is_empty(), "{:?}", analysis.warnings);
-}
-
-#[test]
 fn figlet_namespace_interop_alias_includes_every_font() {
     for (main_path, font_source, expected_fonts) in [
         (
@@ -2264,32 +1913,12 @@ path = __toESM(path, 1);
 let url = require("url");
 var moduleDirname = {}.url ? path.dirname((0, url.fileURLToPath)({}.url)) : __dirname;
 var fontPath = path.join(moduleDirname, "/../fonts/");
-var nodeFiglet = { defaults(options) { return options || { fontPath: './fonts' }; } };
-nodeFiglet.defaults({ fontPath });
+var nodeFiglet = {};
 nodeFiglet.loadFontSync = function(font) {
-  return fs.readFileSync(path.join(nodeFiglet.defaults().fontPath, font + ".flf"), "utf8");
-};
-module.exports = nodeFiglet;
-"#,
-            &["Standard.flf", "Ghost.flf"][..],
-        ),
-        (
-            "./dist/node-figlet.cjs",
-            r#"var __toESM = (mod, isNodeMode, target) => mod;
-let fs = require("fs");
-fs = __toESM(fs, 1);
-let path = require("path");
-path = __toESM(path, 1);
-let url = require("url");
-var moduleDirname = {}.url ? path.dirname((0, url.fileURLToPath)({}.url)) : __dirname;
-var fontPath = path.join(moduleDirname, "/../fonts/");
-var nodeFiglet = { defaults(options) { return options || { fontPath: './fonts' }; } };
-nodeFiglet.defaults({ fontPath });
-nodeFiglet.loadFontSync = function(font) {
-  return fs.readFileSync(path.join(nodeFiglet.defaults().fontPath, font + ".flf"), "utf8");
+  return fs.readFileSync(path.join(fontPath, font + ".flf"), "utf8");
 };
 nodeFiglet.fontsSync = function() {
-  return fs.readdirSync(nodeFiglet.defaults().fontPath);
+  return fs.readdirSync(fontPath);
 };
 module.exports = nodeFiglet;
 "#,
@@ -2341,277 +1970,6 @@ module.exports = nodeFiglet;
             analysis.warnings
         );
     }
-}
-
-#[test]
-fn fs_probe_finds_vendored_proto_tree_in_a_package_ancestor() {
-    let fs = MemoryFs::new(&[
-        ("/app/main.mjs", "import '@apiscope/collector';\n"),
-        (
-            "/app/node_modules/@apiscope/collector/package.json",
-            r#"{"name":"@apiscope/collector","type":"module","main":"dist/index.js"}"#,
-        ),
-        (
-            "/app/node_modules/@apiscope/collector/dist/index.js",
-            r"import { dirname, join } from 'node:path';
-import { existsSync, readFileSync } from 'node:fs';
-import { fileURLToPath } from 'node:url';
-function findProtoRootDirectory(startDirectory) {
-  let candidate = startDirectory;
-  for (let depth = 0; depth < 6; depth += 1) {
-    const protoCandidate = join(candidate, 'proto');
-    if (existsSync(join(protoCandidate, 'opentelemetry'))) return protoCandidate;
-    const parent = dirname(candidate);
-    if (parent === candidate) break;
-    candidate = parent;
-  }
-  throw new Error('unable to locate the vendored otlp proto directory');
-}
-const protoRootDirectory = findProtoRootDirectory(dirname(fileURLToPath(import.meta.url)));
-export function loadTrace() {
-  return readFileSync(join(protoRootDirectory, 'opentelemetry', 'proto', 'trace', 'v1', 'trace.proto'), 'utf8');
-}
-",
-        ),
-        (
-            "/app/node_modules/@apiscope/collector/proto/opentelemetry/proto/collector/trace/v1/trace_service.proto",
-            "service TraceService {}\n",
-        ),
-        (
-            "/app/node_modules/@apiscope/collector/proto/opentelemetry/proto/trace/v1/trace.proto",
-            "message Span {}\n",
-        ),
-    ]);
-    let analysis = analyze_with_dirs(Path::new("/app/main.mjs"), &fs).unwrap();
-    let proto_dir = Path::new("/app/node_modules/@apiscope/collector/proto/opentelemetry");
-    let filter = analysis
-        .static_dirs
-        .get(proto_dir)
-        .unwrap_or_else(|| panic!("missing proto directory: {:?}", analysis.static_dirs));
-    assert!(filter.is_enumerated());
-    for proto in [
-        "/app/node_modules/@apiscope/collector/proto/opentelemetry/proto/collector/trace/v1/trace_service.proto",
-        "/app/node_modules/@apiscope/collector/proto/opentelemetry/proto/trace/v1/trace.proto",
-    ] {
-        assert!(
-            analysis.data_files.contains(Path::new(proto)),
-            "missing {proto}: {:?}",
-            analysis.data_files
-        );
-    }
-    assert!(analysis.warnings.is_empty(), "{:?}", analysis.warnings);
-}
-
-#[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "fixture exercises the complete UMD/candidate loop probe layout in one analysis"
-)]
-fn fs_probe_finds_candidate_loop_migration_and_registry_assets() {
-    let fs = MemoryFs::new(&[
-        (
-            "/app/main.mjs",
-            "import { registry } from '@scope/tool/dist/cli/index.mjs';\nconsole.log(registry);\n",
-        ),
-        (
-            "/app/node_modules/@scope/tool/package.json",
-            r#"{"name":"@scope/tool","type":"module","main":"dist/cli/index.mjs"}"#,
-        ),
-        (
-            "/app/node_modules/@scope/tool/dist/cli/index.mjs",
-            r#"import { existsSync } from 'node:fs';
-import { resolve, dirname } from 'node:path';
-import { fileURLToPath } from 'node:url';
-function resolveMigrationsDir() {
-  const here = dirname(fileURLToPath(import.meta.url));
-  const candidates = [
-    resolve(here, "../db/migrations"),
-    resolve(here, "../../src/db/migrations"),
-    resolve(process.cwd(), "src/db/migrations"),
-    resolve(process.cwd(), "dist/db/migrations")
-  ];
-  for (const c of candidates) {
-    if (existsSync(resolve(c, "meta", "_journal.json"))) return c;
-  }
-  throw new Error("missing migrations");
-}
-function resolveBundledRegistryPath() {
-  const here = dirname(fileURLToPath(import.meta.url));
-  const candidates = [
-    resolve(here, "..", "..", "..", "registry", "agents.json"),
-    resolve(here, "..", "..", "registry", "agents.json"),
-    resolve(here, "..", "registry", "agents.json"),
-    resolve(process.cwd(), "registry", "agents.json")
-  ];
-  for (const c of candidates) if (existsSync(c)) return c;
-  return null;
-}
-function resolveBundledTemplatePath(projectRootRelative) {
-  const registryPath = resolveBundledRegistryPath();
-  if (!registryPath) return null;
-  const registryRoot = registryPath.replace(/agents\.json$/, "");
-  const candidate = resolve(registryRoot, "..", projectRootRelative);
-  return existsSync(candidate) ? candidate : null;
-}
-export const migrations = resolveMigrationsDir();
-export const registry = resolveBundledRegistryPath();
-export const template = resolveBundledTemplatePath("registry/templates/openclaw.json");
-"#,
-        ),
-        (
-            "/app/node_modules/@scope/tool/dist/db/migrations/meta/_journal.json",
-            r#"{"version":"7","entries":[]}"#,
-        ),
-        (
-            "/app/node_modules/@scope/tool/dist/db/migrations/meta/0000_snapshot.json",
-            "{}\n",
-        ),
-        (
-            "/app/node_modules/@scope/tool/dist/db/migrations/0000_init.sql",
-            "create table agents (id text);\n",
-        ),
-        (
-            "/app/node_modules/@scope/tool/dist/registry/agents.json",
-            r#"{"agents":[]}"#,
-        ),
-        (
-            "/app/node_modules/@scope/tool/dist/registry/providers.json",
-            r#"{"providers":[]}"#,
-        ),
-        (
-            "/app/node_modules/@scope/tool/dist/registry/services.json",
-            r#"{"services":[]}"#,
-        ),
-        (
-            "/app/node_modules/@scope/tool/dist/registry/snippets/hermes.yaml",
-            "mcp: {}\n",
-        ),
-        (
-            "/app/node_modules/@scope/tool/dist/registry/templates/openclaw.json",
-            "{}\n",
-        ),
-        (
-            "/app/node_modules/@scope/tool/dist/unrelated/other.txt",
-            "not probed\n",
-        ),
-    ]);
-    let analysis = analyze_with_dirs(Path::new("/app/main.mjs"), &fs).unwrap();
-    for directory in [
-        "/app/node_modules/@scope/tool/dist/db/migrations",
-        "/app/node_modules/@scope/tool/dist/registry",
-    ] {
-        let filter = analysis
-            .static_dirs
-            .get(Path::new(directory))
-            .unwrap_or_else(|| panic!("missing {directory}: {:?}", analysis.static_dirs));
-        assert!(filter.is_enumerated());
-    }
-    for asset in [
-        "/app/node_modules/@scope/tool/dist/db/migrations/meta/_journal.json",
-        "/app/node_modules/@scope/tool/dist/db/migrations/meta/0000_snapshot.json",
-        "/app/node_modules/@scope/tool/dist/db/migrations/0000_init.sql",
-        "/app/node_modules/@scope/tool/dist/registry/agents.json",
-        "/app/node_modules/@scope/tool/dist/registry/providers.json",
-        "/app/node_modules/@scope/tool/dist/registry/services.json",
-        "/app/node_modules/@scope/tool/dist/registry/snippets/hermes.yaml",
-        "/app/node_modules/@scope/tool/dist/registry/templates/openclaw.json",
-    ] {
-        assert!(
-            analysis.data_files.contains(Path::new(asset)),
-            "missing {asset}: {:?}",
-            analysis.data_files
-        );
-    }
-    assert!(
-        !analysis.data_files.contains(Path::new(
-            "/app/node_modules/@scope/tool/dist/unrelated/other.txt"
-        )),
-        "unrelated package file included: {:?}",
-        analysis.data_files
-    );
-    assert!(analysis.warnings.is_empty(), "{:?}", analysis.warnings);
-}
-
-#[test]
-fn a_looped_fs_probe_does_not_include_its_package_root() {
-    let fs = MemoryFs::new(&[
-        ("/app/main.cjs", "module.exports = require('widget');\n"),
-        (
-            "/app/node_modules/widget/package.json",
-            r#"{"name":"widget","main":"bin/index.cjs"}"#,
-        ),
-        (
-            "/app/node_modules/widget/bin/index.cjs",
-            "const { existsSync } = require('node:fs');\n\
-             const { join, resolve } = require('node:path');\n\
-             const candidates = [resolve(__dirname, '..')];\n\
-             for (const c of candidates) {\n\
-               if (existsSync(join(c, 'index.cjs'))) module.exports = require('../../root-entry.cjs');\n\
-             }\n",
-        ),
-        (
-            "/app/node_modules/widget/index.cjs",
-            "module.exports = 1;\n",
-        ),
-        ("/app/root-entry.cjs", "module.exports = 2;\n"),
-    ]);
-    let analysis = analyze(Path::new("/app/main.cjs"), &fs).unwrap();
-    assert!(
-        !analysis
-            .static_dirs
-            .contains_key(Path::new("/app/node_modules/widget")),
-        "{:?}",
-        analysis.static_dirs
-    );
-}
-
-#[test]
-fn a_bundled_helper_binary_built_from_dirname_is_packed_as_data() {
-    let mut fs = MemoryFs::new(&[
-        ("/app/main.cjs", "module.exports = require('node-jq');\n"),
-        (
-            "/app/node_modules/node-jq/package.json",
-            r#"{"name":"node-jq","main":"lib/jq.js"}"#,
-        ),
-        (
-            "/app/node_modules/node-jq/lib/command.js",
-            r#"function _interop_require_wildcard(obj, nodeInterop) { return obj; }
-const _nodepath = _interop_require_wildcard(require("node:path"), 1);
-const JQ_PATH = process.env.JQ_PATH ?? process.env.npm_config_jq_path ?? _nodepath.join(__dirname, '..', 'bin', 'jq');
-const commandFactory = () => ({ command: JQ_PATH, args: [] });
-module.exports = { commandFactory };
-"#,
-        ),
-        (
-            "/app/node_modules/node-jq/lib/exec.js",
-            r#"const cp = require("node:child_process");
-module.exports = (command, args) => cp.spawn(command, args);
-"#,
-        ),
-        (
-            "/app/node_modules/node-jq/lib/jq.js",
-            r"const { commandFactory } = require('./command');
-const exec = require('./exec');
-module.exports = () => {
-  const { command } = commandFactory();
-  return exec(command, []);
-};
-",
-        ),
-    ]);
-    fs.insert_bytes(
-        "/app/node_modules/node-jq/bin/jq",
-        &[0x7f, b'E', b'L', b'F', 0, 1, 2],
-    );
-    let analysis = analyze(Path::new("/app/main.cjs"), &fs).unwrap();
-    assert!(
-        analysis
-            .data_files
-            .contains(Path::new("/app/node_modules/node-jq/bin/jq")),
-        "{:?}",
-        analysis.data_files
-    );
-    assert!(analysis.warnings.is_empty(), "{:?}", analysis.warnings);
 }
 
 #[test]
@@ -2688,65 +2046,6 @@ fn follows_a_dynamic_import_of_a_literal_module_url() {
             analysis.warnings.is_empty(),
             "{source}: {:?}",
             analysis.warnings
-        );
-    }
-}
-
-#[test]
-fn resolves_extensionless_static_spawn_targets_in_node_extension_order() {
-    let fs = MemoryFs::new(&[
-        ("/app/package.json", r#"{"name":"app","type":"module"}"#),
-        (
-            "/app/main.mjs",
-            "import { spawn } from 'node:child_process';\n\
-             import path from 'node:path';\n\
-             import { fileURLToPath } from 'node:url';\n\
-             const target = path.join(path.dirname(fileURLToPath(import.meta.url)), 'runner');\n\
-             spawn(process.argv[0], ['--', target]);\n",
-        ),
-        (
-            "/app/runner.js",
-            "import './helper.js';\nexport default 1;\n",
-        ),
-        ("/app/helper.js", "export const helper = 1;\n"),
-        ("/app/runner.json", "{}\n"),
-    ]);
-    let analysis = analyze(Path::new("/app/main.mjs"), &fs).unwrap();
-    for path in ["/app/runner.js", "/app/helper.js"] {
-        assert!(
-            analysis.files.contains(&PathBuf::from(path)),
-            "missing {path}: {:?}",
-            analysis.files
-        );
-    }
-    assert!(
-        !analysis.files.contains(&PathBuf::from("/app/runner.json"))
-            && !analysis.data_files.contains(Path::new("/app/runner.json")),
-        "{analysis:?}"
-    );
-    assert!(analysis.warnings.is_empty(), "{:?}", analysis.warnings);
-
-    let source = "import path from 'node:path';\n\
-                  import { fileURLToPath } from 'node:url';\n\
-                  const target = path.join(path.dirname(fileURLToPath(import.meta.url)), 'only');\n\
-                  console.log(target);\n";
-    for files in [
-        &[("/app/only.json", "{}")][..],
-        &[("/app/only.node", "native")][..],
-    ] {
-        let mut entries = vec![
-            ("/app/package.json", r#"{"name":"app","type":"module"}"#),
-            ("/app/main.mjs", source),
-        ];
-        entries.extend_from_slice(files);
-        let fs = MemoryFs::new(&entries);
-        let analysis = analyze(Path::new("/app/main.mjs"), &fs).unwrap();
-        let expected = PathBuf::from(files[0].0);
-        assert!(
-            analysis.files.contains(&expected),
-            "{}: {:?}",
-            expected.display(),
-            analysis.files
         );
     }
 }
@@ -2958,27 +2257,4 @@ fn runtime_mutated_fs_paths_do_not_warn_while_readonly_relative_paths_still_warn
             "unexpected warning for {suppressed}: {messages:?}"
         );
     }
-}
-
-#[test]
-fn import_meta_dirname_binding_passed_to_helper_records_static_directory() {
-    let fs = MemoryFs::new(&[
-        (
-            "/app/main.mjs",
-            "import { loadHelp } from './helper.mjs';\n\
-             const dir = import.meta.dirname;\n\
-             loadHelp({ dir: import.meta.dirname });\n\
-             loadHelp({ help: dir + '/help' });\n",
-        ),
-        ("/app/helper.mjs", "export function loadHelp() {}\n"),
-        ("/app/help/usage.txt", "usage\n"),
-    ]);
-    let analysis = analyze_with_dirs(Path::new("/app/main.mjs"), &fs).unwrap();
-    assert!(
-        analysis
-            .data_files
-            .contains(Path::new("/app/help/usage.txt")),
-        "{:?}",
-        analysis.data_files
-    );
 }

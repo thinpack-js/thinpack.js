@@ -11,7 +11,7 @@ use super::{MemoryFs, capabilities};
 fn add_tree_wave_files(files: &mut Vec<(String, String)>) {
     for index in 0..31 {
         let mut source = format!(
-            "export const declaration = 'types-{index:02}.d.ts';\nexport const value = {index};\n"
+            "export const assetUrl = new URL('./asset-{index:02}.txt', import.meta.url);\nexport const value = {index};\n"
         );
         for child in [index * 2 + 1, index * 2 + 2] {
             if child < 31 {
@@ -24,8 +24,8 @@ fn add_tree_wave_files(files: &mut Vec<(String, String)>) {
         }
         files.push((format!("/app/tree/w{index:02}.mjs"), source));
         files.push((
-            format!("/app/tree/types-{index:02}.d.ts"),
-            format!("export interface Tree{index} {{}}\n"),
+            format!("/app/tree/asset-{index:02}.txt"),
+            format!("tree asset {index}\n"),
         ));
     }
 }
@@ -64,15 +64,11 @@ fn add_multi_tier_files(files: &mut Vec<(String, String)>) {
         ("/app/tier2/alias-target.cjs", "module.exports = 1;\n"),
         (
             "/app/tier2/read-assets.cjs",
-            "const fs = require('node:fs');\nconst path = require('node:path');\nconst cfg = require('./config.cjs');\nfs.readFileSync(path.join(__dirname, cfg.REL), 'utf8');\nmodule.exports = 1;\n",
+            "const fs = require('node:fs');\nconst path = require('node:path');\nconst cfg = { REL: 'assets/from-object.txt' };\nfs.readFileSync(path.join(__dirname, cfg.REL), 'utf8');\nmodule.exports = 1;\n",
         ),
         (
-            "/app/tier2/config.cjs",
-            "module.exports = { REL: 'assets/from-constants.txt' };\n",
-        ),
-        (
-            "/app/tier2/assets/from-constants.txt",
-            "asset through a cross-file constant\n",
+            "/app/tier2/assets/from-object.txt",
+            "asset through a local plain object\n",
         ),
         (
             "/app/tier2/cycle-a.cjs",
@@ -139,13 +135,10 @@ fn multi_wave_fixture() -> MemoryFs {
          import './optional/promoter.cjs';\n\
          try { await import('./optional/target.cjs'); } catch {}\n\
          try { await import('./optional/warning.cjs'); } catch {}\n\
-         export const declaration = 'main.d.ts';\n"
+         export const mainAsset = new URL('./main.txt', import.meta.url);\n"
             .to_owned(),
     ));
-    files.push((
-        "/app/main.d.ts".to_owned(),
-        "export interface Main {}\n".to_owned(),
-    ));
+    files.push(("/app/main.txt".to_owned(), "main asset\n".to_owned()));
     add_tree_wave_files(&mut files);
     add_multi_tier_files(&mut files);
 
@@ -170,6 +163,10 @@ fn assert_same_analysis(expected: &Analysis, actual: &Analysis) {
     assert_eq!(actual.stripped, expected.stripped, "stripped changed");
     assert_eq!(actual.contents, expected.contents, "contents changed");
     assert_eq!(actual.warnings, expected.warnings, "warnings changed");
+    assert_eq!(
+        actual.file_provenance, expected.file_provenance,
+        "file_provenance changed"
+    );
 }
 
 #[test]
@@ -194,7 +191,7 @@ fn parallel_multi_wave_analysis_is_deterministic() {
         assert!(
             expected
                 .data_files
-                .contains(&PathBuf::from(format!("/app/tree/types-{index:02}.d.ts")))
+                .contains(&PathBuf::from(format!("/app/tree/asset-{index:02}.txt")))
         );
     }
     for path in [
@@ -238,11 +235,11 @@ fn parallel_multi_wave_analysis_is_deterministic() {
             .required
             .contains(&PathBuf::from("/app/optional/warning-nested.cjs"))
     );
-    assert!(expected.data_files.contains(Path::new("/app/main.d.ts")));
+    assert!(expected.data_files.contains(Path::new("/app/main.txt")));
     assert!(
         expected
             .data_files
-            .contains(Path::new("/app/tier2/assets/from-constants.txt"))
+            .contains(Path::new("/app/tier2/assets/from-object.txt"))
     );
     assert!(
         expected

@@ -1,9 +1,8 @@
 //! Pure AST shape helpers shared across analyzer passes.
 
 use oxc_ast::ast::{
-    ArrowFunctionExpression, AssignmentExpression, AssignmentTarget, BindingPattern,
-    CallExpression, Expression, ImportDeclarationSpecifier, ObjectExpression, ObjectPropertyKind,
-    Program, PropertyKey, Statement,
+    AssignmentExpression, AssignmentTarget, CallExpression, Expression, ImportDeclarationSpecifier,
+    ObjectExpression, ObjectPropertyKind, Program, PropertyKey, Statement,
 };
 use oxc_semantic::SymbolId;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -54,6 +53,9 @@ pub(crate) fn plain_object<'a>(expression: &'a Expression<'a>) -> Option<&'a Obj
 pub(crate) fn plain_object_expression(object: &ObjectExpression<'_>) -> bool {
     let mut keys = FxHashSet::default();
     object.properties.iter().all(|entry| {
+        // OXC represents getters, setters, and methods as `MethodProperty` and
+        // spreads as `SpreadProperty`, so `ObjectProperty` is strictly a plain
+        // `Init` data property.
         let ObjectPropertyKind::ObjectProperty(property) = entry else {
             return false;
         };
@@ -126,37 +128,12 @@ pub(crate) fn factory_return<'a>(expression: &'a Expression<'a>) -> Option<&'a E
     }
 }
 
-/// The simple identifier bound at `index`, without a default value.
-pub(crate) fn parameter_symbol(
-    function: &ArrowFunctionExpression<'_>,
-    index: usize,
-) -> Option<SymbolId> {
-    let parameter = function.params.items.get(index)?;
-    if parameter.initializer.is_some() {
-        return None;
-    }
-    let BindingPattern::BindingIdentifier(binding) = &parameter.pattern else {
-        return None;
-    };
-    binding.symbol_id.get()
-}
-
 /// Whether `expression` reads `import.meta.url`.
 pub(crate) fn is_import_meta_url(expression: &Expression<'_>) -> bool {
     let Expression::StaticMemberExpression(member) = expression.without_parentheses() else {
         return false;
     };
     member.property.name == "url" && matches!(&member.object, Expression::ImportMeta(_))
-}
-
-/// Whether `expression` reads `import.meta.dirname`.
-pub(crate) fn is_import_meta_dirname(expression: &Expression<'_>) -> bool {
-    matches!(
-        expression.without_parentheses(),
-        Expression::StaticMemberExpression(member)
-            if member.property.name == "dirname"
-                && matches!(member.object.without_parentheses(), Expression::ImportMeta(_))
-    )
 }
 
 /// Whether `assignment` writes an `exports`/`module.exports` property.

@@ -5,7 +5,6 @@ use std::fs::{File, Metadata};
 use std::io;
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
-#[cfg(windows)]
 use std::path::Path;
 #[cfg(windows)]
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -211,10 +210,12 @@ fn stat_path(path: &str, follow_links: bool) -> Result<StatFields, JsErrorBox> {
         std::fs::metadata(path)
     } else {
         std::fs::symlink_metadata(path)
-    };
-    metadata
-        .map(|metadata| StatFields::from_metadata(&metadata))
-        .map_err(fs_error)
+    }
+    .map_err(fs_error)?;
+    if thinpack_core::trace::is_enabled() && metadata.is_file() {
+        thinpack_core::trace::record_asset(Path::new(path));
+    }
+    Ok(StatFields::from_metadata(&metadata))
 }
 
 fn stat_path_sync(

@@ -1,4 +1,4 @@
-//! Per-pass module source, dialect, constant, and path-helper caches.
+//! Per-pass module source, dialect, require-wrapper, and manifest caches.
 
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
@@ -12,12 +12,9 @@ use oxc_span::SourceType;
 use rustc_hash::{FxHashMap, FxHashSet};
 use thinpack_resolve::{FileSystem, Format, Resolver};
 
-use crate::collector::{CollectContext, collect_specifiers_isolated};
-use crate::path_util::PathValue;
-use crate::{
-    Error, FileOutcome, TargetPlatform, WalkOutput, constants, manifest, path_calls, require,
-    typescript,
-};
+use crate::adapters::manifest;
+use crate::extract::{ExtractContext, extract_module, wrappers};
+use crate::{Error, FileOutcome, TargetPlatform, WalkOutput, typescript};
 
 #[derive(Clone)]
 pub(crate) enum ModuleSource {
@@ -36,9 +33,9 @@ impl ModuleSource {
 pub(crate) type ModuleSyntax<'a> = (Program<'a>, Option<Format>);
 type ParserDialect = (SourceType, Option<Format>);
 
-/// A reusable per-worker arena for auxiliary dependency parses (`constants`,
-/// `exports_require_wrapper`, `imported_path_call`) that resets after each
-/// parse so memory never grows across a file's dependency lookups.
+/// A reusable per-worker arena for auxiliary dependency parses
+/// (`exports_require_wrapper`) that resets after each parse so memory never
+/// grows across a file's dependency lookups.
 #[derive(Default)]
 pub(crate) struct ScratchAllocator(RefCell<Allocator>);
 
@@ -60,11 +57,7 @@ pub(crate) struct ParseArenas {
     scratch: ScratchAllocator,
 }
 
-pub(crate) fn may_have_constants(source: &str) -> bool {
-    source.contains(':') && source.contains(['\'', '"', '`'])
-}
-
-pub(crate) fn may_export_require_wrapper(source: &str) -> bool {
+fn may_export_require_wrapper(source: &str) -> bool {
     source.contains("createRequire") || (source.contains("typeof") && source.contains("require"))
 }
 
@@ -78,9 +71,7 @@ pub(crate) struct ModuleCache {
 struct CachedModule {
     source: OnceLock<Result<Arc<ModuleSource>, Error>>,
     dialect: OnceLock<Result<ParserDialect, Error>>,
-    constants: OnceLock<Arc<constants::Properties>>,
     require_exports: OnceLock<FxHashSet<String>>,
-    path_calls: RwLock<FxHashMap<String, Option<PathValue>>>,
 }
 
 impl ModuleCache {
@@ -173,10 +164,10 @@ impl ModuleCache {
             module.dialect(path, resolver)?,
         )?;
         let mut output = WalkOutput::default();
-        let (parsed, require_exports) = collect_specifiers_isolated(
+        let (parsed, require_exports) = extract_module(
             syntax,
             path,
-            CollectContext {
+            ExtractContext {
                 fs,
                 is_host_fs,
                 resolver,
@@ -189,30 +180,6 @@ impl ModuleCache {
         );
         let _ = module.require_exports.set(require_exports);
         Ok(FileOutcome { parsed, output })
-    }
-
-    pub(crate) fn constants(
-        &self,
-        path: &Path,
-        fs: &dyn FileSystem,
-        resolver: &Resolver<'_>,
-        scratch: &ScratchAllocator,
-    ) -> Arc<constants::Properties> {
-        let module = self.entry(path);
-        Arc::clone(module.constants.get_or_init(|| {
-            let values = module.source(path, fs).and_then(|source| {
-                let dialect = module.dialect(path, resolver)?;
-                let source = source.text();
-                if !may_have_constants(source) {
-                    return Ok(constants::Properties::default());
-                }
-                scratch.with(|allocator| {
-                    let (program, _) = parse_module(allocator, source, path, resolver, dialect)?;
-                    Ok(constants::read(&program))
-                })
-            });
-            Arc::new(values.unwrap_or_default())
-        }))
     }
 
     pub(crate) fn exports_require_wrapper(
@@ -246,44 +213,10 @@ impl ModuleCache {
                         .with_build_nodes(true)
                         .build(&program)
                         .semantic;
-                    require::exported_require_wrappers(&program, &semantic)
+                    wrappers::exported_require_wrappers(&program, &semantic)
                 })
             })
             .contains(name)
-    }
-
-    pub(crate) fn imported_path_call(
-        &self,
-        path: &Path,
-        exported: &str,
-        fs: &dyn FileSystem,
-        resolver: &Resolver<'_>,
-        scratch: &ScratchAllocator,
-    ) -> Option<PathValue> {
-        let module = self.entry(path);
-        if let Some(cached) = module.path_calls.read().unwrap().get(exported) {
-            return cached.clone();
-        }
-        let evaluated = (|| {
-            let source = module.source(path, fs).ok()?;
-            let dialect = module.dialect(path, resolver).ok()?;
-            scratch.with(|allocator| {
-                let (program, _) =
-                    parse_module(allocator, source.text(), path, resolver, dialect).ok()?;
-                let semantic = SemanticBuilder::new()
-                    .with_build_nodes(true)
-                    .build(&program)
-                    .semantic;
-                path_calls::evaluate_exported(path, &program, &semantic, exported, resolver)
-            })
-        })();
-        module
-            .path_calls
-            .write()
-            .unwrap()
-            .entry(exported.to_owned())
-            .or_insert_with(|| evaluated)
-            .clone()
     }
 
     pub(crate) fn into_sources(self) -> impl Iterator<Item = (PathBuf, Arc<ModuleSource>)> {
@@ -332,15 +265,6 @@ impl CachedModule {
     }
 }
 
-/// The parser dialect for a file: the extension supplies the language and
-/// [`thinpack_resolve::format_of`] supplies the module kind the loader will read it
-/// in. Parsing with the loader's rule — instead of letting a generic `.js` accept
-/// both dialects — is what makes packing reject a file whose syntax and format
-/// disagree, rather than leaving that failure to the artifact.
-///
-/// TypeScript reaches this point after [`typescript::strip`], so it parses as
-/// JavaScript. `.mts`/`.cts` fix their format like `.mjs`/`.cjs`, and their format
-/// is therefore not diagnosed against the manifest; `.ts` follows the `.js` rules.
 fn parser_dialect(path: &Path, resolver: &Resolver<'_>) -> Result<ParserDialect, Error> {
     let extension = path.extension().and_then(|extension| extension.to_str());
     let source_type = match extension {
@@ -360,21 +284,12 @@ fn parser_dialect(path: &Path, resolver: &Resolver<'_>) -> Result<ParserDialect,
     let source_type = match format {
         Format::Esm => source_type.with_module(true),
         Format::CommonJs => source_type.with_commonjs(true),
-        // JSON and native addons are data, not modules; `analyze` skips them
-        // before parsing.
         Format::Json | Format::Native => source_type,
     };
     Ok((source_type, Some(format)))
 }
 
-/// Explains a file whose syntax belongs to the other module format than the one its
-/// path resolves to. The loader would reject it after the artifact is written, so
-/// packing fails first and names the two ways to ask for the format it is written in.
-/// Packing reads the file on disk; a hook that assigns a format or source only runs
-/// in the artifact, so the message says why a hook cannot resolve this failure.
 fn format_mismatch(path: &Path, format: Format) -> Option<String> {
-    // A TypeScript file switches formats through its TypeScript extension, the
-    // same choice Node documents for `.ts`.
     let commonjs = if thinpack_resolve::is_typescript(path) {
         ".cts"
     } else {
@@ -417,7 +332,6 @@ fn parse_module<'a>(
         let alternate = Parser::new(allocator, source, alternate_type).parse();
         if alternate.diagnostics.is_empty() {
             if format == Format::CommonJs {
-                // Only a typeless package opts into Node's detect-module fallback.
                 let package_type = resolver.package_type(path).map_err(|error| Error::Format {
                     path: path.to_path_buf(),
                     message: error.to_string(),

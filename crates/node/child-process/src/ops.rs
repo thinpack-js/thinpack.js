@@ -19,7 +19,14 @@ pub(crate) const OPS: &[OpDecl] = &[
 #[op2]
 #[string]
 fn op_child_resolve_entry(#[string] entry: &str, #[string] cwd: &str, packed: bool) -> String {
-    resolve_entry(entry, cwd, packed)
+    let resolved = resolve_entry(entry, cwd, packed);
+    if thinpack_core::trace::is_enabled() {
+        let path = Path::new(&resolved);
+        if path.is_file() {
+            thinpack_core::trace::record_module(path);
+        }
+    }
+    resolved
 }
 
 fn resolve_entry(entry: &str, cwd: &str, packed: bool) -> String {
@@ -87,6 +94,35 @@ fn normalize(path: &Path) -> PathBuf {
     result
 }
 
+fn trace_spawn_executable(program: Option<&str>, cwd: &str) {
+    let Some(program) = program else {
+        return;
+    };
+    if !program.contains('/') && !program.contains('\\') {
+        return;
+    }
+    let path = Path::new(program);
+    let resolved = if path.is_absolute() {
+        path.to_path_buf()
+    } else if !cwd.is_empty() {
+        Path::new(cwd).join(path)
+    } else {
+        path.to_path_buf()
+    };
+    if !resolved.is_file() {
+        return;
+    }
+    if std::env::current_exe()
+        .ok()
+        .and_then(|exe| std::fs::canonicalize(exe).ok())
+        .zip(std::fs::canonicalize(&resolved).ok())
+        .is_some_and(|(exe, target)| exe == target)
+    {
+        return;
+    }
+    thinpack_core::trace::record_asset(&resolved);
+}
+
 /// Spawns the child and returns `[id, pid, channel, fd]`.
 ///
 /// `channel` and `fd` are `-1` when the stdio array has no IPC slot.
@@ -100,10 +136,14 @@ fn op_child_spawn(
     ipc: i32,
     #[string] serialization: &str,
 ) -> Result<OpValue, ChildError> {
+    let traced_program = thinpack_core::trace::is_enabled()
+        .then(|| argv.first().cloned())
+        .flatten();
     let request = Spawn::parse(argv, env, cwd)?;
     let stdio = Stdio::parse(stdio)?;
     if ipc < 0 {
         let spawned = thinpack_child::spawn(state, &request, &stdio, None)?;
+        trace_spawn_executable(traced_program.as_deref(), cwd);
         return Ok(OpValue::Array(vec![
             OpValue::Number(f64::from(spawned.id)),
             OpValue::Number(f64::from(spawned.pid)),
@@ -113,6 +153,7 @@ fn op_child_spawn(
     }
     let spawned =
         thinpack_child::channel::spawn_with_channel(state, request, &stdio, ipc, serialization)?;
+    trace_spawn_executable(traced_program.as_deref(), cwd);
     Ok(OpValue::Array(vec![
         OpValue::Number(f64::from(spawned.spawned.id)),
         OpValue::Number(f64::from(spawned.spawned.pid)),
@@ -132,9 +173,13 @@ fn op_child_spawn_sync(
     #[string] stdio: &str,
     #[buffer(copy)] input: Vec<u8>,
 ) -> Result<OpValue, ChildError> {
+    let traced_program = thinpack_core::trace::is_enabled()
+        .then(|| argv.first().cloned())
+        .flatten();
     let request = Spawn::parse(argv, env, cwd)?;
     let stdio = Stdio::parse(stdio)?;
     let completed = run_to_completion(state, &request, &stdio, input)?;
+    trace_spawn_executable(traced_program.as_deref(), cwd);
     let extra = completed
         .extra
         .into_iter()

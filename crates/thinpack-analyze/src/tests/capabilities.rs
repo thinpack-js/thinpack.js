@@ -654,27 +654,6 @@ fn a_worker_outside_the_project_root_is_rejected() {
 }
 
 #[test]
-fn a_worker_path_returned_by_a_this_method_is_followed() {
-    let fs = MemoryFs::new(&[
-        (
-            "/app/main.mjs",
-            "import { dirname, extname } from 'node:path';\nimport { Worker } from 'node:worker_threads';\nclass Service {\n  getWorkerPath() {\n    const actualFilePath = import.meta.url;\n    const dirPath = dirname(actualFilePath);\n    const extension = extname(actualFilePath);\n    const workerName = 'files.worker';\n    return new URL(`${dirPath}/${workerName}${extension}`);\n  }\n  start() { new Worker(this.getWorkerPath()); }\n}\nnew Service().start();\n",
-        ),
-        (
-            "/app/files.worker.mjs",
-            "import { helper } from './worker-helper.mjs';\nexport const worker = helper;\n",
-        ),
-        ("/app/worker-helper.mjs", "export const helper = 1;\n"),
-    ]);
-    let analysis = analyze(Path::new("/app/main.mjs"), &fs).unwrap();
-    for path in ["/app/files.worker.mjs", "/app/worker-helper.mjs"] {
-        let path = PathBuf::from(path);
-        assert!(analysis.files.contains(&path), "{analysis:?}");
-        assert!(analysis.required.contains(&path), "{analysis:?}");
-    }
-}
-
-#[test]
 fn a_worker_path_computed_for_worker_threads_is_a_module() {
     let fs = MemoryFs::new(&[
         (
@@ -868,66 +847,6 @@ fn a_rewritten_importer_url_leaves_no_worker_proof() {
         "import { Worker } from 'node:worker_threads';\nimport { URL } from 'node:url';\nimport { fileURLToPath } from 'node:url';\nconsole.log(fileURLToPath(import.meta.url));\nnew Worker(new URL('./worker.mjs', import.meta.url));\n",
     );
     assert!(worker_followed(&analysis), "{analysis:?}");
-}
-
-#[test]
-fn threads_worker_scripts_join_the_module_graph() {
-    let fs = MemoryFs::new(&[
-        ("/app/main.cjs", "require('@matrixai/demo');\n"),
-        (
-            "/app/node_modules/@matrixai/demo/package.json",
-            r#"{"name":"@matrixai/demo","main":"index.js"}"#,
-        ),
-        (
-            "/app/node_modules/@matrixai/demo/index.js",
-            "module.exports = require('./dist/lib/workers/test-workers.js');\n",
-        ),
-        (
-            "/app/node_modules/@matrixai/demo/dist/lib/workers/test-workers.js",
-            r"const threads_1 = require('threads');
-async function testWorkers() {
-  const pool = threads_1.Pool(() => threads_1.spawn(new threads_1.Worker('./worker')), 1);
-  await pool.completed();
-}
-module.exports = testWorkers;
-",
-        ),
-        (
-            "/app/node_modules/@matrixai/demo/dist/lib/workers/worker.js",
-            r"const worker_1 = require('threads/worker');
-const helper = require('./worker-helper');
-worker_1.expose({ helloWorld() { return helper; } });
-",
-        ),
-        (
-            "/app/node_modules/@matrixai/demo/dist/lib/workers/worker-helper.js",
-            "module.exports = 'Hello Worker!';\n",
-        ),
-        (
-            "/app/node_modules/threads/package.json",
-            r#"{"name":"threads","main":"dist/index.js"}"#,
-        ),
-        (
-            "/app/node_modules/threads/dist/index.js",
-            "exports.Pool = () => ({});\nexports.spawn = () => {};\nexports.Worker = class Worker {};\n",
-        ),
-        (
-            "/app/node_modules/threads/worker.js",
-            "exports.expose = () => {};\n",
-        ),
-    ]);
-    let analysis = analyze(Path::new("/app/main.cjs"), &fs).unwrap();
-    for path in [
-        "/app/node_modules/@matrixai/demo/dist/lib/workers/worker.js",
-        "/app/node_modules/@matrixai/demo/dist/lib/workers/worker-helper.js",
-    ] {
-        let path = PathBuf::from(path);
-        assert!(
-            analysis.files.contains(&path) && analysis.required.contains(&path),
-            "missing {path:?}: {analysis:?}"
-        );
-    }
-    assert!(analysis.warnings.is_empty(), "{:?}", analysis.warnings);
 }
 
 #[test]

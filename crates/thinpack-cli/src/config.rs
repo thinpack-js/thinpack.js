@@ -27,6 +27,7 @@ struct RawConfig {
     without: Option<Vec<String>>,
     allow_missing: Option<Vec<String>>,
     include: Option<Vec<PathBuf>>,
+    trace_files: Option<Vec<PathBuf>>,
     assets: Option<BTreeMap<String, String>>,
     full: Option<bool>,
     bytecode_cache: Option<bool>,
@@ -136,13 +137,10 @@ fn finish_config(raw: RawConfig, path: &Path) -> Result<LoadedConfig> {
             bail!("{p}: `{k}` must not be empty");
         }
     }
-    let has_empty_inc = raw
-        .include
-        .iter()
-        .flatten()
-        .any(|x| x.as_os_str().is_empty());
-    if has_empty_inc {
-        bail!("{p}: `include` contains an empty path");
+    for (k, v) in [("include", &raw.include), ("traceFiles", &raw.trace_files)] {
+        if v.iter().flatten().any(|x| x.as_os_str().is_empty()) {
+            bail!("{p}: `{k}` contains an empty path");
+        }
     }
     let Some(base_dir) = path.parent().map(normalize) else {
         bail!("{p}: config file has no parent directory");
@@ -252,6 +250,11 @@ pub(crate) fn apply_pack_config(options: &mut PackOptions, config: &LoadedConfig
         options
             .include
             .splice(0..0, includes.iter().map(|p| config.resolve(p)));
+    }
+    if let Some(trace_files) = &raw.trace_files {
+        options
+            .trace_files
+            .splice(0..0, trace_files.iter().map(|p| config.resolve(p)));
     }
     if let Some(cfg_assets) = &raw.assets {
         let cli_keys: HashSet<_> = options.assets.iter().map(|a| a.key.clone()).collect();
@@ -463,6 +466,10 @@ mod tests {
                 "reserved prefix",
             ),
             (r#"{"with":["fs","  "]}"#, "`with` contains an empty entry"),
+            (
+                r#"{"traceFiles":[""]}"#,
+                "`traceFiles` contains an empty path",
+            ),
         ] {
             put(&cfg, json);
             let msg = format!("{:#}", load_thinpack_json(&cfg).expect_err("must fail"));
@@ -472,6 +479,7 @@ mod tests {
         let valid = r#"{"entry":"src/cli.js","output":"dist/cfg","root":".","compression":"max",
             "strict":true,"conditions":["workerd"],"with":["fs","os"],"without":["http2"],
             "allowMissing":["optional-pkg"],"include":["assets/*.json"],
+            "traceFiles":["traces/base.json"],
             "assets":{"a":"a.txt","b":"b.txt"},"full":true,"bytecodeCache":false,"precompile":true}"#;
         put(&cfg, valid);
         let dirs = discovery_directories(Some(&r.join("src/cli.js")), None, &r).unwrap();
@@ -503,6 +511,7 @@ mod tests {
             assets: vec![asset("a", "cli-a.txt".into())],
             compression: Some(CompressionLevel::Fast),
             include: vec!["extra.txt".into()],
+            trace_files: vec!["cli.trace.json".into()],
             bytecode_cache: true,
             ..Default::default()
         };
@@ -516,6 +525,13 @@ mod tests {
                 && !pack.bytecode_cache
                 && pack.precompile == Some(true)
                 && pack.include.len() == 2
+        );
+        assert_eq!(
+            pack.trace_files,
+            vec![
+                normalize(&r).join("traces/base.json"),
+                PathBuf::from("cli.trace.json"),
+            ]
         );
 
         // Explicit CLI `--bytecode-cache` overrides `"bytecodeCache": false` in config.

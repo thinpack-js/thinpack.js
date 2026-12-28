@@ -11,6 +11,7 @@ use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
 #[cfg(windows)]
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
+use std::path::Path;
 use std::ptr::NonNull;
 use std::sync::{Arc, Weak};
 #[cfg(windows)]
@@ -407,6 +408,10 @@ fn open(path: &str, flags: i32, mode: u32) -> io::Result<File> {
 
 const fn opens_readonly(flags: i32) -> bool {
     flags & O_ACCMODE == 0 && flags & (O_CREAT | O_TRUNC | O_APPEND | O_EXCL) == 0
+}
+
+const fn is_traceable_read_open(flags: i32) -> bool {
+    flags & O_ACCMODE != 1 && flags & (O_CREAT | O_TRUNC | O_APPEND | O_EXCL) == 0
 }
 
 fn open_virtual(state: &OpState, path: &str, flags: i32) -> Option<Result<i32, JsErrorBox>> {
@@ -988,7 +993,14 @@ pub(super) fn op_fs_open(
     if let Some(fd) = open_virtual(state, path, flags) {
         return fd;
     }
-    into_fd(state, open(path, flags, mode).map_err(fs_error)?)
+    let file = open(path, flags, mode).map_err(fs_error)?;
+    if thinpack_core::trace::is_enabled()
+        && is_traceable_read_open(flags)
+        && file.metadata().is_ok_and(|meta| meta.is_file())
+    {
+        thinpack_core::trace::record_asset(Path::new(path));
+    }
+    into_fd(state, file)
 }
 
 pub(super) const fn op_fs_open_async() -> OpDecl {
@@ -1003,10 +1015,19 @@ pub(super) const fn op_fs_open_async() -> OpDecl {
                 let fd = if let Some(result) = virtual_fd {
                     result
                 } else {
-                    let file = spawn_blocking(move || open(&path, flags, mode).map_err(fs_error))
-                        .await
-                        .map_err(IntoOpError::into_op_error)?
-                        .map_err(IntoOpError::into_op_error)?;
+                    let file = spawn_blocking(move || {
+                        let file = open(&path, flags, mode).map_err(fs_error)?;
+                        if thinpack_core::trace::is_enabled()
+                            && is_traceable_read_open(flags)
+                            && file.metadata().is_ok_and(|meta| meta.is_file())
+                        {
+                            thinpack_core::trace::record_asset(Path::new(&path));
+                        }
+                        Ok::<File, JsErrorBox>(file)
+                    })
+                    .await
+                    .map_err(IntoOpError::into_op_error)?
+                    .map_err(IntoOpError::into_op_error)?;
                     into_fd(&state.borrow(), file)
                 }
                 .map_err(IntoOpError::into_op_error)?;
@@ -1167,7 +1188,14 @@ pub(super) fn op_fs_read_file_utf8(
         return read_virtual_utf8(mount, &virtual_path, flags);
     }
     let file = open(path, flags, 0o666).map_err(fs_error)?;
-    read_all_utf8(&file).map_err(fs_read_error)
+    let content = read_all_utf8(&file).map_err(fs_read_error)?;
+    if thinpack_core::trace::is_enabled()
+        && is_traceable_read_open(flags)
+        && file.metadata().is_ok_and(|meta| meta.is_file())
+    {
+        thinpack_core::trace::record_asset(Path::new(path));
+    }
+    Ok(content)
 }
 
 pub(super) const fn op_fs_read_file_async() -> OpDecl {
@@ -1189,10 +1217,17 @@ pub(super) const fn op_fs_read_file_async() -> OpDecl {
                 }
                 Ok(FsStep::blocking_bytes(move || {
                     let file = open(&path, flags, 0o666).map_err(fs_error)?;
-                    let length = file.metadata().map_err(fs_error)?.len();
+                    let meta = file.metadata().map_err(fs_error)?;
+                    let length = meta.len();
                     let capacity = usize::try_from(length).map_err(|_| errno_error(UV_EFBIG))?;
                     let mut bytes = Vec::with_capacity(capacity.saturating_add(1));
                     (&file).read_to_end(&mut bytes).map_err(fs_error)?;
+                    if thinpack_core::trace::is_enabled()
+                        && is_traceable_read_open(flags)
+                        && meta.is_file()
+                    {
+                        thinpack_core::trace::record_asset(Path::new(&path));
+                    }
                     Ok(bytes)
                 }))
             }))

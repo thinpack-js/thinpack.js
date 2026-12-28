@@ -3210,7 +3210,6 @@ dependencies = [
 name = "thinpack-analyze"
 version = "0.8.15"
 dependencies = [
- "aho-corasick",
  "encoding_rs",
  "globset",
  "object",
@@ -3223,7 +3222,6 @@ dependencies = [
  "oxc_str",
  "rayon",
  "rustc-hash",
- "serde",
  "serde_json",
  "thinpack-caps",
  "thinpack-resolve",
@@ -3304,6 +3302,7 @@ dependencies = [
  "libc",
  "rustc-hash",
  "serde",
+ "serde_json",
  "socket2",
  "thinpack-engine",
  "thinpack-ops",
@@ -3420,6 +3419,7 @@ name = "thinpack-node-child-process"
 version = "0.8.15"
 dependencies = [
  "thinpack-child",
+ "thinpack-core",
  "thinpack-engine",
  "thinpack-js",
  "thinpack-ops",

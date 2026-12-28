@@ -15,6 +15,7 @@ pub mod io;
 mod isolate;
 mod process;
 mod runtime;
+pub mod trace;
 pub mod uv;
 mod virtual_files;
 pub mod worker;
@@ -27,7 +28,7 @@ pub use counter::IdCounter;
 pub use error::Error;
 pub use isolate::IsolateInputs;
 pub use process::{
-    ProcessExitCode, cleanup_exit_temp_dirs, kill_process, register_exit_temp_dir,
+    ProcessExitCode, cleanup_exit_temp_dirs, kill_process, register_exit_temp_dir, run_exit_hooks,
     unregister_exit_temp_dir,
 };
 pub use runtime::{Runtime, file_url, path_from_url, spawn_blocking};

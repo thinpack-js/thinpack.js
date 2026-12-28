@@ -177,7 +177,7 @@
       error.code = "ERR_UNKNOWN_BUILTIN_MODULE";
       throw error;
     }
-    const stripped = strip(code, sourceUrl);
+    const stripped = strip(code, sourceUrl, true);
     return sourceUrl === "" ? stripped : stripped + "\n\n//# sourceURL=" + sourceUrl;
   };
 

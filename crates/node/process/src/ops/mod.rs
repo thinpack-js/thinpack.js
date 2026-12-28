@@ -166,7 +166,7 @@ pub(crate) fn op_process_exit(code: i32) {
     // Node restores the terminal from its exit path; the local terminal registry
     // owns the saved mode.
     tty::reset_mode();
-    thinpack_core::cleanup_exit_temp_dirs();
+    thinpack_core::run_exit_hooks();
     std::process::exit(code);
 }
 

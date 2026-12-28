@@ -3,6 +3,7 @@ mod capabilities;
 mod determinism;
 mod discovery;
 mod native_addons;
+mod overhaul;
 mod resolution;
 
 use std::collections::{BTreeMap, BTreeSet};
