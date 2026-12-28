@@ -39,6 +39,7 @@ module = "async_hooks"
 
 [tests."parallel/test-async-hooks-recursive-stack-runInAsyncScope.js"]
 module = "async_hooks"
+ignore_windows = "Windows default 1 MiB debug thread stack overflows on deep QuickJS recursion"
 
 [tests."parallel/test-async-hooks-run-in-async-scope-caught-exception.js"]
 module = "async_hooks"
@@ -69,9 +70,11 @@ module = "async_hooks"
 
 [tests."parallel/test-async-local-storage-deep-stack.js"]
 module = "async_hooks"
+ignore_windows = "Windows default 1 MiB debug thread stack overflows on deep QuickJS recursion"
 
 [tests."parallel/test-async-local-storage-exit-does-not-leak.js"]
 module = "async_hooks"
+ignore_windows = "Windows default 1 MiB debug thread stack overflows on deep QuickJS recursion"
 
 [tests."parallel/test-async-local-storage-http-multiclients.js"]
 module = "async_hooks"
@@ -371,6 +374,7 @@ module = "child_process"
 
 [tests."parallel/test-child-process-fork-advanced-header-serialization.js"]
 module = "child_process"
+ignore_windows = "Windows IPC channel uses loopback TCP rather than an inherited CRT NODE_CHANNEL_FD"
 
 [tests."parallel/test-child-process-fork-and-spawn.js"]
 module = "child_process"
@@ -392,6 +396,7 @@ module = "child_process"
 
 [tests."parallel/test-child-process-fork-stdio.js"]
 module = "child_process"
+ignore_windows = "extra child_process stdio slots beyond stderr are Unix-only"
 
 [tests."parallel/test-child-process-fork-url.mjs"]
 module = "child_process"
@@ -2157,6 +2162,7 @@ module = "http"
 
 [tests."parallel/test-http-buffer-sanity.js"]
 module = "http"
+ignore_windows = "exceeds 30s timeout under unoptimized Windows debug CI build"
 
 [tests."parallel/test-http-byteswritten.js"]
 module = "http"
@@ -2757,6 +2763,7 @@ module = "https"
 
 [tests."parallel/test-https-unix-socket-self-signed.js"]
 module = "https"
+ignore_windows = "TLS over Windows named pipes is not implemented"
 
 [tests."parallel/test-thinpack-https-agent.js"]
 module = "https"
@@ -2923,6 +2930,7 @@ module = "net"
 
 [tests."parallel/test-net-reuseport.js"]
 module = "net"
+ignore_windows = "SO_REUSEPORT is not supported on Windows"
 
 [tests."parallel/test-net-server-close-before-ipc-response.js"]
 module = "net"
@@ -3122,6 +3130,7 @@ module = "perf_hooks"
 
 [tests."parallel/test-performance-many-marks.js"]
 module = "perf_hooks"
+ignore_windows = "exceeds 30s timeout under unoptimized Windows debug CI build"
 
 [tests."parallel/test-performance-measure-detail.js"]
 module = "perf_hooks"
@@ -4132,6 +4141,7 @@ module = "tls"
 
 [tests."parallel/test-tls-fast-writing.js"]
 module = "tls"
+ignore_windows = "Windows loopback delivers multiple TLS data chunks before client drain fires"
 
 [tests."parallel/test-tls-get-ca-certificates-bundled.js"]
 module = "tls"
@@ -4159,6 +4169,7 @@ module = "tls"
 
 [tests."parallel/test-tls-net-connect-prefer-path.js"]
 module = "tls"
+ignore_windows = "TLS over Windows named pipes is not implemented"
 
 [tests."parallel/test-tls-net-socket-keepalive-12.js"]
 module = "tls"

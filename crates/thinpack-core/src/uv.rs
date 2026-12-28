@@ -50,7 +50,7 @@ uv_errno!(UV_EFBIG, libc::EFBIG, -4036);
 #[cfg(windows)]
 const fn windows_os_error_to_uv(code: i32) -> Option<c_int> {
     match code {
-        2 | 3 => Some(UV_ENOENT),
+        2 | 3 | 123 | 206 => Some(UV_ENOENT),
         5 | 10013 => Some(UV_EACCES),
         6 | 10009 => Some(UV_EBADF),
         19 => Some(UV_EROFS),

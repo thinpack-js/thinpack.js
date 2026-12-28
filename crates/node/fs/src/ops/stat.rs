@@ -126,15 +126,17 @@ impl StatFields {
     }
 
     #[cfg(windows)]
-    fn from_metadata(metadata: &Metadata) -> Self {
+    fn from_metadata(metadata: &Metadata, file_id: Option<(u64, u64, u64)>) -> Self {
         let len = metadata.len();
         let file_type = metadata.file_type();
+        // Match libuv's Windows mode bits (`0o666` for regular files, `0o777`
+        // for directories and symlinks, with write bits cleared when readonly).
         let mut mode: u64 = if file_type.is_dir() {
-            0o040755
+            0o040_777
         } else if file_type.is_symlink() {
-            0o120777
+            0o120_777
         } else {
-            0o100644
+            0o100_666
         };
         if metadata.permissions().readonly() {
             mode &= !0o222;
@@ -142,10 +144,9 @@ impl StatFields {
         let (atime, atime_nsec) = unix_time(metadata.accessed());
         let (mtime, mtime_nsec) = unix_time(metadata.modified());
         let (ctime, ctime_nsec) = unix_time(metadata.created());
-        // The Windows metadata helpers that expose volume/file ids are unstable;
-        // Node's stats tolerate zero for dev/ino and one link.
+        let (dev, ino, nlink) = file_id.unwrap_or((0, 0, 1));
         Self {
-            ints: [0, mode, 1, 0, 0, 0, 0, 0, len, len / 512],
+            ints: [dev, mode, nlink, 0, 0, 0, 0, ino, len, len / 512],
             times: [
                 (atime, atime_nsec),
                 (mtime, mtime_nsec),
@@ -200,10 +201,57 @@ fn stat_virtual_fd(state: &OpState, fd: i32) -> Result<StatFields, JsErrorBox> {
     Ok(StatFields::from_virtual(&stat, executable))
 }
 
+#[cfg(windows)]
+fn handle_file_id(file: &File) -> Option<(u64, u64, u64)> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+    };
+
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: `file.as_raw_handle()` is a live OS handle for this call and `info`
+    // is a properly aligned writable struct.
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &raw mut info) } == 0 {
+        return None;
+    }
+    let dev = u64::from(info.dwVolumeSerialNumber);
+    let ino = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+    let nlink = u64::from(info.nNumberOfLinks);
+    Some((dev, ino, nlink))
+}
+
+#[cfg(windows)]
+fn path_file_id(path: &str, follow_links: bool) -> Option<(u64, u64, u64)> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE,
+        FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+
+    let flags = if follow_links {
+        FILE_FLAG_BACKUP_SEMANTICS
+    } else {
+        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT
+    };
+    let file = std::fs::OpenOptions::new()
+        .access_mode(0)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .custom_flags(flags)
+        .open(path)
+        .ok()?;
+    handle_file_id(&file)
+}
+
 fn file_stats(file: &File) -> Result<StatFields, JsErrorBox> {
-    file.metadata()
-        .map(|metadata| StatFields::from_metadata(&metadata))
-        .map_err(fs_error)
+    let metadata = file.metadata().map_err(fs_error)?;
+    #[cfg(windows)]
+    {
+        Ok(StatFields::from_metadata(&metadata, handle_file_id(file)))
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(StatFields::from_metadata(&metadata))
+    }
 }
 
 fn stat_path(path: &str, follow_links: bool) -> Result<StatFields, JsErrorBox> {
@@ -211,10 +259,19 @@ fn stat_path(path: &str, follow_links: bool) -> Result<StatFields, JsErrorBox> {
         std::fs::metadata(path)
     } else {
         std::fs::symlink_metadata(path)
-    };
-    metadata
-        .map(|metadata| StatFields::from_metadata(&metadata))
-        .map_err(fs_error)
+    }
+    .map_err(fs_error)?;
+    #[cfg(windows)]
+    {
+        Ok(StatFields::from_metadata(
+            &metadata,
+            path_file_id(path, follow_links),
+        ))
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(StatFields::from_metadata(&metadata))
+    }
 }
 
 fn stat_path_sync(

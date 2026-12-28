@@ -132,10 +132,23 @@ pub(super) async fn op_net_listen(
 async fn bind(host: &str, port: u16, reuse_port: bool, ipv6_only: bool) -> io::Result<TcpListener> {
     if host.is_empty() {
         let v6 = SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), port);
-        return bind_addr(v6, reuse_port, ipv6_only).or_else(|_| {
-            let v4 = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port);
-            bind_addr(v4, reuse_port, false)
-        });
+        return match bind_addr(v6, reuse_port, ipv6_only) {
+            Ok(listener) => Ok(listener),
+            // Only fall back to IPv4 when IPv6 itself is unavailable; never mask
+            // an address conflict or permission error by binding 0.0.0.0 instead.
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::AddrInUse | io::ErrorKind::PermissionDenied
+                ) =>
+            {
+                Err(error)
+            }
+            Err(_) => {
+                let v4 = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port);
+                bind_addr(v4, reuse_port, false)
+            }
+        };
     }
 
     let mut last_error = None;

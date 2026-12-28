@@ -400,7 +400,12 @@ fn open(path: &str, flags: i32, mode: u32) -> io::Result<File> {
     }
     #[cfg(windows)]
     {
-        let _ = mode;
+        if flags & O_CREAT != 0 && (mode & 0o200) == 0 {
+            use std::os::windows::fs::OpenOptionsExt;
+            // `FILE_ATTRIBUTE_READONLY` (0x1) applies only when creating a new file;
+            // `CreateFileW` ignores it for existing files, matching libuv's `uv__fs_open`.
+            options.attributes(0x1);
+        }
     }
     options.open(path)
 }
@@ -569,13 +574,23 @@ fn read_fd(mut file: &File, buffer: &mut [u8], position: f64) -> Result<u32, JsE
     read.map(byte_count).map_err(fs_error)
 }
 
+fn write_fd_error(error: io::Error) -> JsErrorBox {
+    #[cfg(windows)]
+    if error.raw_os_error() == Some(5) {
+        // Win32 `WriteFile` returns `ERROR_ACCESS_DENIED` (5) when writing to a handle
+        // opened read-only; Node/libuv reports `EBADF` across all platforms.
+        return errno_error(UV_EBADF);
+    }
+    fs_error(error)
+}
+
 fn write_fd(mut file: &File, buffer: &[u8], position: f64) -> Result<u32, JsErrorBox> {
     let written = if position < 0.0 {
         file.write(buffer)
     } else {
         write_at(file, buffer, file_offset(position))
     };
-    written.map(byte_count).map_err(fs_error)
+    written.map(byte_count).map_err(write_fd_error)
 }
 
 fn close_raw_fd(fd: i32) -> Result<(), JsErrorBox> {
@@ -1245,7 +1260,7 @@ pub(super) const fn op_fs_write_file_async() -> OpDecl {
             let data = Vec::<u8>::from_qjs(ctx, qjs_arg(args, 3))?;
             Ok(host_path_unit(state, path, move |path| {
                 let file = open(&path, flags, mode).map_err(fs_error)?;
-                (&file).write_all(&data).map_err(fs_error)
+                (&file).write_all(&data).map_err(write_fd_error)
             }))
         },
         true,
@@ -1291,7 +1306,7 @@ pub(super) fn op_fs_write_all_utf8(
         return Err(errno_error(UV_EROFS));
     }
     let file = borrowed_checked(state, fd)?;
-    (&*file).write_all(data.as_bytes()).map_err(fs_error)
+    (&*file).write_all(data.as_bytes()).map_err(write_fd_error)
 }
 
 #[op2]

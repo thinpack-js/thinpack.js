@@ -804,14 +804,21 @@
     symlink(target, path, flags, req) {
       const src = toPath(target);
       const dst = toPath(path);
+      const typeFlags = flags | 0;
       if (req === undefined) {
         try {
-          return op_fs_symlink(src, dst);
+          return op_fs_symlink(src, dst, typeFlags);
         } catch (error) {
           throw uvError(error, "symlink", target, path);
         }
       }
-      return finishAsync(req, op_fs_symlink_async(src, dst), "symlink", target, path);
+      return finishAsync(
+        req,
+        op_fs_symlink_async(src, dst, typeFlags),
+        "symlink",
+        target,
+        path,
+      );
     },
 
     mkdtemp(prefix, encoding, req) {
@@ -867,7 +874,8 @@
       const destPath = path.resolve(dest);
       const srcIsDir = srcStat.isDirectory() || (dereference && srcStat.isSymbolicLink());
       const sameFile = (left, right) =>
-        left !== undefined && right.dev === left.dev && right.ino === left.ino;
+        left !== undefined &&
+        Boolean(left.dev && left.ino && right.dev === left.dev && right.ino === left.ino);
 
       if (destStat !== undefined) {
         if (sameFile(srcStat, destStat)) {

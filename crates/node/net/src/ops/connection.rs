@@ -5,7 +5,11 @@ use std::net::SocketAddr;
 use std::pin::Pin;
 use std::rc::Rc;
 use std::task::{Context, Poll};
+#[cfg(windows)]
+use std::time::Duration;
 
+#[cfg(windows)]
+use thinpack_core::uv::{UV_ENOENT, UV_ENOTSOCK};
 use thinpack_ops::{JsErrorBox, OpState, op2};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
@@ -144,21 +148,51 @@ pub(super) async fn op_net_connect_unix(
     attempt: u32,
 ) -> Result<u32, JsErrorBox> {
     let state = Rc::clone(state.borrow().borrow::<Rc<NetState>>());
-    with_connect_cancel(
-        &state,
-        attempt,
-        std::future::ready(connect_pipe(&state, &path)),
-    )
-    .await
+    with_connect_cancel(&state, attempt, connect_pipe(&state, path)).await
 }
 
 #[cfg(windows)]
-fn connect_pipe(state: &NetState, path: &str) -> Result<u32, JsErrorBox> {
-    let client = ClientOptions::new().open(path).map_err(io_error)?;
-    Ok(insert_connection(
-        state,
-        Transport::Pipe(pipe_transport(client)),
-    ))
+fn is_windows_pipe_path(path: &str) -> bool {
+    let Some(prefix) = path.as_bytes().get(..9) else {
+        return false;
+    };
+    prefix.eq_ignore_ascii_case(br"\\.\pipe\")
+        || prefix.eq_ignore_ascii_case(br"\\?\pipe\")
+        || prefix.eq_ignore_ascii_case(b"//./pipe/")
+        || prefix.eq_ignore_ascii_case(b"//?/pipe/")
+}
+
+#[cfg(windows)]
+async fn connect_pipe(state: &NetState, path: String) -> Result<u32, JsErrorBox> {
+    const ERROR_PIPE_BUSY: i32 = 231;
+    const MAX_BUSY_RETRIES: usize = 200;
+
+    if !is_windows_pipe_path(&path) {
+        let code = if std::fs::metadata(&path).is_ok() {
+            UV_ENOTSOCK
+        } else {
+            UV_ENOENT
+        };
+        return Err(JsErrorBox::new("Error", code.to_string()));
+    }
+
+    for attempt in 0..=MAX_BUSY_RETRIES {
+        match ClientOptions::new().open(&path) {
+            Ok(client) => {
+                return Ok(insert_connection(
+                    state,
+                    Transport::Pipe(pipe_transport(client)),
+                ));
+            }
+            Err(error)
+                if error.raw_os_error() == Some(ERROR_PIPE_BUSY) && attempt < MAX_BUSY_RETRIES =>
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            Err(error) => return Err(io_error(error)),
+        }
+    }
+    unreachable!("loop returns on final attempt")
 }
 
 #[op2]

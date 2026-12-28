@@ -62,6 +62,10 @@ struct Entry {
     /// readable stdio pipe is drained (see `reap_if_drained`), so a program that spawns per
     /// request does not accumulate a `Child` and its pipe handles for every finished process.
     exited: Cell<bool>,
+    /// Signal passed to `kill()` on Windows, where `TerminateProcess` does not
+    /// carry a Unix signal in `ExitStatus`.
+    #[cfg(windows)]
+    kill_signal: Cell<i32>,
 }
 
 #[derive(Default)]
@@ -109,6 +113,8 @@ pub(crate) fn register(
         pid,
         slots,
         exited: Cell::new(false),
+        #[cfg(windows)]
+        kill_signal: Cell::new(0),
     };
     let id = ENTRIES.next();
     table.0.borrow_mut().insert(id, Rc::new(entry));
@@ -236,6 +242,13 @@ pub(crate) async fn wait(table: &ChildTable, id: u32) -> Result<Exited, ChildErr
         .map_err(|error| ChildError::io("ECHILD", error))?;
     entry.exited.set(true);
     reap_if_drained(table, id, &entry);
+    #[cfg(windows)]
+    {
+        let signal = entry.kill_signal.get();
+        if signal != 0 {
+            return Ok(Exited { code: None, signal });
+        }
+    }
     Ok(Exited::new(status))
 }
 
@@ -257,7 +270,12 @@ pub(crate) fn kill_in_table(table: &ChildTable, id: u32, signal: i32) -> Result<
     if entry.exited.get() {
         return Err(ChildError::new("ESRCH", "the process has exited"));
     }
-    thinpack_core::kill_process(entry.pid.cast_signed(), signal).map_err(ChildError::signal)
+    thinpack_core::kill_process(entry.pid.cast_signed(), signal).map_err(ChildError::signal)?;
+    #[cfg(windows)]
+    if signal != 0 {
+        entry.kill_signal.set(signal);
+    }
+    Ok(())
 }
 
 /// Removes the table entry once `wait` has reaped the child and every readable stdio pipe is
