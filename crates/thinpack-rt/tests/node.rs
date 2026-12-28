@@ -33,8 +33,8 @@ use std::fs;
 use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, ExitCode, ExitStatus, Stdio};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -556,10 +556,10 @@ fn run_test(root: &Path, test: &Test, serial: usize) -> Outcome {
     let Some(stderr) = child.stderr.take() else {
         return Outcome::Failed("stderr is not piped".to_owned());
     };
-    let stdout = thread::spawn(move || read_all(stdout));
-    let stderr = thread::spawn(move || read_all(stderr));
+    let stdout = spawn_reader(stdout);
+    let stderr = spawn_reader(stderr);
 
-    let run = match wait::wait_for_output(child, stdout, stderr, test.timeout, "thinpack-rt") {
+    let run = match wait::wait_for_output(child, &stdout, &stderr, test.timeout, "thinpack-rt") {
         Ok(run) => run,
         Err(error) => return Outcome::Failed(error),
     };
@@ -609,14 +609,32 @@ fn kill_process_group(pid: u32) {
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn kill_process_group(pid: u32) {
+    let _ = Command::new("taskkill")
+        .args(["/F", "/T", "/PID", &pid.to_string()])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
+#[cfg(not(any(unix, windows)))]
 fn kill_process_group(_pid: u32) {}
 
-fn read(handle: thread::JoinHandle<io::Result<String>>) -> String {
-    match handle.join() {
+fn spawn_reader(source: impl Read + Send + 'static) -> mpsc::Receiver<io::Result<String>> {
+    let (tx, rx) = mpsc::sync_channel(1);
+    thread::spawn(move || {
+        let _ = tx.send(read_all(source));
+    });
+    rx
+}
+
+fn read(rx: &mpsc::Receiver<io::Result<String>>) -> String {
+    match rx.recv_timeout(Duration::from_secs(2)) {
         Ok(Ok(output)) => output,
         Ok(Err(error)) => format!("<cannot read output: {error}>"),
-        Err(_) => "<output reader panicked>".to_owned(),
+        Err(_) => "<output pipe remained open after child exited>".to_owned(),
     }
 }
 

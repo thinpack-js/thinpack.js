@@ -1080,13 +1080,13 @@ fn run_command(
     let Some(stderr) = child.stderr.take() else {
         return super::Outcome::Failed("packed executable stderr is not piped".to_owned());
     };
-    let stdout = thread::spawn(move || super::read_all(stdout));
-    let stderr = thread::spawn(move || super::read_all(stderr));
+    let stdout = super::spawn_reader(stdout);
+    let stderr = super::spawn_reader(stderr);
 
     let run = match super::wait::wait_for_output(
         child,
-        stdout,
-        stderr,
+        &stdout,
+        &stderr,
         TEST_TIMEOUT,
         "packed executable",
     ) {
