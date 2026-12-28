@@ -1443,8 +1443,9 @@ mod tests {
             &a.root,
             "node:fs/promises",
         );
+        let cli = Path::new("src").join("cli.js").display().to_string();
         assert!(
-            explain_builtin.contains("capability: fs") && explain_builtin.contains("src/cli.js"),
+            explain_builtin.contains("capability: fs") && explain_builtin.contains(&cli),
             "{explain_builtin}"
         );
 
