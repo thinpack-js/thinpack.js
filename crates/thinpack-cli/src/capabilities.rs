@@ -1409,6 +1409,7 @@ mod tests {
                 ..Default::default()
             },
             trace_files: vec![trace_file],
+            target: Target::parse("linux-x64"),
             ..Default::default()
         };
         let a = analyze_entry(&pack.common, Some(&pack)).unwrap();

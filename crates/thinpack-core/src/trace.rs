@@ -252,7 +252,7 @@ mod tests {
 
     use super::{
         RuntimeTrace, TRACE_FORMAT_VERSION, TraceRecorder, is_virtual_path, normalize_lexical,
-        resolve_host_path,
+        resolve_host_path, strip_windows_verbatim,
     };
 
     #[test]
@@ -323,11 +323,11 @@ mod tests {
         let parsed: RuntimeTrace = serde_json::from_str(&raw).expect("parse RuntimeTrace JSON");
 
         let expected_module = std::fs::canonicalize(&module_file)
-            .unwrap_or_else(|_| module_file.clone())
+            .map_or_else(|_| module_file.clone(), strip_windows_verbatim)
             .to_string_lossy()
             .into_owned();
         let expected_asset = std::fs::canonicalize(&asset_file)
-            .unwrap_or_else(|_| asset_file.clone())
+            .map_or_else(|_| asset_file.clone(), strip_windows_verbatim)
             .to_string_lossy()
             .into_owned();
 
