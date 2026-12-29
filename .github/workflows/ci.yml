@@ -72,7 +72,7 @@ jobs:
       # Twice as many test threads as the runner has cores: the node compatibility
       # suite spends most of its time supervising child processes, and the heavy
       # encoding tests would otherwise pin the tail of the run.
-      - run: cargo test --workspace -- --test-threads 8
+      - run: cargo test --workspace --no-fail-fast -- --test-threads 8
 
   # A hosted macOS runner is regularly unavailable for 15 minutes, at which point
   # GitHub cancels the queued job, so a pull request can wait a quarter of an hour
@@ -90,7 +90,7 @@ jobs:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup-rust
 
-      - run: cargo test --workspace -- --test-threads 8
+      - run: cargo test --workspace --no-fail-fast -- --test-threads 8
 
   windows-smoke:
     name: Runtime smokes (windows-latest)

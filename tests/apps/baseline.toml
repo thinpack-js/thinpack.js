@@ -1,4 +1,6 @@
 # Artifact sizes of the apps in the README, recorded by `cargo xtask apps --write-baseline`.
+# `[apps.*]` tracks `thinpack pack --compression max` (solid Brotli, no pack-time `--precompile`);
+# `[default_apps.*]` tracks default `thinpack pack` (`balanced` compression + `--precompile`).
 # The Size workflow fails when an artifact exceeds the recorded size by more than 1 percent;
 # re-record after an intentional change and review the diff.
 target = "x86_64-unknown-linux-gnu"
@@ -8,8 +10,8 @@ profile = "small"
 [apps.eslint]
 package = "eslint"
 version = "10.15.0"
-bytes = 5157979
-gzip_bytes = 3191542
+bytes = 5623259
+gzip_bytes = 3623803
 payload_bytes = 779419
 files = 639
 capabilities = 21
@@ -17,8 +19,8 @@ capabilities = 21
 [apps.js-yaml]
 package = "js-yaml"
 version = "5.5.0"
-bytes = 2712751
-gzip_bytes = 1533760
+bytes = 3099023
+gzip_bytes = 1891820
 payload_bytes = 56159
 files = 10
 capabilities = 14
@@ -26,26 +28,26 @@ capabilities = 14
 [apps.pi]
 package = "@earendil-works/pi-coding-agent"
 version = "1.8.0"
-bytes = 11723313
-gzip_bytes = 7929799
-payload_bytes = 3711633
-files = 2403
+bytes = 12204390
+gzip_bytes = 8380370
+payload_bytes = 3642518
+files = 2395
 capabilities = 38
 
 [apps.prettier]
 package = "prettier"
 version = "3.10.1"
-bytes = 5949993
-gzip_bytes = 3922425
-payload_bytes = 1289833
+bytes = 6414078
+gzip_bytes = 4356182
+payload_bytes = 1289854
 files = 21
-capabilities = 23
+capabilities = 24
 
 [apps.terser]
 package = "terser"
 version = "5.51.3"
-bytes = 3036486
-gzip_bytes = 1796654
+bytes = 3431494
+gzip_bytes = 2161842
 payload_bytes = 262198
 files = 37
 capabilities = 14
@@ -53,8 +55,62 @@ capabilities = 14
 [apps.tsc]
 package = "typescript"
 version = "5.9.3"
-bytes = 5235252
-gzip_bytes = 3369736
-payload_bytes = 1011636
-files = 105
+bytes = 5678641
+gzip_bytes = 3782096
+payload_bytes = 1011393
+files = 104
+capabilities = 19
+
+[default_apps.eslint]
+package = "eslint"
+version = "10.15.0"
+bytes = 7489633
+gzip_bytes = 5457049
+payload_bytes = 2645793
+files = 639
+capabilities = 21
+
+[default_apps.js-yaml]
+package = "js-yaml"
+version = "5.5.0"
+bytes = 3265386
+gzip_bytes = 2057845
+payload_bytes = 222522
+files = 10
+capabilities = 14
+
+[default_apps.pi]
+package = "@earendil-works/pi-coding-agent"
+version = "1.8.0"
+bytes = 20214586
+gzip_bytes = 16237576
+payload_bytes = 11652714
+files = 2395
+capabilities = 38
+
+[default_apps.prettier]
+package = "prettier"
+version = "3.10.1"
+bytes = 11112439
+gzip_bytes = 9054158
+payload_bytes = 5988215
+files = 21
+capabilities = 24
+
+[default_apps.terser]
+package = "terser"
+version = "5.51.3"
+bytes = 4570460
+gzip_bytes = 3299677
+payload_bytes = 1401164
+files = 37
+capabilities = 14
+
+[default_apps.tsc]
+package = "typescript"
+version = "5.9.3"
+bytes = 10131961
+gzip_bytes = 8236249
+payload_bytes = 5464713
+files = 104
 capabilities = 19
