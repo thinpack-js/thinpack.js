@@ -1031,10 +1031,13 @@ mod tests {
                 process.nextTick(() => order.push('nextTick1'));
                 process.nextTick(() => order.push('nextTick2'));
                 setTimeout(() => {
-                  const expected = 'nextTick1,nextTick2,promise1,microtask,promise2,nextTick-in-promise,immediate,timeout0';
+                  // Top-level `setTimeout(..., 0)` (1 ms clamp) vs `setImmediate` depends on
+                  // whether >= 1 ms elapsed before entering the timer phase, matching Node.js;
+                  // the microtask/nextTick checkpoint prefix is strictly ordered.
+                  const prefix = 'nextTick1,nextTick2,promise1,microtask,promise2,nextTick-in-promise';
                   const actual = order.join(',');
-                  if (actual !== expected) {
-                    throw new Error(`order mismatch:\nexpected: ${expected}\nactual:   ${actual}`);
+                  if (actual !== `${prefix},immediate,timeout0` && actual !== `${prefix},timeout0,immediate`) {
+                    throw new Error(`order mismatch:\nexpected: ${prefix},(immediate,timeout0|timeout0,immediate)\nactual:   ${actual}`);
                   }
                 }, 20);
             ";

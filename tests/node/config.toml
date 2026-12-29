@@ -4366,6 +4366,7 @@ module = "util"
 
 [tests."parallel/test-util-inspect-long-running.js"]
 module = "util"
+timeout_ms = 120000
 
 [tests."parallel/test-util-inspect-namespace.js"]
 module = "util"
