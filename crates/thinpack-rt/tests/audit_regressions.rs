@@ -466,6 +466,28 @@ fn pack_hello_binary(dir: &std::path::Path, script: &[u8]) -> PathBuf {
     out_path
 }
 
+fn spawn_retrying_etxtbsy(cmd: &mut Command) -> std::process::Child {
+    for attempt in 0..200 {
+        match cmd.spawn() {
+            Ok(child) => return child,
+            Err(error)
+                if error.kind() == std::io::ErrorKind::ExecutableFileBusy && attempt < 199 =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Err(error) => panic!("spawn failed: {error}"),
+        }
+    }
+    unreachable!("retry loop returns on final attempt")
+}
+
+fn output_retrying_etxtbsy(cmd: &mut Command) -> Output {
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    spawn_retrying_etxtbsy(cmd)
+        .wait_with_output()
+        .expect("wait for command output")
+}
+
 #[test]
 fn packed_executable_rejects_internal_env_hijack_attempts() {
     let dir = TempDir::new("packed-env-hijack");
@@ -479,40 +501,38 @@ fn packed_executable_rejects_internal_env_hijack_attempts() {
     fs::write(&fake_env, "SECRET_INJECTED=owned\n").expect("write fake.env");
 
     // 1. THINPACK_INTERNAL_SELF_SCRIPT + -e
-    let out1 = Command::new(&packed)
-        .env("THINPACK_INTERNAL_SELF_SCRIPT", "1")
-        .args(["-e", "console.log('HIJACKED_EVAL')"])
-        .output()
-        .expect("run case 1");
+    let out1 = output_retrying_etxtbsy(
+        Command::new(&packed)
+            .env("THINPACK_INTERNAL_SELF_SCRIPT", "1")
+            .args(["-e", "console.log('HIJACKED_EVAL')"]),
+    );
     assert!(out1.status.success(), "{out1:?}");
     assert_eq!(String::from_utf8_lossy(&out1.stdout), "SAFE:none\n");
 
     // 2. THINPACK_INTERNAL_FORK_ENTRY
-    let out2 = Command::new(&packed)
-        .env("THINPACK_INTERNAL_FORK_ENTRY", &evil_js)
-        .output()
-        .expect("run case 2");
+    let out2 = output_retrying_etxtbsy(
+        Command::new(&packed).env("THINPACK_INTERNAL_FORK_ENTRY", &evil_js),
+    );
     assert!(out2.status.success(), "{out2:?}");
     assert_eq!(String::from_utf8_lossy(&out2.stdout), "SAFE:none\n");
 
     // 3. THINPACK_INTERNAL_FORK_EXEC_ARGV=--env-file=...
-    let out3 = Command::new(&packed)
-        .env(
-            "THINPACK_INTERNAL_FORK_EXEC_ARGV",
-            format!("--env-file={}", fake_env.display()),
-        )
-        .env("THINPACK_INTERNAL_SELF_SCRIPT", "1")
-        .args(["-e", "console.log(process.env.SECRET_INJECTED)"])
-        .output()
-        .expect("run case 3");
+    let out3 = output_retrying_etxtbsy(
+        Command::new(&packed)
+            .env(
+                "THINPACK_INTERNAL_FORK_EXEC_ARGV",
+                format!("--env-file={}", fake_env.display()),
+            )
+            .env("THINPACK_INTERNAL_SELF_SCRIPT", "1")
+            .args(["-e", "console.log(process.env.SECRET_INJECTED)"]),
+    );
     assert!(out3.status.success(), "{out3:?}");
     assert_eq!(String::from_utf8_lossy(&out3.stdout), "SAFE:none\n");
 
     // 4. THINPACK_INTERNAL_NODE_QUERY=--version
-    let out4 = Command::new(&packed)
-        .env("THINPACK_INTERNAL_NODE_QUERY", "--version")
-        .output()
-        .expect("run case 4");
+    let out4 = output_retrying_etxtbsy(
+        Command::new(&packed).env("THINPACK_INTERNAL_NODE_QUERY", "--version"),
+    );
     assert!(out4.status.success(), "{out4:?}");
     assert_eq!(String::from_utf8_lossy(&out4.stdout), "SAFE:none\n");
 }
@@ -530,9 +550,7 @@ fn assert_runs_from_memfd(packed: &std::path::Path) {
     let mut memfile = unsafe { fs::File::from_raw_fd(fd) };
     memfile.write_all(&bytes).expect("write ELF to memfd");
     let proc_fd = format!("/proc/self/fd/{}", memfile.as_raw_fd());
-    let mem_out = Command::new(&proc_fd)
-        .output()
-        .expect("exec packed ELF from memfd");
+    let mem_out = output_retrying_etxtbsy(&mut Command::new(&proc_fd));
     assert!(
         mem_out.status.success(),
         "memfd execution failed: {}",
@@ -554,13 +572,13 @@ fn assert_gutted_elf_fails_closed(packed: &std::path::Path, gutted: &std::path::
     {
         return;
     }
-    let mut child = Command::new(gutted)
-        .args(["-e", "console.log('SHOULD_NOT_EVAL')"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn gutted");
+    let mut child = spawn_retrying_etxtbsy(
+        Command::new(gutted)
+            .args(["-e", "console.log('SHOULD_NOT_EVAL')"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped()),
+    );
     if let Some(mut stdin) = child.stdin.take() {
         let _ = stdin.write_all(b"console.log('SHOULD_NOT_STDIN');\n");
     }
@@ -599,7 +617,7 @@ fn packed_elf_survives_strip_fails_closed_without_payload_and_runs_from_memfd() 
         .status()
         .is_ok_and(|s| s.success())
     {
-        let out = Command::new(&packed).output().expect("run stripped");
+        let out = output_retrying_etxtbsy(&mut Command::new(&packed));
         assert!(
             out.status.success(),
             "stripped ELF failed: {}",
@@ -612,7 +630,7 @@ fn packed_elf_survives_strip_fails_closed_without_payload_and_runs_from_memfd() 
         .status()
         .is_ok_and(|s| s.success())
     {
-        let out = Command::new(&packed).output().expect("run eu-stripped");
+        let out = output_retrying_etxtbsy(&mut Command::new(&packed));
         assert!(
             out.status.success(),
             "eu-stripped ELF failed: {}",
@@ -629,12 +647,14 @@ fn packed_elf_survives_strip_fails_closed_without_payload_and_runs_from_memfd() 
         && let Ok(full_err) = fs::OpenOptions::new().write(true).open("/dev/full")
     {
         use std::os::unix::process::ExitStatusExt as _;
-        let status = Command::new(&packed)
-            .arg("--enospc")
-            .stdout(Stdio::from(full_out))
-            .stderr(Stdio::from(full_err))
-            .status()
-            .expect("run against /dev/full");
+        let status = spawn_retrying_etxtbsy(
+            Command::new(&packed)
+                .arg("--enospc")
+                .stdout(Stdio::from(full_out))
+                .stderr(Stdio::from(full_err)),
+        )
+        .wait()
+        .expect("run against /dev/full");
         assert_ne!(
             status.signal(),
             Some(libc::SIGABRT),
