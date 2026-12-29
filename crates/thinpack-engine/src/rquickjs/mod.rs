@@ -1718,9 +1718,17 @@ mod next_tick_tests {
         .expect("schedule ordering repro");
 
         assert_eq!(run_idle(&mut core).await, LoopExit::Idle);
-        assert_eq!(
-            eval_text(&mut core, "order.join(',')"),
-            "nextTick1,nextTick2,promise1,microtask,promise2,nextTick-in-promise,immediate,timeout0"
+        let order = eval_text(&mut core, "order.join(',')");
+        // Top-level `setTimeout(..., 0)` (1 ms clamp) vs `setImmediate` depends on
+        // whether >= 1 ms elapsed before the loop enters the timer phase, matching
+        // Node.js; the microtask/nextTick checkpoint prefix is strictly ordered.
+        assert!(
+            matches!(
+                order.as_str(),
+                "nextTick1,nextTick2,promise1,microtask,promise2,nextTick-in-promise,immediate,timeout0"
+                    | "nextTick1,nextTick2,promise1,microtask,promise2,nextTick-in-promise,timeout0,immediate"
+            ),
+            "unexpected ordering: {order}"
         );
     }
 
