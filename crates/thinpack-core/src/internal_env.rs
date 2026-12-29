@@ -278,10 +278,13 @@ fn verify_parent_peer(fd: libc::c_int) -> bool {
     let cap = u32::try_from(buffer.len()).expect("buffer size fits u32");
     // SAFETY: `buffer` has length `cap` and `proc_pidpath` writes at most `cap` bytes.
     let path_len = unsafe { proc_pidpath(ppid, buffer.as_mut_ptr().cast(), cap) };
-    if path_len <= 0 {
+    let Ok(path_len) = usize::try_from(path_len) else {
+        return false;
+    };
+    if path_len == 0 || path_len > buffer.len() {
         return false;
     }
-    let parent_path = std::path::Path::new(OsStr::from_bytes(&buffer[..path_len as usize]));
+    let parent_path = std::path::Path::new(OsStr::from_bytes(&buffer[..path_len]));
     let Ok(self_path) = std::env::current_exe() else {
         return false;
     };

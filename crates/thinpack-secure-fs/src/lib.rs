@@ -268,46 +268,51 @@ mod tests {
 
     #[test]
     fn cache_root_ignores_empty_environment_paths() {
+        #[cfg(windows)]
+        let (abs_xdg, abs_cache, abs_home) = ("C:\\xdg", "C:\\cache", "C:\\home");
+        #[cfg(not(windows))]
+        let (abs_xdg, abs_cache, abs_home) = ("/xdg", "/cache", "/home");
+
         assert_eq!(
             cache_root_with(&[
                 ("THINPACK_CACHE", ""),
-                ("XDG_CACHE_HOME", "/xdg"),
-                ("HOME", "/home"),
+                ("XDG_CACHE_HOME", abs_xdg),
+                ("HOME", abs_home),
             ])
             .unwrap(),
-            PathBuf::from("/xdg/thinpack")
+            PathBuf::from(abs_xdg).join("thinpack")
         );
         assert_eq!(
             cache_root_with(&[
                 ("THINPACK_CACHE", ""),
                 ("XDG_CACHE_HOME", ""),
-                ("HOME", "/home"),
+                ("HOME", abs_home),
             ])
             .unwrap(),
-            PathBuf::from("/home/.cache/thinpack")
+            PathBuf::from(abs_home).join(".cache/thinpack")
         );
         // XDG Base Directory Specification requires ignoring relative XDG_CACHE_HOME values.
         assert_eq!(
             cache_root_with(&[
                 ("THINPACK_CACHE", ""),
                 ("XDG_CACHE_HOME", "relative/cache"),
-                ("HOME", "/home"),
+                ("HOME", abs_home),
             ])
             .unwrap(),
-            PathBuf::from("/home/.cache/thinpack")
+            PathBuf::from(abs_home).join(".cache/thinpack")
         );
         assert_eq!(
             cache_root_with(&[
-                ("THINPACK_CACHE", "/cache"),
-                ("XDG_CACHE_HOME", "/xdg"),
-                ("HOME", "/home"),
+                ("THINPACK_CACHE", abs_cache),
+                ("XDG_CACHE_HOME", abs_xdg),
+                ("HOME", abs_home),
             ])
             .unwrap(),
-            PathBuf::from("/cache")
+            PathBuf::from(abs_cache)
         );
         assert_eq!(
-            cache_root_with(&[("THINPACK_CACHE", "/cache"), ("HOME", "/home")]).unwrap(),
-            PathBuf::from("/cache")
+            cache_root_with(&[("THINPACK_CACHE", abs_cache), ("HOME", abs_home)]).unwrap(),
+            PathBuf::from(abs_cache)
         );
         let err = cache_root_with(&[("THINPACK_CACHE", ""), ("XDG_CACHE_HOME", ""), ("HOME", "")])
             .expect_err("empty paths must fail");

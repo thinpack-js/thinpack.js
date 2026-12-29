@@ -193,7 +193,7 @@ fn rejects_a_file_without_a_trailer() {
         .err()
         .expect("file without a trailer was accepted")
         .to_string();
-    assert!(error.contains("no thinpack trailer"), "{error}");
+    assert!(error.contains("no thinpack payload"), "{error}");
 }
 
 #[test]
