@@ -1800,10 +1800,11 @@ mod next_tick_tests {
             depth_2m > 0 && depth_8m >= depth_2m * 2,
             "expected safe bounded recursion on 2 MiB stack, got {depth_2m} (vs {depth_8m} on 8 MiB)"
         );
-        // Unoptimized MSVC debug builds give `JS_CallInternal` ~15 KiB stack
-        // frames (~418 frames in 6 MiB vs ~70 in QuickJS's 1 MiB default),
-        // whereas GCC/Clang and all release builds reach ~9k-10.6k+ frames.
-        #[cfg(not(all(target_env = "msvc", debug_assertions)))]
+        // Unoptimized debug builds (MSVC `/Od` ~15 KiB frames, Apple Clang `-O0`
+        // ~9 KiB frames) inflate `JS_CallInternal` stack frames far beyond
+        // optimized builds; the relative assertions above verify the 6 MiB limit
+        // across every compiler, while release builds assert the absolute floor.
+        #[cfg(not(debug_assertions))]
         {
             assert!(
                 depth_8m >= 8_000,

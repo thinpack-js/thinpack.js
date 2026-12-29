@@ -136,9 +136,18 @@ impl<'a, 's> Evaluator<'a, 's> {
 
     /// Evaluate `expression` under an explicit [`ParamMode`].
     pub(crate) fn eval_with_mode(&mut self, expression: &Expression<'a>, mode: ParamMode) -> Value {
+        self.eval_expr_with_mode(expression, mode, 0)
+    }
+
+    fn eval_expr_with_mode(
+        &mut self,
+        expression: &Expression<'a>,
+        mode: ParamMode,
+        depth: u8,
+    ) -> Value {
         let prev = self.param_mode;
         self.param_mode = mode;
-        let value = self.eval_expr(expression, 0);
+        let value = self.eval_expr(expression, depth);
         self.param_mode = prev;
         value
     }
@@ -169,7 +178,15 @@ impl<'a, 's> Evaluator<'a, 's> {
         &mut self,
         expression: &Expression<'a>,
     ) -> Option<ModuleIdentity> {
-        match self.eval_with_mode(expression, ParamMode::None) {
+        self.eval_module_ref_at(expression, 0)
+    }
+
+    fn eval_module_ref_at(
+        &mut self,
+        expression: &Expression<'a>,
+        depth: u8,
+    ) -> Option<ModuleIdentity> {
+        match self.eval_expr_with_mode(expression, ParamMode::None, depth) {
             Value::ModuleRef(identity) => Some(identity),
             _ => None,
         }
@@ -229,25 +246,33 @@ impl<'a, 's> Evaluator<'a, 's> {
     /// its `.href`, `new URL('./asset', import.meta.resolve('pkg'))`,
     /// `fileURLToPath(...)`, or `import.meta.resolve(...)`) to a local file path.
     pub(crate) fn eval_module_url_path(&mut self, expression: &Expression<'a>) -> Option<PathBuf> {
-        if !self.importer_url_stable {
+        self.eval_module_url_path_at(expression, 0)
+    }
+
+    fn eval_module_url_path_at(
+        &mut self,
+        expression: &Expression<'a>,
+        depth: u8,
+    ) -> Option<PathBuf> {
+        if !self.importer_url_stable || depth >= MAX_EVAL_DEPTH {
             return None;
         }
         match expression.without_parentheses() {
-            Expression::NewExpression(url) => self.eval_new_url(url, 0),
+            Expression::NewExpression(url) => self.eval_new_url(url, depth),
             Expression::StaticMemberExpression(member) if member.property.name == "href" => {
                 let Expression::NewExpression(url) = member.object.without_parentheses() else {
                     return None;
                 };
-                self.eval_new_url(url, 0)
+                self.eval_new_url(url, depth)
             }
             Expression::CallExpression(call) => {
-                if let Some(arg) = self.file_url_to_path_arg(call) {
+                if let Some(arg) = self.file_url_to_path_arg_at(call, depth) {
                     if ast_util::is_import_meta_url(arg) {
                         return Some(self.module_path.to_path_buf());
                     }
-                    return self.eval_module_url_path(arg);
+                    return self.eval_module_url_path_at(arg, depth + 1);
                 }
-                if let Some(specifier) = self.import_meta_resolve_specifier(call) {
+                if let Some(specifier) = self.import_meta_resolve_specifier_at(call, depth) {
                     return self
                         .resolve_specifier_path(&specifier, true)
                         .and_then(|path| path.normalized_rooted());
@@ -263,8 +288,16 @@ impl<'a, 's> Evaluator<'a, 's> {
         &mut self,
         call: &'e CallExpression<'a>,
     ) -> Option<&'e Expression<'a>> {
+        self.file_url_to_path_arg_at(call, 0)
+    }
+
+    fn file_url_to_path_arg_at<'e>(
+        &mut self,
+        call: &'e CallExpression<'a>,
+        depth: u8,
+    ) -> Option<&'e Expression<'a>> {
         let callee = ast_util::call_callee(&call.callee);
-        let identity = self.eval_module_ref(callee)?;
+        let identity = self.eval_module_ref_at(callee, depth)?;
         if !matches!(
             identity.as_member(),
             Some((ModuleIdentity::UrlModule, "fileURLToPath"))
@@ -1260,15 +1293,8 @@ impl<'a, 's> Evaluator<'a, 's> {
             return self.eval_expr(arg, depth);
         }
 
-        let callee_val = self.eval_expr(callee, depth);
-        if let Some(mod_id) = callee_val.as_module_ref()
-            && let Some(value) = self.eval_module_ref_call(mod_id, call, depth)
-        {
-            return value;
-        }
-
         // `import.meta.resolve('...')`
-        if let Some(specifier) = self.import_meta_resolve_specifier(call) {
+        if let Some(specifier) = self.import_meta_resolve_specifier_at(call, depth) {
             if !self.importer_url_stable {
                 return Value::Unknown;
             }
@@ -1277,8 +1303,16 @@ impl<'a, 's> Evaluator<'a, 's> {
                 .map_or(Value::Unknown, Value::Path);
         }
 
-        // `path.join`, `path.resolve`, `path.dirname`
-        if let Some(helper) = self.match_path_helper(callee) {
+        let callee_val = self.eval_expr(callee, depth);
+        if let Some(mod_id) = callee_val.as_module_ref()
+            && let Some(value) = self.eval_module_ref_call(mod_id, call, depth)
+        {
+            return value;
+        }
+
+        // Webpack/minified bundles load `path` via an opaque numeric module id
+        // such as `const o = r(6928); o.join(__dirname, ...)`.
+        if let Some(helper) = self.match_opaque_path_helper(callee) {
             return self.eval_path_helper(helper, call, depth);
         }
 
@@ -1388,6 +1422,8 @@ impl<'a, 's> Evaluator<'a, 's> {
                 } else {
                     Value::Unknown
                 }),
+                (ModuleIdentity::PathModule, name) => PathHelper::from_name(name)
+                    .map(|helper| self.eval_path_helper(helper, call, depth)),
                 _ => None,
             },
             _ => None,
@@ -1445,21 +1481,21 @@ impl<'a, 's> Evaluator<'a, 's> {
         }
     }
 
+    fn match_opaque_path_helper(&self, callee: &Expression<'a>) -> Option<PathHelper> {
+        let Expression::StaticMemberExpression(member) = callee else {
+            return None;
+        };
+        let helper = PathHelper::from_name(member.property.name.as_str())?;
+        semantic::is_opaque_module_receiver(&member.object, self.semantic).then_some(helper)
+    }
+
     fn match_path_helper(&mut self, callee: &Expression<'a>) -> Option<PathHelper> {
         if let Some(identity) = self.eval_module_ref(callee)
             && let Some((ModuleIdentity::PathModule, name)) = identity.as_member()
         {
             return PathHelper::from_name(name);
         }
-        // Webpack/minified bundles load `path` via an opaque numeric module id
-        // such as `const o = r(6928); o.join(__dirname, ...)`.
-        if let Expression::StaticMemberExpression(member) = callee
-            && let Some(helper) = PathHelper::from_name(member.property.name.as_str())
-            && semantic::is_opaque_module_receiver(&member.object, self.semantic)
-        {
-            return Some(helper);
-        }
-        None
+        self.match_opaque_path_helper(callee)
     }
 
     fn eval_lazy_module_wrapper(
@@ -1531,7 +1567,7 @@ impl<'a, 's> Evaluator<'a, 's> {
         }
         match expression.without_parentheses() {
             Expression::CallExpression(call) => {
-                let specifier = self.import_meta_resolve_specifier(call)?;
+                let specifier = self.import_meta_resolve_specifier_at(call, depth + 1)?;
                 let resolved = self
                     .resolve_specifier_path(&specifier, true)?
                     .normalized_rooted()?;
@@ -1551,7 +1587,11 @@ impl<'a, 's> Evaluator<'a, 's> {
         }
     }
 
-    fn import_meta_resolve_specifier(&mut self, call: &CallExpression<'a>) -> Option<String> {
+    fn import_meta_resolve_specifier_at(
+        &mut self,
+        call: &CallExpression<'a>,
+        depth: u8,
+    ) -> Option<String> {
         let Expression::StaticMemberExpression(member) = call.callee.without_parentheses() else {
             return None;
         };
@@ -1564,7 +1604,7 @@ impl<'a, 's> Evaluator<'a, 's> {
             return None;
         }
         let argument = call.arguments.first()?.as_expression()?;
-        self.eval_with_mode(argument, ParamMode::None)
+        self.eval_expr_with_mode(argument, ParamMode::None, depth)
             .exact_string()
             .map(str::to_owned)
     }

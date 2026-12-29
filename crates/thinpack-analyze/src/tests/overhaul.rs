@@ -1428,3 +1428,21 @@ fn process_mutation_and_shadowed_module_or_path_to_file_url_checks() {
     assert!(analysis.builtins.contains_key("path"));
     assert!(!analysis.files.contains(&PathBuf::from("/app/fake.mjs")));
 }
+
+#[test]
+fn deep_fluent_call_chain_does_not_reset_eval_depth() {
+    let chain = format!("builder{}", ".step(0)".repeat(60));
+    let mut nested_url = String::from("import.meta.url");
+    for _ in 0..40 {
+        nested_url = format!("fileURLToPath({nested_url})");
+    }
+    let source = format!(
+        "import {{ fileURLToPath }} from 'node:url';\n\
+         const builder = {{}};\n\
+         if ({chain}) {{ console.log('ok'); }}\n\
+         await import({nested_url});\n"
+    );
+    let fs = MemoryFs::new(&[("/app/main.mjs", source.as_str())]);
+    let analysis = analyze(Path::new("/app/main.mjs"), &fs).unwrap();
+    assert!(analysis.builtins.contains_key("url"));
+}
