@@ -1,17 +1,17 @@
 class Thinpack < Formula
   desc "Pack Node.js CLIs into tiny single-file executables"
   homepage "https://thinpack.dev"
-  version "0.8.16"
+  version "0.8.17"
   license "MIT"
 
   on_macos do
     on_arm do
-      url "https://github.com/thinpack-js/thinpack.js/releases/download/v0.8.16/thinpack-0.8.16-aarch64-apple-darwin.tar.gz"
+      url "https://github.com/thinpack-js/thinpack.js/releases/download/v0.8.17/thinpack-0.8.17-aarch64-apple-darwin.tar.gz"
       sha256 "5034d19cc9b75c67ae7985c501bd0ce0a43d98838651a1b69a27823d0ab3f80e"
     end
 
     on_intel do
-      url "https://github.com/thinpack-js/thinpack.js/releases/download/v0.8.16/thinpack-0.8.16-x86_64-apple-darwin.tar.gz"
+      url "https://github.com/thinpack-js/thinpack.js/releases/download/v0.8.17/thinpack-0.8.17-x86_64-apple-darwin.tar.gz"
       sha256 "febf1b4cd8fff3132de03c4b6e99bb927ea3c36ce018a0b30aabd2aa28e0664e"
     end
   end
@@ -28,22 +28,22 @@ class Thinpack < Formula
 
     if use_gnu
       on_arm do
-        url "https://github.com/thinpack-js/thinpack.js/releases/download/v0.8.16/thinpack-0.8.16-aarch64-unknown-linux-gnu.tar.gz"
+        url "https://github.com/thinpack-js/thinpack.js/releases/download/v0.8.17/thinpack-0.8.17-aarch64-unknown-linux-gnu.tar.gz"
         sha256 "a4ef2974fc823016170a30277398be64b6d86d851136d2124c0f94cda93160c9"
       end
 
       on_intel do
-        url "https://github.com/thinpack-js/thinpack.js/releases/download/v0.8.16/thinpack-0.8.16-x86_64-unknown-linux-gnu.tar.gz"
+        url "https://github.com/thinpack-js/thinpack.js/releases/download/v0.8.17/thinpack-0.8.17-x86_64-unknown-linux-gnu.tar.gz"
         sha256 "a531dd3467f3ccbe5134dbbd15a4554e882b8d1dd426b1506d66caa87f93c824"
       end
     else
       on_arm do
-        url "https://github.com/thinpack-js/thinpack.js/releases/download/v0.8.16/thinpack-0.8.16-aarch64-unknown-linux-musl.tar.gz"
+        url "https://github.com/thinpack-js/thinpack.js/releases/download/v0.8.17/thinpack-0.8.17-aarch64-unknown-linux-musl.tar.gz"
         sha256 "b9bd4b12f99bac07c113aad4ad5620b6256bf6bc28d684aa68f6e740aad81b4f"
       end
 
       on_intel do
-        url "https://github.com/thinpack-js/thinpack.js/releases/download/v0.8.16/thinpack-0.8.16-x86_64-unknown-linux-musl.tar.gz"
+        url "https://github.com/thinpack-js/thinpack.js/releases/download/v0.8.17/thinpack-0.8.17-x86_64-unknown-linux-musl.tar.gz"
         sha256 "4fe9b2adefe51f45899f968ba12268f89601f527fe10aa33929d4d847a49b933"
       end
     end

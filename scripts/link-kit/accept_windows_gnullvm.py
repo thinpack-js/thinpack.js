@@ -93,9 +93,16 @@ def cached_runtime(cache, expected, version, env, cwd, purpose):
 
 
 def check_overlay(runtime, output):
-    template = runtime.read_bytes()
+    template = bytearray(runtime.read_bytes())
     image = output.read_bytes()
-    prefix = template + bytes(-len(template) % 8)
+    marker = b"THINPACK_PACKED_MODE_MARKER_V1\0"
+    index = template.find(marker)
+    if index < 0 or index + len(marker) >= len(template) or template[index + len(marker)] != 0:
+        raise ValueError(f"{runtime}: missing unpacked mode marker")
+    if template.find(marker, index + 1) >= 0:
+        raise ValueError(f"{runtime}: duplicate packed mode marker")
+    template[index + len(marker)] = 1
+    prefix = bytes(template) + bytes(-len(template) % 8)
     trailer = struct.Struct("<Q8sII")
     size, magic, version, reserved = trailer.unpack_from(image, len(image) - trailer.size)
     if ((magic, version, reserved) != (b"THINPACK", 8, 0) or size == 0

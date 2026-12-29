@@ -4,7 +4,7 @@
 
 <h1 align="center">thinpack.js</h1>
 
-<p align="center"><b>Ship your Node.js CLI as a 2.4–5.4 MiB single executable.</b><br>Zero Rust rewrite. 7 target platforms. No Node.js, Bun, or npm needed to run it.</p>
+<p align="center"><b>Ship your Node.js CLI as a 2.4–5.5 MiB single executable.</b><br>Zero Rust rewrite. 7 target platforms. No Node.js, Bun, or npm needed to run it.</p>
 
 <p align="center"><b>English</b> | <a href="README.zh-CN.md">简体中文</a> | <a href="https://thinpack.dev">Website &amp; Interactive Benchmarks</a></p>
 
@@ -26,20 +26,20 @@
 
 Instead of shipping a full 104–158 MiB runtime with every CLI, Thinpack statically traces your JavaScript dependency graph (`oxc`) and **links only the Node.js built-in modules your app actually uses** into a compact QuickJS-NG executable.
 
-Measured on Linux x86_64 from the pinned fixtures in [`tests/apps/`](tests/apps/) using `thinpack pack --compression max` (solid Brotli, pack-time `--precompile` off; `Thinpack v0.8.16` Debian 12 Size CI baseline `5eb11590`, recorded in [`tests/apps/baseline.toml`](tests/apps/baseline.toml)). Smaller is better.
+Measured on Linux x86_64 from the pinned fixtures in [`tests/apps/`](tests/apps/) using `thinpack pack --compression max` (solid Brotli, pack-time `--precompile` off; `Thinpack v0.8.17` Debian 12 Size CI baseline `6c570e46`, recorded in [`tests/apps/baseline.toml`](tests/apps/baseline.toml)). Smaller is better.
 
-| Packed CLI | Thinpack `v0.8.16` (`--compression max`) | gzip | Default (`balanced` + `--precompile`) |
+| Packed CLI | Thinpack `v0.8.17` (`--compression max`) | gzip | Default (`balanced` + `--precompile`) |
 | --- | ---: | ---: | ---: |
-| Hello World | **~2.42 MiB** | — | ~2.42 MiB |
-| `js-yaml@5.5.0` | **2.96 MiB** | 1.80 MiB | 3.11 MiB |
-| `terser@5.51.3` | **3.27 MiB** | 2.06 MiB | 4.36 MiB |
-| `eslint@10.15.0` | **5.36 MiB** | 3.46 MiB | 7.14 MiB |
-| `tsc` (`typescript@5.9.3`) | **5.42 MiB** | 3.61 MiB | 9.66 MiB |
-| `prettier@3.10.1` | **6.12 MiB** | 4.15 MiB | 10.60 MiB |
-| `pi-coding-agent@1.8.0` | **11.64 MiB** | 7.99 MiB | 19.28 MiB |
+| Hello World | **2.44 MiB** | 1.39 MiB | 2.44 MiB |
+| `js-yaml@5.5.0` | **2.98 MiB** | 1.82 MiB | 3.14 MiB |
+| `terser@5.51.3` | **3.31 MiB** | 2.08 MiB | 4.40 MiB |
+| `eslint@10.15.0` | **5.40 MiB** | 3.48 MiB | 7.18 MiB |
+| `tsc` (`typescript@5.9.3`) | **5.45 MiB** | 3.62 MiB | 9.69 MiB |
+| `prettier@3.10.1` | **6.15 MiB** | 4.17 MiB | 10.63 MiB |
+| `pi-coding-agent@1.8.0` | **11.68 MiB** | 8.01 MiB | 19.32 MiB |
 
-Default `thinpack pack` (`--compression balanced` with embedded `--precompile` bytecode for zero-disk-write startup) keeps small CLIs virtually unchanged (Hello World: **~2.42 MiB**) and increases large JS bundles (`tsc`: **9.66 MiB** vs **5.42 MiB** with `--compression max`). Each metric below notes the exact pack mode and measurement commit used — see [Benchmarks](docs/benchmarks.md):
-- **Executable size (`--compression max` in `v0.8.16` CI vs `v0.5.0` cross-runtime reference):** Thinpack `v0.8.16 --compression max` (`2.42–11.64 MiB`) is **14–59× smaller** than Node.js `26.12.0` SEA (`143.50–158.32 MiB`) and **10–43× smaller** than Bun `1.4.4` `--compile` (`104.07–115.90 MiB`; `tsc`: **5.42 MiB** with `--compression max` / **9.66 MiB** with default `--precompile` vs 149.69 MiB / 109.56 MiB). Bun and Node.js SEA single-file sizes are from the `v0.5.0` reference run (not re-measured in `v0.8.16`); the comparison chart above shows the `v0.8.13` matched run.
+Default `thinpack pack` (`--compression balanced` with embedded `--precompile` bytecode for zero-disk-write startup) keeps small CLIs virtually unchanged (Hello World: **2.44 MiB**) and increases large JS bundles (`tsc`: **9.69 MiB** vs **5.45 MiB** with `--compression max`). Each metric below notes the exact pack mode and measurement commit used — see [Benchmarks](docs/benchmarks.md):
+- **Executable size (`--compression max` in `v0.8.17` CI vs `v0.5.0` cross-runtime reference):** Thinpack `v0.8.17 --compression max` (`2.44–11.68 MiB`) is **14–59× smaller** than Node.js `26.12.0` SEA (`143.50–158.32 MiB`) and **10–43× smaller** than Bun `1.4.4` `--compile` (`104.07–115.90 MiB`; `tsc`: **5.45 MiB** with `--compression max` / **9.69 MiB** with default `--precompile` vs 149.69 MiB / 109.56 MiB). Bun and Node.js SEA single-file sizes are from the `v0.5.0` reference run (not re-measured in `v0.8.17`); the comparison chart above shows the `v0.8.13` matched run.
 - **Peak memory (default `thinpack pack`, `v0.8.13` `933657d5`, 15-workload matched run):** **7.0× less median peak RSS** than Node.js `26.12.0` (**7.4 MiB** vs 52.3 MiB) and **4.3× less** than Bun `1.4.4` (31.8 MiB).
 - **Startup (`v0.8.13` `933657d5`, matched run):** With **default `thinpack pack`** (`balanced` + `--precompile`, zero disk writes, caches disabled), cold startup is **1.9× faster** than Node.js `26.12.0` (**8.1 ms** vs 15.1 ms; Bun `1.4.4` cold is 3.9 ms). In a separate build opting into **`--bytecode-cache`**, warm on-disk `.qbc` startup reaches **3.5 ms** (**4.4× faster** than Node.js).
 - **Compute throughput (default `thinpack pack`, `v0.8.13` `933657d5`, matched run):** QuickJS-NG has **no JIT**, so sustained JS compute is slower than V8/JSC (`tsc`: **4.08 s** vs **0.45 s** in Node.js `26.12.0` and **0.44 s** in Bun `1.4.4` — **9.0× slower** than Node.js).
@@ -107,10 +107,10 @@ Missing standalone link kits download and SHA-256 verify into your local cache a
 **Release all platforms on every tag with GitHub Actions** (native runners or single-runner cross-packing via `target:`):
 
 ```yaml
-- uses: thinpack-js/thinpack.js@52bee1776bbcd78b9bf8190619761473eac938b5 # v0.8.16
+- uses: thinpack-js/thinpack.js@6c570e4670dfd133d7423d1d34a206755f4d16a2 # v0.8.17
   id: pack
   with:
-    version: v0.8.16
+    version: v0.8.17
     entry: src/cli.js
     name: my-cli
 ```

@@ -52,41 +52,41 @@ cargo xtask apps
 Use `cargo xtask apps --dist <unpacked-release-directory>` to measure a separately
 extracted archive. [Fixture and baseline instructions](../tests/apps/README.md)
 
-## 0.8.16 app sizes
+## 0.8.17 app sizes
 
-The committed `v0.8.16` Size workflow baseline (`5eb11590`) for Linux x86_64 with the GNU QuickJS
+The committed `v0.8.17` Size workflow baseline (`6c570e46`) for Linux x86_64 with the GNU QuickJS
 release kit (Debian 12) and the pinned fixtures in `tests/apps/` records both
 **`thinpack pack --compression max`** (solid Brotli, pack-time `--precompile` off) and **default
 `thinpack pack`** (`balanced` compression + embedded `--precompile` bytecode). Sizes are MiB; full
 byte counts live in [`tests/apps/baseline.toml`](../tests/apps/baseline.toml). Bun and Node.js SEA
-single-file sizes were not re-measured in `v0.8.16` — see the matched `v0.5.0` cross-runtime
+single-file sizes were not re-measured in `v0.8.17` — see the matched `v0.5.0` cross-runtime
 snapshot below for side-by-side executable sizes from a single run.
 
-| App | Thinpack `0.8.16` (`--compression max`, MiB) | max gzip (MiB) | Thinpack `0.8.16` (default `--precompile`, MiB) | default gzip (MiB) |
+| App | Thinpack `0.8.17` (`--compression max`, MiB) | max gzip (MiB) | Thinpack `0.8.17` (default `--precompile`, MiB) | default gzip (MiB) |
 | --- | ---: | ---: | ---: | ---: |
-| Hello World | ~2.42 | — | ~2.42 | — |
-| `js-yaml@5.5.0` | 2.96 | 1.80 | 3.11 | 1.96 |
-| `terser@5.51.3` | 3.27 | 2.06 | 4.36 | 3.15 |
-| `eslint@10.15.0` | 5.36 | 3.46 | 7.14 | 5.20 |
-| `prettier@3.10.1` | 6.12 | 4.15 | 10.60 | 8.63 |
-| `tsc` (`typescript@5.9.3`) | 5.42 | 3.61 | 9.66 | 7.85 |
-| `pi-coding-agent@1.8.0` | 11.64 | 7.99 | 19.28 | 15.49 |
+| Hello World | 2.44 | 1.39 | 2.44 | 1.39 |
+| `js-yaml@5.5.0` | 2.98 | 1.82 | 3.14 | 1.98 |
+| `terser@5.51.3` | 3.31 | 2.08 | 4.40 | 3.17 |
+| `eslint@10.15.0` | 5.40 | 3.48 | 7.18 | 5.22 |
+| `prettier@3.10.1` | 6.15 | 4.17 | 10.63 | 8.65 |
+| `tsc` (`typescript@5.9.3`) | 5.45 | 3.62 | 9.69 | 7.87 |
+| `pi-coding-agent@1.8.0` | 11.68 | 8.01 | 19.32 | 15.50 |
 
 **Default `thinpack pack` (`balanced` + `--precompile`) vs `--compression max`:** Embedding
 precompiled QuickJS-NG bytecode trades payload size for zero-disk-write cold startup. Small CLIs
-are essentially identical (`hello`: **~2.42 MiB** default vs **~2.42 MiB** with `--compression max`;
-`js-yaml`: **3.11 MiB** vs **2.96 MiB**), whereas large JS bundles grow substantially (`tsc`:
-**9.66 MiB** / `10,131,961 B` with default `balanced` + `--precompile` vs **5.42 MiB** /
-`5,678,641 B` with `--compression max`). `cargo xtask apps` checks both default (`[default_apps.*]`)
+are essentially identical (`hello`: **2.44 MiB** default vs **2.44 MiB** with `--compression max`;
+`js-yaml`: **3.14 MiB** vs **2.98 MiB**), whereas large JS bundles grow substantially (`tsc`:
+**9.69 MiB** / `10,164,000 B` with default `balanced` + `--precompile` vs **5.45 MiB** /
+`5,710,680 B` with `--compression max`). `cargo xtask apps` checks both default (`[default_apps.*]`)
 and `--compression max` (`[apps.*]`) tables against `tests/apps/baseline.toml` on every CI run.
-(Full-capability `--full` runtime templates are ~9.4 MiB on `v0.8.16`; bare `v0.8.13` template
+(Full-capability `--full` runtime templates are ~9.4 MiB; bare `v0.8.13` template
 breakdowns remain recorded in the section above.)
 
 With `--compression max`, compared against the `v0.5.0` Bun/Node SEA reference sizes below,
-Thinpack `0.8.16` packs the pinned apps **14–59× smaller than Node.js `26.12.0` SEA** and
-**10–43× smaller than Bun `1.4.4` `--compile`** (`tsc` is **28×** smaller than Node.js SEA and
+Thinpack `0.8.17` packs the pinned apps **14–59× smaller than Node.js `26.12.0` SEA** and
+**10–43× smaller than Bun `1.4.4` `--compile`** (`tsc` is **27×** smaller than Node.js SEA and
 **20×** smaller than Bun `--compile`; with default `balanced` + `--precompile`, `tsc` at
-9.66 MiB is **15×** smaller than Node.js SEA and **11×** smaller than Bun `--compile`).
+9.69 MiB is **15×** smaller than Node.js SEA and **11×** smaller than Bun `--compile`).
 
 ## v0.5.0 cross-runtime size reference
 

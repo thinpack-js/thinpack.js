@@ -76,6 +76,40 @@ def extract(archive, destination):
     return root
 
 
+def has_elf_thinpack_note(data):
+    if len(data) < 64:
+        return False
+    e_shoff = struct.unpack_from("<Q", data, 40)[0]
+    e_shentsize, e_shnum, e_shstrndx = struct.unpack_from("<HHH", data, 58)
+    if (e_shoff == 0 or e_shentsize < 64 or e_shnum == 0 or e_shstrndx >= e_shnum
+            or e_shoff + e_shnum * e_shentsize > len(data)):
+        return False
+    shstr_off, shstr_size = struct.unpack_from("<QQ", data, e_shoff + e_shstrndx * e_shentsize + 24)
+    if shstr_off + shstr_size > len(data):
+        return False
+    shstr = data[shstr_off:shstr_off + shstr_size]
+    for index in range(e_shnum):
+        base = e_shoff + index * e_shentsize
+        sh_name, sh_type = struct.unpack_from("<II", data, base)
+        if sh_type != 7:  # SHT_NOTE
+            continue
+        end = shstr.find(b"\0", sh_name)
+        if end < 0 or shstr[sh_name:end] != b".note.thinpack":
+            continue
+        sh_offset, sh_size = struct.unpack_from("<QQ", data, base + 24)
+        if sh_offset + sh_size > len(data) or sh_size < 24:
+            return False
+        namesz, descsz, note_type = struct.unpack_from("<III", data, sh_offset)
+        return (
+            namesz == 9
+            and note_type == 0x54504B50
+            and data[sh_offset + 12:sh_offset + 21] == b"THINPACK\0"
+            and descsz > 0
+            and 24 + descsz <= sh_size
+        )
+    return False
+
+
 def binary_identity(path):
     data = path.read_bytes()
     if data[:4] == b"\x7fELF":
@@ -100,6 +134,9 @@ def binary_identity(path):
     if identity[0] == "macho":
         if b"__thinpack" not in data:
             raise ValueError(f"{path}: missing Mach-O __thinpack payload section")
+    elif identity[0] == "elf":
+        if not has_elf_thinpack_note(data):
+            raise ValueError(f"{path}: missing ELF .note.thinpack payload section")
     elif data[-16:-8] != b"THINPACK":
         raise ValueError(f"{path}: missing appended Thinpack payload trailer")
     return identity
