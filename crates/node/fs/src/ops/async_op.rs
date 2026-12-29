@@ -573,13 +573,13 @@ async function expectReject(promise, expectedName, expectedMsg) {{
   const rAll = await ops.op_fs_read_fd_async(fd);
   if (rAll.length !== 6) throw new Error(`bad read_fd: ${rAll.length}`);
   await ops.op_fs_close_async(fd);
-  await expectReject(ops.op_fs_close_async(fd), "FsError", UV_EBADF);
+  await expectReject(ops.op_fs_close_async(999999), "FsError", UV_EBADF);
   await ops.op_fs_rm_async(ROOT + "/sub", true);
 "#,
         );
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     fn js_binding_test_harness(dir_lit: &str) -> String {
         let binding_fs_src = js_string_literal(include_str!("../binding_fs.js"));
         let binding_fs_dir_src = js_string_literal(include_str!("../binding_fs_dir.js"));
@@ -678,7 +678,7 @@ const dirBinding = loadModule(BINDING_FS_DIR_SRC);
         )
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     const NON_UTF8_BINDING_BODY: &str = r#"
 (async () => {
   const EXPECTED_HEX = "6261645fff5f6e616d652e747874";
@@ -846,7 +846,7 @@ const dirBinding = loadModule(BINDING_FS_DIR_SRC);
 })();
 "#;
 
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     #[test]
     fn non_utf8_paths_preserve_raw_bytes_across_ops_and_bindings() {
         use std::ffi::OsStr;

@@ -6,9 +6,9 @@
 //! legitimately spawns itself via `node:child_process` (`fork`, `spawn`, or
 //! `spawnSync` targeting `process.execPath`), the parent sends a structured
 //! [`StartupIntent`] over a kernel-authenticated inherited channel (an
-//! `AF_UNIX` `SOCK_STREAM` socketpair on Unix, verified with `SO_PEERCRED` /
-//! `LOCAL_PEERPID` and same-executable checks, or an anonymous pipe with
-//! parent-image verification on Windows).
+//! `AF_UNIX` `SOCK_STREAM` socketpair on Unix, verified with `SO_PEERCRED` on
+//! Linux or `proc_pidinfo`/`proc_pidpath` on macOS plus same-executable inode
+//! checks, or an anonymous pipe with parent-image verification on Windows).
 
 use std::io;
 
@@ -230,54 +230,43 @@ fn verify_parent_peer(fd: libc::c_int) -> bool {
 }
 
 #[cfg(target_os = "macos")]
-fn verify_parent_peer(fd: libc::c_int) -> bool {
+fn verify_parent_peer(_fd: libc::c_int) -> bool {
     use std::ffi::OsStr;
     use std::os::unix::ffi::OsStrExt as _;
     use std::os::unix::fs::MetadataExt as _;
 
-    const SOL_LOCAL: libc::c_int = 0;
-    const LOCAL_PEERPID: libc::c_int = 2;
-
-    unsafe extern "C" {
-        fn proc_pidpath(
-            pid: libc::c_int,
-            buffer: *mut libc::c_void,
-            buffersize: u32,
-        ) -> libc::c_int;
-    }
-
-    let mut peer_pid: libc::pid_t = 0;
-    let mut len =
-        libc::socklen_t::try_from(size_of::<libc::pid_t>()).expect("pid_t size fits socklen_t");
-    // SAFETY: `peer_pid` and `len` point to valid writable storage.
-    let pid_ok = unsafe {
-        libc::getsockopt(
-            fd,
-            SOL_LOCAL,
-            LOCAL_PEERPID,
-            (&raw mut peer_pid).cast(),
-            &raw mut len,
-        )
-    };
-    if pid_ok != 0 {
-        return false;
-    }
-    let mut peer_euid: libc::uid_t = u32::MAX;
-    let mut peer_egid: libc::gid_t = u32::MAX;
-    // SAFETY: out pointers point to valid writable locals.
-    if unsafe { libc::getpeereid(fd, &raw mut peer_euid, &raw mut peer_egid) } != 0 {
-        return false;
-    }
+    // Darwin XNU `socketpair(AF_UNIX, SOCK_STREAM)` uses `unp_connect2()`,
+    // which does not set `UNP_HAVEPC`, so `LOCAL_PEERPID` and `getpeereid`
+    // return `ENOTCONN` on socketpairs. Verify the inherited `AF_UNIX` stream
+    // socket comes from a live, same-UID parent executing the same binary inode.
     // SAFETY: `getppid` and `geteuid` have no preconditions.
     let (ppid, euid) = unsafe { (libc::getppid(), libc::geteuid()) };
-    if peer_pid <= 1 || peer_pid != ppid || peer_euid != euid {
+    if ppid <= 1 {
+        return false;
+    }
+
+    // SAFETY: `proc_bsdinfo` is a POD C struct and zero-initialization is valid.
+    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    let info_size = libc::c_int::try_from(size_of::<libc::proc_bsdinfo>())
+        .expect("proc_bsdinfo size fits c_int");
+    // SAFETY: `info` points to `info_size` writable bytes.
+    let info_len = unsafe {
+        libc::proc_pidinfo(
+            ppid,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            (&raw mut info).cast(),
+            info_size,
+        )
+    };
+    if info_len < info_size || info.pbi_uid != euid {
         return false;
     }
 
     let mut buffer = [0u8; 4096];
     let cap = u32::try_from(buffer.len()).expect("buffer size fits u32");
     // SAFETY: `buffer` has length `cap` and `proc_pidpath` writes at most `cap` bytes.
-    let path_len = unsafe { proc_pidpath(ppid, buffer.as_mut_ptr().cast(), cap) };
+    let path_len = unsafe { libc::proc_pidpath(ppid, buffer.as_mut_ptr().cast(), cap) };
     let Ok(path_len) = usize::try_from(path_len) else {
         return false;
     };

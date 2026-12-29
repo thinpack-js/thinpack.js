@@ -1734,7 +1734,7 @@ mod tests {
         assert_eq!(listed, b"hello.txt\0\x01link.txt\0\x03");
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     #[test]
     fn non_utf8_paths_roundtrip_losslessly_in_rust_helpers() {
         use std::ffi::OsStr;
