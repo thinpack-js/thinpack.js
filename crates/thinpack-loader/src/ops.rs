@@ -503,6 +503,8 @@ fn module_global_paths() -> Vec<String> {
         paths.push(home.join(".node_libraries").to_string_lossy().into_owned());
     }
     if let Ok(executable) = std::env::current_exe() {
+        #[cfg(target_os = "macos")]
+        let executable = std::fs::canonicalize(&executable).unwrap_or(executable);
         // `$PREFIX/bin/node` on Unix and `$PREFIX\node.exe` on Windows.
         let prefix = if cfg!(windows) {
             executable.parent()

@@ -1185,11 +1185,11 @@ impl RQuickJsRuntime {
 /// `QuickJS-NG` defaults to 1 MiB (`JS_DEFAULT_STACK_SIZE`), which limits
 /// non-tail JS recursion to ~1,767 frames on Linux/macOS (vs ~12.5k in Node)
 /// and overflows in Windows MSVC debug builds on deep builtin `require()` chains.
-/// Raising the cap to 6 MiB safely within the actual OS thread stack reservation
+/// Raising the cap to 7 MiB safely within the actual OS thread stack reservation
 /// (8 MiB default on Linux/macOS/Windows `thinpack-rt` main threads) reaches
-/// ~10k+ JS frames while preserving ample headroom for Rust unwinding, exception
-/// formatting, and stack guard pages.
-const MAX_JS_STACK_SIZE: usize = 6 * 1024 * 1024;
+/// ~10k+ JS frames while preserving ~1 MiB of headroom for Rust unwinding,
+/// exception formatting, and stack guard pages.
+const MAX_JS_STACK_SIZE: usize = 7 * 1024 * 1024;
 /// Minimum OS stack headroom kept below `QuickJS`'s software stack guard for
 /// Rust unwinding, exception formatting, and OS stack guard pages.
 const JS_STACK_SAFETY_MARGIN: usize = 512 * 1024;
@@ -1652,10 +1652,10 @@ mod next_tick_tests {
         const KIB: usize = 1024;
         let low = 0x0010_0000_usize;
 
-        // 8 MiB main thread caps at 6 MiB, leaving ~1.9 MiB reserve.
+        // 8 MiB main thread caps at 7 MiB, leaving ~960 KiB reserve.
         assert_eq!(
             super::compute_max_stack_size(low + 8 * MIB - 64 * KIB, low, low + 8 * MIB),
-            Some(6 * MIB)
+            Some(7 * MIB)
         );
         // 2 MiB worker / cargo-test thread keeps 512 KiB reserve (~1.44 MiB JS stack).
         assert_eq!(

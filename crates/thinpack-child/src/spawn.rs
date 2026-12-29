@@ -623,7 +623,11 @@ fn is_self_exec(program: &str) -> bool {
     std::env::args_os()
         .next()
         .is_some_and(|argv0| Path::new(&argv0) == program)
-        || std::env::current_exe().is_ok_and(|current| program == current)
+        || std::env::current_exe().is_ok_and(|current| {
+            program == current
+                || (cfg!(target_os = "macos")
+                    && std::fs::canonicalize(&current).is_ok_and(|canonical| program == canonical))
+        })
 }
 
 /// Spawns the child and registers it in the table.

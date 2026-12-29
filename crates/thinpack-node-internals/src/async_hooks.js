@@ -509,7 +509,13 @@
   }
 
   function runInScope(scope, callback, thisArg, args) {
-    if (scope === undefined) return Reflect.apply(callback, thisArg, args);
+    if (scope === undefined) {
+      return thisArg === undefined && args.length === 0
+        ? callback()
+        : thisArg === undefined && args.length === 1
+          ? callback(args[0])
+          : Reflect.apply(callback, thisArg, args);
+    }
     const previousContext = core.getAsyncContext();
     flushSyncAwaitBracket();
     if (previousContext !== scope.context) core.setAsyncContext(scope.context);
@@ -523,7 +529,11 @@
         beforeHooks[i].callback(scope.asyncId);
       }
       try {
-        return Reflect.apply(callback, thisArg, args);
+        return thisArg === undefined && args.length === 0
+          ? callback()
+          : thisArg === undefined && args.length === 1
+            ? callback(args[0])
+            : Reflect.apply(callback, thisArg, args);
       } catch (error) {
         const process = globalThis.process;
         const handler = process?._handleDomainError;
@@ -640,7 +650,11 @@
       flushSyncAwaitBracket();
       core.setAsyncContext(enterStore(previousContext, this.#id, store));
       try {
-        return Reflect.apply(callback, undefined, args);
+        return args.length === 0
+          ? callback()
+          : args.length === 1
+            ? callback(args[0])
+            : Reflect.apply(callback, undefined, args);
       } finally {
         flushSyncAwaitBracket();
         core.setAsyncContext(previousContext);
