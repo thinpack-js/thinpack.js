@@ -9,6 +9,17 @@ use tokio::net::UdpSocket;
 
 use super::invalid;
 
+/// On BSD and macOS kernels, `SO_REUSEADDR` alone does not permit multiple
+/// unicast UDP sockets to bind the same address/port; libuv sets `SO_REUSEPORT`
+/// whenever `UV_UDP_REUSEADDR` is requested on those platforms.
+pub(super) const REUSE_ADDR_SETS_REUSE_PORT: bool = cfg!(any(
+    target_vendor = "apple",
+    target_os = "freebsd",
+    target_os = "netbsd",
+    target_os = "openbsd",
+    target_os = "dragonfly",
+));
+
 #[cfg(all(
     unix,
     not(any(

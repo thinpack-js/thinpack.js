@@ -84,6 +84,7 @@ fn start_watch(path: &str, recursive: bool) -> Result<Watch, JsErrorBox> {
 
     let (tx, rx) = mpsc::unbounded_channel();
     let (watch_root, canonical_root) = normalize_watch_root(path);
+    let watching_file = std::fs::metadata(&watch_root).is_ok_and(|meta| meta.is_file());
     let callback_root = watch_root.clone();
     let watched_name = watch_root
         .file_name()
@@ -93,7 +94,7 @@ fn start_watch(path: &str, recursive: bool) -> Result<Watch, JsErrorBox> {
         let Ok(event) = event else {
             return;
         };
-        let Some(kind) = event_kind(event.kind) else {
+        let Some(kind) = event_kind(event.kind, watching_file) else {
             return;
         };
         let payload = encode_event_batch(
@@ -174,15 +175,24 @@ fn encode_event_batch(
     payload
 }
 
-const fn event_kind(kind: notify::EventKind) -> Option<&'static str> {
+const fn event_kind(kind: notify::EventKind, watching_file: bool) -> Option<&'static str> {
     use notify::EventKind;
     use notify::event::{ModifyKind, RenameMode};
+
+    #[cfg(not(target_os = "macos"))]
+    let _ = watching_file;
 
     match kind {
         // Access events (opens and closes) are not changes. Inotify reports a rename as
         // separate `From` and `To` events and then repeats both together as `Both`; the
         // first two already carry every changed name.
         EventKind::Access(_) | EventKind::Modify(ModifyKind::Name(RenameMode::Both)) => None,
+        // On macOS, FSEvents coalesces recent `ITEM_CREATED` flags with subsequent writes
+        // when watching an already-existing file, emitting a spurious `Create` before
+        // `Modify`. Deletions and renames still arrive as `Remove` or `Modify(Name(_))`,
+        // matching libuv's `EVFILT_VNODE` single-file watcher.
+        #[cfg(target_os = "macos")]
+        EventKind::Create(_) if watching_file => None,
         EventKind::Create(_) | EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(_)) => {
             Some("rename")
         }

@@ -63,7 +63,13 @@ fn host_runtime_flag_prefix_len(args: &[String]) -> usize {
 fn resolve_exec_path(raw_argv0: &str) -> String {
     std::env::current_exe().map_or_else(
         |_| raw_argv0.to_owned(),
-        |path| path.to_string_lossy().into_owned(),
+        |path| {
+            // macOS `_NSGetExecutablePath` does not resolve symlinks; Node.js
+            // (`uv_exepath`) calls `realpath` so `process.execPath` is canonical.
+            #[cfg(target_os = "macos")]
+            let path = std::fs::canonicalize(&path).unwrap_or(path);
+            path.to_string_lossy().into_owned()
+        },
     )
 }
 

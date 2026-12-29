@@ -34,6 +34,7 @@
     _id = 0;
     #waiting = null;
     #drained = [];
+    #readers = [];
     #ipcDrained = null;
 
     constructor() {
@@ -143,6 +144,7 @@
       this.#drained.push(done);
       let pump;
       const stream = new Readable({ read: () => pump() });
+      this.#readers.push({ stream, done });
       pump = this.#readPump(slot, stream, finish);
       stream.once("close", pump);
       pump();
@@ -189,6 +191,7 @@
           );
         },
       });
+      this.#readers.push({ stream, done });
       pump = this.#readPump(slot, stream, finish);
       stream.once("close", pump);
       pump();
@@ -216,6 +219,22 @@
         await this.#ipcDrained;
       } else if (this.connected && this.channel !== null) {
         this.channel.close();
+      }
+      // Let flowing stdio pipes flush data already buffered by the exiting child
+      // before reporting `exit`, bounded so grandchildren keeping a pipe open
+      // cannot delay `exit` indefinitely.
+      const flowing = this.#readers
+        .filter(({ stream }) => stream.readableFlowing === true)
+        .map(({ done }) => done);
+      if (flowing.length > 0 && typeof setTimeout === "function") {
+        let timer = null;
+        await Promise.race([
+          Promise.all(flowing),
+          new Promise((resolve) => {
+            timer = setTimeout(resolve, 10);
+          }),
+        ]);
+        if (timer !== null) clearTimeout(timer);
       }
       this.emit("exit", this.exitCode, this.signalCode);
       // Drain untouched pipes so they can close even when no one reads them.

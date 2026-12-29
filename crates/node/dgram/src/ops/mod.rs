@@ -238,7 +238,9 @@ fn op_dgram_bind(
     socket
         .set_reuse_address(flags & FLAG_REUSE_ADDR != 0)
         .map_err(io_error)?;
-    if flags & FLAG_REUSE_PORT != 0 {
+    if flags & FLAG_REUSE_PORT != 0
+        || (platform::REUSE_ADDR_SETS_REUSE_PORT && flags & FLAG_REUSE_ADDR != 0)
+    {
         platform::set_reuse_port(&socket).map_err(io_error)?;
     }
     if is_ipv6 && flags & FLAG_IPV6_ONLY != 0 {

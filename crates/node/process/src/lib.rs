@@ -351,12 +351,16 @@ if (!Object.keys(globalThis).includes("process")) {
         }
     }
 
+    fn expected_exec_path() -> String {
+        let path = std::env::current_exe().expect("current_exe");
+        #[cfg(target_os = "macos")]
+        let path = std::fs::canonicalize(&path).unwrap_or(path);
+        path.to_string_lossy().into_owned()
+    }
+
     #[test]
     fn exec_path_uses_current_exe_while_argv0_preserves_raw_argv0() {
-        let expected_exec = std::env::current_exe()
-            .expect("current_exe")
-            .to_string_lossy()
-            .into_owned();
+        let expected_exec = expected_exec_path();
         let expected_argv0 = std::env::args_os()
             .next()
             .map(|arg| arg.to_string_lossy().into_owned())
@@ -395,10 +399,7 @@ if (process.argv0 !== expectedArgv0) {{
 
     #[test]
     fn argv0_override_preserves_resolved_exec_path() {
-        let expected_exec = std::env::current_exe()
-            .expect("current_exe")
-            .to_string_lossy()
-            .into_owned();
+        let expected_exec = expected_exec_path();
         let mut extensions = vec![
             loader_stub(),
             argv0_override_extension(),

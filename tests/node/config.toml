@@ -1855,6 +1855,7 @@ module = "fs"
 
 [tests."parallel/test-fs-rmSync-special-char-additional-error.js"]
 module = "fs"
+ignore_macos = "macOS Apple libc++ std::filesystem::remove_all reports ENOTEMPTY on a 0o555 non-empty directory whereas Rust std::fs::remove_dir_all surfaces the underlying child unlink EACCES"
 ignore_windows = "Windows std::fs::remove_dir_all deletes child files when parent holds FILE_DELETE_CHILD despite child DENY(D) ACL"
 
 [tests."parallel/test-fs-rmSync-special-char.js"]
