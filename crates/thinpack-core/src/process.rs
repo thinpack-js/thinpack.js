@@ -74,9 +74,10 @@ pub fn kill_process(pid: i32, signal: i32) -> io::Result<()> {
 /// Returns the OS error if the target process cannot be opened or terminated.
 #[cfg(windows)]
 pub fn kill_process(pid: i32, signal: i32) -> io::Result<()> {
-    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_INVALID_PARAMETER, STILL_ACTIVE};
     use windows_sys::Win32::System::Threading::{
-        OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE, TerminateProcess,
+        GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
+        TerminateProcess,
     };
 
     let access = if signal == 0 {
@@ -90,7 +91,20 @@ pub fn kill_process(pid: i32, signal: i32) -> io::Result<()> {
         return Err(io::Error::last_os_error());
     }
     let result = if signal == 0 {
-        Ok(())
+        let mut exit_code: u32 = 0;
+        // SAFETY: `process` was opened with `PROCESS_QUERY_LIMITED_INFORMATION`
+        // and `exit_code` is a valid writable out pointer.
+        if unsafe { GetExitCodeProcess(process, &raw mut exit_code) } == 0 {
+            Err(io::Error::last_os_error())
+        } else if exit_code == STILL_ACTIVE.cast_unsigned() {
+            Ok(())
+        } else {
+            // Match libuv's `uv_kill(pid, 0)`: a terminated process whose handle
+            // is still held open by the parent is no longer alive.
+            Err(io::Error::from_raw_os_error(
+                ERROR_INVALID_PARAMETER.cast_signed(),
+            ))
+        }
     // SAFETY: `process` is the handle opened above and is still valid.
     } else if unsafe { TerminateProcess(process, 1) } == 0 {
         Err(io::Error::last_os_error())

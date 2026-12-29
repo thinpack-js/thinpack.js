@@ -867,10 +867,16 @@
     cpSyncCheckPaths(src, dest, dereference, recursive) {
       const fs = require("node:fs");
       const path = require("node:path");
-      const srcStat = dereference ? fs.statSync(src) : fs.lstatSync(src);
+      // Match Node's `cp`: use `bigint: true` so 64-bit NTFS file IDs never
+      // lose precision in `f64` and falsely collide as the same file.
+      const srcStat = dereference
+        ? fs.statSync(src, { bigint: true })
+        : fs.lstatSync(src, { bigint: true });
       let destStat;
       try {
-        destStat = dereference ? fs.statSync(dest) : fs.lstatSync(dest);
+        destStat = dereference
+          ? fs.statSync(dest, { bigint: true })
+          : fs.lstatSync(dest, { bigint: true });
       } catch (error) {
         if (error.code !== "ENOENT") throw error;
       }

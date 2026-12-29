@@ -191,8 +191,19 @@ pub(crate) fn op_process_read_env_file(#[string] path: &str) -> Result<String, J
 
 #[op2]
 pub(crate) fn op_process_kill(pid: i32, signal: i32) -> Result<(), JsErrorBox> {
-    thinpack_core::kill_process(pid, signal)
-        .map_err(|error| JsErrorBox::coded(io_error_to_uv(&error), error))
+    thinpack_core::kill_process(pid, signal).map_err(|error| {
+        // Match libuv's `uv_kill`: `OpenProcess` (and our `STILL_ACTIVE` check)
+        // reports a missing or already-exited pid as `ERROR_INVALID_PARAMETER` (87).
+        #[cfg(windows)]
+        let uv = if error.raw_os_error() == Some(87) {
+            thinpack_core::uv::UV_ESRCH
+        } else {
+            io_error_to_uv(&error)
+        };
+        #[cfg(not(windows))]
+        let uv = io_error_to_uv(&error);
+        JsErrorBox::coded(uv, error)
+    })
 }
 
 #[op2]

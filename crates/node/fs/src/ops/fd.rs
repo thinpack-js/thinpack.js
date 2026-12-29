@@ -89,11 +89,19 @@ impl Deref for HostFile {
 pub(super) struct HostFile {
     fd: i32,
     file: ManuallyDrop<File>,
+    /// Serializes positioned (`seek_read`/`seek_write` + cursor restore) and
+    /// sequential I/O on the same Windows handle so concurrent `fs.read` /
+    /// `fs.write` ops cannot observe the temporary cursor shift of `OVERLAPPED` I/O.
+    pos_lock: Mutex<()>,
     closed: bool,
 }
 
 #[cfg(windows)]
 impl HostFile {
+    fn lock_position(&self) -> MutexGuard<'_, ()> {
+        self.pos_lock.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     fn close(mut self) -> Result<(), JsErrorBox> {
         self.closed = true;
         open_fds().remove(&self.fd);
@@ -301,6 +309,38 @@ pub(super) enum AsyncFile {
     Cloned(File),
 }
 
+impl AsyncFile {
+    #[cfg(windows)]
+    fn lock_position(&self) -> Option<MutexGuard<'_, ()>> {
+        match self {
+            Self::Tracked(file) => Some(file.lock_position()),
+            Self::Cloned(_) => None,
+        }
+    }
+}
+
+#[cfg(windows)]
+fn with_fd_position_lock<T>(
+    state: &OpState,
+    fd: i32,
+    f: impl FnOnce() -> Result<T, JsErrorBox>,
+) -> Result<T, JsErrorBox> {
+    let tracked = state
+        .try_borrow::<FdTable>()
+        .map_or(Ok(None), |table| table.get_open(fd))?;
+    let _pos = tracked.as_deref().map(HostFile::lock_position);
+    f()
+}
+
+#[cfg(not(windows))]
+fn with_fd_position_lock<T>(
+    _state: &OpState,
+    _fd: i32,
+    f: impl FnOnce() -> Result<T, JsErrorBox>,
+) -> Result<T, JsErrorBox> {
+    f()
+}
+
 impl Deref for AsyncFile {
     type Target = File;
 
@@ -464,6 +504,7 @@ fn into_fd(state: &OpState, file: File) -> Result<i32, JsErrorBox> {
                 HostFile {
                     fd,
                     file: ManuallyDrop::new(file),
+                    pos_lock: Mutex::new(()),
                     closed: false,
                 },
             );
@@ -950,9 +991,11 @@ fn vectored_sync(
             }
             #[cfg(windows)]
             {
-                // SAFETY: `views` roots every buffer for this sync call, and requested
-                // `mutable = !is_write` from `read_js_array_views`.
-                unsafe { iovec_windows(fd, views.as_slice(), position, is_write) }
+                with_fd_position_lock(&state, fd, || {
+                    // SAFETY: `views` roots every buffer for this sync call, and requested
+                    // `mutable = !is_write` from `read_js_array_views`.
+                    unsafe { iovec_windows(fd, views.as_slice(), position, is_write) }
+                })
             }
         })
     };
@@ -991,6 +1034,8 @@ pub(super) const fn op_fs_writev_async() -> OpDecl {
             }
             drop(views);
             Ok(host_fd_u32(state, fd, move |file| {
+                #[cfg(windows)]
+                let _pos = file.lock_position();
                 write_fd(&file, &data, position)
             }))
         },
@@ -1113,8 +1158,10 @@ pub(super) fn op_fs_read(
     if VirtualMount::is_virtual_fd(fd) {
         return read_virtual(state, fd, buffer, position);
     }
-    let file = borrowed_checked(state, fd)?;
-    read_fd(&file, buffer, position)
+    with_fd_position_lock(state, fd, || {
+        let file = borrowed_checked(state, fd)?;
+        read_fd(&file, buffer, position)
+    })
 }
 
 pub(super) const fn op_fs_read_async() -> OpDecl {
@@ -1136,6 +1183,8 @@ pub(super) const fn op_fs_read_async() -> OpDecl {
                     return Ok(FsStep::ready_ok(FsOutput::Bytes(Vec::new())));
                 }
                 Ok(FsStep::blocking_bytes(move || {
+                    #[cfg(windows)]
+                    let _pos = file.lock_position();
                     let mut buffer = vec![0; length as usize];
                     let read = read_fd(&file, &mut buffer, position)? as usize;
                     buffer.truncate(read);
@@ -1188,8 +1237,10 @@ pub(super) fn op_fs_read_all_utf8(state: &OpState, fd: i32) -> Result<String, Js
             .and_then(|mount| mount.read_to_end_utf8(fd))
             .ok_or_else(|| errno_error(UV_EIO));
     }
-    let file = borrowed_checked(state, fd)?;
-    read_all_utf8(&file)
+    with_fd_position_lock(state, fd, || {
+        let file = borrowed_checked(state, fd)?;
+        read_all_utf8(&file)
+    })
 }
 
 #[op2]
@@ -1265,6 +1316,8 @@ pub(super) const fn op_fs_read_fd_async() -> OpDecl {
                 }
                 let file = async_file(state, fd)?;
                 Ok(FsStep::blocking_bytes(move || {
+                    #[cfg(windows)]
+                    let _pos = file.lock_position();
                     let initial_cap = file
                         .metadata()
                         .ok()
@@ -1312,8 +1365,10 @@ pub(super) fn op_fs_write(
     if VirtualMount::is_virtual_fd(fd) {
         return Err(errno_error(UV_EROFS));
     }
-    let file = borrowed_checked(state, fd)?;
-    write_fd(&file, buffer, position)
+    with_fd_position_lock(state, fd, || {
+        let file = borrowed_checked(state, fd)?;
+        write_fd(&file, buffer, position)
+    })
 }
 
 pub(super) const fn op_fs_write_async() -> OpDecl {
@@ -1324,6 +1379,8 @@ pub(super) const fn op_fs_write_async() -> OpDecl {
             let buffer = Vec::<u8>::from_qjs(ctx, qjs_arg(args, 1))?;
             let position = f64::from_qjs(ctx, qjs_arg(args, 2))?;
             Ok(host_fd_u32(state, fd, move |file| {
+                #[cfg(windows)]
+                let _pos = file.lock_position();
                 write_fd(&file, &buffer, position)
             }))
         },
@@ -1340,8 +1397,10 @@ pub(super) fn op_fs_write_all_utf8(
     if VirtualMount::is_virtual_fd(fd) {
         return Err(errno_error(UV_EROFS));
     }
-    let file = borrowed_checked(state, fd)?;
-    (&*file).write_all(data.as_bytes()).map_err(write_fd_error)
+    with_fd_position_lock(state, fd, || {
+        let file = borrowed_checked(state, fd)?;
+        (&*file).write_all(data.as_bytes()).map_err(write_fd_error)
+    })
 }
 
 #[op2]
