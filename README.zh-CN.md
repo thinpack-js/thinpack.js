@@ -107,7 +107,7 @@ thinpack pack app.js --target darwin-arm64 -o app-macos
 **用 GitHub Actions 在打 tag 时自动发布全平台二进制**（支持原生矩阵，也支持单 Linux Runner 传 `target:` 交叉打包）：
 
 ```yaml
-- uses: thinpack-js/thinpack.js@6c570e4670dfd133d7423d1d34a206755f4d16a2 # v0.8.17
+- uses: thinpack-js/thinpack.js@a11bb1e56928d4a4e4370573d10ce7fe6733bfce # v0.8.17
   id: pack
   with:
     version: v0.8.17
