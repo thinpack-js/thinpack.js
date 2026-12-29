@@ -12,8 +12,52 @@ use std::path::{Path, PathBuf};
 #[cfg(unix)]
 #[must_use]
 pub fn effective_uid() -> u32 {
-    // SAFETY: `geteuid` takes no arguments, has no preconditions, and always succeeds.
-    unsafe { libc::geteuid() }
+    rustix::process::geteuid().as_raw()
+}
+
+/// Returns `true` when the process runs in a privileged / secure-execution
+/// context (`AT_SECURE`, BSD `issetugid`, or `euid != uid || egid != gid`).
+#[must_use]
+pub fn is_secure_execution() -> bool {
+    #[cfg(unix)]
+    {
+        let ids_differ = rustix::process::geteuid() != rustix::process::getuid()
+            || rustix::process::getegid() != rustix::process::getgid();
+        #[cfg(target_os = "linux")]
+        {
+            // SAFETY: `getauxval` takes no pointers and has no preconditions.
+            ids_differ || unsafe { libc::getauxval(libc::AT_SECURE) != 0 }
+        }
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "dragonfly",
+        ))]
+        {
+            unsafe extern "C" {
+                fn issetugid() -> libc::c_int;
+            }
+            // SAFETY: `issetugid` takes no pointers and has no preconditions.
+            ids_differ || unsafe { issetugid() != 0 }
+        }
+        #[cfg(not(any(
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "dragonfly",
+        )))]
+        {
+            ids_differ
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
 }
 
 /// Ensures `directory` exists as a non-symlink directory private to the current user.
@@ -28,7 +72,10 @@ pub fn effective_uid() -> u32 {
 /// are not private to the current user.
 #[cfg(unix)]
 pub fn prepare_private_directory(directory: &Path, tighten_existing: bool) -> io::Result<()> {
-    use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _};
+    use std::os::unix::fs::DirBuilderExt as _;
+
+    use rustix::fs::{FileType, Mode, OFlags, fchmod, fstat, open};
+    use rustix::io::Errno;
 
     create_parent_directories(directory)?;
     let created = match fs::DirBuilder::new().mode(0o700).create(directory) {
@@ -36,20 +83,36 @@ pub fn prepare_private_directory(directory: &Path, tighten_existing: bool) -> io
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => false,
         Err(error) => return Err(error),
     };
-    let metadata = fs::symlink_metadata(directory)?;
-    if !metadata.file_type().is_dir() {
+
+    // Open the directory fd directly with `O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`
+    // so `fstat` and `fchmod` operate atomically on the verified inode without path TOCTOU.
+    let fd = open(
+        directory,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|errno| match errno {
+        Errno::LOOP | Errno::NOTDIR => {
+            io::Error::new(io::ErrorKind::InvalidInput, "path is not a directory")
+        }
+        other => io::Error::from(other),
+    })?;
+
+    let stat = fstat(&fd).map_err(io::Error::from)?;
+    if FileType::from_raw_mode(stat.st_mode) != FileType::Directory {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "path is not a directory",
         ));
     }
-    if metadata.uid() != effective_uid() {
+    if stat.st_uid != effective_uid() {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "directory is not owned by the current user",
         ));
     }
-    if metadata.mode() & 0o777 == 0o700 {
+    let perm_mask = Mode::RWXU | Mode::RWXG | Mode::RWXO;
+    if (Mode::from_raw_mode(stat.st_mode) & perm_mask) == Mode::RWXU {
         return Ok(());
     }
     if !created && !tighten_existing {
@@ -58,11 +121,11 @@ pub fn prepare_private_directory(directory: &Path, tighten_existing: bool) -> io
             "directory permissions are not private",
         ));
     }
-    fs::set_permissions(directory, fs::Permissions::from_mode(0o700))?;
-    let metadata = fs::symlink_metadata(directory)?;
-    if !metadata.file_type().is_dir()
-        || metadata.uid() != effective_uid()
-        || metadata.mode() & 0o777 != 0o700
+    fchmod(&fd, Mode::RWXU).map_err(io::Error::from)?;
+    let verified = fstat(&fd).map_err(io::Error::from)?;
+    if FileType::from_raw_mode(verified.st_mode) != FileType::Directory
+        || verified.st_uid != effective_uid()
+        || (Mode::from_raw_mode(verified.st_mode) & perm_mask) != Mode::RWXU
     {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
@@ -129,7 +192,7 @@ fn cache_root_from(lookup: impl Fn(&str) -> Option<OsString>) -> io::Result<Path
     if let Some(root) = non_empty_path(lookup("THINPACK_CACHE")) {
         return Ok(root);
     }
-    if let Some(root) = non_empty_path(lookup("XDG_CACHE_HOME")) {
+    if let Some(root) = non_empty_path(lookup("XDG_CACHE_HOME")).filter(|path| path.is_absolute()) {
         return Ok(root.join("thinpack"));
     }
     #[cfg(windows)]
@@ -218,6 +281,16 @@ mod tests {
             cache_root_with(&[
                 ("THINPACK_CACHE", ""),
                 ("XDG_CACHE_HOME", ""),
+                ("HOME", "/home"),
+            ])
+            .unwrap(),
+            PathBuf::from("/home/.cache/thinpack")
+        );
+        // XDG Base Directory Specification requires ignoring relative XDG_CACHE_HOME values.
+        assert_eq!(
+            cache_root_with(&[
+                ("THINPACK_CACHE", ""),
+                ("XDG_CACHE_HOME", "relative/cache"),
                 ("HOME", "/home"),
             ])
             .unwrap(),

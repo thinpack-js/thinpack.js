@@ -187,10 +187,9 @@ pub(crate) fn inspect(binary: &Path) -> Result<TemplateInfo> {
             }
             "template-api" => template_api = Some(value),
             "capabilities-hash" => {
-                capabilities_hash = Some(
-                    u64::from_str_radix(value.trim_start_matches("0x"), 16)
-                        .context("template capabilities-hash")?,
-                );
+                let hex = value.strip_prefix("0x").unwrap_or(value);
+                capabilities_hash =
+                    Some(u64::from_str_radix(hex, 16).context("template capabilities-hash")?);
             }
             _ => {}
         }

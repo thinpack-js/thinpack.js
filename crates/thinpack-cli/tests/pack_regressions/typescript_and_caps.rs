@@ -1114,24 +1114,7 @@ fn typeof_feature_probes_and_ts_inline_type_imports_do_not_pull_capabilities() {
 }
 
 fn executable_compression(path: &Path) -> u8 {
-    let executable = fs::read(path).expect("read packed executable");
-    let trailer_start = executable
-        .len()
-        .checked_sub(thinpack_pack::TRAILER_LEN)
-        .expect("packed executable has a trailer");
-    let trailer = &executable[trailer_start..];
-    assert_eq!(
-        u64::from_le_bytes(trailer[8..16].try_into().expect("trailer magic")),
-        thinpack_pack::MAGIC
-    );
-    let payload_len = usize::try_from(u64::from_le_bytes(
-        trailer[..8].try_into().expect("payload length"),
-    ))
-    .expect("payload length fits this platform");
-    let payload_start = trailer_start
-        .checked_sub(payload_len)
-        .expect("payload fits before trailer");
-    *executable
-        .get(payload_start)
-        .expect("packed payload has a compression header")
+    thinpack_pack::read_payload_compression(path)
+        .expect("read packed payload compression")
+        .expect("packed executable has an embedded payload")
 }

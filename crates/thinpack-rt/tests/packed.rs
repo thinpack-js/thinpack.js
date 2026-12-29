@@ -988,7 +988,8 @@ fn inspect_template(runtime: &Path) -> Result<Template, Box<dyn std::error::Erro
             "version" => version = Some(value.to_owned()),
             "backend" => backend = Some(value.to_owned()),
             "capabilities-hash" => {
-                capabilities_hash = Some(u64::from_str_radix(value.trim_start_matches("0x"), 16)?);
+                let hex = value.strip_prefix("0x").unwrap_or(value);
+                capabilities_hash = Some(u64::from_str_radix(hex, 16)?);
             }
             _ => {}
         }

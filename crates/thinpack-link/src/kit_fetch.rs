@@ -476,9 +476,20 @@ fn build_curl_args(url: &str, dest: &Path, ua: &str) -> Vec<OsString> {
     args
 }
 
-fn build_wget_args(url: &str, dest: &Path) -> Vec<OsString> {
-    let mut args: Vec<OsString> = ["-q", "-T", "30", "-O"].map(OsString::from).into();
-    args.extend([dest.as_os_str().into(), "--".into(), url.into()]);
+fn build_wget_args(url: &str, dest: &Path, ua: &str) -> Vec<OsString> {
+    let mut args: Vec<OsString> = ["-q", "--tries=4", "-T", "30", "--user-agent"]
+        .map(OsString::from)
+        .into();
+    args.push(ua.into());
+    if url.starts_with("https://") {
+        args.push("--https-only".into());
+    }
+    args.extend([
+        "-O".into(),
+        dest.as_os_str().into(),
+        "--".into(),
+        url.into(),
+    ]);
     args
 }
 
@@ -499,7 +510,10 @@ fn download_to_file(url: &str, dest: &Path, max: u64, ua: &str) -> Res<u64> {
     if !url.starts_with("https://") && !url.starts_with("http://") {
         return Err(KitFetchError::UnsupportedUrl { url: url.into() });
     }
-    let (curl, wget) = (build_curl_args(url, dest, ua), build_wget_args(url, dest));
+    let (curl, wget) = (
+        build_curl_args(url, dest, ua),
+        build_wget_args(url, dest, ua),
+    );
     for (tool, args) in [("curl", curl), ("wget", wget)] {
         match Command::new(tool).args(&args).output() {
             Ok(out) if out.status.success() => {
@@ -857,16 +871,22 @@ mod tests {
         let out = Path::new("/tmp/o");
         let https = build_curl_args("https://ex.com/S", out, "tp/1");
         let http = build_curl_args("http://127.0.0.1/S", out, "tp/1");
-        let wget = build_wget_args("https://ex.com/S", out);
+        let wget_https = build_wget_args("https://ex.com/S", out, "tp/1");
+        let wget_http = build_wget_args("http://127.0.0.1/S", out, "tp/1");
         assert!(has_pair(&https, "--proto", "=https"));
         assert!(has_pair(&https, "--proto-redir", "=https"));
-        assert!(has_pair(&http, "--proto", "=http,https") && has_pair(&wget, "-T", "30"));
+        assert!(has_pair(&http, "--proto", "=http,https"));
+        assert!(has_pair(&wget_https, "-T", "30"));
+        assert!(has_pair(&wget_https, "--user-agent", "tp/1"));
+        assert!(wget_https.iter().any(|arg| arg == "--https-only"));
+        assert!(wget_https.iter().any(|arg| arg == "--tries=4"));
+        assert!(!wget_http.iter().any(|arg| arg == "--https-only"));
         #[cfg(unix)]
         {
             use std::os::unix::ffi::OsStrExt as _;
             let raw = Path::new(OsStr::from_bytes(b"/tmp/cache-\xff/a.tar.gz"));
             let c_raw = build_curl_args("https://ex.com/a", raw, "tp/1");
-            let w_raw = build_wget_args("https://ex.com/a", raw);
+            let w_raw = build_wget_args("https://ex.com/a", raw, "tp/1");
             assert!(has_pair(&c_raw, "--output", raw) && has_pair(&w_raw, "-O", raw));
         }
         let p = file_url_to_path("file:///tmp/a%20b/S").expect("url");

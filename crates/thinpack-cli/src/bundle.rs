@@ -113,7 +113,7 @@ pub(crate) fn write(
     output: &Path,
 ) -> Result<(u64, u64)> {
     check_blob_len_for_level(blob.len(), level)?;
-    let report_progress = blob.len() >= 1024 * 1024;
+    let report_progress = !crate::is_quiet() && blob.len() >= 1024 * 1024;
     if report_progress {
         let _ = writeln!(
             io::stderr(),
@@ -155,60 +155,13 @@ pub(crate) fn write(
 
     let written =
         thinpack_pack::write_artifact(&runtime.0.path, manifest, &compressed, compression, output)?;
-    set_executable_permissions(output)?;
     Ok((written.payload, written.total))
 }
 
-/// Gives the packed artifact normal umask-respecting executable permissions
-/// (`0o777 & !umask`), matching compilers and linkers even though the cached
-/// runtime template stays private (`0o700`).
-#[cfg(unix)]
-fn set_executable_permissions(output: &Path) -> io::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-
-    let mode = 0o777 & !current_umask();
-    fs::set_permissions(output, fs::Permissions::from_mode(mode))
-}
-
-#[cfg(unix)]
-fn current_umask() -> u32 {
-    #[cfg(target_os = "linux")]
-    if let Ok(status) = fs::read_to_string("/proc/self/status")
-        && let Some(mask) = status
-            .lines()
-            .find_map(|line| line.strip_prefix("Umask:"))
-            .and_then(|value| u32::from_str_radix(value.trim(), 8).ok())
-    {
-        return mask;
-    }
-
-    // SAFETY: `umask` accepts any mode bit pattern and returns the previous mask.
-    // Passing `0o077` avoids widening permissions during the brief read window.
-    let mask = unsafe {
-        let previous = libc::umask(0o077);
-        libc::umask(previous);
-        previous
-    };
-    mode_to_u32(mask)
-}
-
-#[cfg(all(unix, target_vendor = "apple"))]
-fn mode_to_u32(mode: libc::mode_t) -> u32 {
-    u32::from(mode)
-}
-
-#[cfg(all(unix, not(target_vendor = "apple")))]
-const fn mode_to_u32(mode: libc::mode_t) -> u32 {
-    mode
-}
-
-/// Windows decides executability by extension, not by a mode bit.
-#[cfg(not(unix))]
-fn set_executable_permissions(_output: &Path) -> io::Result<()> {
-    Ok(())
-}
-
-pub(crate) fn check_output(entry: &Path, output: &Path) -> Result<()> {
+/// Validates the output path and its parent before analysis or linking begins,
+/// rejecting directories and special files (such as `/dev/null`, FIFOs, and sockets)
+/// immediately instead of failing after packing finishes.
+pub(crate) fn check_output_path(output: &Path) -> Result<()> {
     if let Some(parent) = output
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -233,13 +186,27 @@ pub(crate) fn check_output(entry: &Path, output: &Path) -> Result<()> {
             }
         }
     }
+    let normalized_output = normalize(&std::path::absolute(output)?);
+    for candidate in [output, normalized_output.as_path()] {
+        if let Ok(metadata) = fs::metadata(candidate) {
+            if metadata.is_dir() {
+                bail!("output {} is a directory", output.display());
+            }
+            if !metadata.is_file() {
+                bail!(
+                    "output {} is not a regular file (special files such as devices, FIFOs, and sockets cannot be packed targets)",
+                    output.display()
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn check_output(entry: &Path, output: &Path) -> Result<()> {
+    check_output_path(output)?;
     let normalized_entry = normalize(&std::path::absolute(entry)?);
     let normalized_output = normalize(&std::path::absolute(output)?);
-    if fs::metadata(output).is_ok_and(|metadata| metadata.is_dir())
-        || fs::metadata(&normalized_output).is_ok_and(|metadata| metadata.is_dir())
-    {
-        bail!("output {} is a directory", output.display());
-    }
     let output_handle = match same_file::Handle::from_path(output) {
         Ok(handle) => Some(handle),
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
@@ -1263,9 +1230,23 @@ mod tests {
                 output,
             )
             .unwrap();
+            let probe = output.with_extension("umask-probe");
+            let probe_mode = {
+                use std::os::unix::fs::OpenOptionsExt as _;
+                let file = fs::OpenOptions::new()
+                    .write(true)
+                    .create(true)
+                    .truncate(true)
+                    .mode(0o777)
+                    .open(&probe)
+                    .unwrap();
+                let mode = file.metadata().unwrap().permissions().mode() & 0o777;
+                let _ = fs::remove_file(&probe);
+                mode
+            };
             assert_eq!(
                 fs::metadata(output).unwrap().permissions().mode() & 0o777,
-                0o777 & !current_umask()
+                probe_mode
             );
             fs::read(output).unwrap()
         };
@@ -1284,16 +1265,25 @@ mod tests {
         assert_eq!(write(&runtime, &existing), expected);
         assert_eq!(fs::read(&runtime).unwrap(), runtime_bytes);
 
+        // Overwriting the template path itself works atomically without corrupting reads.
+        let self_copy = root.join("self-runtime");
+        fs::write(&self_copy, runtime_bytes).unwrap();
+        assert_eq!(write(&self_copy, &self_copy), expected);
+
+        // Overwriting a hardlink or symlink to the template atomically replaces the
+        // output path without mutating the source template inode (avoids ETXTBSY).
         let hard = root.join("hard");
         fs::hard_link(&runtime, &hard).unwrap();
         let symbolic = root.join("symbolic");
         symlink(&runtime, &symbolic).unwrap();
-        for output in [&runtime, &hard, &symbolic] {
-            fs::write(&runtime, runtime_bytes).unwrap();
+        for output in [&hard, &symbolic] {
             assert_eq!(write(&runtime, output), expected);
-            assert_eq!(fs::read(&runtime).unwrap(), expected);
+            assert_eq!(fs::read(&runtime).unwrap(), runtime_bytes);
+            assert_eq!(
+                fs::metadata(&runtime).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
         }
-        assert_eq!(fs::read_link(&symbolic).unwrap(), runtime);
     }
 
     #[test]

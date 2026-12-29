@@ -106,8 +106,15 @@
         writeToStream(stream, body, this.#ignoreErrors);
       } else {
         const std = isError ? globalThis.process?.stderr : globalThis.process?.stdout;
-        if (std && typeof std.write === "function") std.write(body);
-        else write(body, isError);
+        if (std && typeof std.write === "function") {
+          writeToStream(std, body, this.#ignoreErrors);
+        } else if (this.#ignoreErrors) {
+          try {
+            write(body, isError);
+          } catch {}
+        } else {
+          write(body, isError);
+        }
       }
     }
 

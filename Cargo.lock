@@ -3280,10 +3280,12 @@ dependencies = [
  "object",
  "rayon",
  "rquickjs",
+ "rustix",
  "same-file",
  "serde",
  "serde_json",
  "sha2",
+ "signal-hook-registry",
  "tar",
  "tempfile",
  "thinpack-analyze",
@@ -3301,12 +3303,14 @@ version = "0.8.16"
 dependencies = [
  "libc",
  "rustc-hash",
+ "rustix",
  "serde",
  "serde_json",
  "socket2",
  "thinpack-engine",
  "thinpack-ops",
  "thinpack-pack",
+ "thinpack-secure-fs",
  "tokio",
  "url",
  "windows-sys 0.101.0",
@@ -3759,10 +3763,11 @@ version = "0.8.16"
 dependencies = [
  "brotli",
  "brotli-decompressor",
+ "memchr",
  "object",
  "rayon",
- "same-file",
  "sha2",
+ "tempfile",
 ]
 
 [[package]]
@@ -3826,6 +3831,7 @@ name = "thinpack-secure-fs"
 version = "0.8.16"
 dependencies = [
  "libc",
+ "rustix",
 ]
 
 [[package]]

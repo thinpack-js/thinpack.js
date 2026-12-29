@@ -78,49 +78,77 @@ struct StartupEnv {
     self_exec_depth: u32,
 }
 
-fn decode_fork_exec_argv(raw: &str) -> Vec<String> {
-    let mut items = Vec::new();
-    let mut current = String::new();
-    let mut chars = raw.chars();
-    while let Some(ch) = chars.next() {
-        match ch {
-            '\x1f' => items.push(std::mem::take(&mut current)),
-            '\\' => match chars.next() {
-                Some('s') => current.push('\x1f'),
-                Some(escaped) => current.push(escaped),
-                None => current.push('\\'),
-            },
-            _ => current.push(ch),
+impl StartupEnv {
+    fn from_intent(intent: internal_env::StartupIntent) -> Self {
+        Self {
+            fork_entry: intent.fork_entry.map(PathBuf::from),
+            fork_argv0: intent.fork_argv0,
+            fork_exec_argv: intent.fork_exec_argv,
+            node_query: intent.node_query,
+            self_script: intent.self_script,
+            self_exec_depth: intent.self_exec_depth,
         }
     }
-    items.push(current);
-    items
+
+    const fn empty() -> Self {
+        Self {
+            fork_entry: None,
+            fork_argv0: None,
+            fork_exec_argv: Vec::new(),
+            node_query: None,
+            self_script: false,
+            self_exec_depth: 0,
+        }
+    }
 }
 
-fn take_startup_env() -> StartupEnv {
-    // `child_process.fork` and script-target self-spawns ask the same executable
-    // to run a different module. Read the request before the pack is validated
-    // and remove it so user code never observes the runtime's internal variables.
-    let env = StartupEnv {
-        fork_entry: std::env::var_os(internal_env::FORK_ENTRY).map(PathBuf::from),
-        fork_argv0: std::env::var(internal_env::FORK_ARGV0).ok(),
-        fork_exec_argv: std::env::var(internal_env::FORK_EXEC_ARGV)
-            .ok()
-            .map_or_default(|value| decode_fork_exec_argv(&value)),
-        node_query: std::env::var(internal_env::NODE_QUERY).ok(),
-        self_script: std::env::var_os(internal_env::SELF_SCRIPT).is_some(),
-        self_exec_depth: std::env::var(internal_env::SELF_EXEC)
-            .ok()
-            .and_then(|value| value.parse().ok())
-            .unwrap_or(0),
-    };
+fn scrub_internal_env_and_take_exec_fd() -> Option<String> {
+    let raw_fd = std::env::var(internal_env::EXEC_FD).ok();
+    // Always remove every internal variable (including legacy env-based control
+    // names and host-only variables) before any user code runs so callers cannot
+    // observe or smuggle them.
     // SAFETY: startup is single-threaded and no user code has run yet.
     unsafe {
         for key in internal_env::ALL {
             std::env::remove_var(key);
         }
     }
-    env
+    raw_fd
+}
+
+fn read_authenticated_startup_env(pack: &Pack, raw_exec_fd: Option<&str>) -> StartupEnv {
+    // Only binaries compiled and packed with `child_process` capability — and
+    // not executing in a privileged (`AT_SECURE` / setuid) context — may accept
+    // a parent-to-child startup intent.
+    if internal_env::is_secure_execution()
+        || !registry::selected("child_process")
+        || !pack
+            .manifest
+            .capabilities
+            .iter()
+            .any(|capability| capability == "child_process")
+    {
+        return StartupEnv::empty();
+    }
+    let Some(raw) = raw_exec_fd else {
+        return StartupEnv::empty();
+    };
+    #[cfg(unix)]
+    let intent = raw
+        .parse::<i32>()
+        .ok()
+        .and_then(internal_env::read_intent_from_inherited_fd);
+    #[cfg(windows)]
+    let intent = raw
+        .parse::<usize>()
+        .ok()
+        .and_then(internal_env::read_intent_from_inherited_handle);
+    #[cfg(not(any(unix, windows)))]
+    let intent: Option<internal_env::StartupIntent> = {
+        let _ = raw;
+        None
+    };
+    intent.map_or_else(StartupEnv::empty, StartupEnv::from_intent)
 }
 
 fn resolve_packed_entry(
@@ -185,22 +213,24 @@ fn resolve_packed_entry(
 }
 
 pub(crate) fn run_packed(pack: &Arc<Pack>) -> ExitCode {
-    let startup = take_startup_env();
+    let raw_exec_fd = scrub_internal_env_and_take_exec_fd();
 
     if let Err(error) = validate_pack(pack) {
-        eprintln!("{error}");
+        crate::write_stderr_line(error);
         return ExitCode::FAILURE;
     }
+
+    let startup = read_authenticated_startup_env(pack, raw_exec_fd.as_deref());
 
     if let Some(code) = handle_node_query(startup.node_query.as_deref()) {
         return code;
     }
 
     if startup.self_exec_depth >= SELF_EXEC_DEPTH_LIMIT {
-        eprintln!(
+        crate::write_stderr_line(
             "packed executable cannot start: nested self-re-exec through process.execPath \
              with Node CLI options (--require, --import, --loader) is not supported; \
-             the runtime does not interpret Node CLI options"
+             the runtime does not interpret Node CLI options",
         );
         return ExitCode::FAILURE;
     }
@@ -211,7 +241,7 @@ pub(crate) fn run_packed(pack: &Arc<Pack>) -> ExitCode {
     ) {
         Ok(parsed) => parsed,
         Err(error) => {
-            eprintln!("{error}");
+            crate::write_stderr_line(error);
             return ExitCode::FAILURE;
         }
     };
@@ -220,12 +250,11 @@ pub(crate) fn run_packed(pack: &Arc<Pack>) -> ExitCode {
     let script_offset = parsed.script_offset;
 
     if matches!(self_action, Some(SelfExecAction::Version)) {
-        println!("{NODE_VERSION}");
-        return ExitCode::SUCCESS;
+        return crate::write_stdout_line(NODE_VERSION);
     }
 
     if let Err(error) = load_env_files(&env_files) {
-        eprintln!("{error}");
+        crate::write_stderr_line(error);
         return ExitCode::FAILURE;
     }
 
@@ -247,7 +276,7 @@ pub(crate) fn run_packed(pack: &Arc<Pack>) -> ExitCode {
     let (fs, assets) = match packed_parts(pack) {
         Ok(parts) => parts,
         Err(error) => {
-            eprintln!("{error}");
+            crate::write_stderr_line(error);
             return ExitCode::FAILURE;
         }
     };
@@ -274,7 +303,7 @@ pub(crate) fn run_packed(pack: &Arc<Pack>) -> ExitCode {
     match run_exit(input, fs, assets, Some(invocation)) {
         Ok(code) => code,
         Err(error) => {
-            eprintln!("{error}");
+            crate::write_stderr_line(error);
             ExitCode::FAILURE
         }
     }
@@ -347,7 +376,9 @@ fn is_env_flag_enabled(value: Option<&std::ffi::OsStr>) -> bool {
 }
 
 fn prepare_bytecode_cache(manifest_enabled: bool) -> bool {
-    if is_env_flag_enabled(std::env::var_os("THINPACK_NO_BC_CACHE").as_deref()) {
+    if internal_env::is_secure_execution()
+        || is_env_flag_enabled(std::env::var_os("THINPACK_NO_BC_CACHE").as_deref())
+    {
         thinpack_core::set_bytecode_cache_dir(None);
         return false;
     }
@@ -568,7 +599,9 @@ fn check_unsettled_top_level_await(
             runtime.core_mut().evaluate_named("<tla-check>", &check)?,
             thinpack_engine::OpValue::Bool(true)
         ) {
-            eprintln!("Warning: Detected unsettled top-level await at {specifier}");
+            crate::write_stderr_line(format_args!(
+                "Warning: Detected unsettled top-level await at {specifier}"
+            ));
             return Ok(ExitCode::from(UNSETTLED_TOP_LEVEL_AWAIT_EXIT_CODE));
         }
     }
@@ -770,19 +803,7 @@ fn packed_parts(pack: &Arc<Pack>) -> Result<(ModuleFs, Assets), thinpack_pack::E
 mod tests {
     use std::ffi::OsStr;
 
-    use super::{decode_fork_exec_argv, is_env_flag_enabled};
-
-    #[test]
-    fn decodes_escaped_fork_exec_argv_entries() {
-        assert_eq!(
-            decode_fork_exec_argv("--title=worker"),
-            vec!["--title=worker"]
-        );
-        assert_eq!(
-            decode_fork_exec_argv("--env-file=C:\\\\dir\\\\test.env\x1fa\\sb\x1fc\\\\sd\x1f"),
-            vec![r"--env-file=C:\dir\test.env", "a\x1fb", r"c\sd", ""]
-        );
-    }
+    use super::is_env_flag_enabled;
 
     #[test]
     fn parses_no_bc_cache_env_flag_as_boolean() {

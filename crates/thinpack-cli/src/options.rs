@@ -41,9 +41,23 @@ pub(crate) enum Command {
     /// Manage cross-compilation target link kits.
     Target(TargetArgs),
     /// List cached runtime templates.
-    Templates,
+    Templates(TemplatesArgs),
     /// List the capability modules supported by this CLI.
-    Capabilities,
+    Capabilities(CapabilitiesArgs),
+}
+
+#[derive(Debug, Default, Args)]
+pub(crate) struct TemplatesArgs {
+    /// Output machine-readable JSON on stdout.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Default, Args)]
+pub(crate) struct CapabilitiesArgs {
+    /// Output machine-readable JSON on stdout.
+    #[arg(long)]
+    pub json: bool,
 }
 
 #[derive(Debug, Args)]
@@ -55,14 +69,28 @@ pub(crate) struct CacheArgs {
 #[derive(Debug, Subcommand)]
 pub(crate) enum CacheCommand {
     /// Print the resolved cache root directory.
-    Dir,
+    Dir(CacheDirArgs),
     /// Show disk usage breakdown across cache buckets.
     #[command(alias = "status")]
-    Info,
+    Info(CacheInfoArgs),
     /// Remove stale runtime templates, unused kits, and LRU-trim templates and bytecode caches.
     Prune(CachePruneArgs),
     /// Clear selected or all cache buckets.
     Clean(CacheCleanArgs),
+}
+
+#[derive(Debug, Default, Args)]
+pub(crate) struct CacheDirArgs {
+    /// Output machine-readable JSON on stdout.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Default, Args)]
+pub(crate) struct CacheInfoArgs {
+    /// Output machine-readable JSON on stdout.
+    #[arg(long)]
+    pub json: bool,
 }
 
 #[derive(Debug, Default, Args)]
@@ -76,6 +104,12 @@ pub(crate) struct CachePruneArgs {
     /// Maximum total size in MiB for `.qbc` bytecode files (default: `THINPACK_BC_CACHE_MAX_MB` or 64).
     #[arg(long = "max-bytecode-mb", value_name = "mib")]
     pub bytecode_mb: Option<u64>,
+    /// Suppress non-error output.
+    #[arg(short = 'q', long)]
+    pub quiet: bool,
+    /// Output machine-readable JSON on stdout.
+    #[arg(long)]
+    pub json: bool,
 }
 
 #[derive(Debug, Default, Args)]
@@ -102,6 +136,12 @@ pub(crate) struct CacheCleanArgs {
     /// Clear all cache buckets.
     #[arg(long)]
     pub all: bool,
+    /// Suppress non-error output.
+    #[arg(short = 'q', long)]
+    pub quiet: bool,
+    /// Output machine-readable JSON on stdout.
+    #[arg(long)]
+    pub json: bool,
 }
 
 #[derive(Debug, Args)]
@@ -113,11 +153,18 @@ pub(crate) struct TargetArgs {
 #[derive(Debug, Subcommand)]
 pub(crate) enum TargetCommand {
     /// List supported targets and whether their link kits are installed.
-    List,
+    List(TargetListArgs),
     /// Download and install a target's standalone link kit into the cache.
     Add(TargetAddArgs),
     /// Remove a cached target link kit.
     Remove(TargetRemoveArgs),
+}
+
+#[derive(Debug, Default, Args)]
+pub(crate) struct TargetListArgs {
+    /// Output machine-readable JSON on stdout.
+    #[arg(long)]
+    pub json: bool,
 }
 
 #[derive(Debug, Args)]
@@ -128,6 +175,12 @@ pub(crate) struct TargetAddArgs {
     /// Refuse network downloads and fail if the target kit is not already cached.
     #[arg(long)]
     pub offline: bool,
+    /// Suppress non-error output.
+    #[arg(short = 'q', long)]
+    pub quiet: bool,
+    /// Output machine-readable JSON on stdout.
+    #[arg(long)]
+    pub json: bool,
 }
 
 #[derive(Debug, Args)]
@@ -135,6 +188,12 @@ pub(crate) struct TargetRemoveArgs {
     /// Target triple or alias (e.g. linux-x64, darwin-arm64, windows-x64).
     #[arg(value_name = "target", value_parser = parse_target)]
     pub target: Target,
+    /// Suppress non-error output.
+    #[arg(short = 'q', long)]
+    pub quiet: bool,
+    /// Output machine-readable JSON on stdout.
+    #[arg(long)]
+    pub json: bool,
 }
 
 #[derive(Debug, Args)]
@@ -229,6 +288,15 @@ pub(crate) struct PackArgs {
     /// Skip pack-time `QuickJS` bytecode precompilation and pack source only.
     #[arg(long, conflicts_with = "precompile")]
     pub no_precompile: bool,
+    /// Suppress progress, warnings, and human summary output.
+    #[arg(short = 'q', long, conflicts_with = "verbose")]
+    pub quiet: bool,
+    /// Print extra diagnostic details on stderr.
+    #[arg(short = 'v', long, conflicts_with = "quiet")]
+    pub verbose: bool,
+    /// Output machine-readable JSON on stdout.
+    #[arg(long)]
+    pub json: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
@@ -295,6 +363,12 @@ pub(crate) struct WarmCacheArgs {
     /// Path to a packed executable.
     #[arg(value_name = "packed-executable")]
     pub packed: PathBuf,
+    /// Suppress non-error progress output.
+    #[arg(short = 'q', long, conflicts_with = "verbose")]
+    pub quiet: bool,
+    /// Print extra diagnostic details on stderr.
+    #[arg(short = 'v', long, conflicts_with = "quiet")]
+    pub verbose: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -332,6 +406,9 @@ pub(crate) struct PackOptions {
     pub bytecode_cache: bool,
     pub bytecode_cache_explicit: bool,
     pub precompile: Option<bool>,
+    pub quiet: bool,
+    pub verbose: bool,
+    pub json: bool,
 }
 
 impl PackOptions {
@@ -427,6 +504,9 @@ impl PackArgs {
             } else {
                 None
             },
+            quiet: self.quiet,
+            verbose: self.verbose,
+            json: self.json,
         }
     }
 }
@@ -691,7 +771,7 @@ mod tests {
         assert!(matches!(
             parse("target list").unwrap().command,
             Command::Target(TargetArgs {
-                command: TargetCommand::List
+                command: TargetCommand::List(_)
             })
         ));
         let Command::Target(TargetArgs {
@@ -825,8 +905,8 @@ mod tests {
                 panic!("cache")
             };
             let got = match command {
-                CacheCommand::Dir => "dir",
-                CacheCommand::Info => "info",
+                CacheCommand::Dir(_) => "dir",
+                CacheCommand::Info(_) => "info",
                 CacheCommand::Prune(_) => "prune",
                 CacheCommand::Clean(_) => "clean",
             };

@@ -5,15 +5,19 @@ mod stat;
 mod watch;
 
 use std::borrow::Cow;
-#[cfg(any(not(windows), test))]
-use std::ffi::OsStr;
-use std::ffi::c_int;
+#[cfg(unix)]
+use std::ffi::OsString;
+use std::ffi::{OsStr, c_int};
 use std::io;
 #[cfg(any(not(windows), test))]
-use std::path::{Component, Path};
+use std::path::Component;
+use std::path::{Path, PathBuf};
 
-use thinpack_core::uv::io_error_to_uv;
-use thinpack_ops::{JsErrorBox, OpDecl, OpState, op2};
+use thinpack_core::uv::{UV_EINVAL, io_error_to_uv};
+use thinpack_ops::rquickjs::{Ctx, qjs};
+use thinpack_ops::{
+    FromQjs, JsError, JsErrorBox, OpDecl, OpState, OpValue, op2, qjs_uint8_array_slice,
+};
 
 use crate::virtual_mount::VirtualMount;
 
@@ -119,9 +123,72 @@ pub(super) fn mount(state: &OpState) -> Option<&VirtualMount> {
     state.try_borrow::<VirtualMount>()
 }
 
+/// Path argument accepted by async fs ops: either a JS string (fast path) or
+/// a raw `Uint8Array`/`Buffer` whose bytes are preserved losslessly on Unix.
+#[derive(Debug)]
+pub(super) struct FsPath(pub(super) PathBuf);
+
+impl FromQjs for FsPath {
+    fn from_qjs(ctx: &Ctx<'_>, raw: qjs::JSValue) -> Result<Self, JsError> {
+        // SAFETY: `JS_IsString` only inspects the value tag.
+        if unsafe { qjs::JS_IsString(raw) } {
+            return String::from_qjs(ctx, raw).map(|path| Self(PathBuf::from(path)));
+        }
+        let slice = qjs_uint8_array_slice(ctx, raw)
+            .map_err(|_| JsError::type_error("string or Uint8Array"))?;
+        Ok(Self(bytes_to_path_buf(slice.as_slice())))
+    }
+}
+
+fn bytes_to_path_buf(bytes: &[u8]) -> PathBuf {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt as _;
+        PathBuf::from(OsStr::from_bytes(bytes))
+    }
+    #[cfg(not(unix))]
+    {
+        PathBuf::from(String::from_utf8_lossy(bytes).into_owned())
+    }
+}
+
+fn vec_to_path_buf(bytes: Vec<u8>) -> PathBuf {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt as _;
+        PathBuf::from(OsString::from_vec(bytes))
+    }
+    #[cfg(not(unix))]
+    {
+        let text = String::from_utf8(bytes)
+            .unwrap_or_else(|err| String::from_utf8_lossy(err.as_bytes()).into_owned());
+        PathBuf::from(text)
+    }
+}
+
+pub(super) fn path_from_op_value(value: OpValue) -> Result<PathBuf, JsErrorBox> {
+    match value {
+        OpValue::Text(path) => Ok(PathBuf::from(path)),
+        OpValue::Bytes(bytes) => Ok(vec_to_path_buf(bytes)),
+        _ => Err(errno_error(UV_EINVAL)),
+    }
+}
+
+pub(super) fn os_str_to_bytes(os_str: &OsStr) -> Vec<u8> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt as _;
+        os_str.as_bytes().to_vec()
+    }
+    #[cfg(not(unix))]
+    {
+        os_str.to_string_lossy().into_owned().into_bytes()
+    }
+}
+
 #[op2]
-fn op_fs_is_virtual_path(state: &OpState, #[string] path: &str) -> bool {
-    is_virtual_path(state, path)
+fn op_fs_is_virtual_path(state: &OpState, path: OpValue) -> bool {
+    path_from_op_value(path).is_ok_and(|path| is_virtual_path(state, &path))
 }
 
 #[cfg(any(not(windows), test))]
@@ -296,14 +363,15 @@ pub(super) fn normalize_virtual_path(path: &str) -> Option<Cow<'_, str>> {
 /// [`thinpack_vfs::ROOT`] in a packed runtime.
 pub(super) fn payload_mount<'s, 'p>(
     state: &'s OpState,
-    path: &'p str,
+    path: &'p Path,
 ) -> Option<(&'s VirtualMount, Cow<'p, str>)> {
     let mount = mount(state)?;
-    let virtual_path = normalize_virtual_path(path)?;
+    let utf8 = path.to_str()?;
+    let virtual_path = normalize_virtual_path(utf8)?;
     Some((mount, virtual_path))
 }
 
-pub(super) fn is_virtual_path(state: &OpState, path: &str) -> bool {
+pub(super) fn is_virtual_path(state: &OpState, path: &Path) -> bool {
     payload_mount(state, path).is_some()
 }
 

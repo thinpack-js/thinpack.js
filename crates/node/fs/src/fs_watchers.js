@@ -15,6 +15,21 @@
   const kFSStatWatcherAddOrCleanRef = Symbol("kFSStatWatcherAddOrCleanRef");
   const ENOENT = globalThis.process?.platform === "win32" ? -4058 : -2;
 
+  const isSharedBuffer = (buffer) =>
+    typeof SharedArrayBuffer === "function" && buffer instanceof SharedArrayBuffer;
+
+  const toPath = (value) => {
+    if (typeof value === "string") return value;
+    if (value instanceof Uint8Array) {
+      return isSharedBuffer(value.buffer) ? value.slice() : value;
+    }
+    if (ArrayBuffer.isView(value)) {
+      const view = new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+      return isSharedBuffer(view.buffer) ? view.slice() : view;
+    }
+    return String(value);
+  };
+
   const watchError = (errno, path) => {
     const error = new UVException({ errno, syscall: "watch", path });
     error.filename = path;
@@ -40,17 +55,18 @@
       validateIgnoreOption(ignore, "options.ignore");
       this.#ignoreMatcher = createIgnoreMatcher(ignore);
       this.#encoding = encoding;
-      const pathString = path instanceof Uint8Array
-        ? Buffer.from(path.buffer, path.byteOffset, path.byteLength).toString("utf8")
-        : String(path);
+      const target = toPath(path);
       try {
-        this.#id = ops.op_fs_watch_start(pathString, Boolean(recursive));
+        this.#id = ops.op_fs_watch_start(target, Boolean(recursive));
       } catch (error) {
         if (error?.name !== "FsError") throw error;
         const errno = Number(error.message);
         if (!throwIfNoEntry && errno === ENOENT) {
           return this;
         }
+        const pathString = path instanceof Uint8Array
+          ? Buffer.from(path.buffer, path.byteOffset, path.byteLength).toString("utf8")
+          : String(path);
         throw watchError(errno, pathString);
       }
       this.#started = true;

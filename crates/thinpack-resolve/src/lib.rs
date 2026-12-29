@@ -1284,6 +1284,10 @@ pub(crate) fn is_scope_boundary(component: &OsStr) -> bool {
     is_node_modules(component) || is_external_mount(component)
 }
 
+pub(crate) fn is_virtual_root(path: &Path) -> bool {
+    path == Path::new(VIRTUAL_ROOT)
+}
+
 #[cfg(any(windows, test))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum LinkEntry {
@@ -1528,7 +1532,7 @@ fn iter_node_module_paths(from: &Path) -> impl Iterator<Item = PathBuf> {
             }
             let skip = current.file_name().is_some_and(is_node_modules);
             let candidate = (!skip).then(|| current.join("node_modules"));
-            if !current.pop() {
+            if is_virtual_root(&current) || !current.pop() {
                 done = true;
             }
             if candidate.is_some() {
@@ -3261,5 +3265,120 @@ mod tests {
             Ok(None)
         );
         assert_eq!(package_type_of(Path::new("/bare/index.js"), &fs), Ok(None));
+    }
+
+    #[test]
+    fn virtual_root_never_probes_host_root_package_json_or_node_modules() {
+        use std::sync::Mutex;
+
+        struct RecordingFs {
+            inner: MemoryFs,
+            queried: Mutex<Vec<PathBuf>>,
+        }
+
+        impl RecordingFs {
+            fn new(files: &[(&str, &str)]) -> Self {
+                Self {
+                    inner: MemoryFs::new(files),
+                    queried: Mutex::new(Vec::new()),
+                }
+            }
+
+            fn queried(&self) -> Vec<PathBuf> {
+                self.queried.lock().expect("lock queried").clone()
+            }
+        }
+
+        impl FileSystem for RecordingFs {
+            fn is_file(&self, path: &Path) -> bool {
+                self.queried
+                    .lock()
+                    .expect("lock queried")
+                    .push(path.to_path_buf());
+                self.inner.is_file(path)
+            }
+
+            fn is_dir(&self, path: &Path) -> bool {
+                self.queried
+                    .lock()
+                    .expect("lock queried")
+                    .push(path.to_path_buf());
+                self.inner.is_dir(path)
+            }
+
+            fn read(&self, path: &Path) -> io::Result<Vec<u8>> {
+                self.queried
+                    .lock()
+                    .expect("lock queried")
+                    .push(path.to_path_buf());
+                self.inner.read(path)
+            }
+        }
+
+        // Plant a poisoned host /package.json and /node_modules/missing to prove
+        // resolution inside /__thinpack__ cannot observe them at all.
+        let fs = RecordingFs::new(&[
+            ("/package.json", r#"{"type":"module"}"#),
+            (
+                "/node_modules/missing-pkg/index.js",
+                "module.exports = 'host';",
+            ),
+            ("/__thinpack__/src/index.js", ""),
+            ("/__thinpack__/node_modules/bundled/index.js", ""),
+        ]);
+
+        // package_type_of must NOT observe host /package.json.
+        assert_eq!(
+            package_type_of(Path::new("/__thinpack__/src/index.js"), &fs),
+            Ok(None)
+        );
+        // Bare module resolution must resolve bundled packages inside /__thinpack__...
+        assert_eq!(
+            resolve_with_conditions(
+                "bundled",
+                Path::new("/__thinpack__/src/index.js"),
+                &fs,
+                Conditions::require(),
+            )
+            .unwrap()
+            .path,
+            PathBuf::from("/__thinpack__/node_modules/bundled/index.js")
+        );
+        // ...and MUST NOT fall through to host /node_modules.
+        assert!(matches!(
+            resolve_with_conditions(
+                "missing-pkg",
+                Path::new("/__thinpack__/src/index.js"),
+                &fs,
+                Conditions::require(),
+            ),
+            Err(Error::NotFound)
+        ));
+        // #imports resolution must also stop at /__thinpack__.
+        assert!(matches!(
+            resolve_with_conditions(
+                "#missing",
+                Path::new("/__thinpack__/src/index.js"),
+                &fs,
+                Conditions::require(),
+            ),
+            Err(Error::NotFound)
+        ));
+        // node_module_paths must terminate at /__thinpack__/node_modules.
+        assert_eq!(
+            node_module_paths(Path::new("/__thinpack__/src")),
+            vec![
+                PathBuf::from("/__thinpack__/src/node_modules"),
+                PathBuf::from("/__thinpack__/node_modules"),
+            ]
+        );
+
+        let queried = fs.queried();
+        assert!(
+            !queried
+                .iter()
+                .any(|p| p == Path::new("/package.json") || p.starts_with("/node_modules")),
+            "escaped virtual root and probed host paths: {queried:?}"
+        );
     }
 }

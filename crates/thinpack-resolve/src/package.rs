@@ -917,6 +917,9 @@ pub(crate) fn with_package_scope<T, P: Pass + ?Sized>(
         })? {
             return Ok(Some(value));
         }
+        if crate::is_virtual_root(ancestor) {
+            break;
+        }
     }
     Ok(None)
 }
@@ -1257,6 +1260,9 @@ pub(crate) fn package_type_in<P: Pass + ?Sized>(
         let manifest = ancestor.join("package.json");
         if let ManifestType::Present(module_type) = pass.package_type(&manifest)? {
             return Ok(module_type);
+        }
+        if crate::is_virtual_root(ancestor) {
+            break;
         }
     }
     Ok(None)

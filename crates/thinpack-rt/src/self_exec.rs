@@ -34,7 +34,9 @@ pub(crate) fn run_eval(
     assets: Assets,
 ) -> ExitCode {
     if print && input_type == Some(EvalMode::Module) {
-        eprintln!("Error [ERR_EVAL_ESM_CANNOT_PRINT]: --print cannot be used with ESM input");
+        crate::write_stderr_line(
+            "Error [ERR_EVAL_ESM_CANNOT_PRINT]: --print cannot be used with ESM input",
+        );
         return ExitCode::FAILURE;
     }
     let effective_mode =
@@ -53,7 +55,7 @@ pub(crate) fn run_eval(
     match result {
         Ok(code) => code,
         Err(error) => {
-            eprintln!("{error}");
+            crate::write_stderr_line(error);
             ExitCode::FAILURE
         }
     }
@@ -85,15 +87,11 @@ pub(crate) fn handle_node_query(query: Option<&str>) -> Option<ExitCode> {
             // runtime has no V8, so report an empty option table with the section
             // marker that parser searches for; allowedNodeEnvironmentFlags still
             // supplies Node's policy flags.
-            println!("The following syntax for options is accepted (both '-' and '--' are ok):");
-            println!();
-            println!("Options:");
-            Some(ExitCode::SUCCESS)
+            Some(crate::write_stdout_line(
+                "The following syntax for options is accepted (both '-' and '--' are ok):\n\nOptions:",
+            ))
         }
-        Some("-v" | "--version") => {
-            println!("{NODE_VERSION}");
-            Some(ExitCode::SUCCESS)
-        }
+        Some("-v" | "--version") => Some(crate::write_stdout_line(NODE_VERSION)),
         _ => None,
     }
 }

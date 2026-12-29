@@ -86,7 +86,7 @@ host_glibc() {
     case "${banner}" in
         "" | *musl*) return 0 ;;
     esac
-    printf '%s\n' "${banner}" | sed -n 's/.*[^0-9]\([0-9][0-9]*\)\.\([0-9][0-9]*\)$/\1.\2/p'
+    printf '%s\n' "${banner}" | sed -n 's/.*[^0-9.]\([0-9][0-9]*\.[0-9][0-9]*\(\.[0-9][0-9]*\)\{0,1\}\)$/\1/p'
 }
 glibc=$(host_glibc)
 
@@ -95,7 +95,8 @@ glibc=$(host_glibc)
 needs_glibc_2_39() {
     [ -n "${glibc}" ] || return 1
     host_major=${glibc%%.*}
-    host_minor=${glibc#*.}
+    host_rest=${glibc#*.}
+    host_minor=${host_rest%%.*}
     [ "${host_major}" -gt 2 ] || { [ "${host_major}" -eq 2 ] && [ "${host_minor}" -ge 39 ]; }
 }
 
@@ -272,7 +273,15 @@ done < "${selection}"
 staging="${downloaded%.tar.gz}"
 say "downloaded ${downloaded}"
 
-expected=$(fetch "${base}/SHA256SUMS" | grep -F "  ${downloaded}" | cut -d' ' -f1)
+expected=$(fetch "${base}/SHA256SUMS" | awk -v f="${downloaded}" '
+    {
+        idx = index($0, "  ")
+        if (idx > 1 && substr($0, idx + 2) == f) {
+            print substr($0, 1, idx - 1)
+            exit
+        }
+    }
+')
 [ -n "${expected}" ] || fail "SHA256SUMS has no entry for ${downloaded}"
 actual=$(digest "${work}/${downloaded}")
 [ "${expected}" = "${actual}" ] || fail "checksum mismatch: expected ${expected}, got ${actual}"

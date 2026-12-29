@@ -106,13 +106,11 @@
 
   const toPath = (value) => {
     if (typeof value === "string") return value;
-    if (value instanceof Uint8Array && !isSharedBuffer(value.buffer)) {
-      return value.byteLength === 0 ? "" : op_binding_utf8_decode(value, false);
+    if (value instanceof Uint8Array) {
+      return isSharedBuffer(value.buffer) ? value.slice() : value;
     }
     const view = new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
-    return view.byteLength === 0
-      ? ""
-      : op_binding_utf8_decode(isSharedBuffer(view.buffer) ? view.slice() : view, false);
+    return isSharedBuffer(view.buffer) ? view.slice() : view;
   };
 
   const bytes = (buffer) => {
@@ -207,10 +205,12 @@
     }
   };
 
-  const encodePath = (value, encoding) => {
-    if (encoding === "buffer") return Buffer.from(value);
-    if (!encoding || encoding === "utf8" || encoding === "utf-8") return value;
-    return Buffer.from(value).toString(encoding);
+  const encodePath = (rawBytes, encoding) => {
+    if (encoding === "buffer") return Buffer.from(rawBytes);
+    if (!encoding || encoding === "utf8" || encoding === "utf-8") {
+      return rawBytes.byteLength === 0 ? "" : op_binding_utf8_decode(rawBytes, false);
+    }
+    return Buffer.from(rawBytes).toString(encoding);
   };
 
   const decodeStatfs = (raw, bigint) => {
@@ -233,16 +233,23 @@
     error.errno === WIN_ENOENT ||
     error.errno === WIN_ENOTDIR;
 
-  const decodeDirectory = (result, encoding, withFileTypes) => {
-    const fields = result === "" ? [] : result.split(kSep);
-    if (!withFileTypes) return fields.map((name) => encodePath(name, encoding));
+  const decodeDirectory = (rawBytes, encoding, withFileTypes) => {
     const names = [];
-    const types = [];
-    for (let index = 0; index < fields.length; index += 2) {
-      names.push(encodePath(fields[index], encoding));
-      types.push(Number(fields[index + 1]));
+    const types = withFileTypes ? [] : null;
+    let offset = 0;
+    const length = rawBytes.byteLength;
+    while (offset < length) {
+      const nul = rawBytes.indexOf(0, offset);
+      const end = nul === -1 ? length : nul;
+      names.push(encodePath(rawBytes.subarray(offset, end), encoding));
+      if (withFileTypes) {
+        types.push(rawBytes[end + 1]);
+        offset = end + 2;
+      } else {
+        offset = end + 1;
+      }
     }
-    return [names, types];
+    return withFileTypes ? [names, types] : names;
   };
 
   const readDirectory = (path, encoding, withFileTypes) => {
@@ -407,38 +414,44 @@
     return undefined;
   };
 
-  function* walkDirectory(path, withFileTypes) {
+  const kSlashBuf = Buffer.from("/");
+
+  const joinPath = (base, segment) => {
+    if (typeof base === "string" && typeof segment === "string") {
+      return base + "/" + segment;
+    }
+    const left = typeof base === "string" ? Buffer.from(base) : base;
+    const right = typeof segment === "string" ? Buffer.from(segment) : segment;
+    return Buffer.concat([left, kSlashBuf, right]);
+  };
+
+  function* walkDirectory(path, encoding, withFileTypes) {
     const names = [];
     const types = [];
     const counts = [];
     const dirs = [];
-    const queue = [[toPath(path), ""]];
+    const queue = [[toPath(path), null]];
     for (let index = 0; index < queue.length; index += 1) {
       const [directory, prefix] = queue[index];
       const [entries, entryTypes] = yield directory;
       let count = 0;
       for (let entry = 0; entry < entries.length; entry += 1) {
-        const name = entries[entry];
-        const relative = prefix === ""
-          ? name
-          : typeof name === "string"
-            ? prefix + "/" + name
-            : Buffer.concat([Buffer.from(prefix + "/"), name]);
-        names.push(withFileTypes ? name : relative);
+        const rawName = entries[entry];
+        const rawRelative = prefix === null
+          ? rawName
+          : Buffer.concat([prefix, kSlashBuf, rawName]);
+        names.push(encodePath(withFileTypes ? rawName : rawRelative, encoding));
         types.push(entryTypes[entry]);
         count += 1;
         if (entryTypes[entry] === 2) {
-          const child = typeof name === "string"
-            ? directory + "/" + name
-            : Buffer.concat([Buffer.from(directory + "/"), name]);
-          queue.push([child, relative]);
+          const child = joinPath(directory, rawName);
+          queue.push([child, rawRelative]);
         }
       }
       counts.push(count);
-      dirs.push(prefix);
+      dirs.push(prefix === null ? "" : encodePath(prefix, encoding));
     }
 
-    dirs[0] = "";
     return withFileTypes ? { 0: names, 1: types, 2: counts, 3: dirs } : names;
   }
 
@@ -1011,15 +1024,15 @@
 
     readdirRecursive(path, encoding, withFileTypes, req) {
       if (req === undefined) {
-        const walk = walkDirectory(path, withFileTypes);
+        const walk = walkDirectory(path, encoding, withFileTypes);
         let next = walk.next();
-        while (!next.done) next = walk.next(readDirectory(next.value, encoding, true));
+        while (!next.done) next = walk.next(readDirectory(next.value, "buffer", true));
         return next.value;
       }
       const result = (async () => {
-        const walk = walkDirectory(path, withFileTypes);
+        const walk = walkDirectory(path, encoding, withFileTypes);
         let next = walk.next();
-        while (!next.done) next = walk.next(await readDirectoryAsync(next.value, encoding, true));
+        while (!next.done) next = walk.next(await readDirectoryAsync(next.value, "buffer", true));
         return next.value;
       })();
       if (req === kUsePromises) return result;

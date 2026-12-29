@@ -214,7 +214,9 @@ pub(crate) fn report_warning(message: &str, strict: bool) -> Result<()> {
     if strict {
         bail!("{message}\n(--strict turns this warning into an error)");
     }
-    eprintln!("warning: {message}");
+    if !crate::is_quiet() {
+        crate::write_stderr_line(format_args!("warning: {message}"));
+    }
     Ok(())
 }
 
@@ -301,16 +303,59 @@ fn no_glob_match_error(include: &Path, root: &Path) -> anyhow::Error {
 }
 
 fn push_path_or_dir(
+    include: &Path,
     path: PathBuf,
     meta: &std::fs::Metadata,
+    root: &Path,
+    canonical_root: &Path,
     files: &mut Vec<PathBuf>,
-) -> io::Result<()> {
+) -> Result<()> {
     if meta.is_dir() {
-        collect_files(&path, true, files)
-    } else {
+        collect_included_files(&path, include, root, canonical_root, files)
+    } else if meta.is_file() {
         files.push(path);
         Ok(())
+    } else {
+        bail!(
+            "--include {} ({}) is not a regular file or directory",
+            include.display(),
+            path.display()
+        );
     }
+}
+
+fn collect_included_files(
+    directory: &Path,
+    include: &Path,
+    root: &Path,
+    canonical_root: &Path,
+    files: &mut Vec<PathBuf>,
+) -> Result<()> {
+    let walker = WalkDir::new(directory)
+        .follow_links(true)
+        .into_iter()
+        .filter_entry(|entry| {
+            entry.depth() == 0 || !entry.file_type().is_dir() || entry.file_name() != ".git"
+        });
+    for entry in walker {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) if is_dangling_symlink_walk_error(&error) => continue,
+            Err(error) => return Err(io::Error::from(error).into()),
+        };
+        if entry.path_is_symlink() {
+            let canonical = std::fs::canonicalize(entry.path()).with_context(|| {
+                format!("cannot resolve --include path {}", entry.path().display())
+            })?;
+            if !canonical.starts_with(canonical_root) {
+                return Err(outside_root_error(include, &canonical, root));
+            }
+        }
+        if entry.file_type().is_file() {
+            files.push(entry.into_path());
+        }
+    }
+    Ok(())
 }
 
 fn expand_includes(root: &Path, includes: &[PathBuf]) -> Result<Vec<PathBuf>> {
@@ -351,7 +396,7 @@ fn expand_includes(root: &Path, includes: &[PathBuf]) -> Result<Vec<PathBuf>> {
                 } else {
                     normalize(&root.join(relative))
                 };
-                push_path_or_dir(resolved, &meta, &mut files)?;
+                push_path_or_dir(include, resolved, &meta, &root, &canonical_root, &mut files)?;
                 continue;
             }
             expand_include_glob(
@@ -380,7 +425,14 @@ fn expand_includes(root: &Path, includes: &[PathBuf]) -> Result<Vec<PathBuf>> {
                 root.display()
             )
         })?;
-        push_path_or_dir(path, &meta, &mut files)?;
+        // Verify canonical containment even when `path` is lexically inside `root`
+        // so an in-root symlink pointing outside the project root cannot escape.
+        let canonical = std::fs::canonicalize(&path)
+            .with_context(|| format!("cannot resolve --include path {}", path.display()))?;
+        if !canonical.starts_with(&canonical_root) {
+            return Err(outside_root_error(include, &canonical, &root));
+        }
+        push_path_or_dir(include, path, &meta, &root, &canonical_root, &mut files)?;
     }
     files.sort();
     files.dedup();
@@ -512,6 +564,7 @@ fn is_dangling_symlink_walk_error(error: &walkdir::Error) -> bool {
         })
 }
 
+#[cfg(test)]
 fn collect_files(directory: &Path, follow_links: bool, files: &mut Vec<PathBuf>) -> io::Result<()> {
     walk_files(directory, follow_links, None, |path| files.push(path))
 }
@@ -599,11 +652,44 @@ pub(crate) fn print_capabilities(
     with_overrides: &[String],
     full: bool,
     root: &Path,
-) {
-    print!(
-        "{}",
-        format_capabilities_table(analysis, capabilities, with_overrides, full, root)
-    );
+) -> Result<()> {
+    crate::write_stdout(&format_capabilities_table(
+        analysis,
+        capabilities,
+        with_overrides,
+        full,
+        root,
+    ))
+}
+
+pub(crate) fn capabilities_json(
+    analysis: &Analysis,
+    capabilities: &[&'static Module],
+    with_overrides: &[String],
+    full: bool,
+    root: &Path,
+) -> serde_json::Value {
+    let canonical_root = thinpack_resolve::FileSystem::realpath(&HostFs, root)
+        .unwrap_or_else(|_| root.to_path_buf());
+    let items: Vec<serde_json::Value> = capabilities
+        .iter()
+        .map(|&m| {
+            serde_json::json!({
+                "name": m.name,
+                "builtins": m.builtins,
+                "requiredBy": module_provenance(
+                    analysis,
+                    capabilities,
+                    with_overrides,
+                    full,
+                    root,
+                    &canonical_root,
+                    m,
+                ),
+            })
+        })
+        .collect();
+    serde_json::Value::Array(items)
 }
 
 fn format_capabilities_table(
@@ -809,8 +895,26 @@ fn file_provenance_reasons(
     reasons
 }
 
-pub(crate) fn print_files(analysis: &Analysis, root: &Path) {
-    print!("{}", format_files_table(analysis, root));
+pub(crate) fn print_files(analysis: &Analysis, root: &Path) -> Result<()> {
+    crate::write_stdout(&format_files_table(analysis, root))
+}
+
+pub(crate) fn files_json(analysis: &Analysis, root: &Path) -> serde_json::Value {
+    let canonical_root = thinpack_resolve::FileSystem::realpath(&HostFs, root)
+        .unwrap_or_else(|_| root.to_path_buf());
+    let entries = collect_packed_files(analysis, root, &canonical_root);
+    let items: Vec<serde_json::Value> = entries
+        .iter()
+        .map(|entry| {
+            let reasons = file_provenance_reasons(analysis, entry, root, &canonical_root);
+            serde_json::json!({
+                "kind": entry.kind,
+                "path": entry.relative,
+                "includedBy": reasons,
+            })
+        })
+        .collect();
+    serde_json::Value::Array(items)
 }
 
 pub(crate) fn format_files_table(analysis: &Analysis, root: &Path) -> String {
@@ -847,11 +951,15 @@ pub(crate) fn print_explain(
     full: bool,
     root: &Path,
     query: &str,
-) {
-    print!(
-        "{}",
-        format_explain(analysis, capabilities, with_overrides, full, root, query)
-    );
+) -> Result<()> {
+    crate::write_stdout(&format_explain(
+        analysis,
+        capabilities,
+        with_overrides,
+        full,
+        root,
+        query,
+    ))
 }
 
 pub(crate) fn format_explain(

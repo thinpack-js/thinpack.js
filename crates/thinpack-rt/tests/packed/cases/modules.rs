@@ -136,12 +136,14 @@ assert.notEqual(require.resolve.paths('test'), null);
 assert.notEqual(require.resolve.paths('node:missing'), null);
 
 // Relative requests look in their own directory; bare and absolute requests
-// walk node_modules to the root and then the global paths.
+// stop walking node_modules at the virtual root (never probing host /node_modules)
+// and then append the global paths.
 assert.deepEqual(require.resolve.paths('./main.js'), ['/__thinpack__']);
 assert.deepEqual(require.resolve.paths('../__thinpack__/main.js'), ['/__thinpack__']);
 const lookup = require.resolve.paths('lodash');
-assert.deepEqual(lookup.slice(0, 2), ['/__thinpack__/node_modules', '/node_modules']);
-assert.ok(lookup.length > 2);
+assert.equal(lookup[0], '/__thinpack__/node_modules');
+assert.ok(!lookup.includes('/node_modules'));
+assert.ok(lookup.length > 1);
 
 assert.throws(() => require.resolve.paths(), { code: 'ERR_INVALID_ARG_TYPE' });
 assert.throws(() => require.resolve.paths(null), { code: 'ERR_INVALID_ARG_TYPE' });
@@ -187,9 +189,10 @@ const custom = Module.createRequire('/__thinpack__/sub/main.js');
 assert.deepEqual(custom.resolve.paths('./x'), ['/__thinpack__/sub']);
 assert.deepEqual(custom.resolve.paths('../x'), ['/__thinpack__/sub']);
 assert.deepEqual(
-  custom.resolve.paths('lodash').slice(0, 3),
-  ['/__thinpack__/sub/node_modules', '/__thinpack__/node_modules', '/node_modules'],
+  custom.resolve.paths('lodash').slice(0, 2),
+  ['/__thinpack__/sub/node_modules', '/__thinpack__/node_modules'],
 );
+assert.ok(!custom.resolve.paths('lodash').includes('/node_modules'));
 assert.deepEqual(
   custom.resolve.paths('lodash').slice(-original.length),
   original,

@@ -627,8 +627,10 @@ mod dynamic {
             });
         }
         drop(file);
-        // SAFETY: the path is a verified, freshly materialized copy of the embedded
-        // library bytes in a private directory and stays loaded for the process lifetime.
+        // On Linux without `/proc/self/fd` or on non-Linux Unix systems (such as macOS),
+        // fall back to loading by path from our private `0o700` cache directory.
+        // SAFETY: the path is a verified copy of the embedded library in a private
+        // directory owned by the effective user and stays loaded for the process lifetime.
         unsafe { Library::new(path.as_os_str()) }.map_err(|error| {
             format!(
                 "failed to open embedded library: {}",
@@ -702,8 +704,10 @@ mod dynamic {
                 "failed to open embedded library: cache file contents do not match".to_owned(),
             );
         }
-        // Keep the read-only shared handle open while the loader maps the file so
-        // another process cannot replace or modify it during `Library::new`.
+        // On Windows (`#[cfg(windows)]` above), `FILE_SHARE_READ` without write or delete
+        // sharing prevents another process from modifying or replacing the file while
+        // `Library::new` maps it. (Unix targets use the separate `#[cfg(unix)]` path above,
+        // which loads via `/proc/self/fd/N` on Linux.)
         // SAFETY: the file contains the expected embedded library bytes and stays
         // loaded for the process lifetime.
         let library = unsafe { Library::new(path.as_os_str()) }.map_err(|error| {
@@ -718,9 +722,10 @@ mod dynamic {
 
     fn library_candidates() -> Vec<Candidate> {
         let mut candidates = Vec::new();
-        if let Some(path) = env::var_os("THINPACK_WAMR_LIB")
-            .filter(|value| !value.is_empty())
-            .map(PathBuf::from)
+        if !thinpack_secure_fs::is_secure_execution()
+            && let Some(path) = env::var_os("THINPACK_WAMR_LIB")
+                .filter(|value| !value.is_empty())
+                .map(PathBuf::from)
         {
             candidates.push(Candidate {
                 description: format!("THINPACK_WAMR_LIB={}", path.display()),

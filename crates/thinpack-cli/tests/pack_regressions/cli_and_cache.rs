@@ -72,10 +72,10 @@ fn pack_output_stays_quiet_with_the_adjacent_link_kit() {
     );
     assert!(result.status.success(), "{result:?}");
     let stdout = String::from_utf8_lossy(&result.stdout);
-    assert!(stdout.starts_with("packed 1 file, "), "{stdout}");
-    assert_eq!(stdout.lines().count(), 1, "{stdout}");
+    assert!(stdout.is_empty(), "{stdout}");
     let stderr = String::from_utf8_lossy(&result.stderr);
-    assert!(stderr.is_empty(), "{result:?}");
+    assert!(stderr.starts_with("packed 1 file, "), "{stderr}");
+    assert_eq!(stderr.lines().count(), 1, "{stderr}");
 }
 
 #[test]
@@ -94,12 +94,12 @@ fn pack_reports_large_payload_progress_on_stderr_only() {
     );
     assert!(result.status.success(), "{result:?}");
     let stdout = String::from_utf8_lossy(&result.stdout);
-    assert!(stdout.starts_with("packed 1 file, "), "{stdout}");
-    assert_eq!(stdout.lines().count(), 1, "{stdout}");
+    assert!(stdout.is_empty(), "{stdout}");
     let stderr = String::from_utf8_lossy(&result.stderr);
     assert!(stderr.starts_with("thinpack: compressing "), "{stderr}");
     assert!(stderr.contains("thinpack: compressed "), "{stderr}");
     assert!(stderr.contains(" bytes in "), "{stderr}");
+    assert!(stderr.contains("packed 1 file, "), "{stderr}");
     assert!(!stderr.contains("linking"), "{stderr}");
 }
 
@@ -665,4 +665,104 @@ fn run_cli(cli: &Path, directory: &Path, args: &[&str]) -> Output {
     let mut command = Command::new(cli);
     command.current_dir(directory).args(args);
     run_with_timeout(&mut command)
+}
+
+#[cfg(unix)]
+#[test]
+fn include_rejects_symlink_outside_root_and_fifo_without_hanging() {
+    let directory = TempDir::new("include-sandbox-and-fifo");
+    let root = directory.path().join("project");
+    let outside = directory.path().join("outside-secret.txt");
+    fs::create_dir_all(&root).expect("create project root");
+    fs::write(&outside, "TOP_SECRET").expect("write outside secret");
+    fs::write(root.join("index.js"), "console.log('ok');\n").expect("write entry");
+
+    let leak_link = root.join("leak.txt");
+    std::os::unix::fs::symlink(&outside, &leak_link).expect("create symlink outside root");
+
+    let cli = Path::new(env!("CARGO_BIN_EXE_thinpack"));
+    let symlink_out = run_cli(
+        cli,
+        &root,
+        &["pack", "index.js", "--include", "leak.txt", "--list-files"],
+    );
+    assert!(
+        !symlink_out.status.success(),
+        "symlink escaping root must fail:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&symlink_out.stdout),
+        String::from_utf8_lossy(&symlink_out.stderr),
+    );
+    let stderr = String::from_utf8_lossy(&symlink_out.stderr);
+    assert!(
+        stderr.contains("outside the project root"),
+        "expected sandbox error, got: {stderr}"
+    );
+
+    // Create a FIFO and verify --include rejects it promptly instead of hanging.
+    let fifo = root.join("myfifo");
+    let mkfifo_status = Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .expect("run mkfifo");
+    assert!(mkfifo_status.success(), "mkfifo failed");
+
+    let fifo_out = run_cli(
+        cli,
+        &root,
+        &["pack", "index.js", "--include", "myfifo", "--list-files"],
+    );
+    assert!(
+        !fifo_out.status.success(),
+        "FIFO include must fail:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&fifo_out.stdout),
+        String::from_utf8_lossy(&fifo_out.stderr),
+    );
+    let fifo_stderr = String::from_utf8_lossy(&fifo_out.stderr);
+    assert!(
+        fifo_stderr.contains("not a regular file or directory"),
+        "expected special-file rejection, got: {fifo_stderr}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn pack_rejects_dev_null_output_early_and_supports_json_and_quiet_flags() {
+    let directory = TempDir::new("cli-ops-ux");
+    let root = directory.path();
+    fs::write(root.join("index.js"), "console.log('hi');\n").expect("write entry");
+
+    let cli = Path::new(env!("CARGO_BIN_EXE_thinpack"));
+
+    let dev_null = run_cli(cli, root, &["pack", "index.js", "-o", "/dev/null"]);
+    assert!(!dev_null.status.success());
+    let stderr = String::from_utf8_lossy(&dev_null.stderr);
+    assert!(
+        stderr.contains("special file"),
+        "expected early /dev/null rejection, got: {stderr}"
+    );
+
+    // --json across inspection commands emits valid JSON on stdout.
+    for args in [
+        &["capabilities", "--json"][..],
+        &["cache", "dir", "--json"][..],
+        &["cache", "info", "--json"][..],
+        &["templates", "--json"][..],
+        &["target", "list", "--json"][..],
+        &["pack", "index.js", "--list-capabilities", "--json"][..],
+        &["pack", "index.js", "--list-files", "--json"][..],
+    ] {
+        let out = run_cli(cli, root, args);
+        assert!(
+            out.status.success(),
+            "{args:?} failed:\nstderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8(out.stdout).expect("utf-8 json stdout");
+        let parsed: serde_json::Value = serde_json::from_str(&stdout)
+            .unwrap_or_else(|e| panic!("{args:?} invalid JSON: {e}\n{stdout}"));
+        assert!(
+            parsed.is_object(),
+            "{args:?} expected JSON object: {parsed}"
+        );
+    }
 }

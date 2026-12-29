@@ -4,10 +4,10 @@ use std::rc::Rc;
 
 use rustc_hash::FxHashMap;
 use thinpack_core::uv::{UV_EINVAL, UV_ENOENT, UV_ENOSPC, UV_ENOTSUP};
-use thinpack_ops::{JsErrorBox, OpState, op2};
+use thinpack_ops::{JsErrorBox, OpState, OpValue, op2};
 use tokio::sync::{Mutex, mpsc};
 
-use super::{errno_error, fs_error, payload_mount};
+use super::{errno_error, fs_error, path_from_op_value, payload_mount};
 
 struct Watch {
     rx: Rc<Mutex<mpsc::UnboundedReceiver<String>>>,
@@ -36,28 +36,28 @@ static WATCHES: thinpack_core::IdCounter = thinpack_core::IdCounter::new();
 #[op2]
 pub(super) fn op_fs_watch_start(
     state: &OpState,
-    #[string] path: &str,
+    path: OpValue,
     recursive: bool,
 ) -> Result<u32, JsErrorBox> {
-    if let Some((mount, virtual_path)) = payload_mount(state, path) {
+    let path = path_from_op_value(path)?;
+    if let Some((mount, virtual_path)) = payload_mount(state, &path) {
         return if mount.stat(&virtual_path).is_some() {
             Err(errno_error(UV_ENOTSUP))
         } else {
             Err(errno_error(UV_ENOENT))
         };
     }
-    let watch = start_watch(path, recursive)?;
+    let watch = start_watch(&path, recursive)?;
     let id = WATCHES.next();
     state.borrow::<WatchRegistry>().insert(id, watch);
     Ok(id)
 }
 
-fn normalize_watch_root(path: &str) -> (PathBuf, Option<PathBuf>) {
-    let raw = Path::new(path);
-    let absolute = if raw.is_absolute() {
-        raw.to_path_buf()
+fn normalize_watch_root(path: &Path) -> (PathBuf, Option<PathBuf>) {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
     } else {
-        std::env::current_dir().map_or_else(|_| raw.to_path_buf(), |cwd| cwd.join(raw))
+        std::env::current_dir().map_or_else(|_| path.to_path_buf(), |cwd| cwd.join(path))
     };
     // Strip `.` segments without lexically collapsing `..` across potential symlinks.
     let mut watch_root = PathBuf::new();
@@ -69,16 +69,16 @@ fn normalize_watch_root(path: &str) -> (PathBuf, Option<PathBuf>) {
     if watch_root.as_os_str().is_empty() {
         watch_root = absolute;
     }
-    let canonical_root = std::fs::canonicalize(raw)
+    let canonical_root = std::fs::canonicalize(path)
         .ok()
         .filter(|canonical| canonical != &watch_root);
     (watch_root, canonical_root)
 }
 
-fn start_watch(path: &str, recursive: bool) -> Result<Watch, JsErrorBox> {
+fn start_watch(path: &Path, recursive: bool) -> Result<Watch, JsErrorBox> {
     use notify::Watcher as _;
 
-    if path.is_empty() {
+    if path.as_os_str().is_empty() {
         return Err(errno_error(UV_ENOENT));
     }
 
@@ -239,7 +239,7 @@ pub(super) fn op_fs_watch_close(state: &OpState, #[smi] id: u32) {
 #[cfg(test)]
 mod tests {
     use std::io;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::time::Duration;
 
     use thinpack_core::uv::{UV_EINVAL, UV_ENOENT, UV_ENOSPC, io_error_to_uv};
@@ -336,7 +336,7 @@ mod tests {
             "rename\0root"
         );
 
-        let (resolved, _) = super::normalize_watch_root(".");
+        let (resolved, _) = super::normalize_watch_root(Path::new("."));
         assert!(resolved.is_absolute());
         let expected_relative = PathBuf::from("nested").join("leaf.txt");
         assert_eq!(
@@ -354,7 +354,7 @@ mod tests {
 
     #[test]
     fn start_watch_rejects_empty_path() {
-        let err = start_watch("", false)
+        let err = start_watch(Path::new(""), false)
             .err()
             .expect("empty path must fail with ENOENT");
         assert_eq!(err.get_message(), UV_ENOENT.to_string());
@@ -372,7 +372,7 @@ mod tests {
             .expect("build current-thread tokio runtime");
 
         let registry = WatchRegistry::default();
-        let watch = start_watch(dir.to_str().expect("utf8 path"), false).expect("start watch");
+        let watch = start_watch(&dir, false).expect("start watch");
         registry.insert(1, watch);
         let rx = registry.receiver(1).expect("watch registered");
 

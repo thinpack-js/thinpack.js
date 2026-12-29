@@ -25,7 +25,7 @@ use thinpack_core::uv::{UV_EBADF, UV_EFBIG, UV_EIO, UV_EISDIR, UV_ENOENT, UV_ERO
 use thinpack_engine::{data_view_raw, typed_array_raw_inner};
 use thinpack_ops::rquickjs::{Ctx, qjs};
 use thinpack_ops::{
-    DirectOpFuture, FromQjs, IntoOpError, IntoQjs, JsError, JsErrorBox, OpDecl, OpState,
+    DirectOpFuture, FromQjs, IntoOpError, IntoQjs, JsError, JsErrorBox, OpDecl, OpState, OpValue,
     SharedOpState, op2, qjs_arg,
 };
 
@@ -34,7 +34,7 @@ use crate::virtual_mount::VirtualMount;
 use super::async_op::{
     FsOutput, FsStep, host_fd_u32, host_fd_unit, host_path_unit, lazy_op, ready_err,
 };
-use super::{errno_error, fs_error, mount, payload_mount};
+use super::{FsPath, errno_error, fs_error, mount, path_from_op_value, payload_mount};
 
 // Match the host `O_*` constants exposed by `op_binding_fs_flags` in
 // `thinpack-node-internals/src/ops.rs`.
@@ -382,7 +382,7 @@ pub(super) fn borrowed(fd: i32) -> Result<ManuallyDrop<File>, JsErrorBox> {
     }))
 }
 
-fn open(path: &str, flags: i32, mode: u32) -> io::Result<File> {
+fn open(path: &Path, flags: i32, mode: u32) -> io::Result<File> {
     let mut options = OpenOptions::new();
     match flags & O_ACCMODE {
         1 => options.write(true),
@@ -419,7 +419,7 @@ const fn is_traceable_read_open(flags: i32) -> bool {
     flags & O_ACCMODE != 1 && flags & (O_CREAT | O_TRUNC | O_APPEND | O_EXCL) == 0
 }
 
-fn open_virtual(state: &OpState, path: &str, flags: i32) -> Option<Result<i32, JsErrorBox>> {
+fn open_virtual(state: &OpState, path: &Path, flags: i32) -> Option<Result<i32, JsErrorBox>> {
     let (mount, virtual_path) = payload_mount(state, path)?;
     if !opens_readonly(flags) {
         return Some(Err(errno_error(UV_EROFS)));
@@ -1001,19 +1001,20 @@ pub(super) const fn op_fs_writev_async() -> OpDecl {
 #[op2]
 pub(super) fn op_fs_open(
     state: &OpState,
-    #[string] path: &str,
+    path: OpValue,
     flags: i32,
     mode: u32,
 ) -> Result<i32, JsErrorBox> {
-    if let Some(fd) = open_virtual(state, path, flags) {
+    let path = path_from_op_value(path)?;
+    if let Some(fd) = open_virtual(state, &path, flags) {
         return fd;
     }
-    let file = open(path, flags, mode).map_err(fs_error)?;
+    let file = open(&path, flags, mode).map_err(fs_error)?;
     if thinpack_core::trace::is_enabled()
         && is_traceable_read_open(flags)
         && file.metadata().is_ok_and(|meta| meta.is_file())
     {
-        thinpack_core::trace::record_asset(Path::new(path));
+        thinpack_core::trace::record_asset(&path);
     }
     into_fd(state, file)
 }
@@ -1022,7 +1023,7 @@ pub(super) const fn op_fs_open_async() -> OpDecl {
     OpDecl::direct_async_with_shared_state(
         "op_fs_open_async",
         |ctx, state, args| {
-            let path = String::from_qjs(ctx, qjs_arg(args, 0))?;
+            let path = FsPath::from_qjs(ctx, qjs_arg(args, 0))?.0;
             let flags = i32::from_qjs(ctx, qjs_arg(args, 1))?;
             let mode = u32::from_qjs(ctx, qjs_arg(args, 2))?;
             Ok(Box::pin(async move {
@@ -1036,7 +1037,7 @@ pub(super) const fn op_fs_open_async() -> OpDecl {
                             && is_traceable_read_open(flags)
                             && file.metadata().is_ok_and(|meta| meta.is_file())
                         {
-                            thinpack_core::trace::record_asset(Path::new(&path));
+                            thinpack_core::trace::record_asset(&path);
                         }
                         Ok::<File, JsErrorBox>(file)
                     })
@@ -1196,19 +1197,20 @@ pub(super) fn op_fs_read_all_utf8(state: &OpState, fd: i32) -> Result<String, Js
 #[string]
 pub(super) fn op_fs_read_file_utf8(
     state: &OpState,
-    #[string] path: &str,
+    path: OpValue,
     flags: i32,
 ) -> Result<String, JsErrorBox> {
-    if let Some((mount, virtual_path)) = payload_mount(state, path) {
+    let path = path_from_op_value(path)?;
+    if let Some((mount, virtual_path)) = payload_mount(state, &path) {
         return read_virtual_utf8(mount, &virtual_path, flags);
     }
-    let file = open(path, flags, 0o666).map_err(fs_error)?;
+    let file = open(&path, flags, 0o666).map_err(fs_error)?;
     let content = read_all_utf8(&file).map_err(fs_read_error)?;
     if thinpack_core::trace::is_enabled()
         && is_traceable_read_open(flags)
         && file.metadata().is_ok_and(|meta| meta.is_file())
     {
-        thinpack_core::trace::record_asset(Path::new(path));
+        thinpack_core::trace::record_asset(&path);
     }
     Ok(content)
 }
@@ -1217,7 +1219,7 @@ pub(super) const fn op_fs_read_file_async() -> OpDecl {
     OpDecl::direct_async_with_shared_state(
         "op_fs_read_file_async",
         |ctx, state, args| {
-            let path = String::from_qjs(ctx, qjs_arg(args, 0))?;
+            let path = FsPath::from_qjs(ctx, qjs_arg(args, 0))?.0;
             let flags = i32::from_qjs(ctx, qjs_arg(args, 1))?;
             Ok(lazy_op(state, move |state| {
                 if let Some((mount, virtual_path)) = payload_mount(state, &path) {
@@ -1241,7 +1243,7 @@ pub(super) const fn op_fs_read_file_async() -> OpDecl {
                         && is_traceable_read_open(flags)
                         && meta.is_file()
                     {
-                        thinpack_core::trace::record_asset(Path::new(&path));
+                        thinpack_core::trace::record_asset(&path);
                     }
                     Ok(bytes)
                 }))
@@ -1289,7 +1291,7 @@ pub(super) const fn op_fs_write_file_async() -> OpDecl {
     OpDecl::direct_async_with_shared_state(
         "op_fs_write_file_async",
         |ctx, state, args| {
-            let path = String::from_qjs(ctx, qjs_arg(args, 0))?;
+            let path = FsPath::from_qjs(ctx, qjs_arg(args, 0))?.0;
             let flags = i32::from_qjs(ctx, qjs_arg(args, 1))?;
             let mode = u32::from_qjs(ctx, qjs_arg(args, 2))?;
             let data = Vec::<u8>::from_qjs(ctx, qjs_arg(args, 3))?;
@@ -1456,7 +1458,7 @@ mod tests {
 
         let path = std::env::temp_dir().join(format!("thinpack-fd-table-{}", std::process::id()));
         std::fs::write(&path, b"hello").expect("write temp file");
-        let file = open(path.to_str().expect("utf8 path"), 0, 0o666).expect("open temp file");
+        let file = open(&path, 0, 0o666).expect("open temp file");
         let fd = into_fd(&state, file).expect("register fd");
 
         let handle = async_file(&state, fd).expect("lookup tracked fd");
@@ -1491,7 +1493,7 @@ mod tests {
         ));
 
         // Async close keeps `fd` marked `Closing` while the blocking-pool close is pending.
-        let file2 = open(path.to_str().expect("utf8 path"), 0, 0o666).expect("reopen temp file");
+        let file2 = open(&path, 0, 0o666).expect("reopen temp file");
         let fd2 = into_fd(&state, file2).expect("register fd2");
         let super::AsyncCloseResult::CloseOnPool(host_file, token) =
             state.borrow::<FdTable>().begin_close_async(fd2)
@@ -1524,12 +1526,8 @@ mod tests {
         use std::ptr::NonNull;
 
         let path = std::env::temp_dir().join(format!("thinpack-iovec-{}", std::process::id()));
-        let file = open(
-            path.to_str().expect("utf8 path"),
-            libc::O_RDWR | libc::O_CREAT | libc::O_TRUNC,
-            0o666,
-        )
-        .expect("open temp file");
+        let file = open(&path, libc::O_RDWR | libc::O_CREAT | libc::O_TRUNC, 0o666)
+            .expect("open temp file");
         let fd = std::os::fd::AsRawFd::as_raw_fd(&file);
 
         let mut a = *b"hello ";
@@ -1593,7 +1591,7 @@ mod tests {
         #[cfg(windows)]
         let flags = 2 | 0x0100 | 0x0200;
 
-        let file = open(path.to_str().expect("utf8 path"), flags, 0o666).expect("open temp file");
+        let file = open(&path, flags, 0o666).expect("open temp file");
 
         assert_eq!(super::write_fd(&file, b"abcd", 0.0).expect("pwrite 0"), 4);
         assert_eq!(super::write_fd(&file, b"efgh", 4.0).expect("pwrite 4"), 4);

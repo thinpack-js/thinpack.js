@@ -160,10 +160,9 @@ fn find_payload_in_segment(
 
 #[cfg(feature = "encode")]
 mod encode {
-    use std::fs::{self, File, OpenOptions};
+    use std::fs::File;
     use std::io::{self, BufWriter, IoSlice, Read, Seek, SeekFrom, Write};
-    use std::path::{Path, PathBuf};
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::path::Path;
 
     use sha2::{Digest as _, Sha256};
 
@@ -173,6 +172,7 @@ mod encode {
     };
     use crate::{
         ArtifactSize, Error, MACHO_INJECTED_SEGMENT, MACHO_PAYLOAD_SECTION, MACHO_PAYLOAD_SEGMENT,
+        PatchingReader, create_temp_output, find_packed_marker_offset, persist_temp_output,
     };
 
     const MH_EXECUTE: u32 = 0x2;
@@ -183,7 +183,6 @@ mod encode {
     const THINPACK_CMD_SIZE: u32 = 152; // SEG_CMD_SIZE (72) + SECT_SIZE (80)
     const CS_PAGE_SIZE: usize = 4096; // 2^12
     const COPY_BUF_LEN: usize = 64 * 1024;
-    static NEXT_TEMP_SERIAL: AtomicU64 = AtomicU64::new(0);
 
     fn put32(b: &mut [u8], o: usize, v: u32) {
         b[o..o + 4].copy_from_slice(&v.to_le_bytes());
@@ -628,6 +627,7 @@ mod encode {
         template: &mut (impl Read + Seek),
         prep: &Prepared,
         payload_slices: &[IoSlice<'_>],
+        marker_offset: Option<u64>,
         writer: impl Write,
     ) -> io::Result<()> {
         let mut hw = HashingWriter {
@@ -642,13 +642,15 @@ mod encode {
         hw.write_all(&prep.commands)?;
         let header_end = (HEADER_SIZE + prep.commands.len()) as u64;
         template.seek(SeekFrom::Start(header_end))?;
-        hw.copy_exact(template, prep.old_le_off - header_end)?;
+        let mut body_reader = PatchingReader::new(template.by_ref(), header_end, marker_offset);
+        hw.copy_exact(&mut body_reader, prep.old_le_off - header_end)?;
         for slice in payload_slices {
             hw.write_all(slice)?;
         }
         hw.copy_exact(&mut zeros, prep.payload_pad)?;
         template.seek(SeekFrom::Start(prep.old_le_off))?;
-        hw.copy_exact(template, prep.stripped_le)?;
+        let mut le_reader = PatchingReader::new(template.by_ref(), prep.old_le_off, marker_offset);
+        hw.copy_exact(&mut le_reader, prep.stripped_le)?;
         hw.copy_exact(&mut zeros, prep.sig_pad)?;
 
         let (mut writer, hashes) = hw.finish(prep.sig_offset);
@@ -668,55 +670,20 @@ mod encode {
         let payload_len = u64::try_from(payload.len()).map_err(|_| invalid("payload too large"))?;
         let mut cursor = io::Cursor::new(template);
         let prep = prepare(&mut cursor, template.len() as u64, payload_len, identifier)?;
+        let marker_offset = find_packed_marker_offset(&mut cursor, template.len() as u64)?;
         let cap = usize::try_from(prep.total_len)
             .unwrap_or_else(|_| template.len().saturating_add(payload.len()));
         let mut output = Vec::with_capacity(cap);
-        stream_io(&mut cursor, &prep, &[IoSlice::new(payload)], &mut output)
-            .map_err(|e| invalid(format!("Mach-O write failed: {e}")))?;
+        stream_io(
+            &mut cursor,
+            &prep,
+            &[IoSlice::new(payload)],
+            marker_offset,
+            &mut output,
+        )
+        .map_err(|e| invalid(format!("Mach-O write failed: {e}")))?;
         debug_assert_eq!(output.len() as u64, prep.total_len);
         Ok(output)
-    }
-
-    struct TempOutput(Option<PathBuf>);
-
-    impl TempOutput {
-        fn create_near(output: &Path) -> Result<(Self, File), Error> {
-            let dir = output
-                .parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .unwrap_or_else(|| Path::new("."));
-            let pid = std::process::id();
-            for _ in 0..1024 {
-                let n = NEXT_TEMP_SERIAL.fetch_add(1, Ordering::Relaxed);
-                let path = dir.join(format!(".thinpack-macho-{pid}-{n}.tmp"));
-                match OpenOptions::new().write(true).create_new(true).open(&path) {
-                    Ok(file) => return Ok((Self(Some(path)), file)),
-                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
-                    Err(e) => return Err(invalid(format!("temp create {}: {e}", dir.display()))),
-                }
-            }
-            Err(invalid(format!("temp alloc failed in {}", dir.display())))
-        }
-
-        fn persist(mut self, output: &Path) -> Result<(), Error> {
-            #[cfg(windows)]
-            if fs::symlink_metadata(output).is_ok() {
-                fs::remove_file(output).map_err(|e| invalid(format!("remove: {e}")))?;
-            }
-            if let Some(path) = &self.0 {
-                fs::rename(path, output).map_err(|e| invalid(format!("rename: {e}")))?;
-                self.0 = None;
-            }
-            Ok(())
-        }
-    }
-
-    impl Drop for TempOutput {
-        fn drop(&mut self) {
-            if let Some(path) = &self.0 {
-                let _ = fs::remove_file(path);
-            }
-        }
     }
 
     pub(crate) fn write_artifact_atomic(
@@ -735,13 +702,21 @@ mod encode {
             |n| normalize_ident(&n.to_string_lossy()),
         );
         let prep = prepare(&mut template_file, len, payload_len, &ident)?;
-        let (temp, temp_file) = TempOutput::create_near(output_path)?;
-        let mut writer = BufWriter::with_capacity(COPY_BUF_LEN, temp_file);
-        stream_io(&mut template_file, &prep, payload_slices, &mut writer)
+        let marker_offset = find_packed_marker_offset(&mut template_file, len)?;
+        let mut temp = create_temp_output(output_path)?;
+        {
+            let mut writer = BufWriter::with_capacity(COPY_BUF_LEN, &mut temp);
+            stream_io(
+                &mut template_file,
+                &prep,
+                payload_slices,
+                marker_offset,
+                &mut writer,
+            )
             .map_err(|e| invalid(format!("Mach-O write failed: {e}")))?;
-        drop(writer);
+        }
         drop(template_file);
-        temp.persist(output_path)?;
+        persist_temp_output(temp, output_path)?;
         Ok(ArtifactSize {
             payload: payload_len,
             total: prep.total_len,

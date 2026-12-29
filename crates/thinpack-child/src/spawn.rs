@@ -10,6 +10,8 @@ use std::os::unix::net::UnixStream as StdUnixStream;
 #[cfg(unix)]
 use std::os::unix::process::CommandExt as _;
 
+use thinpack_core::internal_env::{self, StartupIntent};
+
 use crate::ChildError;
 use crate::table;
 
@@ -184,6 +186,7 @@ pub struct Spawn {
     /// environment.
     inherit_env: bool,
     cwd: Option<String>,
+    startup_intent: Option<StartupIntent>,
     #[cfg(windows)]
     windows_verbatim_arguments: bool,
 }
@@ -231,6 +234,9 @@ impl Spawn {
                 for entry in entries {
                     check_no_null_bytes(&entry, "environment entry")?;
                     if let Some((key, value)) = entry.split_once('=') {
+                        if key.starts_with(internal_env::INTERNAL_PREFIX) {
+                            continue;
+                        }
                         env.push((key.to_owned(), value.to_owned()));
                     }
                 }
@@ -246,9 +252,17 @@ impl Spawn {
             env,
             inherit_env,
             cwd: (!cwd.is_empty()).then(|| cwd.to_owned()),
+            startup_intent: None,
             #[cfg(windows)]
             windows_verbatim_arguments: false,
         })
+    }
+
+    /// Attaches an authenticated parent-to-child [`StartupIntent`] for packed self-execs.
+    #[must_use]
+    pub fn with_startup_intent(mut self, intent: Option<StartupIntent>) -> Self {
+        self.startup_intent = intent.filter(|value| !value.is_empty());
+        self
     }
 
     /// Passes arguments verbatim on Windows (`CommandExt::raw_arg`) instead of
@@ -296,6 +310,7 @@ impl Spawn {
             env: self.env.clone(),
             inherit_env: self.inherit_env,
             cwd: self.cwd.clone(),
+            startup_intent: self.startup_intent.clone(),
             #[cfg(windows)]
             windows_verbatim_arguments: self.windows_verbatim_arguments,
         }))
@@ -318,6 +333,7 @@ impl Spawn {
         &self,
         stdio: &Stdio,
         inherit: Option<InheritedFd>,
+        packed: bool,
         host_conditions: &[String],
     ) -> std::io::Result<Prepared> {
         let mut command = std::process::Command::new(&self.program);
@@ -331,14 +347,17 @@ impl Spawn {
             .stdout(stdio.stdout.process()?)
             .stderr(stdio.stderr.process()?);
         if self.inherit_env {
-            // Strip parent IPC/cluster bootstrap variables from child processes instead
-            // of mutating the live process environment with `unsafe remove_var`.
+            // Strip parent IPC/cluster/internal bootstrap variables from child processes
+            // instead of mutating the live process environment with `unsafe remove_var`.
             for key in [
                 "NODE_UNIQUE_ID",
                 "NODE_CHANNEL_FD",
                 "NODE_CHANNEL_PORT",
                 "NODE_CHANNEL_SERIALIZATION_MODE",
             ] {
+                command.env_remove(key);
+            }
+            for key in internal_env::ALL {
                 command.env_remove(key);
             }
         } else {
@@ -360,60 +379,31 @@ impl Spawn {
             command.current_dir(cwd);
         }
 
-        #[cfg(unix)]
-        let (child_fds, extra_pipes) = {
-            let mut child_fds = Vec::new();
-            let mut extra_pipes = Vec::new();
-            let mut actions = Vec::new();
-            if let Some(InheritedFd { source, target }) = inherit {
-                actions.push(FdAction::Map { source, target });
-            }
-            for (index, stream) in stdio.extra.iter().enumerate() {
-                let slot = index.saturating_add(3);
-                let target = i32::try_from(slot).map_err(|_| {
-                    std::io::Error::new(
-                        std::io::ErrorKind::InvalidInput,
-                        "stdio descriptor number is too large",
-                    )
-                })?;
-                let slot = u32::try_from(slot).map_err(|_| {
-                    std::io::Error::new(
-                        std::io::ErrorKind::InvalidInput,
-                        "stdio descriptor number is too large",
-                    )
-                })?;
-                match *stream {
-                    Stream::Piped => {
-                        let (parent, child) = socket_pair()?;
-                        let source = child.as_raw_fd();
-                        child_fds.push(child);
-                        actions.push(FdAction::Map { source, target });
-                        extra_pipes.push((slot, parent));
-                    }
-                    Stream::Descriptor(fd) => {
-                        let duplicate = duplicate_fd(fd)?;
-                        let source = duplicate.as_raw_fd();
-                        child_fds.push(duplicate);
-                        actions.push(FdAction::Map { source, target });
-                    }
-                    Stream::Inherit => actions.push(FdAction::Inherit { target }),
-                    Stream::Ignore => {
-                        // The inherited IPC mapping, when present, replaces this slot's null
-                        // stream, so do not close its target after installing the channel.
-                        if inherit.is_none_or(|ipc| ipc.target != target) {
-                            actions.push(FdAction::Close { target });
-                        }
-                    }
-                }
-            }
-            if !actions.is_empty() {
-                install_fd_actions(&mut command, &actions);
-            }
-            (child_fds, extra_pipes)
+        let active_intent = if packed && is_self_exec(&self.program) {
+            self.startup_intent
+                .as_ref()
+                .filter(|intent| !intent.is_empty())
+        } else {
+            None
         };
-        #[cfg(not(unix))]
+
+        #[cfg(unix)]
+        let (child_fds, extra_pipes) =
+            attach_unix_fds(&mut command, stdio, inherit, active_intent)?;
+        #[cfg(windows)]
         let (child_fds, extra_pipes): (ChildFds, Vec<(u32, ParentPipe)>) = {
             let _ = inherit;
+            let mut handles = Vec::new();
+            if let Some(intent) = active_intent {
+                let (read_handle, raw_value) = internal_env::create_intent_channel(intent)?;
+                handles.push(read_handle);
+                command.env(internal_env::EXEC_FD, raw_value.to_string());
+            }
+            (handles, Vec::new())
+        };
+        #[cfg(not(any(unix, windows)))]
+        let (child_fds, extra_pipes): (ChildFds, Vec<(u32, ParentPipe)>) = {
+            let _ = (inherit, active_intent);
             ((), Vec::new())
         };
         Ok(Prepared {
@@ -422,6 +412,84 @@ impl Spawn {
             extra_pipes,
         })
     }
+}
+
+#[cfg(unix)]
+fn attach_unix_fds(
+    command: &mut std::process::Command,
+    stdio: &Stdio,
+    inherit: Option<InheritedFd>,
+    active_intent: Option<&StartupIntent>,
+) -> std::io::Result<(ChildFds, Vec<(u32, ParentPipe)>)> {
+    let mut child_fds = Vec::new();
+    let mut extra_pipes = Vec::new();
+    let mut actions = Vec::new();
+    if let Some(InheritedFd { source, target }) = inherit {
+        actions.push(FdAction::Map { source, target });
+    }
+    for (index, stream) in stdio.extra.iter().enumerate() {
+        let slot = index.saturating_add(3);
+        let target = i32::try_from(slot).map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "stdio descriptor number is too large",
+            )
+        })?;
+        let slot = u32::try_from(slot).map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "stdio descriptor number is too large",
+            )
+        })?;
+        match *stream {
+            Stream::Piped => {
+                let (parent, child) = socket_pair()?;
+                let source = child.as_raw_fd();
+                child_fds.push(child);
+                actions.push(FdAction::Map { source, target });
+                extra_pipes.push((slot, parent));
+            }
+            Stream::Descriptor(fd) => {
+                let duplicate = duplicate_fd(fd)?;
+                let source = duplicate.as_raw_fd();
+                child_fds.push(duplicate);
+                actions.push(FdAction::Map { source, target });
+            }
+            Stream::Inherit => actions.push(FdAction::Inherit { target }),
+            Stream::Ignore => {
+                // The inherited IPC mapping, when present, replaces this slot's null
+                // stream, so do not close its target after installing the channel.
+                if inherit.is_none_or(|ipc| ipc.target != target) {
+                    actions.push(FdAction::Close { target });
+                }
+            }
+        }
+    }
+    if let Some(intent) = active_intent {
+        let (child_fd, parent_stream) = internal_env::create_intent_channel(intent)?;
+        let mut target = i32::try_from(stdio.extra.len().saturating_add(3)).map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "stdio descriptor number is too large",
+            )
+        })?;
+        if let Some(ipc) = inherit
+            && ipc.target >= target
+        {
+            target = ipc.target.saturating_add(1);
+        }
+        let source = child_fd.as_raw_fd();
+        child_fds.push(child_fd);
+        // Keep the parent end alive until `spawn()` finishes so peer credentials
+        // remain valid on every Unix platform; write-half is already shut down.
+        child_fds.push(OwnedFd::from(parent_stream));
+        actions.push(FdAction::Map { source, target });
+        command.env(internal_env::EXEC_FD, target.to_string());
+    }
+    if !actions.is_empty() {
+        install_fd_actions(command, &actions);
+    }
+    Ok((child_fds, extra_pipes))
 }
 
 /// A prepared child command plus Unix extra stdio resources that must stay alive until spawn.
@@ -433,7 +501,9 @@ struct Prepared {
 
 #[cfg(unix)]
 type ChildFds = Vec<OwnedFd>;
-#[cfg(not(unix))]
+#[cfg(windows)]
+type ChildFds = Vec<std::os::windows::io::OwnedHandle>;
+#[cfg(not(any(unix, windows)))]
 type ChildFds = ();
 
 #[cfg(unix)]
@@ -620,6 +690,10 @@ fn host_conditions(state: &thinpack_engine::OpState) -> &'static [String] {
 
 fn is_self_exec(program: &str) -> bool {
     let program = Path::new(program);
+    #[cfg(target_os = "linux")]
+    if program == Path::new("/proc/self/exe") {
+        return true;
+    }
     std::env::args_os()
         .next()
         .is_some_and(|argv0| Path::new(&argv0) == program)
@@ -643,12 +717,13 @@ pub fn spawn(
 ) -> Result<Spawned, ChildError> {
     let staged = request.with_payload_program(state)?;
     let request = staged.as_ref().unwrap_or(request);
+    let packed = state.get::<thinpack_core::VirtualFilesRef>().is_some();
     let Prepared {
         command,
         child_fds,
         extra_pipes,
     } = request
-        .prepare_command(stdio, inherit, host_conditions(state))
+        .prepare_command(stdio, inherit, packed, host_conditions(state))
         .map_err(ChildError::spawn)?;
     #[cfg(unix)]
     let extra_pipes = extra_pipes
@@ -669,10 +744,7 @@ pub fn spawn(
     // kill a process the program is still waiting on.
     command.kill_on_drop(false);
     let child = command.spawn().map_err(ChildError::spawn)?;
-    #[cfg(unix)]
     drop(child_fds);
-    #[cfg(not(unix))]
-    let _ = child_fds;
     table::register(table::children(state), child, extra_pipes)
 }
 
@@ -711,18 +783,16 @@ pub fn run_to_completion(
 ) -> Result<Completed, ChildError> {
     let staged = request.with_payload_program(state)?;
     let request = staged.as_ref().unwrap_or(request);
+    let packed = state.get::<thinpack_core::VirtualFilesRef>().is_some();
     let Prepared {
         mut command,
         child_fds,
         extra_pipes,
     } = request
-        .prepare_command(stdio, None, host_conditions(state))
+        .prepare_command(stdio, None, packed, host_conditions(state))
         .map_err(ChildError::spawn)?;
     let mut child = command.spawn().map_err(ChildError::spawn)?;
-    #[cfg(unix)]
     drop(child_fds);
-    #[cfg(not(unix))]
-    let _ = child_fds;
     let pid = child.id();
     #[cfg(unix)]
     let extra_readers: Vec<(u32, std::thread::JoinHandle<Vec<u8>>)> = {
@@ -944,11 +1014,17 @@ mod tests {
             .into_owned();
         let conditions = vec!["alpha".to_owned(), "custom".to_owned()];
 
-        let self_explicit =
-            Spawn::parse(vec![current.clone()], Some(vec!["ONLY=1".to_owned()]), "")
-                .expect("self exec with explicit env");
+        let self_explicit = Spawn::parse(
+            vec![current.clone()],
+            Some(vec![
+                "ONLY=1".to_owned(),
+                "THINPACK_INTERNAL_SELF_SCRIPT=1".to_owned(),
+            ]),
+            "",
+        )
+        .expect("self exec with explicit env");
         let prepared = self_explicit
-            .prepare_command(&Stdio::PIPED, None, &conditions)
+            .prepare_command(&Stdio::PIPED, None, false, &conditions)
             .expect("prepare self exec");
         let envs: Vec<_> = prepared.command.get_envs().collect();
         assert!(envs.contains(&(OsStr::new("ONLY"), Some(OsStr::new("1")))));
@@ -956,28 +1032,28 @@ mod tests {
             OsStr::new(thinpack_loader::HOST_CONDITIONS_ENV),
             Some(OsStr::new("alpha,custom")),
         )));
+        assert!(
+            !envs
+                .iter()
+                .any(|(key, _)| *key == OsStr::new("THINPACK_INTERNAL_SELF_SCRIPT")),
+            "user-supplied THINPACK_INTERNAL_* must be scrubbed: {envs:?}"
+        );
 
         let self_empty = Spawn::parse(vec![current], None, "").expect("self exec");
         let prepared = self_empty
-            .prepare_command(&Stdio::PIPED, None, &[])
+            .prepare_command(&Stdio::PIPED, None, false, &[])
             .expect("prepare self exec without conditions");
-        assert!(
-            !prepared
-                .command
-                .get_envs()
-                .any(|(key, _)| key == OsStr::new(thinpack_loader::HOST_CONDITIONS_ENV))
-        );
+        assert!(!prepared.command.get_envs().any(|(key, value)| key
+            == OsStr::new(thinpack_loader::HOST_CONDITIONS_ENV)
+            && value.is_some()));
 
         let external = Spawn::parse(vec!["echo".to_owned()], None, "").expect("external");
         let prepared = external
-            .prepare_command(&Stdio::PIPED, None, &conditions)
+            .prepare_command(&Stdio::PIPED, None, false, &conditions)
             .expect("prepare external");
-        assert!(
-            !prepared
-                .command
-                .get_envs()
-                .any(|(key, _)| key == OsStr::new(thinpack_loader::HOST_CONDITIONS_ENV))
-        );
+        assert!(!prepared.command.get_envs().any(|(key, value)| key
+            == OsStr::new(thinpack_loader::HOST_CONDITIONS_ENV)
+            && value.is_some()));
     }
 
     #[cfg(unix)]

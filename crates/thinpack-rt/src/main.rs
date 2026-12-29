@@ -12,6 +12,7 @@ use std::io::{IsTerminal as _, Read as _, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
 
 use thinpack_core::{Assets, BACKEND};
 use thinpack_loader::{Main, ModuleFs};
@@ -60,46 +61,125 @@ enum Command {
     Version,
 }
 
-const WAMR_LIBRARY_ENV: &str = "THINPACK_INTERNAL_WAMR_LIB";
+const WAMR_LIBRARY_ENV: &str = thinpack_core::internal_env::WAMR_LIB;
+
+/// Lives in a non-strippable `.data` loadable segment (`AtomicU8` prevents LLVM
+/// from placing it in read-only memory or constant-folding reads). Unpacked
+/// templates carry state byte `0`; `thinpack-pack::write_artifact` flips index
+/// 31 to `1` when packing so a stripped or truncated packed binary fails closed
+/// instead of silently degrading into an arbitrary JS interpreter.
+#[used]
+static PACKED_MODE_MARKER: [AtomicU8; 32] = [
+    AtomicU8::new(b'T'),
+    AtomicU8::new(b'H'),
+    AtomicU8::new(b'I'),
+    AtomicU8::new(b'N'),
+    AtomicU8::new(b'P'),
+    AtomicU8::new(b'A'),
+    AtomicU8::new(b'C'),
+    AtomicU8::new(b'K'),
+    AtomicU8::new(b'_'),
+    AtomicU8::new(b'P'),
+    AtomicU8::new(b'A'),
+    AtomicU8::new(b'C'),
+    AtomicU8::new(b'K'),
+    AtomicU8::new(b'E'),
+    AtomicU8::new(b'D'),
+    AtomicU8::new(b'_'),
+    AtomicU8::new(b'M'),
+    AtomicU8::new(b'O'),
+    AtomicU8::new(b'D'),
+    AtomicU8::new(b'E'),
+    AtomicU8::new(b'_'),
+    AtomicU8::new(b'M'),
+    AtomicU8::new(b'A'),
+    AtomicU8::new(b'R'),
+    AtomicU8::new(b'K'),
+    AtomicU8::new(b'E'),
+    AtomicU8::new(b'R'),
+    AtomicU8::new(b'_'),
+    AtomicU8::new(b'V'),
+    AtomicU8::new(b'1'),
+    AtomicU8::new(0),
+    AtomicU8::new(0),
+];
+
+fn is_packed_executable_marked() -> bool {
+    let _ = std::hint::black_box(&PACKED_MODE_MARKER);
+    PACKED_MODE_MARKER[31].load(Ordering::Acquire) != 0
+}
+
+pub(crate) fn write_stderr_line(message: impl std::fmt::Display) {
+    let _ = writeln!(std::io::stderr(), "{message}");
+}
+
+pub(crate) fn write_stdout_line(message: impl std::fmt::Display) -> ExitCode {
+    let stdout = std::io::stdout();
+    let mut out = stdout.lock();
+    match writeln!(out, "{message}").and_then(|()| out.flush()) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => ExitCode::SUCCESS,
+        Err(error) => {
+            write_stderr_line(error);
+            ExitCode::FAILURE
+        }
+    }
+}
 
 fn main() -> ExitCode {
+    let packed = match packed_payload() {
+        Ok(packed) => packed.map(Arc::new),
+        Err(error) => {
+            write_stderr_line(error);
+            return ExitCode::FAILURE;
+        }
+    };
+    // A packed executable always runs its app: no argument is reserved for the
+    // runtime's own commands, and host-only internal variables (`WAMR_LIB`,
+    // `CONDITIONS`, `TRACE`) are never honored. Warming is a separate invocation
+    // of the template.
+    if let Some(pack) = packed {
+        return runtime::run_packed(&pack);
+    }
+    if is_packed_executable_marked() {
+        write_stderr_line(
+            "thinpack: packed executable is missing its embedded payload \
+             (the binary may have been stripped or truncated)",
+        );
+        return ExitCode::FAILURE;
+    }
+    let secure_exec = thinpack_core::internal_env::is_secure_execution();
     if let Some(path) = env::var_os(WAMR_LIBRARY_ENV).map(PathBuf::from) {
         // SAFETY: startup is single-threaded and no user code has run yet.
         unsafe {
             env::remove_var(WAMR_LIBRARY_ENV);
         }
-        thinpack_core::install_wasm_library_path(path);
+        if !secure_exec {
+            thinpack_core::install_wasm_library_path(path);
+        }
     }
     if let Some(raw) = env::var_os(thinpack_loader::HOST_CONDITIONS_ENV) {
         // SAFETY: startup is single-threaded and no user code has run yet.
         unsafe {
             env::remove_var(thinpack_loader::HOST_CONDITIONS_ENV);
         }
-        let conditions = raw
-            .to_string_lossy()
-            .split(',')
-            .filter(|condition| !condition.is_empty())
-            .map(str::to_owned)
-            .collect();
-        thinpack_loader::install_host_conditions(conditions);
-    }
-    let packed = match packed_payload() {
-        Ok(packed) => packed.map(Arc::new),
-        Err(error) => {
-            eprintln!("{error}");
-            return ExitCode::FAILURE;
+        if !secure_exec {
+            let conditions = raw
+                .to_string_lossy()
+                .split(',')
+                .filter(|condition| !condition.is_empty())
+                .map(str::to_owned)
+                .collect();
+            thinpack_loader::install_host_conditions(conditions);
         }
-    };
-    // A packed executable always runs its app: no argument is reserved for the
-    // runtime's own commands. Warming is a separate invocation of the template.
-    if let Some(pack) = packed {
-        return runtime::run_packed(&pack);
     }
-    thinpack_core::trace::init_from_env();
+    if !secure_exec {
+        thinpack_core::trace::init_from_env();
+    }
     let args: Vec<OsString> = env::args_os().skip(1).collect();
     let command = if args.is_empty() {
         if std::io::stdin().is_terminal() {
-            eprintln!("missing script\n{USAGE}");
+            write_stderr_line(format_args!("missing script\n{USAGE}"));
             return ExitCode::from(2);
         }
         Command::Stdin { input_type: None }
@@ -107,7 +187,7 @@ fn main() -> ExitCode {
         match parse(args.into_iter(), !std::io::stdin().is_terminal()) {
             Ok(command) => command,
             Err(message) => {
-                eprintln!("{message}\n{USAGE}");
+                write_stderr_line(format_args!("{message}\n{USAGE}"));
                 return ExitCode::from(2);
             }
         }
@@ -126,14 +206,14 @@ fn run_host_command(command: Command) -> ExitCode {
             let path = match std::path::absolute(path) {
                 Ok(path) => path,
                 Err(error) => {
-                    eprintln!("{error}");
+                    write_stderr_line(error);
                     return ExitCode::FAILURE;
                 }
             };
             match runtime::run_exit(Main::File(path), ModuleFs::Host, Assets::host(), None) {
                 Ok(code) => code,
                 Err(error) => {
-                    eprintln!("{error}");
+                    write_stderr_line(error);
                     ExitCode::FAILURE
                 }
             }
@@ -153,7 +233,7 @@ fn run_host_command(command: Command) -> ExitCode {
         Command::Stdin { input_type } => {
             let mut source = String::new();
             if let Err(error) = std::io::stdin().read_to_string(&mut source) {
-                eprintln!("{error}");
+                write_stderr_line(error);
                 return ExitCode::FAILURE;
             }
             self_exec::run_eval(
@@ -166,36 +246,20 @@ fn run_host_command(command: Command) -> ExitCode {
             )
         }
         Command::WarmCache(packed) => match runtime::warm_from_executable(&packed) {
-            Ok(compiled) => {
-                println!("warmed {compiled} modules");
-                ExitCode::SUCCESS
-            }
+            Ok(compiled) => write_stdout_line(format_args!("warmed {compiled} modules")),
             Err(error) => {
-                eprintln!("{error}");
+                write_stderr_line(error);
                 ExitCode::FAILURE
             }
         },
-        Command::Capabilities => {
-            print_capabilities();
-            ExitCode::SUCCESS
-        }
-        Command::TemplateInfo => {
-            print_template_info();
-            ExitCode::SUCCESS
-        }
-        Command::Help => {
-            let _ = writeln!(std::io::stdout(), "{USAGE}");
-            ExitCode::SUCCESS
-        }
-        Command::Version => {
-            let _ = writeln!(
-                std::io::stdout(),
-                "thinpack-rt {} ({})",
-                env!("CARGO_PKG_VERSION"),
-                BACKEND.engine()
-            );
-            ExitCode::SUCCESS
-        }
+        Command::Capabilities => print_capabilities(),
+        Command::TemplateInfo => print_template_info(),
+        Command::Help => write_stdout_line(USAGE),
+        Command::Version => write_stdout_line(format_args!(
+            "thinpack-rt {} ({})",
+            env!("CARGO_PKG_VERSION"),
+            BACKEND.engine()
+        )),
     }
 }
 
@@ -224,10 +288,8 @@ fn parse(mut args: impl Iterator<Item = OsString>, stdin_piped: bool) -> Result<
                     .ok_or_else(|| "missing argument for --input-type".to_owned())?;
                 input_type = Some(self_exec::parse_eval_mode(&value.to_string_lossy())?);
             }
-            Some(flag) if flag.starts_with("--input-type=") => {
-                input_type = Some(self_exec::parse_eval_mode(
-                    flag.trim_start_matches("--input-type="),
-                )?);
+            Some(flag) if let Some(value) = flag.strip_prefix("--input-type=") => {
+                input_type = Some(self_exec::parse_eval_mode(value)?);
             }
             Some("-e" | "--eval") => {
                 let code = args
@@ -249,16 +311,16 @@ fn parse(mut args: impl Iterator<Item = OsString>, stdin_piped: bool) -> Result<
                     input_type,
                 });
             }
-            Some(flag) if flag.starts_with("--eval=") => {
+            Some(flag) if let Some(source) = flag.strip_prefix("--eval=") => {
                 return Ok(Command::Eval {
-                    source: flag.trim_start_matches("--eval=").to_owned(),
+                    source: source.to_owned(),
                     print: false,
                     input_type,
                 });
             }
-            Some(flag) if flag.starts_with("--print=") => {
+            Some(flag) if let Some(source) = flag.strip_prefix("--print=") => {
                 return Ok(Command::Eval {
-                    source: flag.trim_start_matches("--print=").to_owned(),
+                    source: source.to_owned(),
                     print: true,
                     input_type,
                 });
@@ -276,33 +338,39 @@ fn parse(mut args: impl Iterator<Item = OsString>, stdin_piped: bool) -> Result<
 }
 
 fn packed_payload() -> Result<Option<Pack>, Box<dyn std::error::Error>> {
-    Ok(thinpack_pack::read_from_executable(&env::current_exe()?)?)
+    Ok(thinpack_pack::read_from_current_executable()?)
 }
 
-fn print_template_info() {
+fn print_template_info() -> ExitCode {
     let hash = thinpack_caps::capabilities_hash(&registry::enabled());
-    println!("version {}", env!("CARGO_PKG_VERSION"));
-    println!("backend {BACKEND}");
-    println!("template-api {}", thinpack_pack::TEMPLATE_API);
-    println!("capabilities-hash {hash:#018x}");
+    write_stdout_line(format_args!(
+        "version {}\nbackend {BACKEND}\ntemplate-api {}\ncapabilities-hash {hash:#018x}",
+        env!("CARGO_PKG_VERSION"),
+        thinpack_pack::TEMPLATE_API,
+    ))
 }
 
-fn print_capabilities() {
+fn print_capabilities() -> ExitCode {
     let stdout = std::io::stdout();
     let mut out = stdout.lock();
-    if writeln!(out, "backend {BACKEND}").is_err() {
-        return;
-    }
-    for name in registry::enabled() {
-        if writeln!(out, "module {name}").is_err() {
-            return;
-        }
-        let builtins = thinpack_caps::module_builtins(name)
-            .expect("registry names come from the builtin catalog");
-        for builtin in builtins {
-            if writeln!(out, "builtin {builtin}").is_err() {
-                return;
+    let mut write_all = || -> std::io::Result<()> {
+        writeln!(out, "backend {BACKEND}")?;
+        for name in registry::enabled() {
+            writeln!(out, "module {name}")?;
+            let builtins = thinpack_caps::module_builtins(name)
+                .expect("registry names come from the builtin catalog");
+            for builtin in builtins {
+                writeln!(out, "builtin {builtin}")?;
             }
+        }
+        out.flush()
+    };
+    match write_all() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => ExitCode::SUCCESS,
+        Err(error) => {
+            write_stderr_line(error);
+            ExitCode::FAILURE
         }
     }
 }

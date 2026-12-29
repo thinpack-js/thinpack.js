@@ -4,10 +4,17 @@
 
   const binding = require("node:thinpack/internal/binding/fs");
 
-  const toPath = (value) =>
-    typeof value === "string"
-      ? value
-      : Buffer.from(value.buffer, value.byteOffset, value.byteLength).toString("utf8");
+  const isSharedBuffer = (buffer) =>
+    typeof SharedArrayBuffer === "function" && buffer instanceof SharedArrayBuffer;
+
+  const toPath = (value) => {
+    if (typeof value === "string") return value;
+    if (value instanceof Uint8Array) {
+      return isSharedBuffer(value.buffer) ? value.slice() : value;
+    }
+    const view = new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+    return isSharedBuffer(view.buffer) ? view.slice() : view;
+  };
 
   class DirHandle {
     #names;
@@ -27,7 +34,10 @@
       while (this.#index < end) {
         const name = this.#names[this.#index];
         const type = this.#types[this.#index++];
-        result.push(encoding === "buffer" ? Buffer.from(name) : name, type);
+        result.push(
+          encoding === "buffer" ? Buffer.from(name) : name.toString(encoding || "utf8"),
+          type,
+        );
       }
       const value = result.length === 0 ? null : result;
       if (req === undefined) return value;
@@ -51,12 +61,12 @@
 
   module.exports = {
     opendirSync(path) {
-      return new DirHandle(binding.readdir(toPath(path), "utf8", true));
+      return new DirHandle(binding.readdir(toPath(path), "buffer", true));
     },
 
     opendir(path, encoding, req) {
       if (req === undefined) return module.exports.opendirSync(path);
-      binding.readdir(toPath(path), "utf8", true, binding.kUsePromises).then(
+      binding.readdir(toPath(path), "buffer", true, binding.kUsePromises).then(
         (entries) => req.oncomplete(null, new DirHandle(entries)),
         (error) => req.oncomplete(error),
       );

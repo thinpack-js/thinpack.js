@@ -28,6 +28,8 @@ walkdir.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+rustix = { workspace = true, features = ["process"] }
+signal-hook-registry.workspace = true
 
 [target.'cfg(all(windows, target_env = "gnu", target_abi = "llvm"))'.dependencies]
 rquickjs = { workspace = true, features = ["bindgen"] }

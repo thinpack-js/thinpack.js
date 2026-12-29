@@ -79,6 +79,10 @@ pub(super) struct UnrootedAsset {
     pub(super) snippet: Option<String>,
 }
 
+fn is_live_cwd_dir(path: &std::path::Path) -> bool {
+    path.as_os_str().is_empty() || path == std::path::Path::new(".")
+}
+
 pub(super) fn may_be_module_url_asset(expression: &Expression<'_>) -> bool {
     matches!(
         expression.get_inner_expression(),
@@ -284,18 +288,18 @@ impl<'a> ModuleExtractor<'a, '_> {
                         self.record_directory(normalize(&path));
                     }
                     PathValue::Relative(path) => {
-                        self.record_unrooted_asset(argument, Some(normalize(&path)), symbol);
+                        let normalized = normalize(&path);
+                        if !is_live_cwd_dir(&normalized) {
+                            self.record_unrooted_asset(argument, Some(normalized), symbol);
+                        }
                     }
-                    PathValue::CwdRelative => {
-                        self.record_unrooted_asset(argument, None, symbol);
-                    }
-                    PathValue::Rooted(_) => {}
+                    PathValue::CwdRelative | PathValue::Rooted(_) => {}
                 },
                 Value::Path(PathValue::Relative(path)) => {
-                    self.record_unrooted_asset(argument, Some(normalize(&path)), symbol);
-                }
-                Value::Path(PathValue::CwdRelative) => {
-                    self.record_unrooted_asset(argument, None, symbol);
+                    let normalized = normalize(&path);
+                    if !is_live_cwd_dir(&normalized) {
+                        self.record_unrooted_asset(argument, Some(normalized), symbol);
+                    }
                 }
                 Value::PathGlob { dir, .. } => {
                     self.record_computed_directory(dir);

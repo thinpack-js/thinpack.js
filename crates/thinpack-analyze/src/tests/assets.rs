@@ -2258,3 +2258,37 @@ fn runtime_mutated_fs_paths_do_not_warn_while_readonly_relative_paths_still_warn
         );
     }
 }
+
+#[test]
+fn readdir_of_live_cwd_does_not_emit_spurious_asset_warning() {
+    let fs = MemoryFs::new(&[(
+        "/project/main.js",
+        "const fs = require('node:fs');\n\
+         fs.readdirSync('.');\n\
+         fs.readdirSync('./');\n\
+         fs.readdirSync(process.cwd());\n\
+         fs.readdir('.', () => {});\n\
+         fs.promises.readdir('./');\n",
+    )]);
+    let analysis = analyze(Path::new("/project/main.js"), &fs).unwrap();
+    assert!(
+        analysis.warnings.is_empty(),
+        "live cwd readdir should not warn about missing static assets: {:?}",
+        analysis.warnings
+    );
+
+    // Reading an actual cwd-relative file or subdirectory still warns.
+    let subdir = MemoryFs::new(&[(
+        "/project/main.js",
+        "const fs = require('node:fs');\n\
+         fs.readdirSync('templates');\n\
+         fs.readFileSync('data.txt', 'utf8');\n",
+    )]);
+    let subdir_analysis = analyze(Path::new("/project/main.js"), &subdir).unwrap();
+    assert_eq!(
+        subdir_analysis.warnings.len(),
+        2,
+        "{:?}",
+        subdir_analysis.warnings
+    );
+}

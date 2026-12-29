@@ -6,6 +6,8 @@
 //! conversion runs synchronously before allocating the future, whereas
 //! `OpState` lookups and blocking-pool dispatch happen lazily on first poll.
 
+use std::path::PathBuf;
+
 use thinpack_core::spawn_blocking;
 use thinpack_core::uv::UV_EROFS;
 use thinpack_ops::{
@@ -89,8 +91,8 @@ impl FsStep {
 enum FsAction {
     Ready(Result<FsOutput, JsErrorBox>),
     HostPath(
-        String,
-        Box<dyn FnOnce(String) -> Result<FsOutput, JsErrorBox> + Send>,
+        PathBuf,
+        Box<dyn FnOnce(PathBuf) -> Result<FsOutput, JsErrorBox> + Send>,
     ),
     HostFd {
         fd: i32,
@@ -158,8 +160,8 @@ pub(super) fn ready_err(state: SharedOpState, error: JsErrorBox) -> DirectOpFutu
 
 pub(super) fn host_path_unit(
     state: SharedOpState,
-    path: String,
-    work: impl FnOnce(String) -> Result<(), JsErrorBox> + Send + 'static,
+    path: PathBuf,
+    work: impl FnOnce(PathBuf) -> Result<(), JsErrorBox> + Send + 'static,
 ) -> DirectOpFuture {
     run_fs_action(
         state,
@@ -167,14 +169,14 @@ pub(super) fn host_path_unit(
     )
 }
 
-pub(super) fn host_path_string(
+pub(super) fn host_path_bytes(
     state: SharedOpState,
-    path: String,
-    work: impl FnOnce(String) -> Result<String, JsErrorBox> + Send + 'static,
+    path: PathBuf,
+    work: impl FnOnce(PathBuf) -> Result<Vec<u8>, JsErrorBox> + Send + 'static,
 ) -> DirectOpFuture {
     run_fs_action(
         state,
-        FsAction::HostPath(path, Box::new(move |p| work(p).map(FsOutput::String))),
+        FsAction::HostPath(path, Box::new(move |p| work(p).map(FsOutput::Bytes))),
     )
 }
 
@@ -394,6 +396,14 @@ const UV_EINVAL = String({UV_EINVAL});
 const UV_EBADF = String({UV_EBADF});
 const UV_EEXIST = String({UV_EEXIST});
 
+function bytesToLatin1(bytes) {{
+  let out = "";
+  for (let i = 0; i < bytes.length; i += 1) {{
+    out += String.fromCharCode(bytes[i]);
+  }}
+  return out;
+}}
+
 async function expectReject(promise, expectedName, expectedMsg) {{
   let caught = null;
   try {{
@@ -462,11 +472,11 @@ async function expectReject(promise, expectedName, expectedMsg) {{
   await expectReject(ops.op_fs_rename_async(keepPath, "/__thinpack__/x"), "FsError", UV_EROFS);
   await expectReject(ops.op_fs_readlink_async("/__thinpack__/hello.txt"), "FsError", UV_EINVAL);
   await expectReject(ops.op_fs_readlink_async("/__thinpack__/nope"), "FsError", UV_ENOENT);
-  const vLinkTarget = await ops.op_fs_readlink_async("/__thinpack__/link.txt");
+  const vLinkTarget = bytesToLatin1(await ops.op_fs_readlink_async("/__thinpack__/link.txt"));
   if (vLinkTarget !== "/__thinpack__/hello.txt") throw new Error(`bad vreadlink: ${vLinkTarget}`);
-  const vChainTarget = await ops.op_fs_readlink_async("/__thinpack__/chain.txt");
+  const vChainTarget = bytesToLatin1(await ops.op_fs_readlink_async("/__thinpack__/chain.txt"));
   if (vChainTarget !== "/__thinpack__/link.txt") throw new Error(`bad vchain: ${vChainTarget}`);
-  const vChainReal = await ops.op_fs_realpath_async("/__thinpack__/chain.txt");
+  const vChainReal = bytesToLatin1(await ops.op_fs_realpath_async("/__thinpack__/chain.txt"));
   if (vChainReal !== "/__thinpack__/hello.txt") throw new Error(`bad vchain realpath: ${vChainReal}`);
   const vLstatRaw = await ops.op_fs_lstat_async("/__thinpack__/link.txt", false);
   const vLstat = new Float64Array(vLstatRaw.buffer, vLstatRaw.byteOffset, 18);
@@ -474,13 +484,13 @@ async function expectReject(promise, expectedName, expectedMsg) {{
   const vFollowRaw = await ops.op_fs_stat_async("/__thinpack__/chain.txt", false);
   const vFollow = new Float64Array(vFollowRaw.buffer, vFollowRaw.byteOffset, 18);
   if (vFollow[1] !== 0o100644 || vFollow[8] !== 12) throw new Error(`bad vfollow stat: mode=${vFollow[1]} len=${vFollow[8]}`);
-  const vEntries = await ops.op_fs_readdir_async("/__thinpack__", true);
-  if (vEntries !== "chain.txt\x003\x00hello.txt\x001\x00link.txt\x003") throw new Error(`bad vdir: ${vEntries}`);
+  const vEntries = bytesToLatin1(await ops.op_fs_readdir_async("/__thinpack__", true));
+  if (vEntries !== "chain.txt\x00\x03hello.txt\x00\x01link.txt\x00\x03") throw new Error(`bad vdir: ${vEntries}`);
   const vBytes = await ops.op_fs_read_file_async("/__thinpack__/hello.txt", 0);
   if (vBytes.length !== 12) throw new Error(`bad vread len: ${vBytes.length}`);
   const vStat = await ops.op_fs_stat_async("/__thinpack__/hello.txt", false);
   if (vStat.byteLength !== 144) throw new Error(`bad vstat len: ${vStat.byteLength}`);
-  const vReal = await ops.op_fs_realpath_async("/__thinpack__/hello.txt");
+  const vReal = bytesToLatin1(await ops.op_fs_realpath_async("/__thinpack__/hello.txt"));
   if (vReal !== "/__thinpack__/hello.txt") throw new Error(`bad vreal: ${vReal}`);
   const vStatfs = await ops.op_fs_statfs_async("/__thinpack__");
   if (!vStatfs.startsWith("0\x004096\x00")) throw new Error(`bad vstatfs: ${vStatfs}`);
@@ -533,7 +543,7 @@ async function expectReject(promise, expectedName, expectedMsg) {{
   if (IS_UNIX) {
     const sym = ROOT + "/sym.txt";
     await ops.op_fs_symlink_async(moved, sym);
-    const target = await ops.op_fs_readlink_async(sym);
+    const target = bytesToLatin1(await ops.op_fs_readlink_async(sym));
     if (target !== moved) throw new Error(`bad readlink: ${target}`);
     const lstat = await ops.op_fs_lstat_async(sym, false);
     if (lstat.byteLength !== 144) throw new Error("bad lstat");
@@ -567,5 +577,303 @@ async function expectReject(promise, expectedName, expectedMsg) {{
   await ops.op_fs_rm_async(ROOT + "/sub", true);
 "#,
         );
+    }
+
+    #[cfg(unix)]
+    fn js_binding_test_harness(dir_lit: &str) -> String {
+        let binding_fs_src = js_string_literal(include_str!("../binding_fs.js"));
+        let binding_fs_dir_src = js_string_literal(include_str!("../binding_fs_dir.js"));
+        format!(
+            r#"
+const {{ ops }} = globalThis.__thinpack.core;
+const ROOT = {dir_lit};
+const O_WRONLY_CREAT_TRUNC = {O_WRONLY_CREAT_TRUNC};
+const UV_EINVAL = String({UV_EINVAL});
+const BINDING_FS_SRC = {binding_fs_src};
+const BINDING_FS_DIR_SRC = {binding_fs_dir_src};
+
+function bytesToLatin1(bytes) {{
+  let out = "";
+  for (let i = 0; i < bytes.length; i += 1) {{
+    out += String.fromCharCode(bytes[i]);
+  }}
+  return out;
+}}
+
+function toHex(bytes) {{
+  let out = "";
+  for (let i = 0; i < bytes.length; i += 1) {{
+    out += bytes[i].toString(16).padStart(2, "0");
+  }}
+  return out;
+}}
+
+function utf8Bytes(str) {{
+  const out = [];
+  for (let i = 0; i < str.length; i += 1) {{
+    out.push(str.charCodeAt(i) & 0xff);
+  }}
+  return new Uint8Array(out);
+}}
+
+class TestBuffer extends Uint8Array {{
+  static from(value, byteOffset, length) {{
+    if (typeof value === "string") {{
+      return new TestBuffer(utf8Bytes(value));
+    }}
+    if (value instanceof ArrayBuffer) {{
+      return new TestBuffer(value, byteOffset, length);
+    }}
+    const copy = new TestBuffer(value.byteLength);
+    copy.set(new Uint8Array(value.buffer, value.byteOffset, value.byteLength));
+    return copy;
+  }}
+  static concat(list) {{
+    let total = 0;
+    for (const item of list) total += item.byteLength;
+    const out = new TestBuffer(total);
+    let offset = 0;
+    for (const item of list) {{
+      out.set(item, offset);
+      offset += item.byteLength;
+    }}
+    return out;
+  }}
+  static isEncoding(enc) {{
+    return enc === "utf8" || enc === "utf-8" || enc === "hex" || enc === "latin1";
+  }}
+  toString(encoding = "utf8") {{
+    if (encoding === "hex") return toHex(this);
+    return bytesToLatin1(this);
+  }}
+}}
+
+ops.op_binding_utf8_decode = (bytes) => bytesToLatin1(bytes);
+
+class UVException extends Error {{
+  constructor({{ errno, syscall, path, dest }}) {{
+    super(`${{syscall}} ${{errno}}`);
+    this.errno = errno;
+    this.syscall = syscall;
+    this.path = path;
+    this.dest = dest;
+  }}
+}}
+
+const modules = {{
+  "node:buffer": {{ Buffer: TestBuffer }},
+  "node:thinpack/internal/errors": {{ UVException, codes: {{ ERR_DIR_CLOSED: Error, ERR_NOT_IMPLEMENTED: Error }} }},
+  "node:timers": {{ setTimeout: (fn) => fn() }},
+}};
+const loadModule = (src) => {{
+  const mod = {{ exports: {{}} }};
+  const fn = new Function("require", "module", "exports", src);
+  fn((id) => modules[id], mod, mod.exports);
+  return mod.exports;
+}};
+const binding = loadModule(BINDING_FS_SRC);
+modules["node:thinpack/internal/binding/fs"] = binding;
+const dirBinding = loadModule(BINDING_FS_DIR_SRC);
+"#
+        )
+    }
+
+    #[cfg(unix)]
+    const NON_UTF8_BINDING_BODY: &str = r#"
+(async () => {
+  const EXPECTED_HEX = "6261645fff5f6e616d652e747874";
+  const SUB_HEX = "7375625ffe";
+  const NESTED_HEX = "6e65737465645ffd2e747874";
+  const NESTED_REL_HEX = "7375625ffe2f6e65737465645ffd2e747874";
+  const rootBuf = TestBuffer.from(ROOT);
+  const slash = TestBuffer.from("/");
+
+  // 1. op_fs_readdir sync & async return exact raw bytes with 0xff (no U+FFFD).
+  const rawSync = ops.op_fs_readdir(ROOT, false);
+  const rawAsync = await ops.op_fs_readdir_async(ROOT, false);
+  if (toHex(rawSync) !== `${EXPECTED_HEX}00${SUB_HEX}00`) {
+    throw new Error(`bad op_fs_readdir sync: ${toHex(rawSync)}`);
+  }
+  if (toHex(rawAsync) !== toHex(rawSync)) {
+    throw new Error(`bad op_fs_readdir async: ${toHex(rawAsync)}`);
+  }
+
+  // 2. binding.readdir(..., "buffer") sync & async preserve exact bytes.
+  const entriesSync = binding.readdir(ROOT, "buffer", false);
+  if (entriesSync.length !== 2 || toHex(entriesSync[0]) !== EXPECTED_HEX) {
+    throw new Error(`bad binding.readdir sync: ${entriesSync.map(toHex)}`);
+  }
+  const entriesAsync = await binding.readdir(ROOT, "buffer", false, binding.kUsePromises);
+  if (entriesAsync.length !== 2 || toHex(entriesAsync[0]) !== EXPECTED_HEX) {
+    throw new Error(`bad binding.readdir async: ${entriesAsync.map(toHex)}`);
+  }
+
+  // 3. binding.readdirRecursive(..., "buffer") descends into non-UTF-8 subdir.
+  const recSync = binding.readdirRecursive(ROOT, "buffer", false);
+  if (!recSync.some((b) => toHex(b) === NESTED_REL_HEX)) {
+    throw new Error(`bad recursive sync: ${recSync.map(toHex)}`);
+  }
+  const recAsync = await binding.readdirRecursive(ROOT, "buffer", false, binding.kUsePromises);
+  if (!recAsync.some((b) => toHex(b) === NESTED_REL_HEX)) {
+    throw new Error(`bad recursive async: ${recAsync.map(toHex)}`);
+  }
+
+  // 4. opendirSync & opendir return exact raw Buffer entry names (including opening a non-UTF-8 dir).
+  const subPath = TestBuffer.concat([rootBuf, slash, entriesSync[1]]);
+  const subDh = dirBinding.opendirSync(subPath);
+  const subRead = subDh.read("buffer", 32);
+  if (toHex(subRead[0]) !== NESTED_HEX || subRead[1] !== 1) {
+    throw new Error(`bad opendirSync on non-utf8 dir: ${toHex(subRead[0])} type=${subRead[1]}`);
+  }
+  subDh.close();
+  const dhAsync = await new Promise((resolve, reject) => {
+    dirBinding.opendir(ROOT, "buffer", {
+      oncomplete: (err, handle) => (err ? reject(err) : resolve(handle)),
+    });
+  });
+  const readAsync = await new Promise((resolve, reject) => {
+    dhAsync.read("buffer", 32, {
+      oncomplete: (err, value) => (err ? reject(err) : resolve(value)),
+    });
+  });
+  if (toHex(readAsync[0]) !== EXPECTED_HEX || readAsync[1] !== 1) {
+    throw new Error(`bad opendir async: ${toHex(readAsync[0])} type=${readAsync[1]}`);
+  }
+  dhAsync.close();
+
+  // 5. stat, lstat, statfs, access, exists, isVirtualPath, realpath, open/read/write, watch on raw Buffer & subarray path.
+  const filePath = TestBuffer.concat([rootBuf, slash, entriesSync[0]]);
+  const padded = new Uint8Array(filePath.byteLength + 6);
+  padded.set(filePath, 3);
+  const slicedPath = padded.subarray(3, 3 + filePath.byteLength);
+  if (!binding.existsSync(slicedPath)) throw new Error("existsSync failed on subarray non-utf8 path");
+  if (binding.isVirtualPath(slicedPath)) throw new Error("non-utf8 path cannot be virtual");
+  binding.access(slicedPath, 0);
+  await binding.access(slicedPath, 0, binding.kUsePromises);
+
+  const stSync = binding.stat(slicedPath, false);
+  if (stSync[8] !== 12) throw new Error(`bad stat size: ${stSync[8]}`);
+  const stAsync = await binding.stat(slicedPath, false, binding.kUsePromises);
+  if (stAsync[8] !== 12) throw new Error(`bad async stat size: ${stAsync[8]}`);
+  const lstSync = binding.lstat(filePath, false);
+  if (lstSync[8] !== 12) throw new Error(`bad lstat size: ${lstSync[8]}`);
+  const sfs = binding.statfs(filePath, false);
+  if (sfs.length !== 8) throw new Error(`bad statfs len: ${sfs.length}`);
+
+  const realSync = binding.realpath(filePath, "buffer");
+  if (!toHex(realSync).endsWith(`2f${EXPECTED_HEX}`)) {
+    throw new Error(`bad realpath sync: ${toHex(realSync)}`);
+  }
+  const realAsync = await binding.realpath(filePath, "buffer", binding.kUsePromises);
+  if (toHex(realAsync) !== toHex(realSync)) {
+    throw new Error(`bad realpath async: ${toHex(realAsync)}`);
+  }
+
+  const fd = binding.open(slicedPath, 0, 0o644);
+  const buf = new Uint8Array(12);
+  const n = binding.read(fd, buf, 0, 12, 0);
+  binding.close(fd);
+  if (n !== 12 || bytesToLatin1(buf) !== "raw-bytes-ok") {
+    throw new Error(`bad open/read sync: ${n} ${bytesToLatin1(buf)}`);
+  }
+  const asyncRead = await ops.op_fs_read_file_async(slicedPath, 0);
+  if (bytesToLatin1(asyncRead) !== "raw-bytes-ok") {
+    throw new Error(`bad read_file_async: ${bytesToLatin1(asyncRead)}`);
+  }
+
+  const watchId = ops.op_fs_watch_start(subPath, false);
+  ops.op_fs_watch_close(watchId);
+
+  // 6. symlink + readlink + lchown + lutimes + chmod + chown + utimes on non-UTF-8 paths.
+  const linkPath = TestBuffer.concat([rootBuf, slash, new Uint8Array([0x6c, 0x6e, 0x5f, 0xfc])]);
+  binding.symlink(filePath, linkPath, 0);
+  const rlSync = binding.readlink(linkPath, "buffer");
+  if (toHex(rlSync) !== toHex(filePath)) throw new Error(`bad readlink sync: ${toHex(rlSync)}`);
+  const rlAsync = await binding.readlink(linkPath, "buffer", binding.kUsePromises);
+  if (toHex(rlAsync) !== toHex(filePath)) throw new Error(`bad readlink async: ${toHex(rlAsync)}`);
+  binding.lutimes(linkPath, 1700000000, 1700000000);
+  binding.lchown(linkPath, -1, -1);
+  binding.chmod(filePath, 0o600);
+  binding.chown(filePath, -1, -1);
+  binding.utimes(filePath, 1700000000, 1700000000);
+  binding.unlink(linkPath);
+
+  // 7. mkdtemp with non-UTF-8 prefix (sync & async) + rmdir.
+  const tmpPrefix = TestBuffer.concat([rootBuf, slash, new Uint8Array([0x74, 0x6d, 0x70, 0x5f, 0xfb, 0x5f])]);
+  const tmpSync = binding.mkdtemp(tmpPrefix, "buffer");
+  if (!toHex(tmpSync).startsWith(toHex(tmpPrefix))) {
+    throw new Error(`bad mkdtemp sync: ${toHex(tmpSync)}`);
+  }
+  binding.rmdir(tmpSync);
+  const tmpAsync = await binding.mkdtemp(tmpPrefix, "buffer", binding.kUsePromises);
+  if (!toHex(tmpAsync).startsWith(toHex(tmpPrefix))) {
+    throw new Error(`bad mkdtemp async: ${toHex(tmpAsync)}`);
+  }
+  await binding.rmdir(tmpAsync, binding.kUsePromises);
+
+  // 8. copyFile, link, rename, unlink, write_file_async, rm on raw Buffer paths.
+  const copiedPath = TestBuffer.concat([rootBuf, slash, new Uint8Array([0x63, 0x70, 0x5f, 0xfa])]);
+  binding.copyFile(filePath, copiedPath, 0);
+  const hardLinkPath = TestBuffer.concat([rootBuf, slash, new Uint8Array([0x68, 0x6c, 0x5f, 0xf9])]);
+  binding.link(copiedPath, hardLinkPath);
+  const renamedPath = TestBuffer.concat([rootBuf, slash, new Uint8Array([0x6d, 0x76, 0x5f, 0xf8])]);
+  binding.rename(filePath, renamedPath);
+  if (binding.existsSync(filePath) || !binding.existsSync(renamedPath)) {
+    throw new Error("rename failed on non-utf8 path");
+  }
+  binding.unlink(renamedPath);
+  if (binding.existsSync(renamedPath)) {
+    throw new Error("unlink failed on non-utf8 path");
+  }
+  await ops.op_fs_unlink_async(copiedPath);
+  await ops.op_fs_unlink_async(hardLinkPath);
+  const writtenPath = TestBuffer.concat([rootBuf, slash, new Uint8Array([0x77, 0x72, 0x5f, 0xf7])]);
+  await ops.op_fs_write_file_async(writtenPath, O_WRONLY_CREAT_TRUNC, 0o644, new Uint8Array([120, 121]));
+  await ops.op_fs_rm_async(writtenPath, false);
+
+  // 9. Reject non-path OpValue in sync ops with UV_EINVAL.
+  let badErr = null;
+  try {
+    ops.op_fs_open(123, 0, 0o644);
+  } catch (err) {
+    badErr = err;
+  }
+  if (!badErr || badErr.name !== "FsError" || badErr.message !== UV_EINVAL) {
+    throw new Error(`expected FsError:${UV_EINVAL}, got ${badErr}`);
+  }
+
+  globalThis.__result = "ok";
+})();
+"#;
+
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_paths_preserve_raw_bytes_across_ops_and_bindings() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt as _;
+
+        let dir =
+            std::env::temp_dir().join(format!("thinpack-fs-nonutf8-js-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).expect("create temp test dir");
+        std::fs::write(
+            dir.join(OsStr::from_bytes(b"bad_\xff_name.txt")),
+            b"raw-bytes-ok",
+        )
+        .expect("write non-utf8 file");
+        let sub = dir.join(OsStr::from_bytes(b"sub_\xfe"));
+        std::fs::create_dir(&sub).expect("create non-utf8 subdir");
+        std::fs::write(sub.join(OsStr::from_bytes(b"nested_\xfd.txt")), b"nested")
+            .expect("write nested non-utf8 file");
+
+        let dir_lit = js_string_literal(dir.to_str().expect("utf8 root dir"));
+        let script = format!(
+            "{}\n{}",
+            js_binding_test_harness(&dir_lit),
+            NON_UTF8_BINDING_BODY
+        );
+        let value = run_js_with_fs_ops(&script);
+        std::fs::remove_dir_all(&dir).expect("cleanup temp test dir");
+        assert_eq!(value, OpValue::Text("ok".to_owned()));
     }
 }

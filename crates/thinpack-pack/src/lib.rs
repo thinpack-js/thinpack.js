@@ -1,15 +1,16 @@
 use std::borrow::Cow;
 use std::fmt;
 use std::fs::File;
+#[cfg(all(feature = "encode", unix))]
+use std::fs::Permissions;
 #[cfg(feature = "encode")]
-use std::fs::OpenOptions;
-#[cfg(feature = "encode")]
-use std::io::{IoSlice, Write};
+use std::io::{BufWriter, IoSlice, Write};
 use std::io::{Read, Seek, SeekFrom};
 use std::ops::Range;
 use std::path::Path;
 
 mod chunked;
+mod elf;
 #[cfg(any(target_os = "macos", feature = "encode", test))]
 mod macho;
 
@@ -84,6 +85,8 @@ fn check_chunked_blob_len_u64(length: u64) -> Result<(), Error> {
 pub const TEMPLATE_API: &str = "4";
 
 pub const TRAILER_LEN: usize = 24;
+/// Dedicated ELF note section created by post-link payload injection.
+pub const ELF_PAYLOAD_SECTION: &str = ".note.thinpack";
 /// Dedicated Mach-O segment created by post-link payload injection.
 pub const MACHO_INJECTED_SEGMENT: &str = "__THINPACK";
 /// Legacy Mach-O segment populated by linker `-sectcreate`.
@@ -810,26 +813,210 @@ pub fn append_to_binary(runtime: &[u8], payload: &[u8]) -> Result<Vec<u8>, Error
     Ok(binary)
 }
 
-/// Writes a runtime template and its payload to `output` without buffering the
-/// runtime binary. A [`Compression::Brotli`] blob must be a framed stream from
-/// [`compress_brotli`].
+#[cfg(feature = "encode")]
+const PACKED_MARKER_PREFIX_LEN: usize = 31;
+/// XOR-masked copy of `"THINPACK_PACKED_MODE_MARKER_V1\0"` so the raw sentinel
+/// never appears in `thinpack-pack`'s own `.rodata`.
+#[cfg(feature = "encode")]
+const PACKED_MARKER_MASK: u8 = 0x5A;
+#[cfg(feature = "encode")]
+const PACKED_MARKER_MASKED: [u8; PACKED_MARKER_PREFIX_LEN] = [
+    b'T' ^ PACKED_MARKER_MASK,
+    b'H' ^ PACKED_MARKER_MASK,
+    b'I' ^ PACKED_MARKER_MASK,
+    b'N' ^ PACKED_MARKER_MASK,
+    b'P' ^ PACKED_MARKER_MASK,
+    b'A' ^ PACKED_MARKER_MASK,
+    b'C' ^ PACKED_MARKER_MASK,
+    b'K' ^ PACKED_MARKER_MASK,
+    b'_' ^ PACKED_MARKER_MASK,
+    b'P' ^ PACKED_MARKER_MASK,
+    b'A' ^ PACKED_MARKER_MASK,
+    b'C' ^ PACKED_MARKER_MASK,
+    b'K' ^ PACKED_MARKER_MASK,
+    b'E' ^ PACKED_MARKER_MASK,
+    b'D' ^ PACKED_MARKER_MASK,
+    b'_' ^ PACKED_MARKER_MASK,
+    b'M' ^ PACKED_MARKER_MASK,
+    b'O' ^ PACKED_MARKER_MASK,
+    b'D' ^ PACKED_MARKER_MASK,
+    b'E' ^ PACKED_MARKER_MASK,
+    b'_' ^ PACKED_MARKER_MASK,
+    b'M' ^ PACKED_MARKER_MASK,
+    b'A' ^ PACKED_MARKER_MASK,
+    b'R' ^ PACKED_MARKER_MASK,
+    b'K' ^ PACKED_MARKER_MASK,
+    b'E' ^ PACKED_MARKER_MASK,
+    b'R' ^ PACKED_MARKER_MASK,
+    b'_' ^ PACKED_MARKER_MASK,
+    b'V' ^ PACKED_MARKER_MASK,
+    b'1' ^ PACKED_MARKER_MASK,
+    PACKED_MARKER_MASK,
+];
+
+#[cfg(feature = "encode")]
+pub(crate) fn packed_marker_prefix() -> [u8; PACKED_MARKER_PREFIX_LEN] {
+    let mut out = [0u8; PACKED_MARKER_PREFIX_LEN];
+    for (dst, &byte) in out.iter_mut().zip(&PACKED_MARKER_MASKED) {
+        *dst = byte ^ PACKED_MARKER_MASK;
+    }
+    out
+}
+
+/// Locates the unique 32-byte packed-mode sentinel (`[prefix_31, state_byte]`)
+/// inside `0..limit` and returns the file offset of its state byte (index 31).
+#[cfg(feature = "encode")]
+pub(crate) fn find_packed_marker_offset(
+    file: &mut (impl Read + Seek),
+    limit: u64,
+) -> Result<Option<u64>, Error> {
+    const CHUNK_LEN: usize = 64 * 1024;
+    let prefix = packed_marker_prefix();
+    let finder = memchr::memmem::Finder::new(&prefix);
+    let needle_len = PACKED_MARKER_PREFIX_LEN + 1;
+    if limit < needle_len as u64 {
+        return Ok(None);
+    }
+
+    file.rewind()
+        .map_err(|error| Error::Invalid(format!("cannot rewind template: {error}")))?;
+    let mut remaining = limit;
+    let mut offset = 0u64;
+    let mut window = Vec::with_capacity(CHUNK_LEN + PACKED_MARKER_PREFIX_LEN);
+    let mut buf = vec![0u8; CHUNK_LEN];
+    let mut found: Option<u64> = None;
+
+    while remaining > 0 {
+        let to_read = usize::try_from(remaining.min(CHUNK_LEN as u64)).expect("chunk fits usize");
+        let n = file
+            .read(&mut buf[..to_read])
+            .map_err(|error| Error::Invalid(format!("cannot scan template: {error}")))?;
+        if n == 0 {
+            break;
+        }
+        let window_start = offset - window.len() as u64;
+        window.extend_from_slice(&buf[..n]);
+        offset += n as u64;
+        remaining -= n as u64;
+
+        if window.len() >= needle_len {
+            let scan_end = window.len() - 1;
+            for idx in finder.find_iter(&window[..scan_end]) {
+                if matches!(window[idx + PACKED_MARKER_PREFIX_LEN], 0 | 1) {
+                    let state_offset = window_start + (idx + PACKED_MARKER_PREFIX_LEN) as u64;
+                    if found.is_some() {
+                        return Err(Error::Invalid(
+                            "template contains multiple packed mode markers".to_owned(),
+                        ));
+                    }
+                    found = Some(state_offset);
+                }
+            }
+            let drop_len = window.len() - PACKED_MARKER_PREFIX_LEN;
+            window.drain(..drop_len);
+        }
+    }
+    Ok(found)
+}
+
+/// Streaming reader wrapper that flips the single packed-mode state byte to `1`
+/// as the template bytes pass through it.
+#[cfg(feature = "encode")]
+pub(crate) struct PatchingReader<R> {
+    inner: R,
+    pos: u64,
+    patch_offset: Option<u64>,
+}
+
+#[cfg(feature = "encode")]
+impl<R> PatchingReader<R> {
+    pub(crate) const fn new(inner: R, start_pos: u64, patch_offset: Option<u64>) -> Self {
+        Self {
+            inner,
+            pos: start_pos,
+            patch_offset,
+        }
+    }
+}
+
+#[cfg(feature = "encode")]
+impl<R: Read> Read for PatchingReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        if let Some(target) = self.patch_offset {
+            let end = self.pos.saturating_add(n as u64);
+            if target >= self.pos && target < end {
+                let idx = usize::try_from(target - self.pos).expect("offset within read chunk");
+                buf[idx] = 1;
+            }
+        }
+        self.pos = self.pos.saturating_add(n as u64);
+        Ok(n)
+    }
+}
+
+/// Creates a sibling [`tempfile::NamedTempFile`] next to `output` with atomic
+/// umask-respecting executable permissions (`0o777 & !umask` on Unix).
+#[cfg(feature = "encode")]
+pub(crate) fn create_temp_output(output: &Path) -> Result<tempfile::NamedTempFile, Error> {
+    let dir = output
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(".thinpack-").suffix(".tmp");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        // `tempfile::Builder::permissions` passes mode to `open(2)`, so the kernel
+        // applies `0o777 & !umask` atomically without chmod TOCTOU or umask races.
+        builder.permissions(Permissions::from_mode(0o777));
+    }
+    builder.tempfile_in(dir).map_err(|error| {
+        Error::Invalid(format!(
+            "cannot create temporary output in {}: {error}",
+            dir.display()
+        ))
+    })
+}
+
+/// Atomically replaces `output` with `temp`.
+#[cfg(feature = "encode")]
+pub(crate) fn persist_temp_output(
+    temp: tempfile::NamedTempFile,
+    output: &Path,
+) -> Result<(), Error> {
+    temp.persist(output).map(|_| ()).map_err(|error| {
+        Error::Invalid(format!(
+            "cannot write output {}: {}",
+            output.display(),
+            error.error
+        ))
+    })
+}
+
+/// Writes a runtime template and its payload atomically to `output` without
+/// buffering the runtime binary. A [`Compression::Brotli`] blob must be a framed
+/// stream from [`compress_brotli`].
 ///
-/// For 64-bit Mach-O templates (`MH_MAGIC_64`), the payload is injected into a
-/// dedicated `__THINPACK,__thinpack` segment immediately before `__LINKEDIT`,
-/// all `__LINKEDIT` load-command offsets are updated, a fresh SHA-256 ad-hoc
-/// `LC_CODE_SIGNATURE` is appended, and the result is written atomically.
+/// - For 64-bit Mach-O templates (`MH_MAGIC_64`), the payload is injected into a
+///   dedicated `__THINPACK,__thinpack` segment immediately before `__LINKEDIT`
+///   and signed with a fresh SHA-256 ad-hoc `LC_CODE_SIGNATURE`.
+/// - For 64-bit ELF templates (`\x7fELF`, `ELFCLASS64`), the payload is injected
+///   into a dedicated non-alloc `SHT_NOTE` `.note.thinpack` section so `strip`
+///   and `eu-strip` preserve the payload intact.
+/// - For PE and other templates, the payload and trailer are appended.
 ///
-/// For ELF, PE, and other templates, the payload and trailer are appended after
-/// the template bytes. `output` may name the template itself, including through
-/// a symbolic or hard link; in that case the existing template bytes are kept
-/// in place.
+/// In all cases, the packed-mode marker inside the template (if present) is
+/// flipped to packed state and the output is written atomically via a sibling
+/// temporary file and `rename`.
 ///
 /// # Errors
 ///
 /// Returns [`Error::Invalid`] when the manifest or blob does not fit the payload
 /// format, an uncompressed [`Compression::None`] blob exceeds [`MAX_BLOB_LEN`],
-/// a Mach-O template is malformed or lacks header padding, or when a file cannot
-/// be opened, read, resized or written.
+/// a Mach-O or ELF template is malformed, or when a file cannot be opened, read,
+/// written, or renamed.
 #[cfg(feature = "encode")]
 pub fn write_artifact(
     template: &Path,
@@ -846,69 +1033,88 @@ pub fn write_artifact(
             template.display()
         ))
     })?;
-    if is_macho_64_file(&mut template_file, template)? {
-        let slices = [
-            IoSlice::new(&prepared.header),
-            IoSlice::new(&prepared.manifest),
-            IoSlice::new(&prepared.blob_len),
-            IoSlice::new(blob),
-        ];
-        return macho::write_artifact_atomic(
-            template,
-            template_file,
-            &slices,
-            prepared.payload_len,
-            output,
-        );
-    }
-    let mut output_file = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(output)
-        .map_err(|error| {
-            Error::Invalid(format!("cannot open output {}: {error}", output.display()))
-        })?;
-
-    let copy_error = |error: std::io::Error| {
-        Error::Invalid(format!(
-            "cannot copy template {} to output {}: {error}",
-            template.display(),
-            output.display()
-        ))
-    };
-    let template_handle =
-        same_file::Handle::from_file(template_file.try_clone().map_err(copy_error)?)
-            .map_err(copy_error)?;
-    let output_handle = same_file::Handle::from_file(output_file.try_clone().map_err(copy_error)?)
-        .map_err(copy_error)?;
-    let template_len = if template_handle == output_handle {
-        // The output already contains the template, including through a hard or symbolic link.
-        let length = template_file.metadata().map_err(copy_error)?.len();
-        output_file
-            .seek(SeekFrom::Start(length))
-            .map_err(copy_error)?;
-        length
-    } else {
-        std::io::copy(&mut template_file, &mut output_file).map_err(copy_error)?
-    };
-    let write_error = |error: std::io::Error| {
-        Error::Invalid(format!("cannot write output {}: {error}", output.display()))
-    };
-    output_file.set_len(template_len).map_err(write_error)?;
-
-    let padding = ((8 - template_len % 8) % 8) as usize;
-    let pad_bytes = [0u8; 8];
-    let trailer_bytes = trailer(prepared.payload_len);
-    let mut slices = [
-        IoSlice::new(&pad_bytes[..padding]),
+    let slices = [
         IoSlice::new(&prepared.header),
         IoSlice::new(&prepared.manifest),
         IoSlice::new(&prepared.blob_len),
         IoSlice::new(blob),
-        IoSlice::new(&trailer_bytes),
     ];
-    write_all_vectored(&mut output_file, &mut slices).map_err(write_error)?;
+    match detect_template_format(&mut template_file, template)? {
+        TemplateFormat::Macho64 => {
+            return macho::write_artifact_atomic(
+                template,
+                template_file,
+                &slices,
+                prepared.payload_len,
+                output,
+            );
+        }
+        TemplateFormat::Elf64 => {
+            return elf::write_artifact_atomic(
+                template,
+                template_file,
+                &slices,
+                prepared.payload_len,
+                output,
+            );
+        }
+        TemplateFormat::Other => {}
+    }
+
+    let template_len = template_file
+        .metadata()
+        .map_err(|error| {
+            Error::Invalid(format!(
+                "cannot stat template {}: {error}",
+                template.display()
+            ))
+        })?
+        .len();
+    let marker_offset = find_packed_marker_offset(&mut template_file, template_len)?;
+    template_file.rewind().map_err(|error| {
+        Error::Invalid(format!(
+            "cannot read template {}: {error}",
+            template.display()
+        ))
+    })?;
+
+    let mut temp = create_temp_output(output)?;
+    let write_error = |error: std::io::Error| {
+        Error::Invalid(format!("cannot write output {}: {error}", output.display()))
+    };
+    let padding = ((8 - template_len % 8) % 8) as usize;
+    {
+        let mut writer = BufWriter::with_capacity(64 * 1024, &mut temp);
+        let mut reader = PatchingReader::new(&mut template_file, 0, marker_offset);
+        let copied = std::io::copy(&mut reader, &mut writer).map_err(|error| {
+            Error::Invalid(format!(
+                "cannot copy template {} to output {}: {error}",
+                template.display(),
+                output.display()
+            ))
+        })?;
+        if copied != template_len {
+            return Err(Error::Invalid(format!(
+                "template {} was truncated while copying",
+                template.display()
+            )));
+        }
+
+        let pad_bytes = [0u8; 8];
+        let trailer_bytes = trailer(prepared.payload_len);
+        let mut trailer_slices = [
+            IoSlice::new(&pad_bytes[..padding]),
+            IoSlice::new(&prepared.header),
+            IoSlice::new(&prepared.manifest),
+            IoSlice::new(&prepared.blob_len),
+            IoSlice::new(blob),
+            IoSlice::new(&trailer_bytes),
+        ];
+        write_all_vectored(&mut writer, &mut trailer_slices).map_err(write_error)?;
+        writer.flush().map_err(write_error)?;
+    }
+    drop(template_file);
+    persist_temp_output(temp, output)?;
 
     let total = template_len
         .checked_add(padding as u64)
@@ -973,18 +1179,82 @@ pub fn inject_macho_payload(
 }
 
 #[cfg(feature = "encode")]
-fn is_macho_64_file(file: &mut File, path: &Path) -> Result<bool, Error> {
+enum TemplateFormat {
+    Macho64,
+    Elf64,
+    Other,
+}
+
+#[cfg(feature = "encode")]
+fn detect_template_format(file: &mut File, path: &Path) -> Result<TemplateFormat, Error> {
     let read_error = |error: std::io::Error| {
         Error::Invalid(format!("cannot read template {}: {error}", path.display()))
     };
     let len = file.metadata().map_err(read_error)?.len();
-    if len < 4 {
-        return Ok(false);
+    if len < 6 {
+        return Ok(TemplateFormat::Other);
     }
-    let mut magic = [0u8; 4];
-    file.read_exact(&mut magic).map_err(read_error)?;
+    let mut prefix = [0u8; 6];
+    file.read_exact(&mut prefix).map_err(read_error)?;
     file.rewind().map_err(read_error)?;
-    Ok(u32::from_le_bytes(magic) == macho::MH_MAGIC_64)
+    if u32::from_le_bytes(prefix[0..4].try_into().expect("4 bytes")) == macho::MH_MAGIC_64 {
+        return Ok(TemplateFormat::Macho64);
+    }
+    if prefix[0..4] == object::elf::ELFMAG
+        && prefix[4] == object::elf::ELFCLASS64.0
+        && (prefix[5] == object::elf::ELFDATA2LSB.0 || prefix[5] == object::elf::ELFDATA2MSB.0)
+    {
+        return Ok(TemplateFormat::Elf64);
+    }
+    Ok(TemplateFormat::Other)
+}
+
+/// Reads the embedded payload from the currently executing binary.
+///
+/// On Linux this opens `/proc/self/exe` directly, avoiding `readlink` + path
+/// reopen TOCTOU and working transparently for `memfd_create`/`fexecve` binaries.
+///
+/// # Errors
+///
+/// Returns [`Error::Invalid`] when the current executable cannot be opened or
+/// read, or when its embedded payload is malformed.
+pub fn read_from_current_executable() -> Result<Option<Pack>, Error> {
+    #[cfg(target_os = "linux")]
+    {
+        let proc_exe = Path::new("/proc/self/exe");
+        match open_executable(proc_exe) {
+            Ok((file, payload)) => {
+                return payload
+                    .map(|payload| read_payload_from_file(file, payload, proc_exe))
+                    .transpose();
+            }
+            Err(_) if !proc_exe.exists() => {}
+            Err(error) => return Err(error),
+        }
+    }
+    let path = std::env::current_exe()
+        .map_err(|error| Error::Invalid(format!("cannot locate current executable: {error}")))?;
+    read_from_executable(&path)
+}
+
+/// Reads the raw payload compression header byte from a packed executable.
+///
+/// # Errors
+///
+/// Returns [`Error::Invalid`] when the executable cannot be opened or read, or
+/// its embedded payload framing is malformed.
+pub fn read_payload_compression(path: &Path) -> Result<Option<u8>, Error> {
+    let (mut file, Some(payload)) = open_executable(path)? else {
+        return Ok(None);
+    };
+    if payload.len == 0 {
+        return Err(Error::Invalid("unexpected end of payload".to_owned()));
+    }
+    let mut byte = [0u8; 1];
+    file.seek(SeekFrom::Start(payload.start))
+        .and_then(|_| file.read_exact(&mut byte))
+        .map_err(|error| executable_error(path, &error))?;
+    Ok(Some(byte[0]))
 }
 
 /// # Errors
@@ -1017,26 +1287,19 @@ pub fn read_manifest_from_executable(path: &Path) -> Result<Option<Manifest>, Er
 }
 
 /// Reads only the manifest and stored payload length from an already-open
-/// trailer-framed artifact without reopening the file or decompressing the blob.
+/// packed artifact without reopening the file or decompressing the blob.
 ///
 /// # Errors
 ///
-/// Returns [`Error::Invalid`] when the trailer is missing, the payload framing
-/// is truncated or invalid, reading fails, or the manifest does not decode.
+/// Returns [`Error::Invalid`] when no embedded payload is found, the payload
+/// framing is truncated or invalid, reading fails, or the manifest does not decode.
 pub fn read_manifest_summary_from_file(
     file: &mut File,
     file_len: u64,
 ) -> Result<(Manifest, u64), Error> {
     let io_error = |error: &std::io::Error| Error::Invalid(error.to_string());
-    let payload = if let Some(payload) = read_trailer_payload_location(file, file_len, io_error)? {
-        payload
-    } else {
-        #[cfg(any(target_os = "macos", feature = "encode", test))]
-        let macho_payload = macho::payload_location(file, file_len, io_error)?;
-        #[cfg(not(any(target_os = "macos", feature = "encode", test)))]
-        let macho_payload = None;
-        macho_payload.ok_or_else(|| Error::Invalid("no thinpack trailer".to_owned()))?
-    };
+    let payload = locate_payload(file, file_len, io_error)?
+        .ok_or_else(|| Error::Invalid("no thinpack payload".to_owned()))?;
     let (_, manifest, _, _) = read_payload_header(file, payload, io_error)?;
     Ok((manifest, payload.len))
 }
@@ -1223,6 +1486,24 @@ fn read_trailer_payload_location(
     }))
 }
 
+fn locate_payload(
+    file: &mut (impl Read + Seek),
+    length: u64,
+    io_error: impl Fn(&std::io::Error) -> Error + Copy,
+) -> Result<Option<PayloadLocation>, Error> {
+    if let Some(payload) = elf::payload_location(file, length, io_error)? {
+        return Ok(Some(payload));
+    }
+    if let Some(payload) = read_trailer_payload_location(file, length, io_error)? {
+        return Ok(Some(payload));
+    }
+    #[cfg(any(target_os = "macos", feature = "encode", test))]
+    if let Some(payload) = macho::payload_location(file, length, io_error)? {
+        return Ok(Some(payload));
+    }
+    Ok(None)
+}
+
 fn open_executable(path: &Path) -> Result<(File, Option<PayloadLocation>), Error> {
     let io_error = |error: &std::io::Error| executable_error(path, error);
     let mut file = File::open(path).map_err(|error| io_error(&error))?;
@@ -1230,27 +1511,12 @@ fn open_executable(path: &Path) -> Result<(File, Option<PayloadLocation>), Error
     if length < TRAILER_LEN as u64 {
         return Ok((file, None));
     }
-    let Some(payload) = read_trailer_payload_location(&mut file, length, io_error)? else {
-        #[cfg(any(target_os = "macos", feature = "encode", test))]
-        let payload = macho_payload_location(&mut file, length, path)?;
-        #[cfg(not(any(target_os = "macos", feature = "encode", test)))]
-        let payload = None;
-        return Ok((file, payload));
-    };
-    Ok((file, Some(payload)))
+    let payload = locate_payload(&mut file, length, io_error)?;
+    Ok((file, payload))
 }
 
 fn executable_error(path: &Path, error: &std::io::Error) -> Error {
     Error::Invalid(format!("{}: {error}", path.display()))
-}
-
-#[cfg(any(target_os = "macos", feature = "encode", test))]
-fn macho_payload_location(
-    mut file: impl Read + Seek,
-    length: u64,
-    path: &Path,
-) -> Result<Option<PayloadLocation>, Error> {
-    macho::payload_location(&mut file, length, |error| executable_error(path, error))
 }
 
 fn split_payload(payload: &[u8]) -> Result<(PayloadCompression, &[u8], &[u8]), Error> {
@@ -1637,6 +1903,14 @@ mod tests {
             assert_eq!(location.len, payload.len() as u64);
             assert_eq!(&file[start..start + payload.len()], payload);
         }
+    }
+
+    fn macho_payload_location(
+        mut reader: impl Read + Seek,
+        length: u64,
+        path: &Path,
+    ) -> Result<Option<PayloadLocation>, Error> {
+        macho::payload_location(&mut reader, length, |error| executable_error(path, error))
     }
 
     #[test]

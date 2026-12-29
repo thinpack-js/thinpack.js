@@ -124,6 +124,9 @@ pub(crate) fn format_mib(bytes: u64) -> String {
 }
 
 pub(crate) fn report_fetch_event(event: &FetchEvent<'_>) {
+    if crate::is_quiet() {
+        return;
+    }
     match *event {
         FetchEvent::Downloading { archive, .. } => {
             let _ = writeln!(io::stderr(), "thinpack: downloading {archive}...");
@@ -268,6 +271,12 @@ impl LinkProgress {
         cache_miss_caps: Option<usize>,
         started: Instant,
     ) -> Self {
+        if crate::is_quiet() {
+            return Self {
+                stop: None,
+                handle: None,
+            };
+        }
         if !is_tty {
             if let Some(count) = cache_miss_caps {
                 let _ = writeln!(
@@ -387,12 +396,14 @@ impl Selection {
                 String::from_utf8_lossy(&result.stdout).trim()
             );
         }
-        let _ = writeln!(
-            io::stderr(),
-            "thinpack: linked {artifact} for {} in {:.1}s",
-            self.target.triple,
-            started.elapsed().as_secs_f64()
-        );
+        if !crate::is_quiet() {
+            let _ = writeln!(
+                io::stderr(),
+                "thinpack: linked {artifact} for {} in {:.1}s",
+                self.target.triple,
+                started.elapsed().as_secs_f64()
+            );
+        }
         Ok(())
     }
 
@@ -484,6 +495,12 @@ impl Selection {
         let cache = self.prepare_cache_dir(root)?;
         let runtime = cache.join(runtime_binary(self.target));
         if let Some(cached) = self.cached_runtime(&runtime) {
+            if crate::is_verbose() {
+                crate::write_stderr_line(format_args!(
+                    "thinpack: runtime cache hit ({})",
+                    cached.path.display()
+                ));
+            }
             return Ok(cached);
         }
 
@@ -504,6 +521,12 @@ impl Selection {
         let lock = lock_options.open(cache.join("runtime.lock"))?;
         lock.lock()?;
         if let Some(cached) = self.cached_runtime(&runtime) {
+            if crate::is_verbose() {
+                crate::write_stderr_line(format_args!(
+                    "thinpack: runtime cache hit ({})",
+                    cached.path.display()
+                ));
+            }
             return Ok(cached);
         }
 

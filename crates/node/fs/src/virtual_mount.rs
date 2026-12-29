@@ -257,23 +257,20 @@ impl VirtualMount {
     }
 }
 
-pub(crate) fn encode_entries(entries: &[VirtualEntry], with_types: bool) -> String {
-    let extra = if with_types { 3 } else { 1 };
+pub(crate) fn encode_entries(entries: &[VirtualEntry], with_types: bool) -> Vec<u8> {
+    let extra = if with_types { 2 } else { 1 };
     let capacity: usize = entries.iter().map(|entry| entry.name.len() + extra).sum();
-    let mut encoded = String::with_capacity(capacity);
-    for (index, entry) in entries.iter().enumerate() {
-        if index != 0 {
-            encoded.push('\0');
-        }
-        encoded.push_str(&entry.name);
+    let mut encoded = Vec::with_capacity(capacity);
+    for entry in entries {
+        encoded.extend_from_slice(entry.name.as_bytes());
+        encoded.push(0);
         if with_types {
-            encoded.push('\0');
             encoded.push(if entry.is_symlink {
-                '3'
+                3
             } else if entry.is_dir {
-                '2'
+                2
             } else {
-                '1'
+                1
             });
         }
     }

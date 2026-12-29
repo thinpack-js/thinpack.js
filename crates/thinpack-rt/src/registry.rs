@@ -132,11 +132,7 @@ pub(crate) const fn needs_io() -> bool {
     ))
 }
 
-#[cfg(all(
-    not(feature = "link-kit"),
-    any(feature = "node-module", feature = "node-worker-threads")
-))]
-pub(crate) const fn selected(_name: &str) -> bool {
-    // Ordinary templates guard the call sites with the corresponding Cargo feature.
-    true
+#[cfg(not(feature = "link-kit"))]
+pub(crate) fn selected(name: &str) -> bool {
+    enabled().contains(&name)
 }

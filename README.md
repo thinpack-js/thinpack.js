@@ -4,7 +4,7 @@
 
 <h1 align="center">thinpack.js</h1>
 
-<p align="center"><b>Ship your Node.js CLI as a 2.2–5.0 MiB single executable.</b><br>Zero Rust rewrite. 7 target platforms. No Node.js, Bun, or npm needed to run it.</p>
+<p align="center"><b>Ship your Node.js CLI as a 2.4–5.4 MiB single executable.</b><br>Zero Rust rewrite. 7 target platforms. No Node.js, Bun, or npm needed to run it.</p>
 
 <p align="center"><b>English</b> | <a href="README.zh-CN.md">简体中文</a> | <a href="https://thinpack.dev">Website &amp; Interactive Benchmarks</a></p>
 
@@ -26,20 +26,20 @@
 
 Instead of shipping a full 104–158 MiB runtime with every CLI, Thinpack statically traces your JavaScript dependency graph (`oxc`) and **links only the Node.js built-in modules your app actually uses** into a compact QuickJS-NG executable.
 
-Measured on Linux x86_64 from the pinned fixtures in [`tests/apps/`](tests/apps/) using `thinpack pack --compression max` (solid Brotli, pack-time `--precompile` off; `Thinpack v0.8.13` Debian 12 Size CI baseline `933657d5`, recorded in [`tests/apps/baseline.toml`](tests/apps/baseline.toml)). Smaller is better.
+Measured on Linux x86_64 from the pinned fixtures in [`tests/apps/`](tests/apps/) using `thinpack pack --compression max` (solid Brotli, pack-time `--precompile` off; `Thinpack v0.8.16` Debian 12 Size CI baseline `5eb11590`, recorded in [`tests/apps/baseline.toml`](tests/apps/baseline.toml)). Smaller is better.
 
-| Packed CLI | Thinpack `v0.8.13` (`--compression max`) | gzip |
-| --- | ---: | ---: |
-| Hello World | **2.21 MiB** | 1.20 MiB |
-| `js-yaml@5.5.0` | **2.59 MiB** | 1.46 MiB |
-| `terser@5.51.3` | **2.90 MiB** | 1.71 MiB |
-| `eslint@10.15.0` | **4.92 MiB** | 3.04 MiB |
-| `tsc` (`typescript@5.9.3`) | **4.99 MiB** | 3.21 MiB |
-| `prettier@3.10.1` | **5.67 MiB** | 3.74 MiB |
-| `pi-coding-agent@1.8.0` | **11.18 MiB** | 7.56 MiB |
+| Packed CLI | Thinpack `v0.8.16` (`--compression max`) | gzip | Default (`balanced` + `--precompile`) |
+| --- | ---: | ---: | ---: |
+| Hello World | **~2.42 MiB** | — | ~2.42 MiB |
+| `js-yaml@5.5.0` | **2.96 MiB** | 1.80 MiB | 3.11 MiB |
+| `terser@5.51.3` | **3.27 MiB** | 2.06 MiB | 4.36 MiB |
+| `eslint@10.15.0` | **5.36 MiB** | 3.46 MiB | 7.14 MiB |
+| `tsc` (`typescript@5.9.3`) | **5.42 MiB** | 3.61 MiB | 9.66 MiB |
+| `prettier@3.10.1` | **6.12 MiB** | 4.15 MiB | 10.60 MiB |
+| `pi-coding-agent@1.8.0` | **11.64 MiB** | 7.99 MiB | 19.28 MiB |
 
-Default `thinpack pack` (`--compression balanced` with embedded `--precompile` bytecode for zero-disk-write startup) keeps small CLIs virtually unchanged (Hello World: **2.21 MiB**) and increases large JS bundles (`tsc`: **9.24 MiB** vs **4.99 MiB** with `--compression max`). Each metric below notes the exact pack mode used — see [Benchmarks](docs/benchmarks.md):
-- **Executable size (`--compression max` in `v0.8.13` CI vs `v0.5.0` cross-runtime reference):** Thinpack `v0.8.13 --compression max` (`2.21–11.18 MiB`) is **14–65× smaller** than Node.js `26.12.0` SEA (`143.50–158.32 MiB`) and **10–47× smaller** than Bun `1.4.4` `--compile` (`104.07–115.90 MiB`; `tsc`: **4.99 MiB** with `--compression max` / **9.24 MiB** with default `--precompile` vs 149.69 MiB / 109.56 MiB). Bun and Node.js SEA single-file sizes are from the `v0.5.0` reference run (not re-measured in `v0.8.13`).
+Default `thinpack pack` (`--compression balanced` with embedded `--precompile` bytecode for zero-disk-write startup) keeps small CLIs virtually unchanged (Hello World: **~2.42 MiB**) and increases large JS bundles (`tsc`: **9.66 MiB** vs **5.42 MiB** with `--compression max`). Each metric below notes the exact pack mode and measurement commit used — see [Benchmarks](docs/benchmarks.md):
+- **Executable size (`--compression max` in `v0.8.16` CI vs `v0.5.0` cross-runtime reference):** Thinpack `v0.8.16 --compression max` (`2.42–11.64 MiB`) is **14–59× smaller** than Node.js `26.12.0` SEA (`143.50–158.32 MiB`) and **10–43× smaller** than Bun `1.4.4` `--compile` (`104.07–115.90 MiB`; `tsc`: **5.42 MiB** with `--compression max` / **9.66 MiB** with default `--precompile` vs 149.69 MiB / 109.56 MiB). Bun and Node.js SEA single-file sizes are from the `v0.5.0` reference run (not re-measured in `v0.8.16`); the comparison chart above shows the `v0.8.13` matched run.
 - **Peak memory (default `thinpack pack`, `v0.8.13` `933657d5`, 15-workload matched run):** **7.0× less median peak RSS** than Node.js `26.12.0` (**7.4 MiB** vs 52.3 MiB) and **4.3× less** than Bun `1.4.4` (31.8 MiB).
 - **Startup (`v0.8.13` `933657d5`, matched run):** With **default `thinpack pack`** (`balanced` + `--precompile`, zero disk writes, caches disabled), cold startup is **1.9× faster** than Node.js `26.12.0` (**8.1 ms** vs 15.1 ms; Bun `1.4.4` cold is 3.9 ms). In a separate build opting into **`--bytecode-cache`**, warm on-disk `.qbc` startup reaches **3.5 ms** (**4.4× faster** than Node.js).
 - **Compute throughput (default `thinpack pack`, `v0.8.13` `933657d5`, matched run):** QuickJS-NG has **no JIT**, so sustained JS compute is slower than V8/JSC (`tsc`: **4.08 s** vs **0.45 s** in Node.js `26.12.0` and **0.44 s** in Bun `1.4.4` — **9.0× slower** than Node.js).
@@ -117,7 +117,7 @@ Missing standalone link kits download and SHA-256 verify into your local cache a
 
 See the full native and cross-pack release workflows in [docs/github-actions.md](docs/github-actions.md).
 
-> **Note:** Keep `host/` and `link-kit/` beside `thinpack` (the shell installer stores unpacked distributions under `${XDG_DATA_HOME:-~/.local/share}/thinpack` and places only a symlink in `~/.local/bin/thinpack`; distribute only the packed output executable). Precompiled link kits link a new `(target, capability set)` in milliseconds on Linux GNU (~70–90 MiB RSS, using `lld --gc-sections --icf=safe` with no pack-time LTO), and repeat packs hit the local template cache (automatically LRU-capped at 16 templates / 128 MiB by default) and skip relinking completely on **Linux, macOS, and Windows** (macOS caches linked Mach-O templates and injects payloads + SHA-256 ad-hoc signs in pure Rust). Pass `--full` to `thinpack pack` to link all kit-supported capabilities (~8.8 MiB runtime, sharing the cached `thinpack run` template) when you want zero `run`/`pack` divergence. Packed executables embed precompiled QuickJS-NG bytecode by default (`fast`/`balanced`) and write zero files to the on-disk `.qbc` cache unless opted in (`--bytecode-cache`). `thinpack run` reuses a shared dev runtime so edit-run loops skip relinking; use `thinpack cache {info,prune,clean}` to manage cached templates, kits, launcher distributions, and opt-in `.qbc` bytecode. On Linux, the shell installer, npm launcher, and Homebrew formula prefer GNU (`glibc >= 2.36`) and fall back to static musl on older/non-glibc hosts (static musl builds support WebAssembly via statically linked `libiwasm.a`, but do not support `--target` cross-packing or `.node` native addons).
+> **Note:** Keep `host/` and `link-kit/` beside `thinpack` (the shell installer stores unpacked distributions under `${XDG_DATA_HOME:-~/.local/share}/thinpack` and places only a symlink in `~/.local/bin/thinpack`; distribute only the packed output executable). Precompiled link kits link a new `(target, capability set)` in milliseconds on Linux GNU (~70–90 MiB RSS, using `lld --gc-sections --icf=safe` with no pack-time LTO), and repeat packs hit the local template cache (automatically LRU-capped at 16 templates / 128 MiB by default) and skip relinking completely on **Linux, macOS, and Windows** (macOS caches linked Mach-O templates and injects payloads + SHA-256 ad-hoc signs in pure Rust). Pass `--full` to `thinpack pack` to link all kit-supported capabilities (~9.4 MiB runtime, sharing the cached `thinpack run` template) when you want zero `run`/`pack` divergence. Packed executables embed precompiled QuickJS-NG bytecode by default (`fast`/`balanced`) and write zero files to the on-disk `.qbc` cache unless opted in (`--bytecode-cache`). `thinpack run` reuses a shared dev runtime so edit-run loops skip relinking; use `thinpack cache {info,prune,clean}` to manage cached templates, kits, launcher distributions, and opt-in `.qbc` bytecode. On Linux, the shell installer, npm launcher, and Homebrew formula prefer GNU (`glibc >= 2.36`) and fall back to static musl on older/non-glibc hosts (static musl builds support WebAssembly via statically linked `libiwasm.a`, but do not support `--target` cross-packing or `.node` native addons).
 
 ## Why Thinpack
 
@@ -135,8 +135,8 @@ Thinpack is built for shipping **JavaScript (`.js`/`.mjs`/`.cjs`) and strip-only
 | | Thinpack | Bun 1.4.4 `--compile` | Node.js 26.12.0 SEA | @yao-pkg/pkg |
 | --- | --- | --- | --- | --- |
 | Runtime | QuickJS-NG (interpreter, no JIT) | Bun (JavaScriptCore + JIT) | Node.js (V8 + JIT) | Node.js (V8 + JIT) |
-| Hello / `tsc` size (`v0.8.13`, `--compression max`) | **2.21 / 4.99 MiB** | not re-measured in `v0.8.13` | not re-measured in `v0.8.13` | not measured |
-| Hello / `tsc` size (`v0.8.13`, default `--precompile`) | **2.21 / 9.24 MiB** | not re-measured in `v0.8.13` | not re-measured in `v0.8.13` | not measured |
+| Hello / `tsc` size (`v0.8.16`, `--compression max`) | **~2.42 / 5.42 MiB** | not re-measured in `v0.8.16` | not re-measured in `v0.8.16` | not measured |
+| Hello / `tsc` size (`v0.8.16`, default `--precompile`) | **~2.42 / 9.66 MiB** | not re-measured in `v0.8.16` | not re-measured in `v0.8.16` | not measured |
 | Hello / `tsc` size (`v0.5.0` matched run, `--compression max`) | **2.20 / 4.55 MiB** | 104.1 / 109.6 MiB | 143.5 / 149.7 MiB | Full Node binary (not measured) |
 | Hello startup (`v0.8.13`, default cold / opt-in `--bytecode-cache` warm) | 8.1 ms / **3.5 ms** | 3.9 ms (cold) | 15.1 ms (cold) | not measured |
 | Median peak RSS, 15 workloads (`v0.8.13`, default pack) | **7.4 MiB** | 31.8 MiB | 52.3 MiB | not measured |

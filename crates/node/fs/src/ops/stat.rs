@@ -4,6 +4,8 @@ use std::fmt::Write as _;
 use std::fs::{File, Metadata};
 use std::io;
 #[cfg(unix)]
+use std::os::unix::ffi::OsStrExt as _;
+#[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 #[cfg(windows)]
@@ -13,14 +15,15 @@ use thinpack_core::VirtualStat;
 use thinpack_core::uv::{UV_EINVAL, UV_EIO, UV_ENOENT};
 use thinpack_ops::rquickjs::{Ctx, qjs};
 use thinpack_ops::{
-    DirectOpFuture, FromQjs, JsError, JsErrorBox, OpDecl, OpState, SharedOpState, op2, qjs_arg,
+    DirectOpFuture, FromQjs, JsError, JsErrorBox, OpDecl, OpState, OpValue, SharedOpState, op2,
+    qjs_arg,
 };
 
 use crate::virtual_mount::VirtualMount;
 
 use super::async_op::{FsOutput, FsStep, lazy_op};
 use super::fd::{async_file, borrowed_checked};
-use super::{errno_error, fs_error, mount, payload_mount};
+use super::{FsPath, errno_error, fs_error, mount, path_from_op_value, payload_mount};
 
 const STAT_FIELD_COUNT: usize = 18;
 const STAT_BYTE_LEN: usize = STAT_FIELD_COUNT * 8;
@@ -220,7 +223,7 @@ fn handle_file_id(file: &File) -> Option<(u64, u64, u64)> {
 }
 
 #[cfg(windows)]
-fn path_file_id(path: &str, follow_links: bool) -> Option<(u64, u64, u64)> {
+fn path_file_id(path: &Path, follow_links: bool) -> Option<(u64, u64, u64)> {
     use std::os::windows::fs::OpenOptionsExt;
     use windows_sys::Win32::Storage::FileSystem::{
         FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE,
@@ -253,7 +256,7 @@ fn file_stats(file: &File) -> Result<StatFields, JsErrorBox> {
     }
 }
 
-fn stat_path(path: &str, follow_links: bool) -> Result<StatFields, JsErrorBox> {
+fn stat_path(path: &Path, follow_links: bool) -> Result<StatFields, JsErrorBox> {
     let metadata = if follow_links {
         std::fs::metadata(path)
     } else {
@@ -261,7 +264,7 @@ fn stat_path(path: &str, follow_links: bool) -> Result<StatFields, JsErrorBox> {
     }
     .map_err(fs_error)?;
     if thinpack_core::trace::is_enabled() && metadata.is_file() {
-        thinpack_core::trace::record_asset(Path::new(path));
+        thinpack_core::trace::record_asset(path);
     }
     #[cfg(windows)]
     {
@@ -278,7 +281,7 @@ fn stat_path(path: &str, follow_links: bool) -> Result<StatFields, JsErrorBox> {
 
 fn stat_path_sync(
     state: &OpState,
-    path: &str,
+    path: &Path,
     follow_links: bool,
     bigint: bool,
     out: &mut [u8],
@@ -304,7 +307,7 @@ fn stat_path_async(
     args: &[qjs::JSValue],
     follow_links: bool,
 ) -> Result<DirectOpFuture, JsError> {
-    let path = String::from_qjs(ctx, qjs_arg(args, 0))?;
+    let path = FsPath::from_qjs(ctx, qjs_arg(args, 0))?.0;
     let bigint = bool::from_qjs(ctx, qjs_arg(args, 1))?;
     Ok(lazy_op(state, move |state| {
         if let Some((mount, virtual_path)) = payload_mount(state, &path) {
@@ -366,21 +369,23 @@ pub(super) const fn op_fs_fstat_async() -> OpDecl {
 #[op2]
 pub(super) fn op_fs_stat(
     state: &OpState,
-    #[string] path: &str,
+    path: OpValue,
     bigint: bool,
     #[buffer] out: &mut [u8],
 ) -> Result<(), JsErrorBox> {
-    stat_path_sync(state, path, true, bigint, out)
+    let path = path_from_op_value(path)?;
+    stat_path_sync(state, &path, true, bigint, out)
 }
 
 #[op2]
 pub(super) fn op_fs_lstat(
     state: &OpState,
-    #[string] path: &str,
+    path: OpValue,
     bigint: bool,
     #[buffer] out: &mut [u8],
 ) -> Result<(), JsErrorBox> {
-    stat_path_sync(state, path, false, bigint, out)
+    let path = path_from_op_value(path)?;
+    stat_path_sync(state, &path, false, bigint, out)
 }
 
 pub(super) const fn op_fs_stat_async() -> OpDecl {
@@ -411,8 +416,8 @@ fn virtual_statfs() -> String {
 }
 
 #[cfg(unix)]
-fn statfs_host(path: &str) -> Result<String, JsErrorBox> {
-    let path = CString::new(path).map_err(|_| errno_error(UV_EINVAL))?;
+fn statfs_host(path: &Path) -> Result<String, JsErrorBox> {
+    let path = CString::new(path.as_os_str().as_bytes()).map_err(|_| errno_error(UV_EINVAL))?;
     // SAFETY: libc::statvfs is a plain C struct of integers, so all-zero is a valid value.
     let mut filesystem: libc::statvfs = unsafe { std::mem::zeroed() };
     // SAFETY: `path` is NUL-terminated and `filesystem` is a writable, correctly sized statvfs.
@@ -451,13 +456,13 @@ fn statfs_host(path: &str) -> Result<String, JsErrorBox> {
 }
 
 #[cfg(windows)]
-fn statfs_host(path: &str) -> Result<String, JsErrorBox> {
+fn statfs_host(path: &Path) -> Result<String, JsErrorBox> {
     use std::os::windows::ffi::OsStrExt as _;
     use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceW;
 
     // Query the filesystem root with GetDiskFreeSpaceW and retry once because
     // filters can transiently fail (libuv does the same).
-    let root = Path::new(path)
+    let root = path
         .canonicalize()
         .map_err(fs_error)?
         .ancestors()
@@ -501,21 +506,22 @@ fn statfs_host(path: &str) -> Result<String, JsErrorBox> {
 
 #[op2]
 #[string]
-pub(super) fn op_fs_statfs(state: &OpState, #[string] path: &str) -> Result<String, JsErrorBox> {
-    if let Some((mount, virtual_path)) = payload_mount(state, path) {
+pub(super) fn op_fs_statfs(state: &OpState, path: OpValue) -> Result<String, JsErrorBox> {
+    let path = path_from_op_value(path)?;
+    if let Some((mount, virtual_path)) = payload_mount(state, &path) {
         mount
             .stat(&virtual_path)
             .ok_or_else(|| errno_error(UV_ENOENT))?;
         return Ok(virtual_statfs());
     }
-    statfs_host(path)
+    statfs_host(&path)
 }
 
 pub(super) const fn op_fs_statfs_async() -> OpDecl {
     OpDecl::direct_async_with_shared_state(
         "op_fs_statfs_async",
         |ctx, state, args| {
-            let path = String::from_qjs(ctx, qjs_arg(args, 0))?;
+            let path = FsPath::from_qjs(ctx, qjs_arg(args, 0))?.0;
             Ok(lazy_op(state, move |state| {
                 if let Some((mount, virtual_path)) = payload_mount(state, &path) {
                     mount

@@ -7,14 +7,7 @@
     signalName,
   } = require("node:thinpack/internal/child_process");
   const ipc = require("node:thinpack/internal/child_process/channel");
-  const {
-    forkEntry: FORK_ENTRY_ENV,
-    forkArgv0: FORK_ARGV0_ENV,
-    forkExecArgv: FORK_EXEC_ARGV_ENV,
-    nodeQuery: NODE_QUERY_ENV,
-    selfExec: SELF_EXEC_ENV,
-    selfScript: SELF_SCRIPT_ENV,
-  } = Object.freeze(ops.op_thinpack_internal_env());
+  const kStartupIntent = Symbol("thinpackStartupIntent");
   const NODE_PRELOAD_OPTIONS = new Set([
     "-r",
     "--require",
@@ -65,7 +58,7 @@
     String(command) === process.execPath &&
     args.length === 1 &&
     String(args[0]) === "--v8-options" &&
-    (options.env || process.env)[FORK_ENTRY_ENV] === undefined
+    options[kStartupIntent]?.forkEntry === undefined
       ? "--v8-options"
       : null;
 
@@ -91,7 +84,7 @@
       options.shell ||
       !ops.op_loader_is_packed() ||
       String(command) !== process.execPath ||
-      (options.env ?? process.env)[FORK_ENTRY_ENV] !== undefined
+      options[kStartupIntent]?.forkEntry !== undefined
     ) {
       return null;
     }
@@ -146,15 +139,17 @@
     ops.op_loader_is_packed() &&
     String(command) === process.execPath &&
     hasSelfExecTarget(args) &&
-    (options.env ?? process.env)[FORK_ENTRY_ENV] === undefined;
+    options[kStartupIntent]?.forkEntry === undefined;
 
-  const withInternalEnv = (options, query, depth, script) => {
-    if (query === null && depth === null && !script) return options;
-    const env = { ...(options.env ?? process.env) };
-    if (query !== null) env[NODE_QUERY_ENV] = query;
-    if (depth !== null) env[SELF_EXEC_ENV] = String(depth);
-    if (script) env[SELF_SCRIPT_ENV] = "1";
-    return { ...options, env };
+  const buildStartupIntent = (options, query, depth, script) => {
+    const forkIntent = options[kStartupIntent];
+    if (forkIntent !== undefined) return forkIntent;
+    if (query === null && depth === null && !script) return null;
+    return {
+      nodeQuery: query,
+      selfExecDepth: depth ?? 0,
+      selfScript: Boolean(script),
+    };
   };
 
   const isWindowsBatchFile = (file, options) =>
@@ -378,6 +373,7 @@
           ipcSlot,
           advanced ? "advanced" : "json",
           Boolean(this.#options.windowsVerbatimArguments),
+          this.#options[kStartupIntent] ?? null,
         );
       } catch (error) {
         queueMicrotask(() =>
@@ -417,16 +413,10 @@
     const query = nodeQuery(command, normalizedArgs, normalizedOptions);
     const depth = selfExecDepth(command, normalizedArgs, normalizedOptions);
     const script = selfScript(command, normalizedArgs, normalizedOptions);
-    const child = new ChildProcess(
-      program,
-      programArgs,
-      withInternalEnv(
-        { ...normalizedOptions, windowsVerbatimArguments: verbatim },
-        query,
-        depth,
-        script,
-      ),
-    );
+    const intent = buildStartupIntent(normalizedOptions, query, depth, script);
+    const childOptions = { ...normalizedOptions, windowsVerbatimArguments: verbatim };
+    if (intent !== null) childOptions[kStartupIntent] = intent;
+    const child = new ChildProcess(program, programArgs, childOptions);
     child.start();
     return child;
   };
@@ -519,19 +509,17 @@
     }
     let spawnArgs;
     if (packedEntry) {
-      // The child executable reads the entry path from its environment and
-      // builds `process.argv` from the hidden invocation. Its OS arguments are
-      // therefore only the user arguments after the module path.
+      // Pass fork intent over the kernel-authenticated channel instead of env vars;
+      // the child's OS arguments are therefore only the user arguments after the entry.
       spawnArgs = forkArgs;
-      childEnv[FORK_ENTRY_ENV] = resolvedEntry;
+      const intent = {
+        forkEntry: resolvedEntry,
+        forkExecArgv: execArgv,
+      };
       if (forkOptions.argv0 !== undefined) {
-        childEnv[FORK_ARGV0_ENV] = String(forkOptions.argv0);
+        intent.forkArgv0 = String(forkOptions.argv0);
       }
-      if (execArgv.length > 0) {
-        childEnv[FORK_EXEC_ARGV_ENV] = execArgv
-          .map((item) => item.replace(/\\/g, "\\\\").replace(/\x1f/g, "\\s"))
-          .join("\x1f");
-      }
+      forkOptions[kStartupIntent] = intent;
     } else {
       spawnArgs = [...execArgv, resolvedEntry, ...forkArgs];
     }
@@ -627,8 +615,8 @@
     const query = nodeQuery(file, normalizedArgs, options);
     const depth = selfExecDepth(file, normalizedArgs, options);
     const script = selfScript(file, normalizedArgs, options);
-    const spawnOptions = withInternalEnv(options, query, depth, script);
-    const envArg = envEntries(spawnOptions.env || process.env);
+    const intent = buildStartupIntent(options, query, depth, script);
+    const envArg = envEntries(options.env || process.env);
     let payload;
     try {
       payload = ops.op_child_spawn_sync(
@@ -638,6 +626,7 @@
         streams.join("\0"),
         options.input === undefined ? new Uint8Array() : toBytes(options.input),
         verbatim,
+        intent,
       );
     } catch (error) {
       return {

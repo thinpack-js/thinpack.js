@@ -90,9 +90,24 @@ const BUCKETS: &[(&str, &str, BucketKind)] = &[
 pub(crate) fn cache_command(args: CacheArgs) -> Result<()> {
     let root = thinpack_secure_fs::cache_root()?;
     match args.command {
-        CacheCommand::Dir => println!("{}", root.display()),
-        CacheCommand::Info => print!("{}", format_cache_info(&root)),
+        CacheCommand::Dir(dir) => {
+            if dir.json {
+                crate::write_json(&serde_json::json!({
+                    "cacheDir": root.display().to_string(),
+                }))?;
+            } else {
+                crate::write_stdout_line(root.display())?;
+            }
+        }
+        CacheCommand::Info(info) => {
+            if info.json {
+                crate::write_json(&cache_info_json(&root))?;
+            } else {
+                crate::write_stdout(&format_cache_info(&root))?;
+            }
+        }
         CacheCommand::Prune(prune) => {
+            crate::set_verbosity(prune.quiet, false);
             let template_limits = TemplatePruneLimits::from_args(&prune);
             let max_bc = prune
                 .bytecode_mb
@@ -105,35 +120,78 @@ pub(crate) fn cache_command(args: CacheArgs) -> Result<()> {
                 template_limits,
                 max_bc,
             )?;
-            let parts: Vec<_> = [(t, "template"), (k, "kit"), (b, "bytecode file")]
-                .into_iter()
-                .filter(|&(n, _)| n > 0)
-                .map(|(n, s)| format!("{n} {s}{}", if n == 1 { "" } else { "s" }))
-                .collect();
-            if parts.is_empty() {
-                println!("cache is already clean");
-            } else {
-                println!(
-                    "pruned {} ({} freed)",
-                    parts.join(", "),
-                    format_bytes(freed)
-                );
+            if prune.json {
+                crate::write_json(&serde_json::json!({
+                    "templatesRemoved": t,
+                    "kitsRemoved": k,
+                    "bytecodeFilesRemoved": b,
+                    "freedBytes": freed,
+                }))?;
+            } else if !prune.quiet {
+                let parts: Vec<_> = [(t, "template"), (k, "kit"), (b, "bytecode file")]
+                    .into_iter()
+                    .filter(|&(n, _)| n > 0)
+                    .map(|(n, s)| format!("{n} {s}{}", if n == 1 { "" } else { "s" }))
+                    .collect();
+                if parts.is_empty() {
+                    crate::write_stdout_line("cache is already clean")?;
+                } else {
+                    crate::write_stdout_line(format_args!(
+                        "pruned {} ({} freed)",
+                        parts.join(", "),
+                        format_bytes(freed)
+                    ))?;
+                }
             }
         }
         CacheCommand::Clean(clean) => {
+            crate::set_verbosity(clean.quiet, false);
             let (buckets, freed) = clean_cache(&root, &clean)?;
-            if buckets.is_empty() {
-                println!("cache is already empty");
-            } else {
-                println!(
-                    "cleaned {} ({} freed)",
-                    buckets.join(", "),
-                    format_bytes(freed)
-                );
+            if clean.json {
+                crate::write_json(&serde_json::json!({
+                    "cleaned": buckets,
+                    "freedBytes": freed,
+                }))?;
+            } else if !clean.quiet {
+                if buckets.is_empty() {
+                    crate::write_stdout_line("cache is already empty")?;
+                } else {
+                    crate::write_stdout_line(format_args!(
+                        "cleaned {} ({} freed)",
+                        buckets.join(", "),
+                        format_bytes(freed)
+                    ))?;
+                }
             }
         }
     }
     Ok(())
+}
+
+fn cache_info_json(root: &Path) -> serde_json::Value {
+    let mut total_items = 0usize;
+    let mut total_bytes = 0u64;
+    let buckets: Vec<serde_json::Value> = BUCKETS
+        .iter()
+        .map(|&(name, subdir, kind)| {
+            let path = root.join(subdir);
+            let (items, bytes) = measure_bucket(&path, kind);
+            total_items += items;
+            total_bytes = total_bytes.saturating_add(bytes);
+            serde_json::json!({
+                "name": name,
+                "items": items,
+                "bytes": bytes,
+                "path": path.display().to_string(),
+            })
+        })
+        .collect();
+    serde_json::json!({
+        "cacheDir": root.display().to_string(),
+        "totalItems": total_items,
+        "totalBytes": total_bytes,
+        "buckets": buckets,
+    })
 }
 
 fn format_cache_info(root: &Path) -> String {
@@ -545,9 +603,9 @@ fn clean_cache(root: &Path, args: &CacheCleanArgs) -> Result<(Vec<&'static str>,
             bail!("refusing to remove non-directory cache path {p}");
         }
         if contains_active_exe(&bucket, exe.as_deref()) {
-            eprintln!(
+            crate::write_stderr_line(format_args!(
                 "thinpack: skipping active {label} cache directory {p} (current executable lives here)"
-            );
+            ));
             continue;
         }
         freed = freed.saturating_add(remove_real_dir_all(&bucket)?);

@@ -1,6 +1,7 @@
 use std::path::{Component, Path, PathBuf};
 
 use thinpack_child::{ChildError, Spawn, Stdio, run_to_completion};
+use thinpack_core::internal_env::StartupIntent;
 use thinpack_ops::{OpDecl, OpState, OpValue, op2};
 
 pub(crate) const OPS: &[OpDecl] = &[
@@ -140,11 +141,14 @@ fn op_child_spawn(
     ipc: i32,
     #[string] serialization: &str,
     verbatim: bool,
+    #[serde] intent: Option<StartupIntent>,
 ) -> Result<OpValue, ChildError> {
     let traced_program = thinpack_core::trace::is_enabled()
         .then(|| argv.first().cloned())
         .flatten();
-    let request = Spawn::parse(argv, env, cwd)?.with_windows_verbatim_arguments(verbatim);
+    let request = Spawn::parse(argv, env, cwd)?
+        .with_windows_verbatim_arguments(verbatim)
+        .with_startup_intent(intent);
     let stdio = Stdio::parse(stdio)?;
     if ipc < 0 {
         let spawned = thinpack_child::spawn(state, &request, &stdio, None)?;
@@ -169,6 +173,10 @@ fn op_child_spawn(
 
 /// Runs a child to completion and returns `[code, signal, pid, stdout, stderr, extra]`,
 /// where `extra` pairs each captured extra pipe's descriptor number with its bytes.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "op2 binds JS spawnSync arguments positionally without extra wrapper object allocation"
+)]
 #[op2]
 fn op_child_spawn_sync(
     state: &OpState,
@@ -178,11 +186,14 @@ fn op_child_spawn_sync(
     #[string] stdio: &str,
     #[buffer(copy)] input: Vec<u8>,
     verbatim: bool,
+    #[serde] intent: Option<StartupIntent>,
 ) -> Result<OpValue, ChildError> {
     let traced_program = thinpack_core::trace::is_enabled()
         .then(|| argv.first().cloned())
         .flatten();
-    let request = Spawn::parse(argv, env, cwd)?.with_windows_verbatim_arguments(verbatim);
+    let request = Spawn::parse(argv, env, cwd)?
+        .with_windows_verbatim_arguments(verbatim)
+        .with_startup_intent(intent);
     let stdio = Stdio::parse(stdio)?;
     let completed = run_to_completion(state, &request, &stdio, input)?;
     trace_spawn_executable(traced_program.as_deref(), cwd);
