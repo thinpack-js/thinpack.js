@@ -37,6 +37,9 @@ impl RuntimeTrace {
 struct TraceRecorder {
     output_path: PathBuf,
     data: Mutex<RuntimeTrace>,
+    /// Symbolic links module resolution crossed, as `(canonical, lexical)`
+    /// directory or file pairs.
+    links: Mutex<BTreeSet<(PathBuf, PathBuf)>>,
 }
 
 impl TraceRecorder {
@@ -44,6 +47,7 @@ impl TraceRecorder {
         Self {
             output_path,
             data: Mutex::new(RuntimeTrace::new()),
+            links: Mutex::new(BTreeSet::new()),
         }
     }
 
@@ -53,6 +57,16 @@ impl TraceRecorder {
         };
         let mut guard = self.data.lock().unwrap_or_else(PoisonError::into_inner);
         guard.modules.insert(resolved);
+    }
+
+    fn record_link(&self, lexical: &Path, canonical: &Path) {
+        if is_virtual_path(lexical) || lexical == canonical {
+            return;
+        }
+        self.links
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert((canonical.to_path_buf(), lexical.to_path_buf()));
     }
 
     fn record_asset(&self, path: &Path) {
@@ -73,12 +87,37 @@ impl TraceRecorder {
         }
     }
 
+    /// The recorded trace, where every module below a crossed link is also
+    /// listed under the link's path so packing recreates the link.
+    fn snapshot(&self) -> RuntimeTrace {
+        let mut trace = self
+            .data
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let links = self.links.lock().unwrap_or_else(PoisonError::into_inner);
+        let linked: Vec<String> = trace
+            .modules
+            .iter()
+            .flat_map(|module| {
+                links.iter().filter_map(|(canonical, lexical)| {
+                    let rest = Path::new(module).strip_prefix(canonical).ok()?;
+                    let path = if rest.as_os_str().is_empty() {
+                        lexical.clone()
+                    } else {
+                        lexical.join(rest)
+                    };
+                    Some(path.to_string_lossy().into_owned())
+                })
+            })
+            .collect();
+        trace.modules.extend(linked);
+        trace
+    }
+
     fn flush(&self) -> io::Result<()> {
-        let bytes = {
-            let guard = self.data.lock().unwrap_or_else(PoisonError::into_inner);
-            serde_json::to_vec_pretty(&*guard)
-                .map_err(|error| io::Error::other(format!("serialize runtime trace: {error}")))?
-        };
+        let bytes = serde_json::to_vec_pretty(&self.snapshot())
+            .map_err(|error| io::Error::other(format!("serialize runtime trace: {error}")))?;
         if let Some(parent) = self.output_path.parent()
             && !parent.as_os_str().is_empty()
         {
@@ -126,6 +165,15 @@ pub fn record_module(path: &Path) {
         return;
     };
     recorder.record_module(path);
+}
+
+/// Records that module resolution reached the absolute, normalized `lexical`
+/// path through symbolic links that resolve to `canonical`.
+pub fn record_link(lexical: &Path, canonical: &Path) {
+    let Some(recorder) = RECORDER.get() else {
+        return;
+    };
+    recorder.record_link(lexical, canonical);
 }
 
 /// Records an accessed host asset file or directory path.
@@ -351,5 +399,33 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn snapshot_lists_modules_under_crossed_links() {
+        let recorder = TraceRecorder::new(PathBuf::from("unused.json"));
+        let store = Path::new("/p/node_modules/.pnpm/semver@7/node_modules/semver");
+        let link = Path::new("/p/node_modules/semver");
+        let files = ["index.js", "classes/range.js"];
+        let text = |path: PathBuf| path.to_string_lossy().into_owned();
+        {
+            let mut data = recorder.data.lock().unwrap();
+            data.modules.insert("/p/main.cjs".to_owned());
+            data.modules
+                .extend(files.iter().map(|file| text(store.join(file))));
+        }
+        recorder.record_link(link, store);
+        recorder.record_link(Path::new("/p/main.cjs"), Path::new("/p/main.cjs"));
+        recorder.record_link(Path::new("/__thinpack__/node_modules/x"), store);
+
+        let modules = recorder.snapshot().modules;
+        for file in files {
+            let expected = text(link.join(file));
+            assert!(
+                modules.contains(&expected),
+                "{expected} missing: {modules:?}"
+            );
+        }
+        assert_eq!(modules.len(), 5, "{modules:?}");
     }
 }

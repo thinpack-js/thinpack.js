@@ -203,9 +203,14 @@ pub(crate) fn check_output_path(output: &Path) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn check_output(entry: &Path, output: &Path) -> Result<()> {
+/// Rejects an output path that names any file pack reads: the entry, bundled
+/// modules and data, package manifests, assets, trace files, or the config.
+/// Comparing file handles also catches hard links and symbolic links.
+pub(crate) fn check_output<'a>(
+    inputs: impl IntoIterator<Item = &'a Path>,
+    output: &Path,
+) -> Result<()> {
     check_output_path(output)?;
-    let normalized_entry = normalize(&std::path::absolute(entry)?);
     let normalized_output = normalize(&std::path::absolute(output)?);
     let output_handle = match same_file::Handle::from_path(output) {
         Ok(handle) => Some(handle),
@@ -223,15 +228,19 @@ pub(crate) fn check_output(entry: &Path, output: &Path) -> Result<()> {
             return Err(error).with_context(|| format!("cannot open output {}", output.display()));
         }
     };
-    if normalized_output == normalized_entry
-        || output_handle.is_some_and(|handle| {
-            same_file::Handle::from_path(&normalized_entry).is_ok_and(|entry_h| entry_h == handle)
-        })
-    {
-        bail!(
-            "output {} would overwrite the entry; choose a different -o path",
-            output.display()
-        );
+    for input in inputs {
+        let input = normalize(&std::path::absolute(input)?);
+        if input == normalized_output
+            || output_handle.as_ref().is_some_and(|handle| {
+                same_file::Handle::from_path(&input).is_ok_and(|input_h| input_h == *handle)
+            })
+        {
+            bail!(
+                "output {} would overwrite the input {}; choose a different -o path",
+                output.display(),
+                input.display()
+            );
+        }
     }
     Ok(())
 }
@@ -1294,18 +1303,19 @@ mod tests {
         fs::write(&entry, "console.log('hi');\n").unwrap();
 
         // Missing single and nested parent directories are allowed.
-        check_output(&entry, &root.join("dist/app")).expect("missing parent dir allowed");
-        check_output(&entry, &root.join("dist/nested/deep/app"))
+        check_output([entry.as_path()], &root.join("dist/app"))
+            .expect("missing parent dir allowed");
+        check_output([entry.as_path()], &root.join("dist/nested/deep/app"))
             .expect("missing nested parent dirs allowed");
 
         // Regular file as immediate parent or deeper ancestor is rejected.
         let file_parent = root.join("not-a-dir");
         fs::write(&file_parent, "file").unwrap();
-        let err = check_output(&entry, &file_parent.join("app"))
+        let err = check_output([entry.as_path()], &file_parent.join("app"))
             .expect_err("regular file parent must fail");
         assert!(err.to_string().contains("is not a directory"), "{err}");
 
-        let nested_err = check_output(&entry, &file_parent.join("sub/app"))
+        let nested_err = check_output([entry.as_path()], &file_parent.join("sub/app"))
             .expect_err("regular file ancestor must fail");
         assert!(
             nested_err.to_string().contains("is not a directory"),
@@ -1313,25 +1323,43 @@ mod tests {
         );
 
         // Overwriting entry is still rejected, even through a non-existent `..` parent.
-        let overwrite = check_output(&entry, &entry).expect_err("overwrite entry must fail");
+        let overwrite =
+            check_output([entry.as_path()], &entry).expect_err("overwrite entry must fail");
         assert!(
-            overwrite.to_string().contains("would overwrite the entry"),
+            overwrite.to_string().contains("would overwrite the input"),
             "{overwrite}"
         );
-        let dotdot_overwrite = check_output(&entry, &root.join("nonexistent/../main.js"))
-            .expect_err("overwrite via nonexistent/.. must fail");
+        let dotdot_overwrite =
+            check_output([entry.as_path()], &root.join("nonexistent/../main.js"))
+                .expect_err("overwrite via nonexistent/.. must fail");
         assert!(
             dotdot_overwrite
                 .to_string()
-                .contains("would overwrite the entry"),
+                .contains("would overwrite the input"),
             "{dotdot_overwrite}"
         );
+
+        let lib = root.join("lib.js");
+        fs::write(&lib, "module.exports = 1;\n").unwrap();
+        let inputs = [entry.as_path(), lib.as_path()];
+        let lib_overwrite = check_output(inputs, &lib).expect_err("overwrite input must fail");
+        assert!(
+            lib_overwrite
+                .to_string()
+                .contains("would overwrite the input"),
+            "{lib_overwrite}"
+        );
+        let hard_link = root.join("lib-hard-link");
+        fs::hard_link(&lib, &hard_link).unwrap();
+        check_output(inputs, &hard_link).expect_err("hard link to input must fail");
+        assert_eq!(fs::read_to_string(&lib).unwrap(), "module.exports = 1;\n");
 
         // Existing directory reached via non-existent `..` parent is rejected.
         let existing_dir = root.join("existing-dir");
         fs::create_dir(&existing_dir).unwrap();
-        let dir_overwrite = check_output(&entry, &root.join("nonexistent/../existing-dir"))
-            .expect_err("existing directory via nonexistent/.. must fail");
+        let dir_overwrite =
+            check_output([entry.as_path()], &root.join("nonexistent/../existing-dir"))
+                .expect_err("existing directory via nonexistent/.. must fail");
         assert!(
             dir_overwrite.to_string().contains("is a directory"),
             "{dir_overwrite}"
@@ -1344,11 +1372,11 @@ mod tests {
 
             let broken = root.join("broken-link");
             symlink(root.join("does-not-exist"), &broken).unwrap();
-            let err = check_output(&entry, &broken.join("app"))
+            let err = check_output([entry.as_path()], &broken.join("app"))
                 .expect_err("broken symlink parent must fail");
             assert!(err.to_string().contains("broken symlink"), "{err}");
 
-            let nested_err = check_output(&entry, &broken.join("sub/app"))
+            let nested_err = check_output([entry.as_path()], &broken.join("sub/app"))
                 .expect_err("broken symlink ancestor must fail");
             assert!(
                 nested_err.to_string().contains("broken symlink"),

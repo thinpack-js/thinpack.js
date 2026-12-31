@@ -435,3 +435,109 @@ console.log(stripped.includes('42'), decoded);
         "expected ts_strip and encoding in trace:\n{trace_json}"
     );
 }
+
+#[test]
+fn trace_pack_preserves_symlinked_packages_loaded_dynamically() {
+    let directory = TempDir::new("trace-symlinked-packages");
+    let root = directory.path();
+    let cli = copy_cli(&directory);
+    install_quickjs_link_kit(root);
+
+    let app_dir = root.join("app");
+    let store = app_dir.join("node_modules/.pnpm/semv@1.0.0/node_modules/semv");
+    let workspace = app_dir.join("packages/wlib");
+    for (path, contents) in [
+        (app_dir.join("package.json"), r#"{ "name": "app" }"#),
+        (
+            store.join("package.json"),
+            r#"{ "name": "semv", "main": "index.js" }"#,
+        ),
+        (
+            store.join("index.js"),
+            "module.exports = (v) => v + ' via ' + require('./lib.js');\n",
+        ),
+        (store.join("lib.js"), "module.exports = 'semv';\n"),
+        (
+            workspace.join("package.json"),
+            r#"{ "name": "@ws/wlib", "type": "module", "exports": "./main.js" }"#,
+        ),
+        (
+            workspace.join("main.js"),
+            "export default (v) => v + ' via wlib';\n",
+        ),
+        (
+            app_dir.join("main.mjs"),
+            "const [cjs, esm] = process.argv.slice(2);\n\
+             const { createRequire } = await import('node:module');\n\
+             const semv = createRequire(import.meta.url)(cjs);\n\
+             const wlib = (await import(esm)).default;\n\
+             console.log(semv('1.2.3'), '|', wlib('4.5.6'));\n",
+        ),
+    ] {
+        fs::create_dir_all(path.parent().expect("fixture parent")).expect("create fixture dir");
+        fs::write(&path, contents).expect("write fixture");
+    }
+    fs::create_dir_all(app_dir.join("node_modules/@ws")).expect("create scope dir");
+    std::os::unix::fs::symlink(
+        ".pnpm/semv@1.0.0/node_modules/semv",
+        app_dir.join("node_modules/semv"),
+    )
+    .expect("link pnpm package");
+    std::os::unix::fs::symlink("../../packages/wlib", app_dir.join("node_modules/@ws/wlib"))
+        .expect("link workspace package");
+
+    let entry = app_dir.join("main.mjs");
+    let trace_file = app_dir.join("thinpack.trace.json");
+    let cache_dir = root.join("cache");
+    let trace_arg = trace_file.to_str().expect("trace path UTF-8");
+    let entry_arg = entry.to_str().expect("entry path UTF-8");
+    let expected = "1.2.3 via semv | 4.5.6 via wlib";
+    let traced = run_cli(
+        &cli,
+        &app_dir,
+        &cache_dir,
+        &[
+            "trace", "-o", trace_arg, entry_arg, "--", "semv", "@ws/wlib",
+        ],
+    );
+    assert!(
+        traced.status.success(),
+        "trace failed:\n{}",
+        String::from_utf8_lossy(&traced.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&traced.stdout).trim(), expected);
+    let trace_json = fs::read_to_string(&trace_file).expect("read trace json");
+    for lexical in [
+        "\"node_modules/semv/index.js\"",
+        "\"node_modules/@ws/wlib/main.js\"",
+    ] {
+        assert!(
+            trace_json.contains(lexical),
+            "{lexical} missing:\n{trace_json}"
+        );
+    }
+
+    let binary = root.join("symlinked-packages-bin");
+    pack_all_caps(
+        &cli,
+        &app_dir,
+        &entry,
+        &binary,
+        &["--trace-file", trace_arg],
+    );
+    let isolated = root.join("isolated-run");
+    fs::create_dir_all(&isolated).expect("create isolated dir");
+    let mut run_bin = Command::new(&binary);
+    run_bin
+        .current_dir(&isolated)
+        .args(["semv", "@ws/wlib"])
+        .env("THINPACK_CACHE", &cache_dir);
+    let bin_out = run_with_timeout(&mut run_bin);
+    assert!(
+        bin_out.status.success(),
+        "packed binary failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&bin_out.stdout),
+        String::from_utf8_lossy(&bin_out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&bin_out.stdout).trim(), expected);
+}

@@ -28,7 +28,7 @@ fn pack_preserves_entry_at_same_output_path() {
         let result = run_pack_raw(cli, root, &entry, &args);
         assert!(!result.status.success());
         assert!(
-            String::from_utf8_lossy(&result.stderr).contains("would overwrite the entry"),
+            String::from_utf8_lossy(&result.stderr).contains("would overwrite the input"),
             "{result:?}"
         );
         assert_eq!(fs::read(&entry).expect("read entry"), source);

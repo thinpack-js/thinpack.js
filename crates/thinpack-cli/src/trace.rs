@@ -136,7 +136,8 @@ pub(crate) fn load_raw_trace(path: &Path) -> Result<TraceManifest> {
 }
 
 pub(crate) fn normalize_raw_trace(raw: &TraceManifest, root: &Path) -> TraceManifest {
-    let canonical_root = canonical_or_normalize(root);
+    let root = normalize(root);
+    let canonical_root = canonical_or_normalize(&root);
     let ambient = ambient_closure_names();
     let mut normalized = TraceManifest {
         version: TRACE_FORMAT_VERSION,
@@ -145,12 +146,12 @@ pub(crate) fn normalize_raw_trace(raw: &TraceManifest, root: &Path) -> TraceMani
         capabilities: BTreeSet::new(),
     };
     for path in &raw.modules {
-        if let Some(rel) = normalize_host_entry(path, &canonical_root) {
+        if let Some(rel) = normalize_host_entry(path, &root, &canonical_root) {
             normalized.modules.insert(rel);
         }
     }
     for path in &raw.assets {
-        if let Some(rel) = normalize_host_entry(path, &canonical_root)
+        if let Some(rel) = normalize_host_entry(path, &root, &canonical_root)
             && !normalized.modules.contains(&rel)
         {
             normalized.assets.insert(rel);
@@ -421,13 +422,20 @@ fn canonicalize_host_path(path: &Path) -> io::Result<PathBuf> {
     fs::canonicalize(path).map(strip_windows_verbatim)
 }
 
-fn normalize_host_entry(raw_path: &str, canonical_root: &Path) -> Option<String> {
+/// Maps a recorded host path to a project-relative entry. The target must lie
+/// inside the root; the lexical spelling wins when it does, so symbolic links
+/// the program resolved through (pnpm or workspace packages) are packed too.
+fn normalize_host_entry(raw_path: &str, root: &Path, canonical_root: &Path) -> Option<String> {
     let path = Path::new(raw_path);
     if path.as_os_str().is_empty() {
         return None;
     }
     let canonical = canonicalize_host_path(path).ok()?;
-    let relative = canonical.strip_prefix(canonical_root).ok()?;
+    let canonical_relative = canonical.strip_prefix(canonical_root).ok()?;
+    let relative = path
+        .strip_prefix(root)
+        .or_else(|_| path.strip_prefix(canonical_root))
+        .unwrap_or(canonical_relative);
     to_posix_relative(relative)
 }
 
