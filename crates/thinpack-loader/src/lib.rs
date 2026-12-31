@@ -123,7 +123,11 @@ impl FileSystem for ModuleFs {
     }
 
     fn realpath(&self, path: &Path) -> std::io::Result<PathBuf> {
-        self.files(path).realpath(path)
+        let canonical = self.files(path).realpath(path)?;
+        if thinpack_core::trace::is_enabled() && !self.is_packed(path) {
+            thinpack_core::trace::record_link(&thinpack_resolve::normalize(path), &canonical);
+        }
+        Ok(canonical)
     }
 
     fn entry_kind(&self, path: &Path) -> thinpack_resolve::EntryKind {

@@ -125,11 +125,56 @@ fn pack_auto_creates_missing_output_parent_directories() {
 
     // Non-existent `..` parent pointing back at entry must not overwrite entry.
     let res = run_pack_raw(bin, r, &entry, &["-o", "nonexistent/../main.js"]);
-    assert_err(&res, "would overwrite the entry");
+    assert_err(&res, "would overwrite the input");
     assert_eq!(
         fs::read_to_string(&entry).unwrap(),
         "console.log('nested-ok');\n"
     );
+}
+
+#[test]
+fn pack_refuses_to_overwrite_any_input() {
+    let dir = TempDir::new("output-overwrites-input");
+    let r = dir.path();
+    let entry = r.join("main.cjs");
+    let files = [
+        ("main.cjs", "console.log(require('./lib.cjs'));\n"),
+        ("lib.cjs", "module.exports = 'lib ok';\n"),
+        ("data.txt", "data\n"),
+        ("asset.bin", "asset\n"),
+        ("package.json", r#"{ "name": "app" }"#),
+        ("thinpack.json", r#"{ "include": ["data.txt"] }"#),
+        (
+            "thinpack.trace.json",
+            r#"{ "version": 1, "modules": [], "assets": [], "capabilities": [] }"#,
+        ),
+    ];
+    for (name, contents) in files {
+        put(&r.join(name), contents);
+    }
+    fake_link_kit(&r.join("link-kit"), VER);
+    let bin = Path::new(env!("CARGO_BIN_EXE_thinpack"));
+    for (name, contents) in files {
+        let res = run_pack_raw(
+            bin,
+            r,
+            &entry,
+            &[
+                "--asset",
+                "blob=asset.bin",
+                "--trace-file",
+                "thinpack.trace.json",
+                "-o",
+                name,
+            ],
+        );
+        assert_err(&res, "would overwrite the input");
+        assert_eq!(
+            fs::read_to_string(r.join(name)).unwrap(),
+            contents,
+            "{name}"
+        );
+    }
 }
 
 #[test]

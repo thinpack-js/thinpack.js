@@ -36,6 +36,7 @@ struct RawConfig {
 
 #[derive(Debug)]
 pub(crate) struct LoadedConfig {
+    pub path: PathBuf,
     base_dir: PathBuf,
     raw: RawConfig,
 }
@@ -145,7 +146,11 @@ fn finish_config(raw: RawConfig, path: &Path) -> Result<LoadedConfig> {
     let Some(base_dir) = path.parent().map(normalize) else {
         bail!("{p}: config file has no parent directory");
     };
-    Ok(LoadedConfig { base_dir, raw })
+    Ok(LoadedConfig {
+        path: normalize(path),
+        base_dir,
+        raw,
+    })
 }
 
 fn discovery_directories(

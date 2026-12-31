@@ -21,8 +21,9 @@ use crate::trace;
 
 pub(crate) fn pack_command(mut options: PackOptions) -> Result<()> {
     let started = std::time::Instant::now();
-    if let Some(loaded) = config::load_config(&options.common)? {
-        config::apply_pack_config(&mut options, &loaded);
+    let config = config::load_config(&options.common)?;
+    if let Some(loaded) = &config {
+        config::apply_pack_config(&mut options, loaded);
     }
 
     let inspecting = options.list_capabilities || options.list_files || options.explain.is_some();
@@ -45,7 +46,15 @@ pub(crate) fn pack_command(mut options: PackOptions) -> Result<()> {
         .output
         .take()
         .unwrap_or_else(|| bundle::default_output(&analyzed.entry, target));
-    bundle::check_output(&analyzed.entry, &output)?;
+    let analysis = &analyzed.analysis;
+    let inputs = std::iter::once(analyzed.entry.as_path())
+        .chain(analysis.files.iter().map(PathBuf::as_path))
+        .chain(analysis.data_files.iter().map(PathBuf::as_path))
+        .chain(analysis.manifests.iter().map(PathBuf::as_path))
+        .chain(options.assets.iter().map(|asset| asset.path.as_path()))
+        .chain(options.trace_files.iter().map(PathBuf::as_path))
+        .chain(config.as_ref().map(|loaded| loaded.path.as_path()));
+    bundle::check_output(inputs, &output)?;
 
     if crate::is_verbose() {
         crate::write_stderr_line(format_args!(
